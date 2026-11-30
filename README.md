@@ -11,6 +11,7 @@ A working multi-agent setup for OpenCode, with a live graph on the side so you c
 - **Visualizer** (`agentgraph/`, `desktop-plugin/`, `tui-plugin/`): the same picture as an OpenCode Desktop side panel, a terminal sidebar and a web page. The orchestrator sits in the centre with every agent round it; loops are drawn as cycles; it shows what needs you, what each agent spent, and what the setup has learned from your corrections.
 - **Graph format and checker** ([GRAPH_FORMAT.md](GRAPH_FORMAT.md), `bin/agentgraph`): how a task is written down as a graph, checked, recorded and learned from.
 - **Loops** (`agentgraph loop`, [docs/LOOPS.md](docs/LOOPS.md)): a drawn path that repeats until a check command passes, run by code and not by the orchestrator: attempts, limits, pause, resume and cost are counted and enforced outside the prompts.
+- **Blocks** (`agentgraph blocks`, [docs/BLOCKS.md](docs/BLOCKS.md)): a loop body built from control blocks (agent turns, judges, checks, if / else, parallel lanes with a join, for each, escalation, and other flows called as functions) instead of one prompt, repeated until the check passes. Host-neutral: it runs on any host's executor.
 - **What was built and how it fits**: [docs/REPORT.md](docs/REPORT.md) (numbers, evidence, limits), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (the parts and how they connect).
 
 ## Install

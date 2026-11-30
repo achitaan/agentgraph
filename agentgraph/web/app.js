@@ -5108,6 +5108,170 @@
       return item;
     }
     // ---- end v4 ----
+    // ---- blocks: a loop body built from control blocks (agentgraph.blocks; GET/POST /api/blocks, GET /api/blocks/run) ----
+    // Under a flow's Loop section: the flow's saved blocks drawn as nested blocks (a C-shaped block holds the blocks it runs), a
+    // palette that adds a block to the end of the body, the body as JSON to edit, Save / Remove / Start from the drawing, Run with a
+    // goal, and the flow's runs. Everything shown is what the back end last said; a refusal is its own words beside the form.
+    const bkFetch = async request => {
+      const read = request.op === 'read';
+      const response = await fetch(read ? (request.run ? '/api/blocks/run?id=' + encodeURIComponent(request.run) : '/api/blocks') : '/api/blocks', read ? { cache: 'no-store' }
+        : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request) });
+      let data = null;
+      try { data = await response.json(); } catch (_) { /* the status says it */ }
+      if (!response.ok || !data || data.error) throw Object.assign(new Error(data?.error || 'The blocks could not be read or changed (' + response.status + ')'), { status: response.status, ...(typeof data?.rev === 'string' ? { rev: data.rev } : {}) });
+      return data;
+    };
+    const bkAction = action('blocks') || (options.actions && typeof fetch === 'function' && /^https?:$/.test(typeof location === 'object' ? location.protocol : '') ? bkFetch : null);
+    const bk = { data: null, at: 0, loading: false, error: '' }, bkDrafts = new Map(), bkNotes = new Map(), bkGoals = new Map(), bkRuns = new Map();
+    let bkOpen = '', bkTimer = null;
+    const BK_TEMPLATES = {
+      agent: () => ({ kind: 'agent', agent: '', task: 'Work toward the goal: {goal}' }),
+      judge: () => ({ kind: 'agent', agent: '', task: 'Judge the work against the goal from the files themselves.', verdict: true, session: 'fresh' }),
+      check: () => ({ kind: 'check', command: '' }),
+      branch: () => ({ kind: 'branch', if: { last: 'fail' }, then: [], else: [] }),
+      parallel: () => ({ kind: 'parallel', join: 'all', lanes: [[], []] }),
+      for_each: () => ({ kind: 'for_each', items: [], as: 'item', body: [] }),
+      escalate: () => ({ kind: 'escalate', ladder: [{ after: 0, body: [] }, { after: 2, body: [] }] }),
+      call: () => ({ kind: 'call', flow: '' })
+    };
+    const BK_WORDS = { agent: 'Agent', judge: 'Judge', check: 'Check', branch: 'If / else', parallel: 'At once', for_each: 'For each', escalate: 'Escalate', call: 'Call a flow' };
+    const bkEntry = id => (bk.data?.flows || []).find(row => row.flow === id) || null;
+    const bkRunsOf = id => (bk.data?.runs || []).filter(run => run.flow === id);
+    function bkLoad(force) {
+      if (!bkAction || bk.loading || (!force && (bk.data || bk.error) && Date.now() - bk.at < LC_FRESH_MS)) return;
+      bk.loading = true;
+      ask(bkAction, { op: 'read' }).then(reply => { bk.data = { flows: Array.isArray(reply.flows) ? reply.flows : [], runs: Array.isArray(reply.runs) ? reply.runs : [] }; bk.error = ''; },
+        error => { bk.error = sentence(text(error?.message) || 'The blocks could not be read'); }).then(() => {
+        bk.loading = false; bk.at = Date.now();
+        if (!alive) return;
+        const live = (bk.data?.runs || []).some(run => run.status === 'queued' || run.status === 'running');
+        clearTimeout(bkTimer); bkTimer = live ? setTimeout(() => bkLoad(true), LC_POLL_MS) : null;
+        if (bkOpen) bkReadRun(bkOpen);
+        lcRedraw('', false);
+      });
+    }
+    function bkReadRun(run) {
+      ask(bkAction, { op: 'read', run }).then(reply => { bkRuns.set(run, reply); }, error => { bkRuns.set(run, { error: sentence(text(error?.message)) }); }).then(() => lcRedraw('', false));
+    }
+    function bkWrite(flow, request, said) {
+      bkNotes.set(flow, { kind: 'info', text: 'Working…' }); lcRedraw('', true);
+      ask(bkAction, request).then(reply => {
+        bkNotes.set(flow, { kind: 'info', text: said(reply) });
+        if (request.op !== 'start') bkDrafts.delete(flow);
+        if (request.op === 'start' && reply.run) bkOpen = reply.run;
+      }, error => {
+        bkNotes.set(flow, { kind: 'error', text: sentence(text(error?.message) || 'The change was refused') + (error?.status === 409 ? ' ' + STALE_SAID : '') });
+      }).then(() => bkLoad(true));
+    }
+    // One block as the page draws it: a coloured strip with what it does; a block that holds others draws them inside it.
+    function bkBlock(block) {
+      const kind = block?.kind === 'agent' && block.verdict ? 'judge' : text(block?.kind);
+      const box = el('div', 'ag-bk-block ag-bk-' + kind.replace(/[^a-z_]/g, '')), head = el('div', 'ag-bk-head');
+      head.append(el('span', 'ag-bk-kind', BK_WORDS[kind] || kind));
+      const what = kind === 'agent' || kind === 'judge' ? text(block.agent) + ': ' + text(block.task).split('\n')[0]
+        : kind === 'check' ? text(block.command) : kind === 'call' ? text(block.flow) + (block.goal ? ' · ' + text(block.goal) : '')
+        : kind === 'branch' ? 'if ' + (block.if?.last ? 'the last block ' + (block.if.last === 'pass' ? 'passed' : 'failed') : text(block.if?.block) + ' ' + (block.if?.is === 'pass' ? 'passed' : 'failed'))
+        : kind === 'parallel' ? 'join ' + text(block.join || 'all') : kind === 'for_each' ? text(block.as || 'item') + ' in ' + (Array.isArray(block.items) ? block.items.map(text).join(', ') : '')
+        : '';
+      if (what) head.append(el('span', 'ag-bk-what', Array.from(what).slice(0, 140).join('')));
+      if (block?.id) head.append(el('span', 'ag-bk-id', '#' + text(block.id)));
+      if (block?.keep_going) head.append(el('span', 'ag-bk-id', 'keeps going'));
+      box.append(head);
+      const mouth = (label, blocks) => { const inner = el('div', 'ag-bk-mouth'); if (label) inner.append(el('p', 'ag-bk-label', label)); (Array.isArray(blocks) ? blocks : []).slice(0, 60).forEach(child => inner.append(bkBlock(child))); if (!blocks?.length) inner.append(el('p', 'ag-bk-empty', 'empty')); box.append(inner); };
+      if (kind === 'branch') { mouth('then', block.then); mouth('else', block.else); }
+      else if (kind === 'parallel') (block.lanes || []).forEach((lane, i) => mouth('lane ' + (i + 1), lane));
+      else if (kind === 'for_each') mouth('', block.body);
+      else if (kind === 'escalate') (block.ladder || []).forEach(rung => mouth('from attempt ' + ((Number(rung.after) || 0) + 1), rung.body));
+      return box;
+    }
+    function bkDraftOf(entry) {
+      if (bkDrafts.has(entry.flow)) return bkDrafts.get(entry.flow);
+      const saved = entry.blocks ? { ...entry.blocks } : null;
+      if (saved) { delete saved.version; delete saved.flow; }
+      return saved ? JSON.stringify(saved, null, 2) : '';
+    }
+    function bkSection(flow) {
+      if (!bkAction) return null;
+      bkLoad(false);
+      const item = el('section', 'ag-detail-section ag-loopbox ag-bk'), entry = bkEntry(flow.id);
+      item.dataset.blocksFor = flow.id;
+      item.append(el('h3', '', 'Blocks'));
+      item.append(el('p', 'ag-loop-intro', 'Build the loop body from blocks instead of one prompt: agent turns, judges, checks, if / else, lanes that run at once, for each, escalation, and other flows called as functions. The body repeats until the check passes or the attempts run out.'));
+      if (bk.error) { const line = el('p', 'ag-form-error', bk.error); line.setAttribute('role', 'alert'); item.append(line); }
+      if (!entry) { item.append(el('p', 'ag-run-empty', bk.data ? 'This flow is not in the list yet.' : 'Reading the blocks…')); return item; }
+      if (entry.problem) item.append(el('p', 'ag-form-error', 'The saved blocks cannot be used: ' + sentence(text(entry.problem))));
+      const draft = bkDraftOf(entry);
+      let parsed = null, parseError = '';
+      if (draft.trim()) { try { parsed = JSON.parse(draft); } catch (error) { parseError = 'Not valid JSON yet: ' + text(error.message); } }
+      if (parsed && typeof parsed === 'object') {
+        const top = el('div', 'ag-bk-tree'), repeat = parsed.repeat || {};
+        const loopHead = el('div', 'ag-bk-block ag-bk-repeat'), head = el('div', 'ag-bk-head');
+        head.append(el('span', 'ag-bk-kind', 'Repeat'), el('span', 'ag-bk-what', 'up to ' + text(repeat.attempts ?? '?') + ' attempts until ' + ((repeat.until || (parsed.check ? 'check' : 'body')) === 'check' ? 'the check passes: ' + text(parsed.check?.command) : 'the body passes')));
+        loopHead.append(head);
+        const inner = el('div', 'ag-bk-mouth'); (Array.isArray(parsed.body) ? parsed.body : []).slice(0, 60).forEach(block => inner.append(bkBlock(block)));
+        if (!parsed.body?.length) inner.append(el('p', 'ag-bk-empty', 'Add blocks from the palette below.'));
+        loopHead.append(inner); top.append(loopHead); item.append(top);
+      } else if (!draft.trim()) item.append(el('p', 'ag-run-empty', 'No blocks yet. Start from the drawing, or add blocks from the palette.'));
+      const palette = el('div', 'ag-bk-palette');
+      Object.keys(BK_TEMPLATES).forEach(kind => palette.append(setupButton('+ ' + BK_WORDS[kind], { blocksAdd: kind }, () => {
+        let doc = null; try { doc = draft.trim() ? JSON.parse(draft) : null; } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'Fix the JSON before adding a block.' }); lcRedraw('', true); return; }
+        doc = doc && typeof doc === 'object' ? doc : { repeat: { attempts: 5, until: 'body' }, body: [] };
+        if (!Array.isArray(doc.body)) doc.body = [];
+        const block = BK_TEMPLATES[kind](); if ('agent' in block) block.agent = text(flow.path[0]);
+        doc.body.push(block); bkDrafts.set(flow.id, JSON.stringify(doc, null, 2)); lcRedraw('', true);
+      }, 'ag-text-button ag-bk-add')));
+      item.append(palette);
+      const box = el('textarea', 'ag-route-text ag-bk-json'); box.value = draft; box.rows = 14; box.spellcheck = false; box.dataset.loopField = 'blocks';
+      box.setAttribute('aria-label', 'Blocks as JSON');
+      box.addEventListener('input', () => bkDrafts.set(flow.id, box.value));
+      item.append(box);
+      if (parseError) item.append(el('p', 'ag-form-error', parseError));
+      const buttons = el('div', 'ag-route-actions');
+      buttons.append(setupButton('Save', { blocksControl: 'save' }, () => {
+        let doc; try { doc = JSON.parse(bkDraftOf(entry)); } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'The blocks are not valid JSON.' }); lcRedraw('', true); return; }
+        bkWrite(flow.id, { op: 'save', flow: flow.id, blocks: doc, rev: text(entry.rev) }, () => 'Saved.');
+      }, 'ag-form-submit'));
+      buttons.append(setupButton(entry.blocks ? 'Replace with the drawing' : 'Start from the drawing', { blocksControl: 'init' }, () =>
+        bkWrite(flow.id, { op: 'init', flow: flow.id, rev: text(entry.rev) }, () => 'Blocks drawn from ' + flow.path.join(' → ') + '. Add a check to repeat until it passes.')));
+      if (entry.blocks) buttons.append(setupButton('Remove', { blocksControl: 'remove' }, () => bkWrite(flow.id, { op: 'remove', flow: flow.id, rev: text(entry.rev) }, () => 'Removed.')));
+      if (bkDrafts.has(flow.id)) buttons.append(setupButton('Discard edits', { blocksControl: 'discard' }, () => { bkDrafts.delete(flow.id); lcRedraw('', true); }));
+      item.append(buttons);
+      const note = bkNotes.get(flow.id);
+      if (note) { const line = el('p', note.kind === 'error' ? 'ag-form-error' : 'ag-form-reason', note.text); line.setAttribute('role', note.kind === 'error' ? 'alert' : 'status'); item.append(line); }
+      if (entry.blocks) {
+        const runRow = el('div', 'ag-loop-runrow'), goal = el('input', 'ag-input ag-bk-goal'); goal.type = 'text'; goal.autocomplete = 'off'; goal.placeholder = entry.blocks.goal ? 'Goal (saved: ' + Array.from(text(entry.blocks.goal)).slice(0, 40).join('') + ')' : 'Goal';
+        goal.value = bkGoals.get(flow.id) || ''; goal.dataset.loopField = 'blocks-goal'; goal.setAttribute('aria-label', 'Goal of the run');
+        goal.addEventListener('input', () => bkGoals.set(flow.id, goal.value));
+        runRow.append(goal, setupButton('Run blocks', { blocksControl: 'run' }, () => {
+          const said = (bkGoals.get(flow.id) || '').trim();
+          bkWrite(flow.id, { op: 'start', flow: flow.id, ...(said ? { goal: said } : {}) }, reply => 'Started run ' + text(reply.run) + '.');
+        }, 'ag-form-submit'));
+        item.append(runRow);
+      }
+      const runs = bkRunsOf(flow.id);
+      if (runs.length) {
+        item.append(el('p', 'ag-form-label ag-loop-runs-label', 'Block runs'));
+        const list = el('div', 'ag-loop-runs');
+        appendList(list, runs, run => {
+          const row = el('div', 'ag-bk-run'), open = bkOpen === run.run;
+          row.append(setupButton((open ? '▾ ' : '▸ ') + text(run.run) + ' · ' + lcWord(run.status) + (run.reason && !/^(the check exited 0|the body passed)$/.test(run.reason) ? ' · ' + text(run.reason) : ''), { blocksRun: run.run }, () => {
+            bkOpen = open ? '' : run.run; if (bkOpen) bkReadRun(bkOpen); else lcRedraw('', true);
+          }));
+          if (run.status === 'queued' || run.status === 'running') row.append(setupButton('Cancel', { blocksCancel: run.run }, () => bkWrite(flow.id, { op: 'cancel', run: run.run }, () => 'Cancel requested.')));
+          if (open) {
+            const detail = bkRuns.get(run.run), steps = el('ol', 'ag-bk-steps');
+            if (detail?.error) row.append(el('p', 'ag-form-error', detail.error));
+            (detail?.run?.steps || []).slice(-80).forEach(step => steps.append(el('li', 'ag-bk-step ag-bk-' + (step.outcome || 'running'),
+              'attempt ' + text(step.attempt) + ' · ' + text(step.path) + ' · ' + (step.kind === 'agent' ? (step.verdict ? 'judge ' : 'agent ') + text(step.agent) : step.kind === 'check' ? 'check' : 'call ' + text(step.flow)) + ' · ' + (step.outcome || 'running'))));
+            if (detail?.run) row.append(steps);
+          }
+          list.append(row);
+        });
+        item.append(list);
+      }
+      return item;
+    }
+    // ---- end blocks ----
     function renderRunDetail(graph) {
       eyebrow.textContent = '';
       detailScroll.append(el('h2', 'ag-detail-title ag-run-title', 'Run'));
@@ -6060,7 +6224,7 @@
           } else box.readOnly = true;
           detailScroll.append(item);
           const looping = lcSection(flow); // v4: before Run for a flow that can loop, last otherwise
-          [looping?.dataset.loopRunnable === 'true' ? looping : null, pathRunSection(flow), costSection(flow), commandSection(flow), looping?.dataset.loopRunnable === 'true' ? null : looping].forEach(part => { if (part) detailScroll.append(part); });
+          [looping?.dataset.loopRunnable === 'true' ? looping : null, bkSection(flow), pathRunSection(flow), costSection(flow), commandSection(flow), looping?.dataset.loopRunnable === 'true' ? null : looping].forEach(part => { if (part) detailScroll.append(part); });
         }
       } else if (selected.type === 'new-agent') renderNewAgent();
       else if (selected.type === 'new-skill') renderNewSkill(selected.key);

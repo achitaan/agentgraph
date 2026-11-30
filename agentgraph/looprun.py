@@ -2145,12 +2145,14 @@ def _new_run_folder(project) -> tuple[str, Path]:
 
 
 def start(project, flow_id: str, *, structure=None, goal: str | None = None, workdir=None, wait: bool = False, executor=None,
-          executor_spec: dict | None = None, scratch=None, executable=None, db=None, settings: dict | None = None, clock=None, supervisor: bool = True) -> str:
+          executor_spec: dict | None = None, scratch=None, executable=None, db=None, settings: dict | None = None, clock=None, supervisor: bool = True,
+          started=None) -> str:
     """Write the run folder and start the run: detached (default) or, with `wait`, in this process. Returns the run id.
     LoopError (nothing written) when the flow is not there or is not a self-loop or has no saved loop; a loop that cannot run
     (no check, no goal, unreadable settings, no opencode) is written as a run with the status `invalid` and no attempt. `settings` makes a
     trial run: these settings (checked like a saved loop, `version` and `flow` filled in) are pinned in the run instead of the saved loop,
-    which is neither read nor changed; the record says `trial: true`. A timed loop is refused while `agentgraph loop off` is in force, and a detached
+    which is neither read nor changed; the record says `trial: true`. `started(run id)`, when given, is called once the run folder is written and
+    before the run is executed (a caller that runs the loop as one block of a larger program learns the run id it may have to cancel). A timed loop is refused while `agentgraph loop off` is in force, and a detached
     one starts the project's supervisor unless `supervisor` is false or one is alive."""
     project = Path(project).absolute()
     path, shape = read_flow_of(structure, flow_id)
@@ -2231,6 +2233,8 @@ def start(project, flow_id: str, *, structure=None, goal: str | None = None, wor
     if settings.get("timing") and looptime.is_off(project):  # `off` was switched on while this run was being made: it may have scanned before the run was there
         cancel(folder)
         looptime.refuse_if_off(project, f"starting {flow_id}")
+    if started is not None:
+        started(run_id)
     if wait:
         execute(folder, executor, clock=clock)
         return run_id
