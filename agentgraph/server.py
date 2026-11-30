@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
-from . import (agentfiles, chatfeed, flowcommands, flowrun, improve, loopapi, mcpview, osfs, outputs, roster, setups, sidechat,
+from . import (agentfiles, blocksapi, chatfeed, flowcommands, flowrun, improve, loopapi, mcpview, osfs, outputs, roster, setups, sidechat,
                skillfiles, skillset, spend, structure, teams)
 from .demo import demo_activity, demo_flows, demo_loops, demo_run, demo_setup, demo_sidechat, demo_snapshot, demo_spend
 from .snapshot_json import (ledger_home, learning_document, live_activity, load_structure, skills_document,
@@ -45,6 +45,9 @@ _LOOPS_PATH = "/api/loops"  # GET only: every drawn flow with its saved loop, an
 _LOOP_RUN_PATH = "/api/loop/run"  # GET only: one run with every attempt
 _LOOP_PATH = "/api/loop"  # POST: save|remove a flow's loop, start|cancel a run
 _LOOP_BODY_LIMIT = 12 * 20000 + 16384  # a goal of 20000 characters (or a check command) as escaped JSON, and the rest
+_BLOCKS_PATH = "/api/blocks"  # GET: every flow with its saved blocks, and the newest runs; POST: save|remove|init blocks, start|cancel a run (agentgraph.blocksapi)
+_BLOCKS_RUN_PATH = "/api/blocks/run"  # GET only: one blocks run with every step
+_BLOCKS_BODY_LIMIT = 12 * 20000 + 262144  # a goal as escaped JSON, and a body of blocks
 _POSTS = (_FLOW_PATH, _SKILLS_PATH, _ROSTER_PATH, _SKILLFILE_PATH, _TEAM_PATH, _OUTPUT_PATH, _SETUP_PATH, _SPEND_PATH,
           _LOOP_PATH)
 _LOOPBACK = frozenset({"127.0.0.1", "::1"})
@@ -146,7 +149,7 @@ def make_server(
                 self.send_error(403)
                 return False
             target = self.path.partition("?")[0]
-            allowed = ("GET", "HEAD", "POST") if target == _IMPROVE_PATH else (
+            allowed = ("GET", "HEAD", "POST") if target in (_IMPROVE_PATH, _BLOCKS_PATH) else (
                 ("POST",) if target in _POSTS else ("GET", "HEAD"))
             if self.command not in allowed:
                 self._drain_body()
@@ -229,7 +232,8 @@ def make_server(
             target = self.path.partition("?")[0]
             handler = {_SKILLS_PATH: self._skills, _ROSTER_PATH: self._roster, _SKILLFILE_PATH: self._skillfile,
                        _TEAM_PATH: self._team, _OUTPUT_PATH: self._output, _SETUP_PATH: self._setup,
-                       _SPEND_PATH: self._spend, _IMPROVE_PATH: self._improve_post, _LOOP_PATH: self._loop_post}.get(target)
+                       _SPEND_PATH: self._spend, _IMPROVE_PATH: self._improve_post, _LOOP_PATH: self._loop_post,
+                       _BLOCKS_PATH: self._blocks_post}.get(target)
             if handler is not None:
                 handler()
                 return
@@ -673,6 +677,48 @@ def make_server(
                 return
             self._reply(200, "application/json", body)
 
+        def _blocks_get(self, path: str, query: str):
+            """GET /api/blocks, and GET /api/blocks/run?id=RUN."""
+            params = parse_qs(query, keep_blank_values=True)
+            ids = params.get("id", [])
+            if set(params) - {"id"} or len(ids) > 1 or (ids and path == _BLOCKS_PATH) or (not ids and path == _BLOCKS_RUN_PATH):
+                self._refuse(400, "give a run id" if path == _BLOCKS_RUN_PATH else "no query is expected")
+                return
+            try:
+                answer = blocksapi.listing(structure_root, self._loop_project()) if path == _BLOCKS_PATH else blocksapi.run_detail(self._loop_project(), ids[0])
+                body = json.dumps(answer, allow_nan=False).encode("utf-8")
+            except loopapi.ApiError as exc:
+                self._reply(exc.status, "application/json", json.dumps(exc.body()).encode("utf-8"))
+                return
+            except (OSError, ValueError) as exc:
+                self._refuse(500, f"could not read the blocks: {exc}")
+                return
+            self._reply(200, "application/json", body)
+
+        def _blocks_post(self):
+            # Save, remove or start blocks from the flow's drawing (with the rev the page read), start a run, cancel one (agentgraph.blocksapi).
+            request = self._json_body("the blocks", _BLOCKS_BODY_LIMIT)
+            if request is None:
+                return
+            if not blocksapi.shape_ok(request):
+                self._refuse(400, "expected " + blocksapi.SHAPES)
+                return
+            if demo:
+                self._refuse(403, "the demo cannot change the blocks")
+                return
+            try:
+                body = json.dumps(blocksapi.post(request, structure_root, self._loop_project(), executor_spec=loop_executor_spec), allow_nan=False).encode("utf-8")
+            except loopapi.ApiError as exc:
+                self._reply(exc.status, "application/json", json.dumps(exc.body()).encode("utf-8"))
+                return
+            except ValueError as exc:
+                self._refuse(400, str(exc))
+                return
+            except OSError as exc:
+                self._refuse(500, f"could not make the change: {exc}")
+                return
+            self._reply(200, "application/json", body)
+
         def _loop_post(self):
             # Save, remove or restore a flow's loop (with the rev the page read), start a run (or a trial), cancel, pause, resume or answer one (agentgraph.loopapi). A refusal
             # carries the controller's message (400), a stale rev answers 409 with the current one, an unknown run 404.
@@ -820,6 +866,9 @@ def make_server(
                 return
             if path in (_LOOPS_PATH, _LOOP_RUN_PATH):
                 self._loop_get(path, query)
+                return
+            if path in (_BLOCKS_PATH, _BLOCKS_RUN_PATH):
+                self._blocks_get(path, query)
                 return
             filename = path[1:] if path != "/" else "index.html"
             if filename in ("", ".", "..") or any(c in filename for c in ("/", "\\", "\0")):

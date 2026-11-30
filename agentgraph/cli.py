@@ -38,6 +38,7 @@ COMMANDS: dict[str, tuple[str, bool, tuple[str, ...]]] = {
     "team": ("agentgraph.teams", True, ()),
     "improve": ("agentgraph.improve", True, ()),
     "loop": ("agentgraph.looprun", True, ()),
+    "blocks": ("agentgraph.blocks", True, ()),
     "graph": ("agentgraph.graphedit", True, ()),
     "status": ("agentgraph.status", True, ()),
     "bench": ("agentgraph.bench", True, ()),

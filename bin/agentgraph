@@ -35,6 +35,7 @@
 #                                   route restore RECORD; flow scaffold P --task T writes a path's task graph)
 #   agentgraph improve propose|result|import-bench|show|list|approve|reject|revert   an improvement proposal as a record: evidence, evaluation, apply with backup, undo
 #   agentgraph loop set|show|unset|start|status|list|cancel   run a drawn self-loop for real: code runs the check and counts attempts (docs/LOOPS.md)
+#   agentgraph blocks init|set|show|unset|start|status|list|cancel   a loop body built from control blocks, repeated until the check passes (docs/BLOCKS.md)
 #   agentgraph graph set TASK NODE --status S ...   change one node under the lock, refused if check would object (graph event TASK [NODE] KIND --note T)
 #   agentgraph status --task T [--json]    read-only resume view: ready, running (live/quiet/orphan), returned, stale, stall candidates
 #   agentgraph bench scratch-config --to DIR   a fixed-task bench on a scratch copy of the config (bench run|probe|report|scenarios|plain-config|suite|card)
@@ -110,6 +111,9 @@ case "$1" in
   loop)
     shift
     run_python -P -m agentgraph.looprun "$@" ;;
+  blocks)
+    shift
+    run_python -P -m agentgraph.blocks "$@" ;;
   graph)
     shift
     run_python -P -m agentgraph.graphedit "$@" ;;
