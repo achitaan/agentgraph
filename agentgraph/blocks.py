@@ -25,9 +25,11 @@ Every block may carry `id` (unique in its file, letters/digits/`_.-`), `label` (
 - `{"kind": "check", "command": CMD, "timeout": S, "inconclusive_codes": [...]}`: a command in the work folder; `pass` only on exit 0.
 - `{"kind": "branch", "if": {"last": "pass" | "fail"} | {"block": ID, "is": "pass" | "fail"}, "then": [...], "else": [...]}`: `last`
   is the block just before the branch in the same sequence (give it `keep_going: true` to branch on its failure); `block` names an
-  earlier block of this file that ran in this attempt, in this lane or around it (a block that did not run counts as neither).
+  block that comes before the branch in its sequence or a sequence around it, nested blocks included (not a sibling lane, the
+  other arm, or a later block). A block inside a `parallel` or `for_each` counts as `pass` if it passed every time it ran there and
+  `fail` if it failed in any lane or item; a block that did not run in this attempt counts as neither.
 - `{"kind": "parallel", "lanes": [[...], [...], ...], "join": "all" | "any"}`: 2 to 8 lanes at once; the join passes when every lane
-  passed (`all`) or at least one did (`any`). Lanes share the work folder: give them work that does not collide.
+  passed (`all`) or at least one did (`any`). A limit reached in one lane stops the others before their next turn. Lanes share the work folder: give them work that does not collide.
 - `{"kind": "for_each", "items": [TEXT, ...], "as": NAME, "body": [...], "parallel": false, "join": "all" | "any"}`: the body once
   per item (at most 50), with `{NAME}` (default `{item}`) in tasks and goals replaced by the item. In order, `all` stops at the first
   failing item and `any` at the first passing one; with `parallel: true` up to 8 items run at once and every item runs.
@@ -146,15 +148,23 @@ class _Seen:
         self.count = 0
 
 
-def _sequence(blocks, where: str, path, names: set, seen: _Seen, depth: int, empty_ok: bool = False) -> list:
+def _sequence(blocks, where: str, path, names: set, seen: _Seen, depth: int, empty_ok: bool = False, visible: frozenset = frozenset()) -> list:
+    """`visible`: the ids a branch here may name: those of blocks that come before this sequence in the sequences around it (and any block
+    nested in them). Each block of the sequence then adds its own ids for the blocks after it; a lane, a branch arm or a for-each body
+    never sees ids from a sibling lane or the other arm."""
     if not isinstance(blocks, list) or (not blocks and not empty_ok):
         raise LoopError(_where(path, f"{where} must be a list of blocks" + ("" if empty_ok else " (at least one)")))
     if depth > DEPTH:
         raise LoopError(_where(path, f"{where}: blocks nest at most {DEPTH} deep"))
-    return [_block(block, f"{where}[{i}]", path, names, seen, depth) for i, block in enumerate(blocks)]
+    out, known = [], set(visible)
+    for i, block in enumerate(blocks):
+        before = len(seen.ids)
+        out.append(_block(block, f"{where}[{i}]", path, names, seen, depth, frozenset(known)))
+        known.update(seen.ids[before:])
+    return out
 
 
-def _block(block, where: str, path, names: set, seen: _Seen, depth: int) -> dict:
+def _block(block, where: str, path, names: set, seen: _Seen, depth: int, visible: frozenset = frozenset()) -> dict:
     seen.count += 1
     if seen.count > BLOCK_LIMIT:
         raise LoopError(_where(path, f"at most {BLOCK_LIMIT} blocks in one file"))
@@ -202,10 +212,11 @@ def _block(block, where: str, path, names: set, seen: _Seen, depth: int) -> dict
         wanted = cond.get("last", cond.get("is"))
         if wanted not in OUTCOMES:
             raise LoopError(_where(path, f"{where}.if: the outcome must be 'pass' or 'fail'"))
-        if "block" in cond and (not isinstance(cond["block"], str) or cond["block"] not in seen.ids):
-            raise LoopError(_where(path, f"{where}.if.block: {str(cond['block'])[:40]!r} is not the id of an earlier block"))
-        then = _sequence(block.get("then", []), f"{where}.then", path, names, seen, depth + 1, empty_ok=True)
-        other = _sequence(block.get("else", []), f"{where}.else", path, names, seen, depth + 1, empty_ok=True)
+        if "block" in cond and (not isinstance(cond["block"], str) or cond["block"] not in visible):
+            raise LoopError(_where(path, f"{where}.if.block: {str(cond['block'])[:40]!r} is not the id of an earlier block in this sequence or one around it "
+                                         "(a sibling lane, the other arm of a branch or a later block cannot be named)"))
+        then = _sequence(block.get("then", []), f"{where}.then", path, names, seen, depth + 1, empty_ok=True, visible=visible)
+        other = _sequence(block.get("else", []), f"{where}.else", path, names, seen, depth + 1, empty_ok=True, visible=visible)
         if not then and not other:
             raise LoopError(_where(path, f"{where}: a branch needs blocks in then or in else"))
         out.update({"if": dict(cond), "then": then, "else": other})
@@ -213,7 +224,7 @@ def _block(block, where: str, path, names: set, seen: _Seen, depth: int) -> dict
         lanes = block.get("lanes")
         if not isinstance(lanes, list) or not 2 <= len(lanes) <= LANES:
             raise LoopError(_where(path, f"{where}.lanes must be a list of 2 to {LANES} lanes, each a list of blocks"))
-        out["lanes"] = [_sequence(lane, f"{where}.lanes[{i}]", path, names, seen, depth + 1) for i, lane in enumerate(lanes)]
+        out["lanes"] = [_sequence(lane, f"{where}.lanes[{i}]", path, names, seen, depth + 1, visible=visible) for i, lane in enumerate(lanes)]
         out["join"] = _join(block, where, path)
     elif kind == "for_each":
         items = block.get("items")
@@ -228,7 +239,7 @@ def _block(block, where: str, path, names: set, seen: _Seen, depth: int) -> dict
         parallel = block.get("parallel", False)
         if not isinstance(parallel, bool):
             raise LoopError(_where(path, f"{where}.parallel must be true or false"))
-        body = _sequence(block.get("body"), f"{where}.body", path, names | {name}, seen, depth + 1)
+        body = _sequence(block.get("body"), f"{where}.body", path, names | {name}, seen, depth + 1, visible=visible)
         out.update(items=items, body=body, parallel=parallel, join=_join(block, where, path))
         out["as"] = name
     elif kind == "escalate":
@@ -248,7 +259,7 @@ def _block(block, where: str, path, names: set, seen: _Seen, depth: int) -> dict
             if after <= last:
                 raise LoopError(_where(path, f"{where}.ladder[{i}].after must be more than the rung before it ({last})"))
             last = after
-            rungs.append({"after": after, "body": _sequence(rung.get("body"), f"{where}.ladder[{i}].body", path, names, seen, depth + 1)})
+            rungs.append({"after": after, "body": _sequence(rung.get("body"), f"{where}.ladder[{i}].body", path, names, seen, depth + 1, visible=visible)})
         out["ladder"] = rungs
     elif kind == "call":
         flow = block.get("flow")
@@ -559,6 +570,7 @@ class Runner:
         self.counter = 0
         self.last_save = 0.0
         self.terminated = False
+        self.halt: _Stop | None = None  # a limit reached in one lane: the other lanes start no new turn
         for key in ("steps", "attempts", "calls"):
             state.setdefault(key, [])
 
@@ -600,6 +612,8 @@ class Runner:
         """Before every attempt, agent turn and call: a cancel, the seconds limit, the spend limit (an unknown spend stops a run that has one)."""
         if self.cancelled():
             raise _Stop("cancelled", "cancel requested")
+        if self.halt is not None:
+            raise self.halt
         elapsed = time.monotonic() - self.began
         if self.limits.get("seconds") is not None and elapsed >= self.limits["seconds"]:
             raise _Stop("limit", f"seconds limit ({self.limits['seconds']:g}) reached after {elapsed:.0f} seconds, before {where}")
@@ -699,10 +713,11 @@ class Runner:
         if kind == "parallel":
             lanes = [(lane, ctx.child(ctx.trail), f"{path}.lane{i + 1}.") for i, lane in enumerate(block["lanes"])]
             results = self.at_once([(lambda lane=lane, c=c, p=p: self.sequence(lane, c, p)) for lane, c, p in lanes], len(lanes))
+            self.merge(ctx, [c for _, c, _ in lanes])
             return self.join(block["join"], results, path)
         if kind == "for_each":
-            jobs = [(lambda item=item, i=i: self.sequence(block["body"], ctx.child(ctx.trail, **{block["as"]: item}), f"{path}.item{i + 1}."))
-                    for i, item in enumerate(block["items"])]
+            items = [(ctx.child(ctx.trail, **{block["as"]: item}), f"{path}.item{i + 1}.") for i, item in enumerate(block["items"])]
+            jobs = [(lambda c=c, p=p: self.sequence(block["body"], c, p)) for c, p in items]
             if block["parallel"]:
                 results = self.at_once(jobs, LANES)
             else:
@@ -711,6 +726,7 @@ class Runner:
                     results.append(job())
                     if (block["join"] == "all") != (results[-1]["outcome"] == "pass"):
                         break  # all: the first failure decides; any: the first pass does
+            self.merge(ctx, [c for c, _ in items[:len(results)]])
             return self.join(block["join"], results, path)
         if kind == "escalate":
             rung = max((r for r in block["ladder"] if r["after"] < ctx.attempt), key=lambda r: r["after"])
@@ -719,6 +735,18 @@ class Runner:
         if kind == "call":
             return self.call_step(block, ctx, path)
         raise _Stop("error", f"unknown block kind {kind!r} at {path}")
+
+    @staticmethod
+    def merge(ctx: _Ctx, children: list) -> None:
+        """The ids that ran in lanes or for-each items, recorded for the blocks after them: `pass` when the block passed every time it ran,
+        `fail` when it failed in any lane or item. A block that ran in none of them stays unknown."""
+        merged: dict = {}
+        for child in children:
+            for ident, outcome in child.results.items():
+                if ident == "__last__" or outcome is None:
+                    continue
+                merged[ident] = "fail" if "fail" in (merged.get(ident), outcome) else "pass"
+        ctx.results.update(merged)
 
     def at_once(self, jobs: list, width: int) -> list[dict]:
         """Run the jobs on threads, at most `width` at a time; a `_Stop` in any of them ends the run once all have returned."""
@@ -732,6 +760,8 @@ class Runner:
                     results[i] = job()
                 except _Stop as stop:
                     stops.append(stop)
+                    with self.lock:
+                        self.halt = self.halt or stop  # the other lanes stop before their next turn, not after all of them
                     results[i] = _result("fail", stop.reason)
                 except Exception as exc:  # a lane that fails in code ends the run as an error, not a hang
                     stops.append(_Stop("error", f"a lane failed: {type(exc).__name__}: {exc}"[:300]))
@@ -896,6 +926,10 @@ def start(project, flow_id: str, *, structure=None, goal: str | None = None, wor
     no usable executor is written as `invalid`."""
     project = Path(project).absolute()
     if program is not None:
+        if not isinstance(program, dict):
+            raise LoopError("the trial blocks must be a JSON object")
+        if program.get("flow", flow_id) != flow_id:
+            raise LoopError(f"the trial blocks are for flow {str(program['flow'])[:60]!r}, not {flow_id!r}")
         program = validate({"version": VERSION, "flow": flow_id, **program}, f"the trial blocks of flow {flow_id}")
     tree = compile(structure, flow_id, program)
     work = Path(workdir).absolute() if workdir else project

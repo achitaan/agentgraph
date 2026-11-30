@@ -33,12 +33,18 @@ judge's findings) marked as data.
       {"after": 2, "body": [{"kind": "agent", "agent": "impl-hard", "task": "Take over: {goal}"}]}]},
     {"kind": "parallel", "join": "all", "lanes": [
       [{"kind": "agent", "agent": "reviewer", "task": "Review the diff.", "verdict": true, "session": "fresh"}],
-      [{"kind": "check", "id": "lint", "command": "ruff check .", "keep_going": true}]]},
+      [{"kind": "check", "command": "mypy ."}]]},
+    {"kind": "check", "id": "lint", "command": "ruff check .", "keep_going": true},
     {"kind": "branch", "if": {"block": "lint", "is": "fail"},
      "then": [{"kind": "call", "flow": "fix-lint", "goal": "lint errors in {goal}"}]}
   ]
 }
 ```
+
+A branch may name a block that comes before it in its own sequence or in a sequence around it, including blocks nested inside
+those (a lane, a for-each body, an arm). After a `parallel` or a `for_each`, a named block inside it counts as `pass` when it passed
+every time it ran and `fail` when it failed in any lane or item. A sibling lane, the other arm of the same branch and later blocks
+cannot be named. Note that a failing block with `keep_going` still makes its lane fail when it is the lane's last block.
 
 ## Hosts
 
