@@ -259,7 +259,7 @@ class TheEnvironment(Base):
         text = self.output_of()
         for name, value in secrets.items():
             self.assertNotIn(name + "=", text)
-            self.assertNotIn(value + "\n", text)
+            self.assertNotIn("=" + value + "\n", text)  # a whole value: the fake home's random name may end in "s7"
         for kept in ("PATH=", "HOME=", "LANG=C", "LC_CTYPE=C", "TMPDIR="):
             self.assertIn(kept, text)
         self.assertNotIn("EDITOR=", text)
