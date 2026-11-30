@@ -55,7 +55,8 @@ work folder, executor), `run.json` (atomic after every transition), `events.json
     agentgraph loop show FLOW [--json] | unset FLOW
     agentgraph loop start FLOW [--goal T | --goal-file F] [--workdir D] [--wait]
     agentgraph loop status [RUN] [--json] | list [--json] | cancel RUN | answer RUN approve|reject|stop [--note T]
-    every command: --structure DIR, --project DIR (default: the current folder); start also --scratch DIR, --executable F, --db F
+    every command: --structure DIR, --project DIR (default: the current folder); start also --scratch DIR, --executable F, --db F,
+    --host opencode|claude (default: AGENTGRAPH_HOST, else claude inside a Claude Code session, else opencode; see agentgraph/hosts.py)
 
 Exit codes: 0 done, 1 the run did not pass or the request found nothing to do, 2 arguments or settings not usable.
 """
@@ -79,7 +80,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import bench, looptime, osfs, osproc, paths, sidechat, snapshot_json, sources
+from . import bench, hosts, looptime, osfs, osproc, paths, sidechat, snapshot_json, sources
 from . import cost as costmod
 
 VERSION = 1
@@ -1138,6 +1139,12 @@ def make_executor(spec: dict):
         scratch = bench.open_scratch(spec["scratch"]) if spec.get("scratch") else None
         db = spec.get("db") or (scratch["dir"] / "home" / ".local" / "share" / "opencode" / "opencode.db" if scratch else None)
         return OpenCodeExecutor(spec.get("executable"), scratch, db)
+    if kind == "claude":
+        from . import claudecode
+        try:
+            return claudecode.ClaudeCodeExecutor.from_spec(spec)
+        except claudecode.ClaudeError as exc:
+            raise LoopError(str(exc)) from None
     raise LoopError(f"unknown executor {kind!r}")
 
 
@@ -1906,7 +1913,7 @@ class Controller:
         if self.timing is not None and agent in self.sessions and self.timing.stale(self.sessions[agent]):
             fresh = True  # the session's cache has gone cold: a new session with the notes file is cheaper than rebuilding the old one
         if fresh or agent not in self.sessions:
-            self.sessions[agent] = new_session_id()
+            self.sessions[agent] = hosts.new_session(self.executor)
         return self.sessions[agent]
 
     def _agent(self, step, carried: dict | None = None) -> str:
@@ -2146,7 +2153,7 @@ def _new_run_folder(project) -> tuple[str, Path]:
 
 def start(project, flow_id: str, *, structure=None, goal: str | None = None, workdir=None, wait: bool = False, executor=None,
           executor_spec: dict | None = None, scratch=None, executable=None, db=None, settings: dict | None = None, clock=None, supervisor: bool = True,
-          started=None) -> str:
+          started=None, host: str | None = None) -> str:
     """Write the run folder and start the run: detached (default) or, with `wait`, in this process. Returns the run id.
     LoopError (nothing written) when the flow is not there or is not a self-loop or has no saved loop; a loop that cannot run
     (no check, no goal, unreadable settings, no opencode) is written as a run with the status `invalid` and no attempt. `settings` makes a
@@ -2199,10 +2206,10 @@ def start(project, flow_id: str, *, structure=None, goal: str | None = None, wor
             spec, executor = executor_spec, None
         else:
             try:
-                executor = OpenCodeExecutor(executable, bench.open_scratch(scratch) if scratch else None, db)
+                executor = hosts.executor_for(host, executable=executable, scratch=scratch, db=db)
                 spec = executor.spec()
-            except (bench.BenchError, LoopError) as exc:
-                problem = f"the opencode CLI cannot be used: {exc}"
+            except hosts.HostError as exc:
+                problem = str(exc)
         if problem is None and executor is None:
             try:
                 executor = make_executor(spec)
@@ -2527,6 +2534,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--scratch", metavar="DIR", help="run the agent on this scratch config (agentgraph bench scratch-config)")
     p.add_argument("--executable", metavar="F", help="the opencode CLI (default: OPENCODE_CLI or the app's)")
     p.add_argument("--db", metavar="F", help="the opencode database to read cost from")
+    p.add_argument("--host", choices=hosts.HOSTS, default=None, help="the host that runs the agent turns (default: AGENTGRAPH_HOST, else claude inside Claude Code, else opencode)")
     p.add_argument("--no-supervisor", action="store_true", help="a timed loop: do not start the supervisor that resumes the run if its controller dies")
     p.add_argument("--settings-file", metavar="F", help="a trial run: JSON settings used for this run only, instead of the saved loop (which is not read or changed)")
     common(p, True)
@@ -2654,7 +2662,8 @@ def _start(args) -> int:
         except (OSError, ValueError) as exc:
             raise LoopError(f"cannot read the settings file: {exc}") from None
     run_id = start(args.project, args.flow, structure=args.structure, goal=_read_goal(args), workdir=args.workdir, wait=args.wait,
-                   scratch=args.scratch, executable=args.executable, db=args.db, settings=trial, supervisor=not args.no_supervisor)
+                   scratch=args.scratch, executable=args.executable, db=args.db, settings=trial, supervisor=not args.no_supervisor,
+                   host=args.host)
     folder = run_dir(Path(args.project).absolute(), run_id)
     state = read_run(folder)
     if state["status"] == "invalid" or args.wait:

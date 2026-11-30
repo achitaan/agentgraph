@@ -43,6 +43,8 @@ COMMANDS: dict[str, tuple[str, bool, tuple[str, ...]]] = {
     "status": ("agentgraph.status", True, ()),
     "bench": ("agentgraph.bench", True, ()),
     "route": ("agentgraph.routing", True, ()),
+    "mcp": ("agentgraph.mcpserver", True, ()),
+    "claude": ("agentgraph.claudeexport", True, ()),
 }
 # Anything else (no arguments, a flag, `handoff`, `node`, `review-copy` ...) goes to the viewer's own entry point.
 DEFAULT_MODULE = "agentgraph.__main__"

@@ -46,7 +46,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import graphedit, looprun, osproc, outputs, paths, transitions
+from . import graphedit, hosts, looprun, osproc, outputs, paths, transitions
 
 DEFAULT_ATTEMPTS = 3
 DEFAULT_ATTEMPT_SECONDS = 1800
@@ -421,10 +421,10 @@ def _executor_spec(args) -> dict:
             raise NodeRefused("the scripted turns must be a JSON list or object")
         return {"kind": "scripted", "attempts": attempts}
     try:
-        scratch = looprun.bench.open_scratch(args.scratch) if getattr(args, "scratch", None) else None
-        return looprun.OpenCodeExecutor(getattr(args, "executable", None), scratch, getattr(args, "db", None)).spec()
-    except (looprun.bench.BenchError, looprun.LoopError) as exc:
-        raise NodeRefused(f"the opencode CLI cannot be used: {exc}") from None
+        return hosts.executor_for(getattr(args, "host", None), executable=getattr(args, "executable", None),
+                                  scratch=getattr(args, "scratch", None), db=getattr(args, "db", None)).spec()
+    except hosts.HostError as exc:
+        raise NodeRefused(str(exc)) from None
 
 
 def run(task: str, node_id: str, *, directory=None, check=None, verify=None, attempts=None, cost=None, attempt_seconds=None, brief=None,
@@ -1095,7 +1095,7 @@ def wait(task: str, node_id: str, directory=None, timeout: float | None = None) 
 
 
 def _processes(sessions: list[str]) -> list[tuple[int, int]]:
-    """(pid, parent pid) of the processes whose command line names one of the sessions (`opencode run ... --session ID`)."""
+    """(pid, parent pid) of the processes whose command line names one of the sessions (`opencode run ... --session ID`, `claude -p ... --session-id ID | --resume ID`)."""
     try:
         table = osproc.list_processes(["-axo", "pid=,ppid=,command="], ("pid", "ppid", "command"))
     except (OSError, subprocess.SubprocessError):
@@ -1103,7 +1103,10 @@ def _processes(sessions: list[str]) -> list[tuple[int, int]]:
     found = []
     for row in table:
         words = (row.command or "").split()
-        if row.pid != os.getpid() and "run" in words and any(a == "--session" and b in sessions for a, b in zip(words, words[1:])):
+        pairs = list(zip(words, words[1:]))
+        opencode = "run" in words and any(a == "--session" and b in sessions for a, b in pairs)
+        claude = "-p" in words and any(a in ("--session-id", "--resume") and b in sessions for a, b in pairs)  # a Claude Code turn
+        if row.pid != os.getpid() and (opencode or claude):
             found.append((row.pid, row.ppid))
     return found
 
@@ -1192,6 +1195,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--scratch", metavar="DIR", help="a scratch config to run opencode with (benchmarks)")
     p.add_argument("--executable", metavar="PATH")
     p.add_argument("--db", metavar="FILE")
+    p.add_argument("--host", choices=hosts.HOSTS, default=None, help="the host that runs the agent turns (default: AGENTGRAPH_HOST, else claude inside Claude Code, else opencode)")
     for name, text in (("status", "one line: how the run stands"), ("wait", "wait for the run to end, then the same line"),
                        ("cancel", "stop the run")):
         p = sub.add_parser(name, help=text)

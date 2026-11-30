@@ -21,7 +21,10 @@ TEMPLATE = ROOT / "config" / "oh-my-opencode-slim.json"
 # Variables that would send a program to a real location (or to a developer's own override) instead of the home.
 CLEARED = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
            "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "AGENTGRAPH_PERSONAL", "AGENTGRAPH_HOME",
-           "AGENTGRAPH_ROLLOVER_HOME", "HOMEDRIVE", "HOMEPATH")
+           "AGENTGRAPH_ROLLOVER_HOME", "HOMEDRIVE", "HOMEPATH",
+           # the host: inside a Claude Code session CLAUDECODE=1 would make Claude Code the default host of every run
+           "CLAUDECODE", "AGENTGRAPH_HOST", "CLAUDE_CONFIG_DIR", "CLAUDE_CLI", "AGENTGRAPH_CLAUDE_AGENT_PREFIX",
+           "AGENTGRAPH_CLAUDE_MODEL", "AGENTGRAPH_CLAUDE_PLUGIN_DIR")
 
 HOME = None
 
