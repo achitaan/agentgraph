@@ -349,3 +349,70 @@ class Endpoints(Base):
         self.assertEqual(self.call("POST", "/api/blocks", {"op": "nope"})[0], 400)
         self.assertEqual(self.call("GET", "/api/blocks/run?id=20200101-000000-abcd")[0], 404)
         self.assertEqual(self.call("GET", "/api/blocks/run")[0], 400)
+
+
+class Scopes(Base):
+    """A branch on a block id: what it may name, and what it sees after lanes and for-each items (review of PR 3)."""
+
+    def test_branch_sees_a_block_that_failed_inside_a_lane(self):
+        self.save([{"kind": "parallel", "join": "any", "lanes": [
+                        [{"kind": "agent", "agent": "a", "task": "x"}],
+                        [{"kind": "check", "id": "lint", "command": sh_or("false"), "keep_going": True}]]},
+                   {"kind": "branch", "if": {"block": "lint", "is": "fail"}, "then": [{"kind": "agent", "agent": "hard", "task": "fix lint"}]}], attempts=1)
+        state, ex, _ = self.go("main", {})
+        self.assertEqual([c["agent"] for c in ex.calls], ["a", "hard"])
+        self.assertEqual(state["status"], "passed")
+
+    def test_for_each_id_fails_when_any_item_failed(self):
+        self.save([{"kind": "for_each", "items": ["1", "2"], "join": "any", "body": [{"kind": "agent", "id": "fix", "agent": "worker", "task": "{item}", "keep_going": True}]},
+                   {"kind": "branch", "if": {"block": "fix", "is": "fail"}, "then": [{"kind": "agent", "agent": "hard", "task": "x"}],
+                    "else": [{"kind": "agent", "agent": "reviewer", "task": "y"}]}], attempts=1)
+        _, ex, _ = self.go("main", {"worker": [{"error": "no"}, {}]})
+        self.assertEqual([c["agent"] for c in ex.calls], ["worker", "worker", "hard"])
+
+    def test_for_each_id_passes_when_every_item_passed(self):
+        self.save([{"kind": "for_each", "items": ["1", "2"], "parallel": True, "body": [{"kind": "check", "id": "t", "command": sh_or("true")}]},
+                   {"kind": "branch", "if": {"block": "t", "is": "pass"}, "then": [{"kind": "agent", "agent": "hard", "task": "x"}]}], attempts=1)
+        _, ex, _ = self.go("main", {})
+        self.assertEqual([c["agent"] for c in ex.calls], ["hard"])
+
+    def refuse(self, body):
+        with self.assertRaises(looprun.LoopError) as caught:
+            blocks.save(self.structure, "main", self.program(body, attempts=1))
+        self.assertIn("not the id of an earlier block", str(caught.exception))
+
+    def test_the_other_arm_and_a_sibling_lane_cannot_be_named(self):
+        self.refuse([{"kind": "check", "command": "true", "keep_going": True},
+                     {"kind": "branch", "if": {"last": "fail"}, "then": [{"kind": "check", "id": "t", "command": "true"}],
+                      "else": [{"kind": "branch", "if": {"block": "t", "is": "pass"}, "then": [{"kind": "check", "command": "true"}]}]}])
+        self.refuse([{"kind": "parallel", "lanes": [[{"kind": "check", "id": "t", "command": "true"}],
+                                                    [{"kind": "branch", "if": {"block": "t", "is": "pass"}, "then": [{"kind": "check", "command": "true"}]}]]}])
+
+    def test_an_earlier_block_around_the_branch_can_be_named(self):
+        blocks.save(self.structure, "main", self.program([{"kind": "check", "id": "t", "command": "true"},
+                    {"kind": "parallel", "lanes": [[{"kind": "branch", "if": {"block": "t", "is": "pass"}, "then": [{"kind": "check", "command": "true"}]}],
+                                                   [{"kind": "check", "command": "true"}]]}], attempts=1))
+
+    def test_docs_example_runs_the_fix_lint_call(self):
+        blocks.save(self.structure, "fix", self.program([{"kind": "agent", "agent": "hard", "task": "fix: {goal}"}], flow="fix", attempts=1))
+        self.save([{"kind": "parallel", "join": "all", "lanes": [[{"kind": "agent", "agent": "reviewer", "task": "Review.", "verdict": True, "session": "fresh"}],
+                                                                [{"kind": "check", "command": sh_or("true")}]]},
+                   {"kind": "check", "id": "lint", "command": sh_or("false"), "keep_going": True},
+                   {"kind": "branch", "if": {"block": "lint", "is": "fail"}, "then": [{"kind": "call", "flow": "fix", "goal": "lint errors in {goal}"}]}], attempts=1)
+        state, ex, _ = self.go("main", {"reviewer": [{"text": PASS}]})
+        self.assertEqual([c["agent"] for c in ex.calls], ["reviewer", "hard"])
+        self.assertIn("fix: lint errors in Write report.md.", ex.calls[1]["message"])
+        self.assertEqual(state["status"], "passed")
+
+    def test_a_limit_in_one_lane_stops_the_other_lane(self):
+        self.save([{"kind": "parallel", "lanes": [[{"kind": "agent", "agent": "a", "task": "x"}],
+                                                  [{"kind": "agent", "agent": "b", "task": "1"}, {"kind": "agent", "agent": "b", "task": "2"},
+                                                   {"kind": "agent", "agent": "b", "task": "3"}]]}], attempts=1, limits={"cost": 1.0})
+        state, ex, _ = self.go("main", {"a": [{"cost": 2.0}], "b": [{"sleep": 0.3, "cost": 0.0}, {"cost": 0.0}, {"cost": 0.0}]})
+        self.assertEqual(state["status"], "limit")
+        self.assertLess(len(ex.by_agent("b")), 3)
+
+    def test_a_trial_for_another_flow_is_refused(self):
+        with self.assertRaises(looprun.LoopError):
+            blocks.start(self.project, "main", structure=self.structure, goal="g", executor=looprun.ScriptedExecutor({}), wait=True,
+                         program={"flow": "other", "repeat": {"attempts": 1}, "body": [{"kind": "check", "command": "true"}]})
