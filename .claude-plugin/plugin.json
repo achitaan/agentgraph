@@ -1,0 +1,26 @@
+{
+  "name": "agentgraph",
+  "version": "0.1.0",
+  "description": "A multi-agent orchestrator with task graphs checked by code, and loops and blocks run by a controller instead of a prompt: the agentgraph toolkit on Claude Code.",
+  "author": {"name": "achitaan"},
+  "homepage": "https://github.com/achitaan/agentgraph",
+  "repository": "https://github.com/achitaan/agentgraph",
+  "keywords": ["orchestration", "agents", "task-graph", "loops", "verification"],
+  "agents": [
+    "./claude/agents/designer.md",
+    "./claude/agents/explorer.md",
+    "./claude/agents/impl-claude.md",
+    "./claude/agents/impl-hard.md",
+    "./claude/agents/impl-openai.md",
+    "./claude/agents/oracle-lite.md",
+    "./claude/agents/oracle.md",
+    "./claude/agents/orchestrator.md",
+    "./claude/agents/researcher.md",
+    "./claude/agents/reviewer.md",
+    "./claude/agents/verifier.md"
+  ],
+  "skills": "./claude/skills/",
+  "commands": "./claude/commands/",
+  "hooks": "./claude/hooks/hooks.json",
+  "mcpServers": "./claude/mcp.json"
+}

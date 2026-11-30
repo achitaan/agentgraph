@@ -6,7 +6,7 @@ block's own fields, the goal and the evidence of the last failure, never from wh
 
 The engine is host-neutral: it talks to agents only through an executor (`attempt(agent=, session=, first=, title=, message=,
 timeout=, env=, cwd=, auto=, poll=)`, `env(workdir)`, `spec()`), the same interface `agentgraph.looprun` uses, so the blocks run on
-any host that gives one (OpenCode today; `ScriptedExecutor` in the tests). Nothing here names a host.
+any host that gives one (OpenCode and Claude Code, see `agentgraph.hosts`; `ScriptedExecutor` in the tests). Nothing here names a host.
 
 **Saved blocks.** `<structure>/.blocks/<flow id>.json` (a dot folder, written atomically under a lock file, like `.loops/`):
 
@@ -76,7 +76,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import looprun, osproc, paths
+from . import hosts, looprun, osproc, paths
 from .looprun import LoopError
 
 VERSION = 1
@@ -791,7 +791,7 @@ class Runner:
             session = self.sessions.get(key) if block["session"] == "reuse" else None
             first = session is None
             if first:
-                session = looprun.new_session_id()
+                session = hosts.new_session(self.executor)
                 if block["session"] == "reuse":
                     self.sessions[key] = session
         entry, n = self.entry(path=path, kind="agent", agent=block["agent"], verdict=block["verdict"], session=session, attempt=ctx.attempt,
@@ -919,12 +919,28 @@ def _new_run_folder(project) -> tuple[str, Path]:
             continue
 
 
+def tree_agents(node) -> list[str]:
+    """Every agent a compiled program (called flows' programs included) may run."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        if node.get("kind") == "agent" and isinstance(node.get("agent"), str):
+            found.append(node["agent"])
+        for value in node.values():
+            found += tree_agents(value)
+    elif isinstance(node, list):
+        for value in node:
+            found += tree_agents(value)
+    return found
+
+
 def start(project, flow_id: str, *, structure=None, goal: str | None = None, workdir=None, wait: bool = False, executor=None,
-          executor_spec: dict | None = None, program: dict | None = None) -> str:
+          executor_spec: dict | None = None, program: dict | None = None, host: str | None = None) -> str:
     """Compile and pin the flow's blocks (or `program`, a trial that is not saved), write the run folder and start it: detached (default)
     or, with `wait`, in this process. Returns the run id. LoopError (nothing written) when the blocks cannot run; a run with no goal or
     no usable executor is written as `invalid`."""
     project = Path(project).absolute()
+    if hosts.nested_refusal():
+        raise LoopError(hosts.nested_refusal())
     if program is not None:
         if not isinstance(program, dict):
             raise LoopError("the trial blocks must be a JSON object")
@@ -949,10 +965,12 @@ def start(project, flow_id: str, *, structure=None, goal: str | None = None, wor
             elif executor_spec is not None:
                 spec, executor = executor_spec, looprun.make_executor(executor_spec)
             else:
-                executor = looprun.OpenCodeExecutor()
+                executor = hosts.executor_for(host)
                 spec = executor.spec()
         except Exception as exc:  # no host CLI, or an executor that cannot be made
             problem = f"the executor cannot be used: {exc}"
+        if problem is None:
+            problem = hosts.agent_refusal(executor, tree_agents(tree)) or None
     run_id, folder = _new_run_folder(project)
     now = round(time.time(), 3)
     definition = {"version": VERSION, "run": run_id, "created": now, "flow": flow_id, "structure": str(looprun.structure_dir(structure)),
@@ -1070,6 +1088,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--goal-file", default=None)
     p.add_argument("--workdir", default=None)
     p.add_argument("--wait", action="store_true")
+    p.add_argument("--host", choices=hosts.HOSTS, default=None, help="the host that runs the agent turns (default: AGENTGRAPH_HOST, else claude inside Claude Code, else opencode)")
     p = common(sub.add_parser("status", help="one run, step by step"))
     p.add_argument("run")
     p.add_argument("--json", action="store_true")
@@ -1118,7 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "start":
             goal = Path(args.goal_file).read_text(encoding="utf-8") if args.goal_file else args.goal
-            run = start(args.project, args.flow, structure=args.structure, goal=goal, workdir=args.workdir, wait=args.wait)
+            run = start(args.project, args.flow, structure=args.structure, goal=goal, workdir=args.workdir, wait=args.wait, host=args.host)
             folder = run_dir(args.project, run)
             print(run)
             if args.wait:

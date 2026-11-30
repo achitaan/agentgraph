@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agentgraph": {
+      "command": "python3",
+      "args": ["-P", "-m", "agentgraph.mcpserver"],
+      "env": {"PYTHONPATH": "${CLAUDE_PLUGIN_ROOT}", "AGENTGRAPH_HOST": "claude"}
+    }
+  }
+}

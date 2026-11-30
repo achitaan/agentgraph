@@ -1,0 +1,12 @@
+{
+  "name": "agentgraph",
+  "owner": {"name": "achitaan"},
+  "description": "The agentgraph toolkit for Claude Code.",
+  "plugins": [
+    {
+      "name": "agentgraph",
+      "source": "./",
+      "description": "A multi-agent orchestrator with task graphs checked by code, and loops and blocks run by a controller instead of a prompt."
+    }
+  ]
+}
