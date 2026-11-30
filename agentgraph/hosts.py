@@ -40,12 +40,30 @@ def default_host(env=None) -> str:
     return "opencode"
 
 
+TURN_ENV = "AGENTGRAPH_TURN"  # set in the environment of every Claude Code agent turn a run sends
+
+
+def nested_refusal(env=None) -> str:
+    """Why a run may not start here, or "": a run is never started from inside an agent turn of another run (an agent with every
+    permission could otherwise start runs of its own, through the MCP tools or the launcher)."""
+    env = os.environ if env is None else env
+    return "a run cannot be started from inside an agent turn of another run" if env.get(TURN_ENV) else ""
+
+
+def agent_refusal(executor, agents) -> str:
+    """Why the executor's host cannot run one of these agents, or "" (an executor without the check accepts every agent)."""
+    check = getattr(executor, "refuse_agents", None)
+    return check(sorted(set(agents))) if callable(check) else ""
+
+
 def executor_for(host: str | None = None, *, executable=None, scratch=None, db=None, **options):
     """A ready executor for `host` (default: `default_host()`). `executable`, `scratch` and `db` keep their OpenCode meaning; the
     Claude Code executor takes `executable` and the options of `ClaudeCodeExecutor`."""
     host = normalize(host) or default_host()
     if host == "claude":
         from . import claudecode
+        if scratch or db:
+            raise HostError("--scratch and --db are OpenCode's (a scratch config, its database); they do not apply to --host claude")
         try:
             return claudecode.ClaudeCodeExecutor(executable, **options)
         except claudecode.ClaudeError as exc:

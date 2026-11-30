@@ -889,12 +889,28 @@ def _new_run_folder(project) -> tuple[str, Path]:
             continue
 
 
+def tree_agents(node) -> list[str]:
+    """Every agent a compiled program (called flows' programs included) may run."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        if node.get("kind") == "agent" and isinstance(node.get("agent"), str):
+            found.append(node["agent"])
+        for value in node.values():
+            found += tree_agents(value)
+    elif isinstance(node, list):
+        for value in node:
+            found += tree_agents(value)
+    return found
+
+
 def start(project, flow_id: str, *, structure=None, goal: str | None = None, workdir=None, wait: bool = False, executor=None,
           executor_spec: dict | None = None, program: dict | None = None, host: str | None = None) -> str:
     """Compile and pin the flow's blocks (or `program`, a trial that is not saved), write the run folder and start it: detached (default)
     or, with `wait`, in this process. Returns the run id. LoopError (nothing written) when the blocks cannot run; a run with no goal or
     no usable executor is written as `invalid`."""
     project = Path(project).absolute()
+    if hosts.nested_refusal():
+        raise LoopError(hosts.nested_refusal())
     if program is not None:
         program = validate({"version": VERSION, "flow": flow_id, **program}, f"the trial blocks of flow {flow_id}")
     tree = compile(structure, flow_id, program)
@@ -919,6 +935,8 @@ def start(project, flow_id: str, *, structure=None, goal: str | None = None, wor
                 spec = executor.spec()
         except Exception as exc:  # no host CLI, or an executor that cannot be made
             problem = f"the executor cannot be used: {exc}"
+        if problem is None:
+            problem = hosts.agent_refusal(executor, tree_agents(tree)) or None
     run_id, folder = _new_run_folder(project)
     now = round(time.time(), 3)
     definition = {"version": VERSION, "run": run_id, "created": now, "flow": flow_id, "structure": str(looprun.structure_dir(structure)),

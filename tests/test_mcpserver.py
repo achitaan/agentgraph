@@ -71,7 +71,7 @@ class Tools(unittest.TestCase):
         self.assertEqual(self.calls[0][2], Path(self.project).absolute())
 
     def test_commands_that_never_end_and_bad_calls_are_refused_without_running(self):
-        for args in (["serve"], ["--demo"], ["loop", "start", "f", "--wait"]):
+        for args in (["serve"], ["--demo"], ["loop", "start", "f", "--wait"], ["node", "wait"], ["--home", "X"]):
             result = self.call("agentgraph", {"args": args})
             self.assertTrue(result["isError"], args)
         self.assertTrue(self.call("agentgraph", {"args": []})["isError"])

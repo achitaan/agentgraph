@@ -333,5 +333,57 @@ class EndToEnd(FakeClaude):
         self.assertEqual(agents, ["impl-openai", "verifier"])
 
 
+class Guards(unittest.TestCase):
+    """The review's follow-ups: a run is never started from inside a turn, an agent Claude Code has no file for is refused at start,
+    and OpenCode-only options are refused with --host claude."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="agentgraph-guards-"))
+        self.exe = self.tmp / "claude"
+        self.exe.write_text("")
+        root = self.tmp / "structure"
+        for group, name in (("10-council", "council"), ("30-build", "impl-openai")):
+            (root / group).mkdir(parents=True)
+            (root / group / f"{name}.md").write_text("x\n")
+        (root / "flows").mkdir()
+        (root / "flows" / "council.md").write_text("path: council -> council\n\nasks\n")
+        (root / "flows" / "work.md").write_text("path: impl-openai -> impl-openai\n\nworks\n")
+        self.root = root
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+
+    def executor(self):
+        return claudecode.ClaudeCodeExecutor(str(self.exe), plugin_dir="none", env={})
+
+    def test_a_turn_carries_the_mark_and_no_run_starts_under_it(self):
+        self.assertEqual(self.executor().env(self.work)[hosts.TURN_ENV], "1")
+        settings = {"goal": "g", "check": {"command": "true"}, "limits": {"attempts": 1}}
+        os.environ[hosts.TURN_ENV] = "1"
+        try:
+            with self.assertRaises(looprun.LoopError):
+                looprun.start(self.work, "work", structure=self.root, executor=self.executor(), settings=settings, supervisor=False)
+            with self.assertRaises(looprun.LoopError):
+                blocks.start(self.work, "work", structure=self.root, goal="g", executor=self.executor(),
+                             program={"body": [{"kind": "agent", "agent": "impl-openai", "task": "t"}], "repeat": {"attempts": 1, "until": "body"}})
+        finally:
+            os.environ.pop(hosts.TURN_ENV, None)
+        self.assertEqual(looprun.list_runs(self.work), [], "nothing was written")
+
+    def test_the_council_is_refused_at_start_as_an_invalid_run(self):
+        settings = {"goal": "g", "check": {"command": "true"}, "limits": {"attempts": 1}}
+        run = looprun.start(self.work, "council", structure=self.root, executor=self.executor(), settings=settings, supervisor=False)
+        state = looprun.read_run(looprun.run_dir(self.work, run))
+        self.assertEqual(state["status"], "invalid")
+        self.assertIn("council", state["reason"])
+        program = {"body": [{"kind": "agent", "agent": "council", "task": "t"}], "repeat": {"attempts": 1, "until": "body"}}
+        brun = blocks.start(self.work, "council", structure=self.root, goal="g", executor=self.executor(), program=program)
+        self.assertEqual(blocks.read_run(blocks.run_dir(self.work, brun))["status"], "invalid")
+        self.assertEqual(blocks.tree_agents({"body": [{"kind": "parallel", "lanes": [[{"kind": "agent", "agent": "a"}]]}]}), ["a"])
+
+    def test_scratch_and_db_are_refused_for_claude(self):
+        with self.assertRaises(hosts.HostError):
+            hosts.executor_for("claude", executable=str(self.exe), db="x.db")
+
+
 if __name__ == "__main__":
     unittest.main()

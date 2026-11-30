@@ -12,7 +12,10 @@ From inside Claude Code:
 /plugin install agentgraph@agentgraph
 ```
 
-or from a checkout, for one session: `claude --plugin-dir /path/to/agentgraph`. It needs Python 3.11 or newer as `python3`.
+or from a checkout, for one session: `claude --plugin-dir /path/to/agentgraph`. It needs Python 3.11 or newer as `python3`: the MCP
+server is started as `python3 -P -m agentgraph.mcpserver`. On stock macOS `python3` may be 3.9, which has no `-P`; on Windows
+`python3` is often the Microsoft Store stub. Install Python from python.org (or Homebrew) so that `python3 --version` says 3.11 or newer
+before you enable the plugin; without it the agents, skill and commands still load but the MCP tools do not start.
 
 ## What you get
 
@@ -38,7 +41,13 @@ enforces the limits, and the agent's own "PASS" is never read as a pass. A judge
 | `AGENTGRAPH_CLAUDE_PLUGIN_DIR` | this checkout | the plugin folder loaded for each turn, so the roster's agents resolve without an install; `none` for none |
 | `AGENTGRAPH_CLAUDE_AGENT_PREFIX` | none | put before every agent name (a bare name finds a plugin's agent) |
 | `CLAUDE_CLI` | the usual install places, then PATH | the `claude` executable |
+| `--scratch`, `--db` | | OpenCode's only; refused with `--host claude` |
 | `allow_asks` in the loop | off | off: `--permission-mode acceptEdits` (edits run, anything else that would ask is refused); on: `bypassPermissions` |
+
+A flow that uses an agent with no Claude Code file (the council) is refused at start as an `invalid` run. Each turn runs with
+`AGENTGRAPH_TURN=1`, and no loop or blocks run starts while it is set, so an agent (even with `allow_asks`) cannot start runs of its own
+through the MCP tools or the launcher. `agentgraph claude export --to DIR` never replaces a file it did not write, and what it writes
+outside the plugin uses bare agent names and this checkout's path.
 
 Cost per turn comes from the turn's `result` event. A run picked up after a restart reads the session's transcript
 (`~/.claude/projects/<folder>/<session>.jsonl`) to tell whether the last message landed, with the same rules as on OpenCode.

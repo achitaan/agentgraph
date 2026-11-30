@@ -246,12 +246,20 @@ class ClaudeCodeExecutor:
                    permission_mode=spec.get("permission_mode"), auto_permission_mode=spec.get("auto_permission_mode"),
                    plugin_dir=spec.get("plugin_dir") or "", config=spec.get("config"))
 
+    def refuse_agents(self, agents) -> str:
+        """Why one of these agents cannot run on Claude Code, or "": an agent the toolkit has no Claude Code file for (a council asks
+        several models at once) fails every turn, so a run that uses it is refused before it starts."""
+        from . import claudeexport
+        missing = [a for a in agents if a in claudeexport.SKIP]
+        return (f"the agent {missing[0]!r} has no Claude Code agent (it asks several models at once); run this flow on OpenCode or use "
+                "another agent") if missing else ""
+
     @staticmethod
     def new_session() -> str:
         return str(uuid.uuid4())
 
     def env(self, work) -> dict:
-        env = {**os.environ, "PWD": str(work)}
+        env = {**os.environ, "PWD": str(work), "AGENTGRAPH_TURN": "1"}  # see hosts.nested_refusal
         if self.config:
             env["CLAUDE_CONFIG_DIR"] = self.config
         env.pop("CLAUDECODE", None)  # a turn started from inside a Claude Code session is its own session, not a nested one

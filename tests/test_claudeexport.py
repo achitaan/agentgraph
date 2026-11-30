@@ -58,6 +58,17 @@ class Rendering(unittest.TestCase):
         self.assertTrue((target / "skills" / "orchestrate" / "SKILL.md").is_file())
         self.assertEqual(claudeexport.main(["export", "--to", str(target), "--preset", "nope"]), 2)
 
+    def test_outside_the_plugin_names_are_bare_paths_are_real_and_your_own_files_stay(self):
+        target = Path(tempfile.mkdtemp())
+        (target / "agents").mkdir()
+        (target / "agents" / "reviewer.md").write_text("my own reviewer\n", encoding="utf-8")
+        self.assertEqual(claudeexport.main(["export", "--to", str(target)]), 0)
+        self.assertEqual((target / "agents" / "reviewer.md").read_text(encoding="utf-8"), "my own reviewer\n")
+        skill = (target / "skills" / "orchestrate" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("agentgraph:impl-openai", skill)
+        self.assertNotIn("$AGENTGRAPH_ROOT", skill)
+        self.assertIn(f"{REPO.as_posix()}/bin/agentgraph", skill)
+
     def test_the_orchestrator_skill_carries_the_rules_with_the_claude_code_note(self):
         skill = claudeexport.render()["skills/orchestrate/SKILL.md"]
         self.assertTrue(skill.startswith("---\nname: orchestrate\n"))

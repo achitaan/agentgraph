@@ -97,8 +97,8 @@ def command_for(name: str, arguments: dict) -> tuple[list[str], str | None]:
     text = lambda key: a.get(key) if isinstance(a.get(key), str) and a.get(key) else None  # noqa: E731
     if name == "agentgraph":
         args = _strings(a.get("args"), "args")
-        live = args[0] in NEVER_ENDS or (args[0].startswith("-") and args[0] != "--home")
-        if live or ("--wait" in args and args[0] in ("loop", "blocks", "node")):
+        live = args[0] in NEVER_ENDS or (args[0].startswith("-") and not (args[0] == "--home" and len(args) >= 3))
+        if live or args[:2] == ["node", "wait"] or ("--wait" in args and args[0] in ("loop", "blocks", "node")):
             raise ToolError("this command does not end on its own (a live view, a server, or a --wait run): run it in a terminal instead")
         return args, a.get("stdin") if isinstance(a.get("stdin"), str) else None
     if name == "graph_check":

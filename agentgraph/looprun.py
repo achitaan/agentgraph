@@ -2162,6 +2162,8 @@ def start(project, flow_id: str, *, structure=None, goal: str | None = None, wor
     before the run is executed (a caller that runs the loop as one block of a larger program learns the run id it may have to cancel). A timed loop is refused while `agentgraph loop off` is in force, and a detached
     one starts the project's supervisor unless `supervisor` is false or one is alive."""
     project = Path(project).absolute()
+    if hosts.nested_refusal():
+        raise LoopError(hosts.nested_refusal())
     path, shape = read_flow_of(structure, flow_id)
     refusal = path_refusal(path)
     if refusal:
@@ -2215,6 +2217,8 @@ def start(project, flow_id: str, *, structure=None, goal: str | None = None, wor
                 executor = make_executor(spec)
             except (bench.BenchError, LoopError, KeyError) as exc:
                 problem = f"the executor cannot be used: {exc}"
+        if problem is None:
+            problem = hosts.agent_refusal(executor, path) or None
     run_id, folder = _new_run_folder(project)
     now = round(time.time(), 3)
     definition = {"version": VERSION, "run": run_id, "created": now, "flow": flow_id, "path": path, "structure": str(structure_dir(structure)),
