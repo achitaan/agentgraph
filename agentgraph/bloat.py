@@ -249,18 +249,28 @@ def _loaded_skills(db: Path, agents: list[str], sessions: int) -> dict[str, dict
                         f"SELECT data FROM session_message WHERE type = 'assistant' AND session_id IN ({marks}) "
                         "AND instr(data, '\"skill\"') > 0", chunk):
                     loaded.update(_skill_calls(data))
+                if sources.has_session_part(conn):  # a newer database keeps the calls as rows of their own
+                    for (data,) in conn.execute(
+                            f"SELECT data FROM session_part WHERE type = 'tool' AND session_id IN ({marks}) "
+                            "AND instr(data, '\"skill\"') > 0", chunk):
+                        loaded.update(_skill_calls(data, whole=False))
             result[agent] = {"sessions": len(ids), "loaded": loaded}
     return result
 
 
-def _skill_calls(data) -> set[str]:
+def _skill_calls(data, whole: bool = True) -> set[str]:
+    """The skills loaded by the `skill` calls of one assistant message (`whole`), or of one stored part."""
     try:
         message = json.loads(data)
     except (TypeError, ValueError):
         return set()
+    if whole:
+        content = message.get("content") if isinstance(message, dict) else None
+        parts = content if isinstance(content, list) else []
+    else:
+        parts = [message]
     found = set()
-    content = message.get("content") if isinstance(message, dict) else None
-    for part in content if isinstance(content, list) else []:
+    for part in parts:
         if isinstance(part, dict) and part.get("type") == "tool" and part.get("name") == "skill":
             state = part.get("state")
             given = state.get("input") if isinstance(state, dict) else None

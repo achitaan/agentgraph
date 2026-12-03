@@ -6,7 +6,9 @@
 What is read, and what never is. OpenCode 2.3.2 keeps a session's transcript in `session_message`
 (`data` is one JSON document per message, up to hundreds of KB). Only these paths of `data` are ever
 selected, and the text is cut in SQL (`json_each`, `json_extract`, `substr`), so the rest never reaches
-Python: for an assistant message each `content[]` item's `type`, `text` (reasoning and text items), `name`,
+Python. An assistant message's items sit in its `content[]` (messages written by OpenCode before December
+2026) or, since the `session_part` table, one row per item there (`message_id`, `ordinal`, `data` in the same
+shape as a `content[]` item); both are read, the same paths of each: for an assistant message each item's `type`, `text` (reasoning and text items), `name`,
 `state.status` and `time.created`; for a user message `text`. NEVER selected: `state.input` (a tool's
 input), `state.content` (a tool's output), `native` (the model's own reasoning state), `metadata`, and the
 text of a `synthetic` message (the host's own notes: shell output, a sub-agent's result). A synthetic message
@@ -40,10 +42,11 @@ import re
 import sqlite3
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .sources import DB_PATH
+from .sources import DB_PATH, has_session_part
 
 DEFAULT_LIMIT = 40        # messages (an assistant message holds several items)
 MAX_LIMIT = 200
@@ -128,20 +131,40 @@ _TYPES = "('assistant', 'user', 'synthetic')"
 _CUTOFF = (f"SELECT seq FROM session_message WHERE session_id = ? AND type IN {_TYPES} "
            "ORDER BY seq DESC LIMIT 1 OFFSET ?")
 # Every column read from `data` is named here. Nothing else of it is selected.
-_ITEMS = (
-    "SELECT m.seq, m.time_created, c.key, json_extract(m.data, c.fullkey || '.type'), "
-    "substr(json_extract(m.data, c.fullkey || '.text'), 1, ?1), json_extract(m.data, c.fullkey || '.name'), "
-    "json_extract(m.data, c.fullkey || '.state.status'), json_extract(m.data, c.fullkey || '.time.created') "
-    "FROM session_message m, json_each(m.data, '$.content') c "
-    "WHERE m.session_id = ?2 AND m.type = 'assistant' AND m.seq > ?3 "
-    "UNION ALL "
-    "SELECT seq, time_created, 0, 'user', substr(json_extract(data, '$.text'), 1, ?1), NULL, NULL, NULL "
-    "FROM session_message WHERE session_id = ?2 AND type = 'user' AND seq > ?3 "
-    "UNION ALL "
-    "SELECT seq, time_created, 0, 'note', NULL, NULL, NULL, NULL "
-    "FROM session_message WHERE session_id = ?2 AND type = 'synthetic' AND seq > ?3 "
-    "ORDER BY 1 DESC, 3 DESC LIMIT ?4"
-)
+def _items(source: str, parts: bool) -> str:
+    """A derived table of the items of the assistant messages in `source` (a subquery named `m` with `id`,
+    `session_id`, `seq`, `time_created`, `data`): columns `mid`, `seq`, `tc`, `ord`, `item` (the item's JSON,
+    only ever read through json_extract). A message's inline `content[]` items, then, when the database has
+    `session_part`, its stored parts; a message has one kind or the other."""
+    sql = f"SELECT m.id AS mid, m.seq AS seq, m.time_created AS tc, c.key AS ord, c.value AS item FROM {source}, json_each(m.data, '$.content') c"
+    if parts:
+        sql += (f" UNION ALL SELECT m.id, m.seq, m.time_created, p.ordinal, CASE WHEN json_valid(p.data) THEN p.data END "
+                f"FROM {source} JOIN session_part p ON p.message_id = m.id AND p.session_id = m.session_id")
+    return "(" + sql + ") i"
+
+
+_ASSISTANTS = ("(SELECT id, session_id, seq, time_created, data FROM session_message "
+               "WHERE session_id = ?2 AND type = 'assistant' AND seq > ?3) m")
+
+
+@lru_cache(maxsize=None)
+def _items_sql(parts: bool) -> str:
+    # Every column read from `data` is named here. Nothing else of it is selected.
+    return (
+        "SELECT i.seq, i.tc, i.ord, json_extract(i.item, '$.type'), "
+        "substr(json_extract(i.item, '$.text'), 1, ?1), json_extract(i.item, '$.name'), "
+        "json_extract(i.item, '$.state.status'), json_extract(i.item, '$.time.created') "
+        "FROM " + _items(_ASSISTANTS, parts) + " "
+        "UNION ALL "
+        "SELECT seq, time_created, 0, 'user', substr(json_extract(data, '$.text'), 1, ?1), NULL, NULL, NULL "
+        "FROM session_message WHERE session_id = ?2 AND type = 'user' AND seq > ?3 "
+        "UNION ALL "
+        "SELECT seq, time_created, 0, 'note', NULL, NULL, NULL, NULL "
+        "FROM session_message WHERE session_id = ?2 AND type = 'synthetic' AND seq > ?3 "
+        "ORDER BY 1 DESC, 3 DESC LIMIT ?4"
+    )
+
+
 _PENDING = (
     "SELECT time_created, substr(json_extract(payload, '$.text'), 1, ?2), delivery FROM session_inbox "
     "WHERE session_id = ?1 AND type = 'user' AND enqueued_seq > "
@@ -149,14 +172,22 @@ _PENDING = (
     "ORDER BY enqueued_seq DESC LIMIT 20"
 )
 _SESSION = "SELECT agent, time_busy, time_idle FROM session_v2 WHERE id = ?"
-_LAST = (
-    "SELECT json_extract(m.data, c.fullkey || '.type'), json_extract(m.data, c.fullkey || '.name'), "
-    "substr(json_extract(m.data, c.fullkey || '.text'), 1, ?2), json_extract(m.data, c.fullkey || '.time.created'), "
-    "m.time_created FROM (SELECT time_created, data FROM session_message WHERE session_id = ?1 "
-    "AND type = 'assistant' AND json_array_length(data, '$.content') > 0 ORDER BY seq DESC LIMIT 1) m, "
-    "json_each(m.data, '$.content') c "
-    "WHERE json_extract(m.data, c.fullkey || '.type') IN ('reasoning', 'text', 'tool') ORDER BY c.key DESC LIMIT 1"
-)
+
+
+@lru_cache(maxsize=None)
+def _last_sql(parts: bool) -> str:
+    """The last item of the newest assistant message that has any (inline, or stored as parts)."""
+    has = "json_array_length(data, '$.content') > 0"
+    if parts:
+        has += " OR EXISTS (SELECT 1 FROM session_part p WHERE p.message_id = session_message.id)"
+    newest = ("(SELECT id, session_id, seq, time_created, data FROM session_message WHERE session_id = ?1 "
+              f"AND type = 'assistant' AND ({has}) ORDER BY seq DESC LIMIT 1) m")
+    return (
+        "SELECT json_extract(i.item, '$.type'), json_extract(i.item, '$.name'), "
+        "substr(json_extract(i.item, '$.text'), 1, ?2), json_extract(i.item, '$.time.created'), i.tc "
+        "FROM " + _items(newest, parts) + " "
+        "WHERE json_extract(i.item, '$.type') IN ('reasoning', 'text', 'tool') ORDER BY i.ord DESC LIMIT 1"
+    )
 
 
 def _connection(db_path, timeout: float) -> sqlite3.Connection:
@@ -235,7 +266,7 @@ def read_chat(session_id, *, limit=DEFAULT_LIMIT, db_path=DB_PATH, timeout: floa
             agent = _word(row[0]) if row[0] else None
             busy = row[1] is not None and (row[2] is None or row[1] > row[2])
         cutoff = conn.execute(_CUTOFF, (session_id, limit)).fetchone()
-        rows = conn.execute(_ITEMS, (TEXT_CAP + 1, session_id, cutoff[0] if cutoff else -1, ITEM_ROWS)).fetchall()
+        rows = conn.execute(_items_sql(has_session_part(conn)), (TEXT_CAP + 1, session_id, cutoff[0] if cutoff else -1, ITEM_ROWS)).fetchall()
         try:
             pending = conn.execute(_PENDING, (session_id, TEXT_CAP + 1)).fetchall()
         except sqlite3.Error:  # an older database has no inbox
@@ -293,8 +324,9 @@ def activities(session_ids, *, db_path=DB_PATH, timeout: float = TIMEOUT) -> dic
     except Exception:  # noqa: BLE001
         return found
     try:
+        last = _last_sql(has_session_part(conn))
         for sid in ids:
-            row = conn.execute(_LAST, (sid, NOTE_CAP * 4)).fetchone()
+            row = conn.execute(last, (sid, NOTE_CAP * 4)).fetchone()
             if row is None:
                 continue
             kind, name, text, part_time, created = row
@@ -469,22 +501,24 @@ def target_of(tool, first, second=None) -> str | None:
     return _tidy(_tilde(text[:4 * TARGET_CAP]), TARGET_CAP) if text else None
 
 
-def _tool_sql(detail: bool) -> str:
+@lru_cache(maxsize=None)
+def _tool_sql(detail: bool, parts: bool = False) -> str:
     keys = ("command", "url", "pattern", "query", "code", "id", "agent", "subagent_type", "path")
-    field = "json_extract(c.value, '$.state.input.%s')"
+    field = "json_extract(i.item, '$.state.input.%s')"
     if detail:
         first = "substr(COALESCE(" + ", ".join(field % key for key in keys) + "), 1, 2000)"
         second = "substr(" + field % "description" + ", 1, 400)"
     else:  # the zone of an `execute` needs its code; every other tool is read by name and status alone
-        first = "CASE WHEN json_extract(c.value, '$.name') = 'execute' THEN substr(" + field % "code" + ", 1, 2000) END"
+        first = "CASE WHEN json_extract(i.item, '$.name') = 'execute' THEN substr(" + field % "code" + ", 1, 2000) END"
         second = "NULL"
+    newest = ("(SELECT id, session_id, seq, time_created, data FROM session_message WHERE session_id = ?1 "
+              "AND type = 'assistant' ORDER BY seq DESC LIMIT ?2) m")
     return (
-        "SELECT json_extract(c.value, '$.name'), json_extract(c.value, '$.state.status'), "
-        "json_extract(c.value, '$.time.created'), json_extract(c.value, '$.time.ran'), "
-        "json_extract(c.value, '$.time.completed'), m.time_created, " + first + ", " + second + " "
-        "FROM (SELECT seq, time_created, data FROM session_message WHERE session_id = ?1 AND type = 'assistant' "
-        "ORDER BY seq DESC LIMIT ?2) m, json_each(m.data, '$.content') c "
-        "WHERE json_extract(c.value, '$.type') = 'tool' ORDER BY m.seq DESC, c.key DESC LIMIT ?3"
+        "SELECT json_extract(i.item, '$.name'), json_extract(i.item, '$.state.status'), "
+        "json_extract(i.item, '$.time.created'), json_extract(i.item, '$.time.ran'), "
+        "json_extract(i.item, '$.time.completed'), i.tc, " + first + ", " + second + " "
+        "FROM " + _items(newest, parts) + " "
+        "WHERE json_extract(i.item, '$.type') = 'tool' ORDER BY i.seq DESC, i.ord DESC LIMIT ?3"
     )
 
 
@@ -542,15 +576,18 @@ def busy_activities(entries: dict, hub_id=None, *, detail: bool = True, db_path=
     except Exception:  # noqa: BLE001
         return found
     try:
+        parts = None  # asked once, when the first query is needed
         for sid, base in entries.items():
             if not isinstance(base, dict) or not valid_session(sid):
                 continue
             hub = sid == hub_id
             try:
+                if hub or base.get("kind") == "tool":
+                    parts = has_session_part(conn) if parts is None else parts
                 if hub:
-                    rows = conn.execute(_tool_sql(detail), (sid, TRAIL_MESSAGES, TRAIL + 1 if detail else 1)).fetchall()
+                    rows = conn.execute(_tool_sql(detail, parts), (sid, TRAIL_MESSAGES, TRAIL + 1 if detail else 1)).fetchall()
                 elif base.get("kind") == "tool":
-                    rows = conn.execute(_tool_sql(detail), (sid, 1, 1)).fetchall()
+                    rows = conn.execute(_tool_sql(detail, parts), (sid, 1, 1)).fetchall()
                 else:
                     rows = []
                 found[sid] = _enriched(base, rows, detail, hub)

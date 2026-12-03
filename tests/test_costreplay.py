@@ -337,6 +337,22 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue(replay.load_sessions("ses_root", self.db, long_cost=3.0)[1][1]["long"])
         self.assertFalse(replay.load_sessions("ses_root", self.db, long_cost=3.0)[1][0]["long"])  # the chat itself is never a long worker
 
+    def test_tool_calls_stored_as_session_part_rows_are_measured_too(self):
+        """OpenCode of December 2026 and later: the message's `content` is empty and each item is a `session_part` row."""
+        db = sqlite3.connect(self.db)
+        db.execute("CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT)")
+        parts = [("ses_w", 0, "tool", {"type": "tool", "name": "grep", "state": {"status": "completed", "content": [{"type": "text", "text": "y" * 77}]}}),
+                 ("ses_w", 1, "text", {"type": "text", "text": "not a tool"}),
+                 ("ses_w", 2, "tool", {"type": "tool", "name": "shell", "state": {"status": "running", "input": {"command": "x"}}}),
+                 ("ses_root", 0, "tool", {"type": "tool", "name": "read", "state": {"status": "completed", "content": [{"type": "text", "text": "z"}]}})]
+        db.executemany("INSERT INTO session_part VALUES ('m', ?, ?, ?, ?)", [(sid, n, kind, json.dumps(d)) for sid, n, kind, d in parts])
+        db.execute("INSERT INTO session_part VALUES ('m', 'ses_w', 3, 'tool', 'not json')")
+        db.commit()
+        db.close()
+        _chat, _sessions, tools = replay.load_sessions(None, self.db, with_tools=True)
+        self.assertEqual(sorted(tools), [("grep", 77), ("read", len(json.dumps({"message": "nope"}, separators=(",", ":")))), ("read", 1234),
+                                         ("shell", 0), ("shell", 4)])  # the old inline calls and the stored ones; a root's own part is not a worker's
+
     def test_the_command_prints_each_report_and_the_json_adds_keys(self):
         base = ["--session", "ses_root", "--db", str(self.db), "--settings-log", str(self.db.parent / "log"), "--config", str(self.db.parent / "none.json")]
 

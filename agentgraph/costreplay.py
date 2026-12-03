@@ -434,15 +434,19 @@ def _summaries(db, session: str) -> tuple[dict, int]:
 
 
 def _tools(db, session: str) -> list[tuple]:
-    """(tool name, output size in characters) for every tool call of one chat. The size is measured in
-    SQL; the output text itself never leaves the database."""
+    """(tool name, output size in characters) for every tool call of one chat: the items of its messages' `content`
+    and, where the database has `session_part`, the stored tool parts. The size is measured in SQL; the output text
+    itself never leaves the database."""
+    size = ("(SELECT coalesce(sum(coalesce(length(json_extract(r.value, '$.text')), length(r.value))), 0) "
+            " FROM json_each({0}, '$.state.content') r) + coalesce(length(json_extract({0}, '$.state.error')), 0)")
+    query = ("SELECT json_extract(c.value, '$.name'), " + size.format("c.value") + " "
+             "FROM session_message m, json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END, '$.content') c "
+             "WHERE m.session_id=?1 AND m.type='assistant' AND json_extract(c.value, '$.type')='tool'")
+    if sources.has_session_part(db):
+        query += (" UNION ALL SELECT json_extract(p.data, '$.name'), " + size.format("p.data") + " FROM session_part p "
+                  "WHERE p.session_id=?1 AND p.type='tool' AND json_valid(p.data)")
     try:
-        return db.execute(
-            "SELECT json_extract(c.value, '$.name'), "
-            "(SELECT coalesce(sum(coalesce(length(json_extract(r.value, '$.text')), length(r.value))), 0) "
-            " FROM json_each(c.value, '$.state.content') r) + coalesce(length(json_extract(c.value, '$.state.error')), 0) "
-            "FROM session_message m, json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END, '$.content') c "
-            "WHERE m.session_id=? AND m.type='assistant' AND json_extract(c.value, '$.type')='tool'", (session,)).fetchall()
+        return db.execute(query, (session,)).fetchall()
     except sqlite3.Error:
         return []
 

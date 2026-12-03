@@ -173,6 +173,19 @@ class Measure(Scratch):
         rows = {(r["preset"], r["agent"]): r for r in report["dead"]["skills"]["agents"]}
         self.assertEqual(rows[("p1", "impl")]["unused"], ["alpha", "beta"])
 
+    def test_a_skill_loaded_by_a_part_row_counts_as_used(self):
+        """OpenCode of December 2026 and later keeps a message's tool calls as `session_part` rows, its `content` empty."""
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT)")
+            conn.execute("INSERT INTO session_message VALUES ('m20', 's2', 'assistant', ?)", (json.dumps({"agent": "impl", "content": []}),))
+            conn.execute("INSERT INTO session_part VALUES ('m20', 's2', 0, 'tool', ?)",
+                         (json.dumps({"type": "tool", "name": "skill", "state": {"input": {"name": "beta"}}}),))
+            conn.execute("INSERT INTO session_part VALUES ('m20', 's2', 1, 'tool', ?)", (json.dumps({"type": "tool", "name": "read", "state": {"input": {"name": "gamma"}}}),))
+            conn.execute("INSERT INTO session_part VALUES ('m20', 's2', 2, 'tool', 'not json \"skill\"')")
+            conn.commit()
+        rows = {(r["preset"], r["agent"]): r for r in bloat.measure(self.paths(), db=self.db)["dead"]["skills"]["agents"]}
+        self.assertEqual(rows[("p1", "impl")]["unused"], [])  # alpha from a message's `content`, beta from a part
+
     def test_json_report(self):
         code, output, errors = self.bloat_cli("--json", "--db", str(self.db))
         self.assertEqual(code, 0, errors)

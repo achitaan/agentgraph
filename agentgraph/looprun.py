@@ -1060,7 +1060,7 @@ class OpenCodeExecutor:
         window = "seq > ?" + (" AND seq < ?" if end is not None else "")
         args = (session, seq) + ((end,) if end is not None else ())
         idle = db.execute(f"SELECT seq, CASE WHEN json_valid(data) THEN json_extract(data, '$.outcome') END FROM session_message WHERE session_id=? AND type='idle' AND {window} ORDER BY seq", args).fetchall()
-        replies = db.execute(f"SELECT seq, data FROM session_message WHERE session_id=? AND type='assistant' AND {window} ORDER BY seq", args).fetchall()
+        replies = db.execute(f"SELECT seq, data, id FROM session_message WHERE session_id=? AND type='assistant' AND {window} ORDER BY seq", args).fetchall()
         if not replies:
             return unknown("the message is in the session but no reply follows it")
         if not idle:
@@ -1070,7 +1070,8 @@ class OpenCodeExecutor:
         if idle[-1][0] < replies[-1][0]:
             return unknown("an assistant message follows the last idle mark of the turn")
         costs, texts, final = [], [], ""
-        for _seq, raw in replies:
+        stored = sources.has_session_part(db)  # a newer database keeps a message's items as rows of `session_part`
+        for _seq, raw, message_id in replies:
             try:
                 data = json.loads(raw)
             except (TypeError, ValueError):
@@ -1079,6 +1080,10 @@ class OpenCodeExecutor:
             costs.append(float(cost) if _number(cost) else None)
             mine_texts = [part["text"] for part in ((data.get("content") or []) if isinstance(data, dict) and isinstance(data.get("content"), list) else [])
                           if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)]
+            if stored:
+                mine_texts += [text for (text,) in db.execute(
+                    "SELECT json_extract(data, '$.text') FROM session_part WHERE message_id=? AND type='text' AND json_valid(data) ORDER BY ordinal", (message_id,))
+                    if isinstance(text, str)]
             texts += mine_texts
             final = "\n".join(mine_texts) if any(t.strip() for t in mine_texts) else ""  # the last message only: an earlier message's words never stand in
         found, queue, seen = 0.0, [session], {session}

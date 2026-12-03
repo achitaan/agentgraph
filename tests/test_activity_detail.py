@@ -357,6 +357,11 @@ class Hub(Case):
         self.assertEqual(chatfeed.hub_activity("ses_root", base, db_path=path), base)
 
 
+class HubParts(Hub):
+    """The hub's detail with its messages stored as `session_part` rows (OpenCode of December 2026 and later)."""
+    PARTS = True
+
+
 class Workers(Case):
     """A busy worker's activity: the same zone, status and cleaned target as the hub's, no trail."""
 
@@ -487,7 +492,9 @@ class Workers(Case):
         with patch.object(chatfeed, "_connection", spy):
             chatfeed.busy_activities(entries, None, db_path=self.db.path)
         self.assertEqual(len(opened), 1)
-        self.assertEqual(len(statements), 2)  # one short query per worker
+        queries = [s for s in statements if "sqlite_master" not in s]  # the one look for `session_part` is not a query
+        self.assertEqual(len(queries), 2)  # one short query per worker
+        self.assertEqual(len(statements) - len(queries), 1)  # asked once for the connection
         sql = " ".join(statements)
         for banned in ("state.content", "metadata", "native", "oldString", "newString", "prompt", "input.content", "'$.input'"):
             self.assertNotIn(banned, sql)
@@ -510,6 +517,10 @@ class Workers(Case):
         self.assertEqual(got["ses_x"]["target"], "/q")
         self.assertEqual(chatfeed.busy_activities(entries, None, db_path=self.dir / "none.db"), entries)
         self.assertEqual(chatfeed.busy_activities({}, None, db_path=self.db.path), {})
+
+
+class WorkersParts(Workers):
+    PARTS = True
 
 
 class Snapshot(Case):
@@ -567,6 +578,10 @@ class Snapshot(Case):
                 snapshot_json.main(["--session=ses_root", "--no-activity-detail"])
                 snapshot_json.main(["--no-activity-detail", "--activity-detail"])
         self.assertEqual([c.kwargs["detail"] for c in doc.call_args_list], [True, False, True])
+
+
+class SnapshotParts(Snapshot):
+    PARTS = True
 
 
 class Demo(unittest.TestCase):

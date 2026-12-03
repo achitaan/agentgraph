@@ -1,6 +1,8 @@
 """agentgraph.chatfeed: one session's recent chat, capped, plain, and never a tool's input or output; the
 `/api/chat` route; the snapshot's `activity`. Every database here is a scratch SQLite file with the OpenCode
-2.3.2 tables (`session_v2`, `session_message`, `session_inbox`)."""
+2.3.2 tables (`session_v2`, `session_message`, `session_inbox`); the classes ending in `Parts` run the same tests
+on the layout of December 2026 and later, where an assistant message's items are rows of `session_part` and
+its own `content` is empty, and `Mixed` has old inline messages followed by part-stored ones."""
 import http.client
 import io
 import json
@@ -33,6 +35,12 @@ SCHEMA = (
     "CREATE TABLE session_inbox (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL, "
     "delivery TEXT NOT NULL, enqueued_seq INT NOT NULL, time_created INT NOT NULL);"
 )
+PART_SCHEMA = (
+    "CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INT NOT NULL, type TEXT NOT NULL, "
+    "call_id TEXT, time_created INT NOT NULL, time_updated INT NOT NULL, data TEXT NOT NULL, "
+    "PRIMARY KEY (message_id, ordinal));"
+    "CREATE INDEX session_part_session_message_idx ON session_part (session_id, message_id, ordinal);"
+)
 T0 = 1_800_000_000_000  # ms
 
 
@@ -44,6 +52,12 @@ class Db:
         self.conn = sqlite3.connect(path)
         self.conn.executescript(SCHEMA)
         self.seq: dict[str, int] = {}
+        self.parts = False  # whether `assistant` stores the items as `session_part` rows
+
+    def use_parts(self):
+        """The newer layout: the `session_part` table, and from now on an assistant message's items in it."""
+        self.conn.executescript(PART_SCHEMA)
+        self.parts = True
 
     def session(self, sid, parent=None, agent="orchestrator", busy=False, updated=0):
         self.conn.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -63,9 +77,16 @@ class Db:
     def user(self, sid, text):
         return self.message(sid, "user", {"text": text, "time": {"created": 1}, "metadata": {"displayText": MARKER}})
 
-    def assistant(self, sid, content):
-        return self.message(sid, "assistant", {"agent": "x", "content": content, "cost": 0.1,
-                                               "time": {"created": 1}, "tokens": {"input": 1}})
+    def assistant(self, sid, content, *, parts=None):
+        parts = self.parts if parts is None else parts
+        seq = self.message(sid, "assistant", {"agent": "x", "content": [] if parts else content, "cost": 0.1,
+                                              "time": {"created": 1}, "tokens": {"input": 1}})
+        for ordinal, item in enumerate(content if parts else ()):
+            self.conn.execute("INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)",
+                              (f"msg_{sid}_{seq}", sid, ordinal, item["type"], item.get("id"), T0 + seq * 1000,
+                               T0 + seq * 1000, json.dumps(item)))
+        self.conn.commit()
+        return seq
 
     def close(self):
         self.conn.close()
@@ -88,10 +109,14 @@ def tool(name, status="completed", command=None):
 
 
 class Case(unittest.TestCase):
+    PARTS = False
+
     def setUp(self):
         self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db = Db(self.dir / "opencode.db")
         self.addCleanup(self.db.close)
+        if self.PARTS:
+            self.db.use_parts()
 
     def feed(self, sid="ses_a", **kw):
         return chatfeed.read_chat(sid, db_path=self.db.path, **kw)
@@ -214,6 +239,7 @@ class NeverShown(Case):
             chatfeed.activities(["ses_a"], db_path=self.db.path)
         selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
         self.assertGreaterEqual(len(selects), 4)
+        self.assertEqual(sum("sqlite_master" in s for s in selects), 2)  # one look for `session_part` per connection
         for sql in statements:
             for banned in ("state.input", "state.content", "native", "metadata", "$.input", "error"):
                 self.assertNotIn(banned, sql)
@@ -222,10 +248,18 @@ class NeverShown(Case):
         for sql in selects:
             rest = re.sub(r"json_(?:extract|each|array_length)\([^)]*\)", "", sql)
             rest = re.sub(r"substr\(\s*,\s*[^)]*\)", "", rest)
-            outer = rest.split("FROM (SELECT time_created, data FROM")[0]  # _LAST's inner query stays inside SQLite
+            # the derived table of items (`m.data`, `p.data`) stays inside SQLite: the outer query reads it by json_extract only
+            outer = re.sub(r"\(SELECT m\.id AS mid.*?\) i\b", "", rest, flags=re.S)
             self.assertNotRegex(outer, r"\b(data|payload)\b", sql)
+            for inner in re.findall(r"\(SELECT m\.id AS mid.*?\) i\b", sql, flags=re.S):
+                self.assertTrue(set(re.findall(r"[\w.]*\bdata\b", re.sub(r"json_(?:extract|each|array_length|valid)\([^)]*\)", "", inner)))
+                                <= {"data", "p.data"}, inner)
+                if "session_part" in inner:
+                    self.assertEqual(inner.count("p.data"), 2, inner)  # json_valid(p.data) and its THEN, nothing else
         # the one selected column set of the items query
         self.assertTrue(any("json_each(m.data, '$.content')" in s for s in selects))
+        if self.PARTS:
+            self.assertTrue(any("JOIN session_part p ON p.message_id = m.id" in s for s in selects))
 
     def test_activity_never_holds_them(self):
         self.assertNotIn(MARKER, json.dumps(chatfeed.activities(["ses_a"], db_path=self.db.path)))
@@ -711,6 +745,93 @@ class Route(Case):
         status, _, body = self.get("/api/chat?session=ses_root")
         self.assertEqual(status, 404)  # no session tree to belong to
         self.db.conn = sqlite3.connect(self.dir / "moved.db")
+
+class ReadingParts(Reading):
+    PARTS = True
+
+
+class NeverShownParts(NeverShown):
+    PARTS = True
+
+
+class DigestParts(Digest):
+    PARTS = True
+
+
+class ActivityParts(Activity):
+    PARTS = True
+
+    def test_a_message_that_has_only_begun_has_no_parts_yet(self):
+        self.db.session("ses_s", busy=True)
+        self.db.assistant("ses_s", [reasoning("hm"), tool("shell", "running")])
+        self.db.assistant("ses_s", [])  # begun: no parts, an empty `content`
+        found = chatfeed.activities(["ses_s"], db_path=self.db.path)["ses_s"]
+        self.assertEqual((found["kind"], found["tool"]), ("tool", "shell"))
+        self.db.assistant("ses_s", [reasoning("next")])
+        found = chatfeed.activities(["ses_s"], db_path=self.db.path)["ses_s"]
+        self.assertEqual((found["kind"], found["text"]), ("reasoning", "next"))
+
+    def test_a_part_written_later_is_seen_at_once(self):
+        """A running tool is a row that is written while the command runs; the next read sees the newest row."""
+        self.db.session("ses_s", busy=True)
+        seq = self.db.assistant("ses_s", [reasoning("hm")])
+        self.assertEqual(chatfeed.activities(["ses_s"], db_path=self.db.path)["ses_s"]["kind"], "reasoning")
+        self.db.conn.execute("INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)",
+                             (f"msg_ses_s_{seq}", "ses_s", 1, "tool", "call_1", T0, T0, json.dumps(tool("shell", "running"))))
+        self.db.conn.commit()
+        found = chatfeed.activities(["ses_s"], db_path=self.db.path)["ses_s"]
+        self.assertEqual((found["kind"], found["tool"]), ("tool", "shell"))
+
+
+class Mixed(Case):
+    """Old messages keep their items in `content`; the ones after the update have them in `session_part`."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.session("ses_m", busy=True)
+        self.db.user("ses_m", "first")
+        self.db.assistant("ses_m", [reasoning("old thought"), said("old answer"), tool("read")])  # inline, no table yet
+        self.db.use_parts()
+        self.db.user("ses_m", "second")
+        self.db.assistant("ses_m", [reasoning("new thought"), tool("shell", "running"), said("new answer")])
+
+    def test_the_feed_has_both_in_order(self):
+        feed = self.feed("ses_m")
+        self.assertEqual(self.texts(feed), ["first", "old thought", "old answer", "read", "second", "new thought",
+                                            "shell", "new answer"])
+        self.assertEqual([i["kind"] for i in feed["items"]],
+                         ["user", "reasoning", "text", "tool", "user", "reasoning", "tool", "text"])
+        self.assertEqual(feed["items"][6]["status"], "running")
+        self.assertNotIn(MARKER, json.dumps(feed))
+        text = chatfeed.digest("ses_m", db_path=self.db.path)
+        self.assertLess(text.index("old answer"), text.index("new thought"))
+        self.assertIn("[tool] shell (running)", text)
+
+    def test_the_message_count_counts_messages_not_rows(self):
+        feed = self.feed("ses_m", limit=2)
+        self.assertEqual(self.texts(feed), ["second", "new thought", "shell", "new answer"])
+        self.assertTrue(feed["more"])
+
+    def test_a_message_is_not_read_twice(self):
+        self.assertEqual(len(self.feed("ses_m")["items"]), 8)
+        self.db.assistant("ses_m", [said("again")], parts=False)  # the other layout, after the update: still read
+        self.assertEqual(self.texts(self.feed("ses_m"))[-1], "again")
+        self.assertEqual(len(self.feed("ses_m")["items"]), 9)
+
+    def test_activity_is_the_newest_item_in_either_layout(self):
+        found = chatfeed.activities(["ses_m"], db_path=self.db.path)["ses_m"]
+        self.assertEqual((found["kind"], found["text"]), ("text", "new answer"))
+        self.db.assistant("ses_m", [tool("webfetch", "running")], parts=False)
+        found = chatfeed.activities(["ses_m"], db_path=self.db.path)["ses_m"]
+        self.assertEqual((found["kind"], found["tool"]), ("tool", "webfetch"))
+
+    def test_the_hub_detail_reads_the_trail_across_both(self):
+        self.db.assistant("ses_m", [{**tool("grep", "completed", None), "state": {"status": "completed", "input": {"pattern": "needle"}}},
+                                    {**tool("shell", "running"), "state": {"status": "running", "input": {"command": "make test\necho x"}}}])
+        base = chatfeed.activities(["ses_m"], db_path=self.db.path)["ses_m"]
+        got = chatfeed.hub_activity("ses_m", base, db_path=self.db.path)
+        self.assertEqual((got["zone"], got["status"], got["target"]), ("terminal", "running", "make test"))
+        self.assertEqual([c["tool"] for c in got["recent"]], ["grep", "shell", "read"])
 
 
 if __name__ == "__main__":

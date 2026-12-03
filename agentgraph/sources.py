@@ -547,6 +547,16 @@ def _connect(db_path) -> sqlite3.Connection:
     return sqlite3.connect(uri, uri=True, timeout=1.0)
 
 
+def has_session_part(conn: sqlite3.Connection) -> bool:
+    """Whether the database has the `session_part` table. OpenCode of December 2026 and later stores an assistant
+    message's items (tool calls, text, reasoning) there, one row each, and leaves the message's `content` empty;
+    older messages, and older databases, keep the items in `content`. A reader of items reads both."""
+    try:
+        return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_part'").fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
 def _read_sessions(db_path: Path, pick=None, wear=None) -> list[Session]:
     """`pick` chooses, from all sessions, the ones whose context is worth reading.
     `wear`, when given, is called with the connection and the first picked session

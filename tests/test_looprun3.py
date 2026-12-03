@@ -903,6 +903,17 @@ class FixtureDb:
     def reply(self, sid, texts, at, cost=0.01):
         self.add(sid, "assistant", {"cost": cost, "content": [{"type": "reasoning", "text": ""}, *({"type": "text", "text": t} for t in texts)]}, at)
 
+    def reply_parts(self, sid, texts, at, cost=0.01):
+        """A reply as OpenCode of December 2026 and later stores it: an empty `content`, the items as `session_part` rows."""
+        self.db.execute("CREATE TABLE IF NOT EXISTS session_part (message_id text NOT NULL, session_id text NOT NULL, ordinal integer NOT NULL, "
+                        "type text NOT NULL, call_id text, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL, "
+                        "PRIMARY KEY (message_id, ordinal))")
+        self.add(sid, "assistant", {"cost": cost, "content": []}, at)
+        message = f"msg_{sid}_{self.seq[sid]}"
+        for ordinal, item in enumerate([{"type": "reasoning", "text": ""}, {"type": "tool", "name": "bash"}, *({"type": "text", "text": t} for t in texts)]):
+            self.db.execute("INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)", (message, sid, ordinal, item["type"], None, at, at, json.dumps(item)))
+        self.db.commit()
+
     def idle(self, sid, outcome, at):
         self.add(sid, "idle", {"outcome": outcome}, at)
 
@@ -1039,6 +1050,28 @@ class ReconcileRowsTests(unittest.TestCase):
         self.assertIn("VERDICT: PASS", answer["text"])
         self.assertEqual(answer["final"].splitlines()[-1], "the end")  # the last message that has text, not the parts of all of them
         self.assertNotIn("VERDICT", answer["final"])
+
+    def test_replies_stored_as_session_part_rows_give_the_same_text_and_final_message(self):
+        self.fx.session(self.sid)
+        self.fx.user(self.sid, "hello", 1_000)
+        self.fx.reply(self.sid, ["thinking. VERDICT: PASS"], 1_100, cost=0.01)  # an old message, inline
+        self.fx.reply_parts(self.sid, ["and then", "the end"], 1_200, cost=0.02)
+        self.fx.idle(self.sid, "succeeded", 1_300)
+        answer = self.ask(sent_at=0.5, users=0)
+        self.assertEqual((answer["answer"], answer["cost"], answer["sessions"]), ("finished", 0.03, 1))
+        self.assertIn("VERDICT: PASS", answer["text"])
+        self.assertEqual(answer["final"], "and then\nthe end")
+        self.assertNotIn("VERDICT", answer["final"])
+
+    def test_a_last_message_stored_as_rows_without_text_is_still_no_final_text(self):
+        self.fx.session(self.sid)
+        self.fx.user(self.sid, "hello", 1_000)
+        self.fx.reply_parts(self.sid, ["VERDICT: PASS"], 1_100)
+        self.fx.reply_parts(self.sid, [], 1_200)
+        self.fx.idle(self.sid, "succeeded", 1_300)
+        answer = self.ask(users=0)
+        self.assertEqual((answer["answer"], answer["final"]), ("finished", ""))
+        self.assertIn("VERDICT: PASS", answer["text"])
 
     def test_an_idle_that_did_not_succeed_is_unknown(self):
         self.fx.session(self.sid)
