@@ -11225,6 +11225,159 @@
     } catch (error) { window.shotError = String(error && error.stack || error); await new Promise(() => {}); } }
     // ==== v4: end ====
 
+    // ==== implementer loops: labels, one planet for each session, the loop's markers, and the Instructions of every node ====
+    function implFixture() {
+      const data = fixture(), by = name => data.agents.find(item => item.name === name);
+      data.root = { agent: 'orchestrator', id: 'ses_root' };
+      by('orchestrator').sessions = [{ id: 'ses_root', title: 'Main', busy: true, model: 'm', cost: 0 }];
+      // The roster's implementers stay in the document, hidden: no planet; each session of one is a planet of its own.
+      ['impl-openai', 'impl-claude', 'impl-hard'].forEach(name => { by(name).hidden = true; by(name).sessions = []; by(name).busy = 0; });
+      const loop = (id, agentName, title, stage, extra = {}) => ({
+        id, name: title, label: 'implementer · ' + (title.length > 24 ? title.slice(0, 23) + '…' : title), planet: agentName + '#' + id, stage, round: 1, verdict: null, state: 'working', updated: 1,
+        implementer: { id, agent: agentName, title, busy: stage === 'implement' || stage === 'debug', model: 'Test model', effort: 'high', cost: 0.5, updated: 1 },
+        verifier: stage === 'implement' ? null : { id: 'ses_v_' + id.slice(4), agent: 'verifier', title: 'verify: ' + title, busy: stage === 'verify', model: 'Test model', effort: 'high', cost: 0.1, updated: 1 }, ...extra });
+      const loops = [loop('ses_i1', 'impl-openai', 'Limiter core', 'implement'), loop('ses_i2', 'impl-openai', 'Config and env wiring and more words', 'verify', { round: 2 }),
+        loop('ses_i3', 'impl-claude', 'Middleware', 'debug', { round: 2, verdict: 'FAIL' }), loop('ses_i4', 'impl-hard', 'Docs', 'done', { round: 2, verdict: 'PASS', state: 'done' }),
+        loop('ses_i5', 'impl-openai', 'Stuck one', 'stuck', { round: 3, verdict: 'FAIL', state: 'stuck' })];
+      data.implementer_loops = loops;
+      loops.forEach(item => {
+        data.agents.push(agent(item.planet, 'build', { label: item.label, role: item.implementer.agent, loop: item.id, configured: false, skills: [], about: '', busy: item.implementer.busy ? 1 : 0, sessions: [{ id: item.id, title: item.name, busy: item.implementer.busy, model: 'Test model', effort: 'high', cost: 0.5 }] }));
+      });
+      const verifier = by('verifier') || null;
+      if (verifier) verifier.sessions = loops.filter(item => item.verifier).map(item => ({ id: item.verifier.id, title: item.verifier.title, busy: item.verifier.busy, model: 'm', cost: 0.1 }));
+      return data;
+    }
+    const implBrief = id => 'Goal: the brief of ' + id + '.\nScope: src/.';
+    function implHost(extra = {}) {
+      const calls = [];
+      return { calls, actions: { chat: async (id, opts) => {
+        calls.push([id, opts]);
+        if (opts && opts.first) return extra.first ? extra.first(id) : { session: id, items: [{ kind: 'user', time: 1, text: implBrief(id), cut: false }], first: true, truncated: false, more: false, warning: null };
+        return { session: id, agent: 'x', busy: false, items: [{ kind: 'text', time: 1, text: 'chat of ' + id, cut: false }], truncated: false, more: false, warning: null };
+      } } };
+    }
+    const implLabels = root => [...root.querySelectorAll('[data-agent]')].map(node => node.querySelector('.ag-agent-name')?.textContent);
+    await test('implementer loops 1: idle implementers are not drawn; each implementer session is its own planet named "implementer · <title>" (cut at 24 characters), with the model and tier only in the details', async () => {
+      await using(implFixture(), async root => {
+        await settled();
+        const names = [...root.querySelectorAll('[data-agent]')].map(node => node.dataset.agent);
+        ['impl-openai', 'impl-claude', 'impl-hard'].forEach(name => assert(!names.includes(name), name + ' (idle, hidden) is drawn'));
+        const planets = names.filter(name => name.includes('#'));
+        assert(planets.length === 5, 'planets: ' + planets);
+        const labels = implLabels(root).filter(text => text.startsWith('implementer'));
+        assert(labels.includes('implementer · Limiter core') && labels.includes('implementer · Config and env wiring a…'), 'labels: ' + labels);
+        assert(labels.every(text => text.split(' · ')[1].length <= 24), 'a label is longer than 24 characters: ' + labels);
+        // Model and tier are only in the details, never on the planet.
+        assert(!labels.some(text => /impl-|Test model|high/.test(text)), 'a label carries a tier or model');
+        open(root, 'impl-openai#ses_i1'); await settled();
+        const detail = root.querySelector('.ag-detail').textContent;
+        assert(/implementer · Limiter core/.test(root.querySelector('.ag-detail-title').textContent) && /impl-openai · Test model/.test(detail), 'details: ' + detail.slice(0, 200));
+        assert(!root.querySelector('.ag-detail [data-agent-remove], .ag-detail .ag-rename'), 'a planet offers to rename or delete a roster agent');
+      });
+      // A roster implementer WITHOUT the hidden mark (an older back end) is drawn as before.
+      const old = fixture();
+      await using(old, async root => { assert(nodeOf(root, 'impl-openai') && nodeOf(root, 'impl-hard'), 'a snapshot without hidden lost its implementers'); });
+    });
+    await test('implementer loops 2: two sessions of one agent are two planets, never merged or on top of one another, and none of the discs or names overlap', async () => {
+      const data = implFixture();
+      await using(data, async root => {
+        await settled();
+        const same = ['impl-openai#ses_i1', 'impl-openai#ses_i2', 'impl-openai#ses_i5'], discs = same.map(name => ({ name, box: nodeOf(root, name).querySelector('.ag-core').getBoundingClientRect() }));
+        assert(discs.every(d => d.box.width > 0), 'a planet has no disc');
+        for (let i = 0; i < discs.length; i++) for (let j = i + 1; j < discs.length; j++) {
+          const a = discs[i].box, b = discs[j].box, distance = Math.hypot(a.x + a.width / 2 - b.x - b.width / 2, a.y + a.height / 2 - b.y - b.height / 2);
+          assert(distance > (a.width + b.width) / 2 + 20, discs[i].name + ' and ' + discs[j].name + ' overlap (' + distance.toFixed(0) + ' px apart)');
+        }
+        // The loops' markers of no two planets overlap either.
+        const marks = [...root.querySelectorAll('.ag-iloop-stage')].map(item => item.getBoundingClientRect());
+        for (let i = 0; i < marks.length; i++) for (let j = i + 1; j < marks.length; j++) {
+          const a = marks[i], b = marks[j];
+          assert(Math.hypot(a.x - b.x, a.y - b.y) > 4, 'two stage markers are on top of one another');
+        }
+        // Every planet has its own session behind it (the chat reads that one).
+        assert(new Set(same.map(name => data.agents.find(a => a.name === name).sessions[0].id)).size === 3, 'planets share a session');
+      });
+    });
+    await test('implementer loops 3: each loop is drawn as three stage markers (implement, debug, verify) with the current one lit and the round beside the name; done has an arrow line to the sun; stuck is in the attention colour', async () => {
+      await using(implFixture(), async root => {
+        await settled();
+        const group = name => nodeOf(root, name).querySelector('.ag-iloop');
+        const lit = name => [...group(name).querySelectorAll('.ag-iloop-stage')].filter(m => m.dataset.on === 'true').map(m => m.dataset.iloopStage);
+        const marks = name => [...group(name).querySelectorAll('.ag-iloop-stage')].map(m => m.dataset.iloopStage);
+        assert(marks('impl-openai#ses_i1').join() === 'implement,debug,verify', 'the cycle: ' + marks('impl-openai#ses_i1'));
+        assert(lit('impl-openai#ses_i1').join() === 'implement' && lit('impl-openai#ses_i2').join() === 'verify' && lit('impl-claude#ses_i3').join() === 'debug', 'lit stages: ' + [lit('impl-openai#ses_i1'), lit('impl-openai#ses_i2'), lit('impl-claude#ses_i3')].join(' / '));
+        assert(lit('impl-hard#ses_i4').join() === 'verify' && group('impl-hard#ses_i4').dataset.stage === 'done', 'a done loop ends on verify');
+        const costText = name => nodeOf(root, name).querySelector('.ag-agent-cost').textContent;
+        assert(/round 2/.test(costText('impl-claude#ses_i3')) && /round 1/.test(costText('impl-openai#ses_i1')) && /done/.test(costText('impl-hard#ses_i4')) && /stuck · round 3/.test(costText('impl-openai#ses_i5')), 'rounds beside the names: ' + ['impl-openai#ses_i1', 'impl-claude#ses_i3', 'impl-hard#ses_i4', 'impl-openai#ses_i5'].map(costText));
+        // Done: a line to the sun with its arrowhead at the sun's end; no other planet has one.
+        const done = [...root.querySelectorAll('line[data-edge], path[data-edge]')].filter(item => item.dataset.loop === 'done');
+        assert(done.length === 1 && done[0].dataset.edge === 'orchestrator->impl-hard#ses_i4' && /-back\)$/.test(done[0].getAttribute('marker-start') || ''), 'the done line: ' + done.map(item => item.dataset.edge));
+        // Stuck: the attention mark on the planet, and its markers are not the busy colour.
+        assert(nodeOf(root, 'impl-openai#ses_i5').dataset.attention === 'true', 'a stuck loop is not marked as needing attention');
+        assert(getComputedStyle(group('impl-openai#ses_i5').querySelector('.ag-iloop-stage[data-on="true"] circle')).fill !== getComputedStyle(group('impl-openai#ses_i1').querySelector('.ag-iloop-stage[data-on="true"] circle')).fill, 'a stuck loop is drawn like a working one');
+        assert(nodeOf(root, 'impl-openai#ses_i1').dataset.attention !== 'true', 'a working loop is marked as needing attention');
+      });
+    });
+    await test('implementer loops 4: a right-click on the sun, a planet, a loop\'s stage marker and the side chat opens its Instructions: the first message of the session, read on demand with actions.chat(id, { limit: 1, first: true }) and not before', async () => {
+      const data = implFixture(); data.sidechat = { installed: true, session: 'ses_side', model: 'm', busy: false, spent: 0 };
+      const host = implHost();
+      await using(data, async root => {
+        await settled();
+        assert(!host.calls.some(([, opts]) => opts && opts.first), 'a first message was read before anything was asked');
+        const box = () => root.querySelector('.ag-detail .ag-instr-text');
+        const opened = async (target, id, who) => {
+          context(target, { x: 5, y: 5 }); await settled();
+          assert(await chatUntil(() => (box()?.textContent || '').includes(implBrief(id))), who + ': Instructions did not show the first message: ' + (box()?.textContent || 'no box'));
+          assert(host.calls.some(([asked, opts]) => asked === id && opts && opts.first === true), who + ': the first message was not asked for with first: true');
+        };
+        await opened(nodeOf(root, 'orchestrator').querySelector('.ag-core'), 'ses_root', 'the sun');
+        await opened(nodeOf(root, 'impl-claude#ses_i3').querySelector('.ag-core'), 'ses_i3', 'a planet');
+        await opened(root.querySelector('.ag-iloop-stage[data-iloop-planet="impl-openai#ses_i2"][data-iloop-stage="debug"]'), 'ses_i2', 'a loop stage');
+        assert(/LOOP|Loop/i.test(root.querySelector('.ag-eyebrow').textContent) && root.querySelectorAll('.ag-detail .ag-instr').length === 2, 'a loop shows both sessions\' instructions');
+        assert(root.querySelector('.ag-detail').textContent.includes('ses_i2') && root.querySelector('.ag-detail').textContent.includes('ses_v_i2'), 'the loop\'s implementer and verifier sessions are listed');
+        assert(/Spent/.test(root.querySelector('.ag-detail').textContent) && /Round/i.test(root.querySelector('.ag-detail').textContent), 'a loop shows its round and spend');
+        await opened(root.querySelector('.ag-sidemoon circle') || root.querySelector('.ag-sidemoon'), 'ses_side', 'the side chat');
+      }, { actions: host.actions });
+    });
+    await test('implementer loops 5: Instructions work in 3D on every kind of node, show at most 4,000 characters in a box that scrolls, never as markup, and an unreadable one says so', async () => {
+      const long = 'Z'.repeat(4500) + '<img src=x onerror=alert(1)>';
+      const data = implFixture(), host = implHost({ first: id => id === 'ses_i3' ? { session: id, items: [{ kind: 'user', time: 1, text: long, cut: true }] } : id === 'ses_i1' ? Promise.reject(new Error('no read')) : { session: id, items: [{ kind: 'user', time: 1, text: implBrief(id), cut: false }] } });
+      await using(data, async root => {
+        await settled();
+        viewportOf(root).focus({ preventScroll: true }); press(viewportOf(root), 'd');
+        assert(await chatUntil(() => root.dataset.agView === '3d' && root.dataset.agBlend === '1'), '3D did not show'); await settled();
+        const box = () => root.querySelector('.ag-detail .ag-instr-text');
+        for (const [target, id] of [[nodeOf(root, 'orchestrator').querySelector('.ag-core'), 'ses_root'], [nodeOf(root, 'impl-hard#ses_i4').querySelector('.ag-core'), 'ses_i4'], [root.querySelector('.ag-iloop-stage[data-iloop-planet="impl-openai#ses_i5"]'), 'ses_i5']]) {
+          context(target, { x: 5, y: 5 }); await settled();
+          assert(await chatUntil(() => (box()?.textContent || '').includes(implBrief(id))), '3D, ' + id + ': ' + (box()?.textContent || 'no panel'));
+        }
+        context(nodeOf(root, 'impl-claude#ses_i3').querySelector('.ag-core'), { x: 5, y: 5 }); await settled();
+        assert(await chatUntil(() => (box()?.textContent || '').length > 4000), 'the long brief did not show');
+        const shown = box().textContent;
+        assert(shown.startsWith('ZZZZ') && shown.length <= 4000 + 80 && /cut at 4,000/.test(shown) && !box().querySelector('img') && root.querySelectorAll('img').length === 0, 'the long brief: ' + shown.length + ' characters, markup ' + !!box().querySelector('img'));
+        const style = getComputedStyle(box());
+        assert(style.overflowY === 'auto' || style.overflowY === 'scroll', 'the box does not scroll: ' + style.overflowY);
+        context(nodeOf(root, 'impl-openai#ses_i1').querySelector('.ag-core'), { x: 5, y: 5 }); await settled();
+        assert(await chatUntil(() => /could not be read/.test(box()?.textContent || '')), 'a failed read is not said: ' + box()?.textContent);
+        assert(root.dataset.agView === '3d', 'the view left 3D');
+      }, { actions: host.actions });
+    });
+    await test('implementer loops 6: the web page itself reads /api/chat?first=1 (demo=1 in the demo) and a snapshot without implementer_loops draws as before', async () => {
+      const urls = [], real = window.fetch;
+      window.fetch = async url => { urls.push(String(url)); return new Response(JSON.stringify({ session: 'ses_i1', items: [{ kind: 'user', time: 1, text: implBrief('ses_i1'), cut: false }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }); };
+      try {
+        await using(implFixture(), async root => {
+          await settled(); context(nodeOf(root, 'impl-openai#ses_i1').querySelector('.ag-core'), { x: 5, y: 5 }); await settled();
+          assert(await chatUntil(() => urls.some(u => u.includes('first=1'))), 'no first=1 read: ' + urls);
+          const asked = urls.find(u => u.includes('first=1'));
+          assert(/^\/api\/chat\?session=ses_i1&first=1&demo=1$/.test(asked), 'the request: ' + asked);
+          assert(await chatUntil(() => (root.querySelector('.ag-detail .ag-instr-text')?.textContent || '').includes(implBrief('ses_i1'))), 'the page did not show it');
+        }, { chatDemo: true });
+      } finally { window.fetch = real; }
+      await using(fixture(), async root => { assert(!root.querySelector('.ag-iloop') && nodeOf(root, 'impl-openai'), 'a snapshot without loops changed'); });
+    });
+    // ==== implementer loops: end ====
+
     document.getElementById('results').textContent = results.join('\n') + '\nRESULT: ' + (results.every(r => r.startsWith('PASS ')) ? 'PASS' : 'FAIL') + ' (' + results.filter(r => r.startsWith('PASS ')).length + '/' + results.length + ')';
   })().catch(error => { document.getElementById('results').textContent = 'RESULT: FAIL ' + error.stack; });
 </script>

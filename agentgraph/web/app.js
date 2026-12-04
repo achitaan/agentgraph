@@ -8352,7 +8352,7 @@
       if (keyMenu) { keyMenu = false; event.preventDefault(); return; }
       // During a drag a right-click is ignored: the drag goes on and no menu opens.
       if (press?.moved || drag?.moved) { event.preventDefault(); return; }
-      const line = !event.target.closest?.('[data-agent]') && event.clientX !== undefined ? lineAt(event.clientX, event.clientY, event.target) : null;
+      const line = !event.target.closest?.('[data-agent], [data-sidechat]') && event.clientX !== undefined ? lineAt(event.clientX, event.clientY, event.target) : null; // (the side chat's moon wins over a line behind it)
       const target = infoTarget(line || event.target);
       if (!target) return;
       event.preventDefault();
