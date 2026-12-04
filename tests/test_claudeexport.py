@@ -23,7 +23,13 @@ class Shipped(unittest.TestCase):
         for key in ("skills", "commands", "hooks", "mcpServers"):
             self.assertTrue((REPO / manifest[key]).exists(), key)
         market = json.loads((REPO / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
-        self.assertEqual([p["name"] for p in market["plugins"]], ["agentgraph"])
+        self.assertEqual([p["name"] for p in market["plugins"]], ["agentgraph", "agentgraph-panel"])
+        panel = next(p for p in market["plugins"] if p["name"] == "agentgraph-panel")
+        panel_manifest = json.loads((REPO / panel["source"] / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(panel_manifest["name"], "agentgraph-panel")
+        hooks = json.loads((REPO / panel["source"] / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        for module in hooks["modules"]:
+            self.assertTrue((REPO / panel["source"] / "hooks" / module).is_file(), module)
         servers = json.loads((REPO / manifest["mcpServers"]).read_text(encoding="utf-8"))["mcpServers"]
         self.assertEqual(servers["agentgraph"]["args"][-1], "agentgraph.mcpserver")
 

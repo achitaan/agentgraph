@@ -1,12 +1,19 @@
 {
   "name": "agentgraph",
-  "owner": {"name": "achitaan"},
+  "owner": {
+    "name": "achitaan"
+  },
   "description": "The agentgraph toolkit for Claude Code.",
   "plugins": [
     {
       "name": "agentgraph",
       "source": "./",
       "description": "A multi-agent orchestrator with task graphs checked by code, and loops and blocks run by a controller instead of a prompt."
+    },
+    {
+      "name": "agentgraph-panel",
+      "source": "./claude-panel",
+      "description": "The agentgraph view for Claude Code, as a side panel: the agent graph you can turn, tilt and click, and a builder on it: click agents to draw flows and loops, make agents, set up and run loops, and make teams. Also each agent's model and runs, Claude Code's background agents, teammates, background tasks, task list and other sessions, every session's tokens and cost, presets, model overrides, a spend limit, saved setups, steering and a side chat."
     }
   ]
 }

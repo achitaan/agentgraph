@@ -1,0 +1,21 @@
+{
+  "name": "agentgraph-panel",
+  "version": "0.7.3",
+  "description": "A side panel that holds your session's agent graph: the team of agents round Claude Code that it works by, and a graph tool Claude uses from the chat to build it with you. Each session has one graph. It starts as the team (explorer, researcher, two oracles, three implementers, designer, verifier, reviewer; each on a Claude model, in groups, with pools and who a stuck agent hands up to), and what you draw is how Claude Code orchestrates from its next prompt: small work itself, the cheapest agent that fits, independent pieces at once, every pass checked. Double-click to add an agent, drag from its port onto another to connect them, drag back to make a loop, or release on the same agent for a loop on it. Build a loop's body from blocks (agents, judges, checks, branches, lanes, for-each, escalation). Pick a Claude model per agent, write its prompt, and group agents into teams and paths. Chats this one starts show as linked planets with what each is doing; side chats circle the sun as moons.",
+  "author": {
+    "name": "achitaan"
+  },
+  "homepage": "https://github.com/achitaan/agentgraph",
+  "repository": "https://github.com/achitaan/agentgraph",
+  "keywords": [
+    "agentgraph",
+    "graph-builder",
+    "canvas",
+    "agents",
+    "subagents",
+    "loops",
+    "flows",
+    "teams"
+  ],
+  "types": "./types/index.d.ts"
+}

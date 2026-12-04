@@ -1,0 +1,4276 @@
+import { atom, read, update } from 'claude-code'
+import type { Elements, Hook, Register, RenderChildren, RenderNode } from 'claude-code'
+
+import { applyOp, cleanGraph, isChat, CHAT_ID, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
+import type { Area, Cycle, GEdge, GNode, Graph, Kind, LoopCfg, Op, Path, Team, TeamKind } from './graph'
+import { CANVAS } from './canvas-key'
+import type { LiveLoop, LiveStep, PanelUi, Pick, RunRow, Sheet, Zone } from '../types'
+
+// The agent graph builder. The canvas (canvas.tsx) draws the graph and turns
+// gestures into ops; this module applies them, keeps undo, saves each graph as
+// JSON, writes agent files, and hands the graph to agentgraph (bin/ccbuild.py)
+// a moment after the last change, so a loop drawn here can be run.
+//
+// A session has one graph: its orchestration. It starts as the team (agentgraph's
+// agents in their groups, each on this panel's own agent file), and Claude Code is
+// told how to dispatch by it in its system prompt, written again after each change.
+//
+// The pane is the canvas, nearly its whole height, under one quiet row that names
+// the graph. What the canvas asks for opens under it as a sheet: the add menu
+// (cmd add), the details of what is picked (cmd details, or a new draft) and
+// the runs (cmd runs). Undo and redo are the canvas's keys.
+
+const PANE = 'agentgraph'
+const TITLE = 'Agent graph'
+const PANE_COLUMNS = 120
+const SYNC_MS = 1500
+/** How long a redraw refused during a drawing waits before it is tried again. */
+const REDRAW_MS = 60
+const POLL_MS = 3000
+const UNDO_MAX = 50
+/** Moves of the same agents this close together (arrow keys held) are one undo step. */
+const MOVE_MERGE_MS = 600
+const RUNS_KEPT = 20
+const GOAL_CHARS = 4000
+const GOAL_WARN = 3600
+const PATH_TEXT = 2000
+const FILES_MAX = 20
+/** Runs that have not ended: polled, and Stop is offered. */
+const ACTIVE = new Set(['queued', 'running', 'paused', 'waiting'])
+const WORKING = new Set(['queued', 'running'])
+const ATTENTION = new Set(['waiting', 'failed', 'paused', 'limit', 'interrupted'])
+const STUCK = new Set(['paused', 'failed', 'limit', 'interrupted', 'stalled', 'agent_error', 'check_error', 'inconclusive', 'invalid'])
+const OTHER_MODEL = /\b(gemini|gpt)/i
+/** A path's /command: a name agentgraph keeps for a flow (2 to 32 characters), starting with a letter. */
+const COMMAND_NAME = /^[a-z][a-z0-9-]{1,31}$/
+/** Claude Code's own commands, and this panel's: a path's /command would hide one or be hidden by it. */
+const RESERVED = new Set(['agentgraph', 'agents', 'clear', 'compact', 'config', 'context', 'cost', 'doctor', 'exit', 'help', 'hooks', 'init', 'login', 'logout', 'mcp', 'memory', 'model', 'permissions', 'plugin', 'resume', 'review', 'status', 'loop', 'goal'])
+const WARN = '#e0a030'
+
+const VERIFIER_DESCRIPTION = 'Checks work against a goal and reports pass or fail, with the evidence for each.'
+const VERIFIER_PROMPT = [
+  'You are given a goal and the work done for it. Check the work against the goal and report pass or fail, with the evidence for each.',
+  '',
+  '1. Split the goal into the parts it asks for.',
+  "2. Run the check the goal names (or the project's tests) yourself, and read its real output.",
+  '3. Read the changed files against each part.',
+  '4. PASS only when the check passes and every part is met. Otherwise FAIL.',
+  '',
+  'Do not edit, write or delete files. Run only what the check needs.',
+  '',
+  'Report:',
+  '- Verdict: PASS or FAIL',
+  '- Evidence: for each part, what you ran or read and what it showed',
+  '- Findings: for a FAIL, the file and line, what is wrong and what would make it pass',
+].join('\n')
+/** The verifier's front matter beyond its name, description and model: it may not write. */
+const VERIFIER_BASE = '---\nname: verifier\nmodel: haiku\ndisallowedTools: Edit, Write, NotebookEdit\n---\n'
+
+type Api = Parameters<Hook<'session.start'>>[0]
+type El = Elements['terminal']
+/** `plugin` is the agentgraph plugin's folder ('' when it is not installed); `own` is this panel's folder of agent files. */
+type Paths = { home: string; config: string; cwd: string; plugin: string; own: string }
+type Step = { op: Op; inv: Op; retired?: { record: string; name: string } }
+type Doc = { slug: string; graph: Graph; undo: Step[]; redo: Step[]; flows: Record<string, string>; notes: string[] }
+type Fields = Record<string, string>
+type Answer = Record<string, unknown> & { error?: string }
+
+const ui = atom(
+  { plugin: 'agentgraph-panel', key: 'ui' } as const,
+  { sel: NO_SEL, rev: 0, pick: { id: '', n: 0 }, sheet: 'none' as Sheet, note: '', sync: '', isSyncFailed: false, fault: '' },
+  { shape: 'ui-0.6.0' },
+)
+const runs = atom({ plugin: 'agentgraph-panel', key: 'runs' } as const, { list: [] }, { shape: 'runs-0.6.0' })
+const liveNow = atom({ plugin: 'agentgraph-panel', key: 'live' } as const, { by: {}, tokensIn: 0, tokensOut: 0 }, { shape: 'live-0.6.4' })
+
+// ---- what this session's loops are doing, from their tool calls (Claude Code's tool names; the canvas knows only zones)
+const ZONE_OF: Record<string, Zone> = {
+  read: 'files', write: 'files', edit: 'files', multiedit: 'files', notebookedit: 'files', glob: 'files', ls: 'files',
+  bash: 'terminal', bashoutput: 'terminal', killshell: 'terminal', powershell: 'terminal',
+  grep: 'search', websearch: 'search', toolsearch: 'search',
+  webfetch: 'web',
+  agent: 'spawn', task: 'spawn',
+  todowrite: 'tasks', taskcreate: 'tasks', taskupdate: 'tasks',
+  skill: 'thinking', askuserquestion: 'thinking', exitplanmode: 'thinking',
+  sendmessage: 'messaging',
+}
+/** The verb of a tool; a tool not listed gets its zone's verb and its own name beside it. */
+const VERB_OF: Record<string, string> = {
+  read: 'reading', write: 'writing', edit: 'editing', multiedit: 'editing', notebookedit: 'editing', glob: 'searching', ls: 'listing',
+  bash: 'running', powershell: 'running', grep: 'searching', websearch: 'searching', toolsearch: 'searching', webfetch: 'fetching',
+  agent: 'starting', task: 'starting', skill: 'loading', askuserquestion: 'asking', sendmessage: 'messaging', todowrite: 'planning',
+}
+const ZONE_VERB: Record<Zone, string> = { web: 'browsing', terminal: 'running', files: 'reading', search: 'searching', thinking: 'thinking', messaging: 'messaging', tasks: 'planning', spawn: 'starting', tools: 'using' }
+const ZONE_WORDS: [Zone, string[]][] = [
+  ['messaging', ['message', 'messages', 'reply', 'send']],
+  ['tasks', ['todo', 'todos', 'plan', 'task', 'tasks']],
+  ['web', ['browser', 'playwright', 'puppeteer', 'fetch', 'navigate', 'computer']],
+  ['search', ['search', 'grep', 'find']],
+]
+/** The zone of a tool by its name: a known one, else by the words of the name (an MCP tool is `mcp__server__tool`). */
+export function zoneOf(tool: string): Zone {
+  const name = tool.toLowerCase()
+  const known = ZONE_OF[name]
+  if (known) return known
+  const words = name.split(/[^a-z0-9]+/).filter(Boolean)
+  if (words.some(w => w.startsWith('browser') || w.startsWith('playwright'))) return 'web'
+  for (const [zone, wanted] of ZONE_WORDS) if (words.some(w => wanted.includes(w))) return zone
+  return 'tools'
+}
+const oneLine = (v: string, max: number) => {
+  const t = v.replace(/\s+/g, ' ').trim()
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t
+}
+/** What a call is on, in a few words: a file's name, a site's host, a command, a pattern, an agent type. */
+function targetOf(f: Record<string, unknown>): string {
+  const s = (k: string) => str(f[k])
+  const path = s('file_path') || s('notebook_path') || s('path')
+  if (path) return oneLine(path.split('/').filter(Boolean).pop() ?? path, 60)
+  const url = s('url')
+  if (url) return oneLine(url.replace(/^[a-z]+:\/\//i, '').split('/')[0] ?? url, 60)
+  return oneLine(s('command') || s('pattern') || s('query') || s('subagent_type') || s('skill') || s('description'), 60)
+}
+/** A tool call as the canvas draws it. */
+export function stepOf(tool: string, f: Record<string, unknown>): LiveStep {
+  const zone = zoneOf(tool)
+  const name = tool.toLowerCase()
+  const short = tool.split('__').filter(Boolean).pop() ?? tool
+  const verb = VERB_OF[name] ?? `${ZONE_VERB[zone]} ${oneLine(short, 20)}`
+  return { zone, verb, target: targetOf(f), status: 'running' }
+}
+const bare = (l: LiveLoop): LiveStep => ({ zone: l.zone, verb: l.verb, target: l.target, status: l.status })
+const isSame = (a: LiveStep, b: LiveStep) => a.verb === b.verb && a.target === b.target && a.status === 'running'
+/** A call begins (its step becomes the loop's newest, the one before joins the trail) or ends (the running one of it is settled). */
+/** The calls heard, applied one after another in the order heard: a call's end never lands before its start. */
+let liveQueue: Promise<unknown> = Promise.resolve()
+function heardStep($: Api, key: string, step: LiveStep, ended: boolean) {
+  const run = liveQueue.then(() => applyStep($, key, step, ended))
+  liveQueue = run.catch(() => undefined)
+  return run
+}
+async function applyStep($: Api, key: string, step: LiveStep, ended: boolean) {
+  const at = ended ? 0 : await $.clock.now()
+  return update($, liveNow, v => {
+    const was = v.by[key]
+    let next: LiveLoop | undefined
+    if (!ended) next = { ...step, recent: was ? [bare(was), ...was.recent].slice(0, 5) : [], at }
+    else if (!was) return v
+    else if (isSame(was, step)) next = { ...was, status: step.status }
+    else {
+      const i = was.recent.findIndex(r => isSame(r, step))
+      if (i < 0) return v
+      next = { ...was, recent: was.recent.map((r, j) => (j === i ? { ...r, status: step.status } : r)) }
+    }
+    if (!next) return v
+    // The main chat and the sixteen loops heard from last.
+    const by: Record<string, LiveLoop> = { ...v.by, [key]: next }
+    const keys = Object.keys(by).filter(k => k !== 'main').sort((a, b) => by[b]!.at - by[a]!.at)
+    for (const k of keys.slice(16)) delete by[k]
+    return { ...v, by }
+  })
+}
+
+// ---- the other chats: each session writes what it is to a file of its own, and the panel links them by who started whom
+type ChatSpawn = { title: string; brief: string; at: number; ref: string; isProposed: boolean }
+type ChatDoing = { zone: Zone; verb: string; target: string }
+/** An agent of a chat, as the other chats' panels draw it round that chat's small sun. */
+type ChatAgent = { name: string; busy: boolean }
+/**
+ * A chat's record. `was`: the records of the Claude Code sessions the app carried this chat on from, which are this
+ * chat too and no chats of their own. `agents`: the agents on its graph, and which of them work now. `sids`: the
+ * Claude Code sessions it has run as. `forkOf`: the session it was forked from, for a side chat the person made of
+ * another chat in the app.
+ */
+type ChatRec = { v: 1; id: string; title: string; cwd: string; startedAt: number; at: number; status: 'running' | 'idle' | 'ended'; doing?: ChatDoing; first: string; spawned: ChatSpawn[]; was?: string[]; agents?: ChatAgent[]; sids?: string[]; forkOf?: string }
+/** The names a chat goes by in the other chats' records: its id, the sessions it ran as, and the records it took over. */
+const namesOf = (c: ChatRec) => new Set([c.id, ...(c.sids ?? []), ...(c.was ?? [])])
+/** The app's own id of a chat, from its record's: what a link to the chat names. '' for a chat the app gave no id. */
+const appIdOf = (id: string) => (/^local-[A-Za-z0-9-]{8,}$/.test(id) ? `local_${id.slice(6)}` : '')
+/** A chat's record names this many of its agents; a small sun shows this many of them. */
+const CHAT_AGENTS = 12
+const MINI_MAX = 8
+const chatsDir = (p: Paths) => `${p.config}/agentgraph-panel/chats`
+const chatFile = (p: Paths, id: string) => `${chatsDir(p)}/${id.replace(/[^A-Za-z0-9-]/g, '').slice(0, 64) || 'session'}.json`
+/** The desktop app's tools that start another chat, propose one, or take a proposal back. */
+const SPAWN_TOOL = /^mcp__ccd_session__(start_session|hand_off_to_session|dismiss_task)$/
+/** A chat not heard from in a day is left off; a proposal not started in a day too. */
+const CHAT_DAY_MS = 24 * 60 * 60 * 1000
+/** What a chat is doing is written at most this often. */
+const CHAT_DOING_MS = 8000
+const CHAT_MAX = 16
+let me: ChatRec | undefined
+/** This chat's id, once known (`idNow`). */
+let chatId: string | undefined
+let chatWrites: Promise<unknown> = Promise.resolve()
+let doingWrittenAt = 0
+/** The chats' files as last read, by file name, with the time each was written. */
+const chatsRead = new Map<string, { mtime: string; rec: ChatRec | undefined }>()
+let chatsSeen: { at: number; list: ChatRec[]; sig: string } | undefined
+let chatTimer: { cancel: () => void } | undefined
+const fold = (t: string) => t.replace(/\s+/g, ' ').trim().toLowerCase()
+/** Whether two folders are one, or one is inside the other; a folder not known is either. */
+const isNested = (a: string, b: string) => !a || !b || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
+
+/**
+ * What a person or a starting chat asked, from a prompt as the app hands it on: without the notes the app puts
+ * around it (`<system-reminder>` blocks, one cut off too), and, for a chat another started, only its Task part,
+ * without the Background before it or the shared notes folder after it.
+ */
+function promptOf(text: string): string {
+  let t = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/<system-reminder>[\s\S]*$/, '')
+  const task = /(?:^|\n)Task:[ \t]*\n/.exec(t)
+  if (task && /(?:^|\n)Background \(from the session that started this one\):/.test(t.slice(0, task.index + 1))) t = t.slice(task.index + task[0].length)
+  t = t.replace(/\n\s*Shared notes folder for this group of sessions[\s\S]*$/, '')
+  return t.trim()
+}
+const ZONES: readonly Zone[] = ['web', 'terminal', 'files', 'search', 'thinking', 'messaging', 'tasks', 'spawn', 'tools']
+
+function cleanChat(raw: unknown): ChatRec | undefined {
+  const o = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  if (o.v !== 1 || typeof o.id !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(o.id)) return undefined
+  const dz = (typeof o.doing === 'object' && o.doing !== null ? o.doing : {}) as Record<string, unknown>
+  const doing = ZONES.includes(dz.zone as Zone) ? { zone: dz.zone as Zone, verb: str(dz.verb).slice(0, 40), target: str(dz.target).slice(0, 60) } : undefined
+  const spawned = (Array.isArray(o.spawned) ? o.spawned : []).slice(-40).flatMap(x => {
+    const q = (typeof x === 'object' && x !== null ? x : {}) as Record<string, unknown>
+    return typeof q.brief === 'string' || typeof q.title === 'string'
+      ? [{ title: str(q.title).slice(0, 80), brief: str(q.brief).slice(0, 600), at: num(q.at), ref: str(q.ref).slice(0, 60), isProposed: q.isProposed === true }]
+      : []
+  })
+  const status = o.status === 'running' || o.status === 'ended' ? o.status : 'idle'
+  // A file an older version wrote may hold the app's notes as the first prompt and the title.
+  const first = promptOf(str(o.first)).slice(0, 600)
+  const title = str(o.title).startsWith('<') ? oneLine(first.split('\n')[0] ?? '', 60) : str(o.title).slice(0, 80)
+  const idsOf = (v: unknown) => (Array.isArray(v) ? v : []).filter((x): x is string => typeof x === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(x))
+  const was = idsOf(o.was).slice(0, 8)
+  const sids = idsOf(o.sids).slice(-8)
+  const forkOf = idsOf([o.forkOf])[0] ?? ''
+  const agents = (Array.isArray(o.agents) ? o.agents : []).slice(0, CHAT_AGENTS).flatMap(x => {
+    const q = (typeof x === 'object' && x !== null ? x : {}) as Record<string, unknown>
+    return typeof q.name === 'string' && NAME.test(q.name) ? [{ name: q.name.slice(0, 24), busy: q.busy === true }] : []
+  })
+  return { v: 1, id: o.id, title, cwd: str(o.cwd).slice(0, 400), startedAt: num(o.startedAt), at: num(o.at), status, ...(doing ? { doing } : {}), first, spawned, ...(was.length ? { was } : {}), ...(agents.length ? { agents } : {}), ...(sids.length ? { sids } : {}), ...(forkOf ? { forkOf } : {}) }
+}
+
+/**
+ * This chat's id: the desktop app's own for the chat, which stays the same when the app carries the chat on in a new
+ * Claude Code session, so what the chat started and its graph stay with it. Where the app gives none, the session's.
+ */
+async function idNow($: Api): Promise<string> {
+  if (chatId !== undefined) return chatId
+  const host = ((await $.env.get('CLAUDE_CODE_HOST_SESSION_ID').catch(() => undefined)) ?? '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
+  const id = host.length >= 8 ? host : await $.session.id().catch(() => '')
+  if (id) chatId = id
+  return id
+}
+
+/**
+ * A chat's record under the app's id for it, the first time it is made. An earlier version of this panel kept one
+ * record for each Claude Code session, and the app may have carried the chat on through several: what those started
+ * is this chat's, and they are no chats of their own from now on (`was`).
+ */
+async function carriedOn($: Api, fresh: ChatRec, recOf: (key: string) => Promise<ChatRec | undefined>): Promise<ChatRec> {
+  const sid = await $.session.id().catch(() => '')
+  if (!sid || sid === fresh.id) return fresh
+  const mine = await recOf(sid)
+  if (!mine) return fresh
+  const { list } = await readChats($)
+  const was = [mine, ...(await sessionsBefore($, list, mine, new Set([fresh.id, mine.id])))]
+  const oldest = was[was.length - 1]!
+  return {
+    ...fresh,
+    title: mine.title || oldest.title,
+    first: mine.first || oldest.first,
+    startedAt: oldest.startedAt || fresh.startedAt,
+    status: mine.status === 'ended' ? 'idle' : mine.status,
+    spawned: was.flatMap(c => c.spawned).sort((a, b) => a.at - b.at).slice(-40),
+    was: was.map(c => c.id),
+  }
+}
+
+/**
+ * The sessions the app carried this chat on from, the latest first, before the one `first` names: each ended as the
+ * next began, in the same folder or one inside it, or within seconds with its transcript beside this chat's (the shell
+ * may have moved to another folder in between).
+ */
+async function sessionsBefore($: Api, list: ChatRec[], first: { startedAt: number; cwd: string }, skip: Set<string>): Promise<ChatRec[]> {
+  const sameFolder = isNested
+  const path = (await $.session.info().catch(() => undefined))?.transcriptPath ?? ''
+  const dir = path.slice(0, path.lastIndexOf('/'))
+  const besideMine = (id: string) => (dir && /^[A-Za-z0-9-]{8,64}$/.test(id) ? $.fs.stat(`${dir}/${id}.jsonl`).then(() => true, () => false) : Promise.resolve(false))
+  const out: ChatRec[] = []
+  for (let i = 0; i < 4; i++) {
+    const near = list.filter(c => c.status === 'ended' && !skip.has(c.id) && c.at <= first.startedAt + 5000 && first.startedAt - c.at < 120_000).sort((a, b) => b.at - a.at)
+    let before: ChatRec | undefined
+    for (const c of near) {
+      if (sameFolder(c.cwd, first.cwd) || (first.startedAt - c.at < 15_000 && (await besideMine(c.id)))) {
+        before = c
+        break
+      }
+    }
+    if (!before) break
+    out.push(before)
+    skip.add(before.id)
+    first = before
+  }
+  return out
+}
+
+/**
+ * A record carried on before that missed a session before its oldest (a panel before 0.7.3 looked in the same folder
+ * only): what that session started is this chat's too, and it is no chat of its own from now on. Only for a record
+ * that was carried on itself, so a chat begun just as another ended never takes that one's.
+ */
+async function carriedLate($: Api, c: ChatRec, recOf: (key: string) => Promise<ChatRec | undefined>): Promise<ChatRec> {
+  const was = c.was ?? []
+  if (was.length === 0) return c
+  const oldest = await recOf(was[was.length - 1]!)
+  const { list } = await readChats($)
+  const more = await sessionsBefore($, list, { startedAt: oldest?.startedAt || c.startedAt, cwd: oldest?.cwd || c.cwd }, new Set([c.id, ...was]))
+  if (more.length === 0) return c
+  const seen = new Set<string>()
+  const spawned = [...c.spawned, ...more.flatMap(m => m.spawned)]
+    .filter(x => {
+      const key = `${x.at}|${x.title}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    .sort((a, b) => a.at - b.at)
+    .slice(-40)
+  const first = more[more.length - 1]!
+  return { ...c, title: c.title || first.title, first: c.first || first.first, startedAt: Math.min(c.startedAt, first.startedAt || c.startedAt), spawned, was: [...was, ...more.map(m => m.id)] }
+}
+
+const SID_ROW = /(?:^|[^\\])"sessionId":"([A-Za-z0-9-]{8,64})"/g
+/**
+ * The session this chat was forked from, '' when it is no fork. A fork's transcript begins with the rows of the chat
+ * it was made from, which name that chat's session; its own rows follow. The rows just before its own are its
+ * parent's, found by halving: a long transcript costs a dozen short reads, once for a chat.
+ */
+async function forkedFrom($: Api, sid: string): Promise<string> {
+  const path = (await $.session.info()).transcriptPath
+  if (!path) return ''
+  const sidsAt = async (offset: number, length: number) => [...String(await $.fs.read(path, { offset, length })).matchAll(SID_ROW)].map(m => m[1]!)
+  const head = await sidsAt(0, 262144)
+  if (head.length === 0 || head[0] === sid) return ''
+  let from = head[0]!
+  let lo = 0
+  let hi = (await $.fs.stat(path)).size
+  for (let i = 0; i < 28 && hi - lo > 524288; i++) {
+    const mid = Math.floor((lo + hi) / 2)
+    const seen = await sidsAt(mid, Math.min(1048576, hi - mid))
+    if (seen.length === 0) break
+    if (seen[0] === sid) hi = mid
+    else {
+      lo = mid
+      from = seen[0]!
+    }
+  }
+  for (const s of await sidsAt(lo, Math.min(1048576, Math.max(1, hi - lo)))) {
+    if (s === sid) break
+    from = s
+  }
+  return from
+}
+
+/** The session each chat's transcript began in, by the record's id, read once ('' for a chat that began in its own). */
+const firstSids = new Map<string, string>()
+/**
+ * The session a chat was forked from where its record does not say: a panel of a version before 0.7 wrote no
+ * `forkOf`, so a side chat it ran in was no moon. Only the first rows of a transcript in this chat's own folder of
+ * transcripts are read (a side chat made in the app is in the folder of the chat it was made of), once for a record.
+ * A record that names its sessions was written by a panel that looked for itself.
+ */
+async function forkOfRec($: Api, c: ChatRec): Promise<string> {
+  if (c.forkOf || c.sids?.length) return c.forkOf ?? ''
+  const known = firstSids.get(c.id)
+  if (known !== undefined) return known
+  firstSids.set(c.id, '')
+  if (/^local-/.test(c.id) || !/^[A-Za-z0-9-]{8,64}$/.test(c.id)) return ''
+  const path = (await $.session.info().catch(() => undefined))?.transcriptPath ?? ''
+  const dir = path.slice(0, path.lastIndexOf('/'))
+  if (!dir) return ''
+  const head = String(await $.fs.read(`${dir}/${c.id}.jsonl`, { offset: 0, length: 65536 }).catch(() => ''))
+  const first = [...head.matchAll(SID_ROW)].map(m => m[1]!)[0] ?? ''
+  const from = first && first !== c.id ? first : ''
+  firstSids.set(c.id, from)
+  return from
+}
+
+/** The record with the session it runs as now among its sessions and, the first time, whether the chat is a fork of another. */
+async function withSession($: Api, c: ChatRec): Promise<ChatRec> {
+  const sid = await $.session.id().catch(() => '')
+  if (!sid || c.sids?.includes(sid)) return c
+  const mine = namesOf(c)
+  const from = c.forkOf ?? (await forkedFrom($, sid).catch(() => ''))
+  return { ...c, sids: [...(c.sids ?? []), sid].slice(-8), ...(from && from !== sid && !mine.has(from) ? { forkOf: from } : {}) }
+}
+
+const shortType = (type: string) => type.slice(type.lastIndexOf(':') + 1)
+/** This chat's agents as the other chats' panels draw them: the ones on its graph, and which of them work now. */
+async function agentsNow($: Api): Promise<ChatAgent[]> {
+  const d = await current($)
+  // How many subagents of each type work now: each is a small planet of its own, never one for several.
+  const count = new Map<string, number>()
+  for (const a of await $.agent.list().catch(() => []))
+    if (a.status === 'running' && !sides.has(a.id)) {
+      const t = a.type === 'fork' ? 'helper' : shortType(a.type).toLowerCase()
+      count.set(t, (count.get(t) ?? 0) + 1)
+    }
+  const mine = d.graph.nodes.filter(n => !isHub(n) && !isChat(n) && NAME.test(n.agent))
+  const out: ChatAgent[] = []
+  for (const n of mine) {
+    const k = count.get(n.agent) ?? 0
+    out.push({ name: n.agent.slice(0, 24), busy: k > 0 })
+    for (let i = 1; i < k; i++) out.push({ name: n.agent.slice(0, 24), busy: true })
+    count.delete(n.agent)
+  }
+  // The rest at work, subagents of no agent of the graph: one each.
+  for (const [t, k] of count) if (NAME.test(t)) for (let i = 0; i < k; i++) out.push({ name: t.slice(0, 24), busy: true })
+  return out.slice(0, CHAT_AGENTS)
+}
+
+/** This chat's record: read back after a reload, else new. */
+async function meNow($: Api): Promise<ChatRec> {
+  if (me) return me
+  const id = await idNow($)
+  if (!id) throw new Error('this session has no id')
+  const p = await where($)
+  const now = Number(await $.clock.now())
+  const recOf = (key: string) =>
+    $.fs
+      .read(chatFile(p, key))
+      .then(t => cleanChat(JSON.parse(String(t)) as unknown))
+      .catch(() => undefined)
+  const old = await recOf(id)
+  const fresh: ChatRec = { v: 1, id, title: '', cwd: p.cwd, startedAt: now, at: now, status: 'idle', first: '', spawned: [] }
+  const rec = old && old.id === id ? await carriedLate($, old, recOf).catch(() => old) : await carriedOn($, fresh, recOf).catch(() => fresh)
+  const full = await withSession($, rec).catch(() => rec)
+  return (me ??= full)
+}
+
+/** Changes this chat's record and writes it, one write after another. */
+function tellChats($: Api, change: (c: ChatRec) => ChatRec) {
+  const run = chatWrites.then(async () => {
+    const c = await meNow($)
+    const p = await where($)
+    const now = Number(await $.clock.now())
+    const { agents: _before, ...next } = change(c)
+    const team = await agentsNow($).catch(() => [])
+    me = { ...next, at: now, cwd: p.cwd || next.cwd, spawned: next.spawned.filter(x => !x.isProposed || now - x.at < CHAT_DAY_MS).slice(-40), ...(team.length ? { agents: team } : {}) }
+    await $.fs.write(chatFile(p, me.id), JSON.stringify(me))
+    chatsSeen = undefined
+  })
+  chatWrites = run.catch(() => undefined)
+  return run
+}
+
+/** The chats heard from in the last day, this one among them; read again when a file changed, at most every 3 seconds. */
+async function readChats($: Api): Promise<{ list: ChatRec[]; sig: string }> {
+  const now = Number(await $.clock.now().catch(() => 0))
+  if (chatsSeen && now - chatsSeen.at < 3000) return chatsSeen
+  const p = await where($)
+  const files = (await $.fs.list(chatsDir(p)).catch(() => [])).filter(f => f.kind === 'file' && f.name.endsWith('.json') && (f.mtimeMs <= 0 || now - f.mtimeMs < CHAT_DAY_MS))
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const list: ChatRec[] = []
+  const keep = new Set<string>()
+  for (const f of files.slice(0, 60)) {
+    keep.add(f.name)
+    let got = chatsRead.get(f.name)
+    const stamp = `${f.mtimeMs}:${f.size}`
+    if (!got || got.mtime !== stamp) {
+      got = { mtime: stamp, rec: cleanChat(await $.fs.read(`${chatsDir(p)}/${f.name}`).then(t => JSON.parse(String(t)) as unknown).catch(() => undefined)) }
+      chatsRead.set(f.name, got)
+    }
+    if (got.rec && now - got.rec.at < CHAT_DAY_MS) list.push(got.rec)
+  }
+  for (const k of [...chatsRead.keys()]) if (!keep.has(k)) chatsRead.delete(k)
+  const sig = files.slice(0, 60).map(f => `${f.name}:${f.mtimeMs}:${f.size}`).join(',')
+  chatsSeen = { at: now, list, sig }
+  return chatsSeen
+}
+
+/** Whether a chat is the one a spawn started: its first prompt holds the start of the brief, and it began after the spawn. */
+function isStartOf(s: ChatSpawn, c: ChatRec): boolean {
+  const brief = fold(s.brief)
+  const first = fold(c.first)
+  if (brief.length < 12 || first.length < 12 || c.startedAt < s.at - 120_000) return false
+  return first.includes(brief.slice(0, 80)) || brief.includes(first.slice(0, 80))
+}
+
+/** Whether a chat is the one a spawn's answer named: the app's id for the chat it started. */
+const isRefOf = (s: ChatSpawn, c: ChatRec) => /^local/i.test(s.ref) && s.ref.replace(/[^A-Za-z0-9]+/g, '-') === c.id
+/** Whether another chat started this one: one of its spawns names it, or holds the brief it began with. */
+const isStarted = (every: ChatRec[], c: ChatRec) => every.some(p => p.id !== c.id && p.spawned.some(s => isRefOf(s, c) || isStartOf(s, c)))
+
+/** A chat's name on the canvas: lower case, words joined by dashes, as an agent's. */
+function chatName(title: string): string {
+  const w = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24).replace(/-+$/, '')
+  return /^[a-z]/.test(w) ? w : `chat${w ? `-${w}` : ''}`.slice(0, 24)
+}
+const chatTitle = (c: ChatRec, s?: ChatSpawn) => s?.title || c.title || oneLine(c.first.split('\n')[0] ?? '', 60) || 'a chat'
+const chatKey = (id: string) => `${CHAT_ID}${id.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 20) || 'x'}`
+
+/** One chat as the panel shows it: the record if it wrote one, and the spawn that started it if this panel knows it. */
+type ChatShown = { node: string; title: string; word: string; rec?: ChatRec; spawn?: ChatSpawn; parent?: string; parentTitle?: string; isMe: boolean }
+
+/**
+ * The chats linked to this one, as nodes and lines beside the agents: the chat that started this one, the ones it
+ * started and the ones they started, and proposals not started yet. This chat is the sun.
+ */
+function chatLayer(g: Graph, every: ChatRec[], selfId: string, now: number): { nodes: GNode[]; edges: GEdge[]; shown: ChatShown[] } {
+  const hub = g.nodes.find(isHub)
+  const out = { nodes: [] as GNode[], edges: [] as GEdge[], shown: [] as ChatShown[] }
+  if (!hub) return out
+  // A chat the app carried on through several sessions is one chat: the records of its earlier sessions are left out.
+  const earlier = new Set(every.flatMap(c => c.was ?? []))
+  // A side chat, a fork the person made of a chat, is a moon of that chat's sun and no planet of anyone's. A chat
+  // the main chat started with its context is a fork too, and still a small sun of its own: a spawn names it.
+  const list = every.filter(c => c.id === selfId || (!earlier.has(c.id) && (!c.forkOf || isStarted(every, c))))
+  // The chats this one started sit under its agents, each a small sun with room for its own.
+  const low = Math.max(hub.y, ...g.nodes.filter(n => Math.abs(n.x - hub.x) <= 44).map(n => n.y))
+  const byId = new Map(list.map(c => [c.id, c]))
+  // Who started whom: the newest spawn of another chat whose brief this chat began with.
+  const parentOf = new Map<string, { by: string; spawn: ChatSpawn }>()
+  const claimed = new Set<ChatSpawn>()
+  for (const c of list) {
+    let best: { by: string; spawn: ChatSpawn } | undefined
+    for (const p of list) {
+      if (p.id === c.id) continue
+      for (const s of p.spawned) if (!claimed.has(s) && (isRefOf(s, c) || isStartOf(s, c)) && (!best || s.at > best.spawn.at)) best = { by: p.id, spawn: s }
+    }
+    if (best) {
+      parentOf.set(c.id, best)
+      claimed.add(best.spawn)
+    }
+  }
+  // A chat whose first prompt its panel never saw: the started spawn it began within seconds of, in the same folder
+  // or one inside the other (the starting chat's shell may be in a folder of the project's).
+  for (const c of list) {
+    if (parentOf.has(c.id) || fold(c.first).length >= 12) continue
+    let best: { by: string; spawn: ChatSpawn } | undefined
+    for (const p of list) {
+      if (p.id === c.id || !isNested(p.cwd, c.cwd)) continue
+      for (const s of p.spawned) {
+        const after = c.startedAt - s.at
+        if (claimed.has(s) || s.isProposed || after < 0 || after > 20_000) continue
+        if (!best || after < c.startedAt - best.spawn.at) best = { by: p.id, spawn: s }
+      }
+    }
+    if (best) {
+      parentOf.set(c.id, best)
+      claimed.add(best.spawn)
+    }
+  }
+  const kids = new Map<string, string[]>()
+  for (const [c, { by }] of parentOf) kids.set(by, [...(kids.get(by) ?? []), c])
+  if (!byId.has(selfId)) return out
+  // This chat is a side chat: the chat it was made of is above it, as the one that started it would be.
+  const forkOf = byId.get(selfId)!.forkOf
+  const madeOf = forkOf && !parentOf.has(selfId) ? list.find(c => c.id !== selfId && namesOf(c).has(forkOf))?.id : undefined
+  const upOf = (id: string) => parentOf.get(id)?.by ?? (id === selfId ? madeOf : undefined)
+  // Up to the chat that started it all, two steps at most, then down from there.
+  let root = selfId
+  for (let i = 0; i < 2; i++) {
+    const up = upOf(root)
+    if (!up || up === selfId) break
+    root = up
+  }
+  const placed: Graph = { ...g, nodes: [...g.nodes] }
+  const nodeOf = (id: string) => (id === selfId ? HUB : chatKey(id))
+  const word = (c: ChatRec) => (c.status === 'ended' ? 'closed' : c.status === 'running' && now - c.at < 10 * 60_000 ? 'working' : 'idle')
+  const put = (key: string, title: string, model: string, x: number, y: number) => {
+    const agent = chatName(title)
+    const at = freeSpot(placed, Math.round(x), Math.max(MIN_Y, Math.round(y)), agent)
+    const n: GNode = { id: key, agent, x: at.x, y: at.y, model, kind: 'chat' }
+    placed.nodes.push(n)
+    out.nodes.push(n)
+    return n
+  }
+  // Each chat below the one that started it, side by side; the one that started this chat above the sun.
+  const walk = (id: string, depth: number, x: number, y: number) => {
+    const c = byId.get(id)!
+    const isSelf = id === selfId
+    const here = isSelf ? hub : out.nodes.find(n => n.id === nodeOf(id))
+    if (!here) return
+    const started = (kids.get(id) ?? []).filter(k => k !== root).map(k => byId.get(k)!).sort((a, b) => a.startedAt - b.startedAt)
+    const waiting = c.spawned.filter(s => !claimed.has(s) && now - s.at < CHAT_DAY_MS && s.ref !== 'gone')
+    const all: ({ rec: ChatRec } | { spawn: ChatSpawn })[] = [...started.map(rec => ({ rec })), ...waiting.map(spawn => ({ spawn }))]
+    all.forEach((k, i) => {
+      if (out.nodes.length >= CHAT_MAX) return
+      const cx = here.x + (i - (all.length - 1) / 2) * 22
+      const cy = isSelf ? Math.max(here.y + 13, low + 8) : here.y + 10
+      if ('rec' in k) {
+        if (k.rec.id === selfId) return
+        const s = parentOf.get(k.rec.id)?.spawn
+        const n = put(nodeOf(k.rec.id), chatTitle(k.rec, s), word(k.rec), cx, cy)
+        out.edges.push({ id: `ce-${n.id.slice(CHAT_ID.length)}`, from: here.id, to: n.id, text: 'started' })
+        out.shown.push({ node: n.id, title: chatTitle(k.rec, s), word: word(k.rec), rec: k.rec, ...(s ? { spawn: s } : {}), parent: here.id, parentTitle: isSelf ? 'this chat' : chatTitle(c), isMe: false })
+        if (depth < 3) walk(k.rec.id, depth + 1, n.x, n.y)
+      } else {
+        // Started a while ago and still no file from it: its panel is not there, or not loaded.
+        const sw = k.spawn.isProposed ? 'proposed' : now - k.spawn.at < 3 * 60_000 ? 'starting' : 'started'
+        const key = `${CHAT_ID}s${Math.abs(hashOf(`${id}:${k.spawn.at}:${k.spawn.title}`)).toString(36).slice(0, 10)}`
+        const n = put(key, k.spawn.title || 'a new chat', sw, cx, cy)
+        out.edges.push({ id: `ce-${key.slice(CHAT_ID.length)}`, from: here.id, to: n.id, text: k.spawn.isProposed ? 'proposed' : 'started' })
+        out.shown.push({ node: n.id, title: k.spawn.title || 'a new chat', word: sw, spawn: k.spawn, parent: here.id, parentTitle: isSelf ? 'this chat' : chatTitle(c), isMe: false })
+      }
+    })
+  }
+  if (root !== selfId) {
+    // The chats above this one: each a little higher than the one it started.
+    const chain: string[] = []
+    for (let id: string | undefined = upOf(selfId); id && chain.length < 2; id = upOf(id)) chain.push(id)
+    let below: GNode = hub
+    for (const id of chain) {
+      const c = byId.get(id)!
+      const up = parentOf.get(id)
+      const n = put(nodeOf(id), chatTitle(c, up?.spawn), word(c), below.x, below.y - 12)
+      const child = below.id === HUB ? selfId : chain[chain.indexOf(id) - 1]!
+      out.edges.push({ id: `ce-${nodeOf(child).replace(CHAT_ID, '') || 'me'}-up`, from: n.id, to: below.id, text: child === selfId && id === madeOf ? 'side chat' : 'started' })
+      out.shown.push({ node: n.id, title: chatTitle(c, up?.spawn), word: word(c), rec: c, ...(up ? { spawn: up.spawn } : {}), isMe: false })
+      below = n
+    }
+    // Its other chats, the ones beside this one, under it.
+    for (const id of chain) {
+      const n = out.nodes.find(x => x.id === nodeOf(id))!
+      const others = (kids.get(id) ?? []).filter(k => k !== selfId && !chain.includes(k))
+      others.forEach((k, i) => {
+        if (out.nodes.length >= CHAT_MAX) return
+        const c = byId.get(k)!
+        const s = parentOf.get(k)?.spawn
+        const m = put(nodeOf(k), chatTitle(c, s), word(c), n.x + (i + 1) * 22, n.y + 6)
+        out.edges.push({ id: `ce-${m.id.slice(CHAT_ID.length)}`, from: n.id, to: m.id, text: 'started' })
+        out.shown.push({ node: m.id, title: chatTitle(c, s), word: word(c), rec: c, ...(s ? { spawn: s } : {}), parent: n.id, parentTitle: chatTitle(byId.get(id)!), isMe: false })
+      })
+    }
+  }
+  walk(selfId, 1, hub.x, hub.y)
+  return out
+}
+function hashOf(t: string): number {
+  let h = 0
+  for (let i = 0; i < t.length; i++) h = (Math.imul(h, 31) + t.charCodeAt(i)) | 0
+  return h
+}
+/** The chats as last laid out, by node id: the details read them. */
+let chatsShown = new Map<string, ChatShown>()
+
+/** The text of a tool's answer, whatever its shape. */
+function textOf(v: unknown): string {
+  if (typeof v === 'string') return v
+  if (Array.isArray(v)) return v.map(textOf).join(' ')
+  if (typeof v === 'object' && v !== null) {
+    const o = v as Record<string, unknown>
+    return textOf(o.text ?? o.content ?? o.result ?? '')
+  }
+  return ''
+}
+
+/** This chat started a chat, proposed one, or took a proposal back: kept in its file, for the panels to link. */
+async function heardSpawn($: Api, f: Record<string, unknown>, ran: unknown) {
+  const tool = str(f.tool)
+  const said = textOf(ran).slice(0, 2000)
+  const at = Number(await $.clock.now())
+  const ref = /\b(?:task_[a-z0-9]+|local_[a-z0-9-]{8,})/i.exec(said)?.[0] ?? ''
+  if (tool.endsWith('dismiss_task')) {
+    const gone = str(f.task_id)
+    if (gone) await tellChats($, c => ({ ...c, spawned: c.spawned.filter(s => s.ref !== gone) }))
+    return
+  }
+  const proposal = str(f.proposal_id)
+  if (proposal) {
+    // A proposal started: the one kept for it is a chat now.
+    await tellChats($, c => ({ ...c, spawned: c.spawned.map(s => (s.ref === proposal ? { ...s, isProposed: false, at } : s)) }))
+    return
+  }
+  // Done here after all: no chat was made.
+  if (/do it here|did not start|not started|declined/i.test(said) && !/proposed/i.test(said)) return
+  const brief = str(f.prompt) || str(f.remaining_plan)
+  const title = str(f.title)
+  if (!brief && !title) return
+  const isProposed = /\bproposed\b/i.test(said) || (str(f.initiation) === 'own_initiative' && !/\bstarted\b/i.test(said))
+  await tellChats($, c => ({ ...c, spawned: [...c.spawned, { title: title.slice(0, 80), brief: brief.slice(0, 600), at, ref, isProposed }] }))
+}
+
+/** Draws the pane again when another chat wrote its file, or a side chat or a helper of this one started, ended or left. */
+function watchChats($: Api) {
+  chatTimer?.cancel()
+  let last = ''
+  chatTimer = $.clock.every(5000, () => {
+    void readChats($)
+      .then(({ sig }) => {
+        if (sig !== last) {
+          const isFirst = last === ''
+          last = sig
+          if (!isFirst) $.ui.invalidate('ui.render')
+        }
+      })
+      .catch(() => undefined)
+    void (async () => {
+      const agents = await $.agent.list()
+      if (sides.size === 0 && helpers.size === 0 && !agents.some(isAtWork)) return
+      const at = Number(await $.clock.now()) || 0
+      if (liveSig(sidesNow(agents, at), helpersNow(agents, at, planetOfType((await current($)).graph))) !== liveDrawn) $.ui.invalidate('ui.render')
+    })().catch(() => undefined)
+  })
+}
+
+// What lives only in memory, made again at session start: graphs as loaded, the
+// newest op each canvas instance was told about, and the sheets' unsaved fields.
+let paths: Paths | undefined
+let ready: Promise<void> | undefined
+/** The session's one graph, by the name of its file: the session's id. */
+let slugNow = ''
+const docs = new Map<string, Promise<Doc>>()
+const acked = new Map<string, number>()
+let lastNonce = ''
+/** The scene a canvas instance last posted, its sky, lines and planets as one SVG: the desktop draws it behind that canvas. */
+let scene: { nonce: string; n: number; svg: string; w: number; h: number } | undefined
+/** Whether the pane is drawn where the canvas lays itself over that SVG: the desktop, in a mono Box. */
+let vectorOn = false
+let taken: string[] = []
+/** Typed, not yet saved: an agent's (`node:ID:NAME`), a loop's (`loop:KEY`), a path's (`path:ID`), a run's note (`run:ID`). */
+const fields = new Map<string, Fields>()
+let writes: Promise<unknown> = Promise.resolve()
+let syncTimer: { cancel: () => void } | undefined
+/**
+ * How long the panel waits before it starts a canvas that did not start again by
+ * itself, try by try: the app can be slow to answer a new canvas right after a
+ * reload, and is quick again a little later. After the last, the person has the
+ * button.
+ */
+const RETRY_MS = [1500, 4000, 10000, 20000] as const
+/** The canvas's starts the panel has made again by itself since it last ran. */
+let retries = 0
+let retryTimer: { cancel: () => void } | undefined
+let pollTimer: { cancel: () => void } | undefined
+let hostIds = 0
+/** The undo step of the newest move, and when it came: a move of the same agents soon after joins it. */
+let lastMove: { step: Step; at: number } | undefined
+/** What each canvas instance last said is picked: a pick made here (a team, a path) holds until that canvas picks anew. */
+const heardSel = new Map<string, string>()
+/** The newest gesture line each canvas instance has handed over. */
+const logged = new Map<string, number>()
+/** ui-log.txt's lines, read once, then kept here and written whole. */
+let logBook: Promise<string[]> | undefined
+const LOG_MAX = 80
+/** Whether this engine takes a `mono` Box: 2.1.331 does; 2.1.330 refuses the whole pane over the prop. */
+let monoBox: Promise<boolean> | undefined
+const takesMono = ($: Api) =>
+  (monoBox ??= $.session
+    .version()
+    .then(({ version }) => {
+      const [a = 0, b = 0, c = 0] = version.split(/[.-]/).map(Number)
+      return a > 2 || (a === 2 && (b > 1 || (b === 1 && c >= 331)))
+    })
+    .catch(() => false))
+/** The system prompt's section on the graph ('' when there is nothing to say); made again after a change. */
+let routing: Promise<string> | undefined
+/** Whether this session is a worker of a loop or block run started from a panel: a worker gets no team. */
+let workerRun: Promise<boolean> | undefined
+let isComposeLogged = false
+/** True once Claude Code's system prompt took the graph's section: only then does the pane say it works by it. */
+let isInPrompt = false
+/**
+ * A side chat: a fork of this chat the person made, drawn as a moon of the sun. One made in the app is a chat of its
+ * own (`chat`: its record's id; `doing`: what it does now); one a command started (/btw, /fork) runs in this session,
+ * by its agent id. A fork the main chat starts itself with the Agent tool is no side chat: it is a helper.
+ */
+type Side = { id: string; label: string; at: number; busy: boolean; doneAt: number; brief: string; chat?: string; doing?: string }
+/** The side chats that run in this session, by agent id. */
+const sides = new Map<string, Side>()
+/** The moons the canvas was last given, by the id it knows each by. */
+let sidesShown = new Map<string, Side>()
+/** A side chat stays as a still moon this long after it ends. */
+const SIDE_KEEP_MS = 5 * 60_000
+const SIDE_MAX = 6
+const SIDE_ID = 'side-'
+/**
+ * A helper: a subagent the main chat started that is no agent of the graph, as a copy of itself (a fork the Agent tool
+ * starts) or one of Claude Code's own types (general-purpose, Explore). A planet by the sun, lit while it works; it
+ * stays a while after it ends, still, and then leaves. Never saved in the graph.
+ */
+type Helper = { id: string; label: string; type: string; at: number; busy: boolean; doneAt: number; brief: string; x?: number; y?: number; twin?: string }
+/**
+ * Every subagent at work is a planet of its own, never one planet for several. A helper above; the first subagent of a
+ * type of the graph's at a time on that type's planet; and each one more of the same type at once on a planet beside
+ * it (a twin, `twin` naming its agent), lit while it works, still a short while after, and then gone.
+ */
+const helpers = new Map<string, Helper>()
+/** What the main chat asked each subagent it started, by agent id: a twin's sheet says it. */
+const briefs = new Map<string, string>()
+/** The helpers the canvas was last given, by the id it knows each by. */
+let helpersShown = new Map<string, Helper>()
+const HELPER_KEEP_MS = 2 * 60_000
+const HELPER_MAX = 6
+const SUB_ID = 'sub-'
+/** The wheel over the canvas, for the canvas to zoom by about the pointer's cell: `n` counts the turns. */
+let wheel: { n: number; by: number; x: number; y: number } | undefined
+/** The first row of the pane's body the window shows, and where the canvas is in the pane's rows, as last drawn. */
+let paneTop = 0
+let canvasAt = { top: 1, rows: 0 }
+/** The canvas's rows with no sheet under it: the pane's own height, which the canvas fits the scene to. */
+let fullRows = 0
+/** The side chats and helpers of this session as the pane last drew them (`liveSig`). */
+let liveDrawn = ''
+/** The part of the graph the canvas shows now, as it last said: where new agents go so they are seen whole. */
+let shown: Area = { x0: 0, y0: 0, x1: 44, y1: 15 }
+
+const str = (v: unknown) => (typeof v === 'string' ? v : '')
+const money = (n: number) => (n < 0 ? '' : `$${n.toFixed(2)}`)
+const thousands = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+const clip = (t: string, n: number) => {
+  const one = t.replace(/\s+/g, ' ').trim()
+  return one.length > n ? `${one.slice(0, n - 1)}…` : one
+}
+const elapsed = (s: number) => {
+  const t = Math.max(0, Math.round(s))
+  if (t < 60) return `${t}s`
+  if (t < 3600) return `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, '0')}s`
+  return `${Math.floor(t / 3600)}h ${String(Math.floor((t % 3600) / 60)).padStart(2, '0')}m`
+}
+
+// ---------------------------------------------------------------- where things are
+
+async function where($: Api): Promise<Paths> {
+  // The session's folder can change (/cd), so it is read each time; the rest once a session.
+  const cwd = await $.session.cwd().catch(() => '')
+  if (paths) return (paths = { ...paths, cwd })
+  const home = (await $.env.get('HOME').catch(() => undefined)) ?? ''
+  const config = (await $.env.get('CLAUDE_CONFIG_DIR').catch(() => undefined)) || `${home}/.claude`
+  let plugin = ''
+  try {
+    const doc = JSON.parse(String(await $.fs.read(`${config}/plugins/installed_plugins.json`))) as { plugins?: Record<string, { installPath?: string }[]> }
+    const key = Object.keys(doc.plugins ?? {}).find(k => k.startsWith('agentgraph@'))
+    const at = key ? str(doc.plugins?.[key]?.[0]?.installPath) : ''
+    if (at && (await $.fs.exists(`${at}/bin/agentgraph`).catch(() => false))) plugin = at
+  } catch {
+    // No plugin list: agentgraph is not installed, so there is no sync and no Run.
+  }
+  paths = { home, config, cwd, plugin, own: `${$.plugin.root}/agents` }
+  return paths
+}
+
+const graphsDir = (p: Paths) => `${p.config}/agentgraph-panel/graphs`
+const logFile = (p: Paths) => `${p.config}/agentgraph-panel/ui-log.txt`
+
+/**
+ * Adds lines to ui-log.txt, which keeps its last 80: the canvas's pointer downs
+ * and ups, each op applied or refused and why, faults, and sync and ccbuild
+ * errors. Never a pointer move. A line the same as the one before is left out.
+ */
+async function log($: Api, lines: string[]) {
+  if (lines.length === 0) return
+  const p = await where($)
+  const file = logFile(p)
+  logBook ??= $.fs
+    .read(file)
+    .then(t => String(t).split('\n').filter(l => l !== ''))
+    .catch(() => [])
+  const book = await logBook
+  const ms = Number(await $.clock.now().catch(() => 0))
+  const at = Number.isFinite(ms) && ms >= 0 ? new Date(ms).toISOString().slice(11, 23) : '00:00:00.000'
+  for (const raw of lines) {
+    const line = raw.replace(/\s+/g, ' ').trim().slice(0, 300)
+    if (book.length > 0 && book[book.length - 1]!.slice(13) === line) continue
+    book.push(`${at} ${line}`)
+  }
+  if (book.length > LOG_MAX) book.splice(0, book.length - LOG_MAX)
+  const text = `${book.join('\n')}\n`
+  writes = writes.then(() => $.fs.write(file, text)).catch(() => undefined)
+  await writes
+}
+
+/** An op as one short line of the log. */
+function opLine(op: Op): string {
+  switch (op.t) {
+    case 'add':
+      return `add ${op.node.agent} (${op.node.id}) at ${op.node.x},${op.node.y}`
+    case 'move':
+      return `move ${op.to.map(t => `${t.id}→${t.x},${t.y}`).join(' ')}`
+    case 'connect':
+      return `connect ${op.edge.from}→${op.edge.to} (${op.edge.id})`
+    case 'del':
+      return `del nodes ${op.nodes.join(',') || '-'} edges ${op.edges.join(',') || '-'}`
+    case 'path':
+      return `path ${op.path.nodes.join('→')} (${op.path.id})`
+    case 'cmd':
+      return `cmd ${op.cmd}`
+    default:
+      return op.t
+  }
+}
+const graphFile = (p: Paths, slug: string) => `${graphsDir(p)}/${slug}.json`
+const structureOf = (p: Paths, slug: string) => `${graphsDir(p)}/${slug}/structure`
+
+/** An agent file's front matter and body. */
+function parseAgent(text: string): { meta: Record<string, string>; body: string } {
+  const meta: Record<string, string> = {}
+  if (!text.startsWith('---')) return { meta, body: text.trim() }
+  const end = text.indexOf('\n---', 3)
+  const head = end < 0 ? '' : text.slice(3, end)
+  for (const line of head.split('\n')) {
+    const m = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line)
+    if (!m) continue
+    let v = m[2]!.trim()
+    if (v.startsWith('"')) {
+      try {
+        v = String(JSON.parse(v))
+      } catch {
+        v = v.slice(1, -1)
+      }
+    } else if (v.startsWith("'") && v.endsWith("'")) v = v.slice(1, -1)
+    meta[m[1]!] = v
+  }
+  return { meta, body: end < 0 ? '' : text.slice(text.indexOf('\n', end + 1) + 1).trim() }
+}
+
+/** An agent file with this name, description, model and prompt; the other settings of `old` kept as they were. */
+function agentText(old: string | undefined, name: string, description: string, model: string, prompt: string): string {
+  const kept: string[] = []
+  if (old?.startsWith('---')) {
+    const end = old.indexOf('\n---', 3)
+    let skipping = false
+    for (const line of (end < 0 ? '' : old.slice(4, end)).split('\n')) {
+      if (/^(name|description|model):/.test(line)) skipping = true
+      else if (!/^\s/.test(line)) skipping = false
+      if (!skipping && line.trim() !== '') kept.push(line)
+    }
+  }
+  const head = ['---', `name: ${name}`, `description: ${JSON.stringify(description)}`, ...(model !== 'inherit' ? [`model: ${model}`] : []), ...kept, '---']
+  return `${head.join('\n')}\n\n${prompt.trim()}\n`
+}
+
+/** The agent files in a folder, by name. */
+async function agentsIn($: Api, dir: string): Promise<{ name: string; file: string; model: string; description: string }[]> {
+  const list = await $.fs.list(dir).catch(() => [])
+  const out = []
+  for (const f of list) {
+    const name = f.name.replace(/\.md$/, '')
+    if (f.kind !== 'file' || !f.name.endsWith('.md') || !NAME.test(name)) continue
+    const text = String(await $.fs.read(`${dir}/${f.name}`).catch(() => ''))
+    const { meta } = parseAgent(text)
+    out.push({ name, file: `${dir}/${f.name}`, model: meta.model || 'inherit', description: meta.description ?? '' })
+  }
+  return out
+}
+
+/** Where agent files are: yours, the project's, this panel's own team, then the agentgraph plugin's (a name the panel has too is the panel's). */
+const sources = (p: Paths) => [
+  { kind: 'mine' as Kind, dir: `${p.config}/agents` },
+  ...(p.cwd && p.cwd !== '/' ? [{ kind: 'project' as Kind, dir: `${p.cwd}/.claude/agents` }] : []),
+  { kind: 'preset' as Kind, dir: p.own },
+  ...(p.plugin ? [{ kind: 'preset' as Kind, dir: `${p.plugin}/claude/agents` }] : []),
+]
+
+async function refreshTaken($: Api) {
+  const p = await where($)
+  const names = await Promise.all(sources(p).map(s => agentsIn($, s.dir)))
+  taken = [...new Set(names.flat().map(a => a.name))]
+}
+
+/** The file an agent on the canvas comes from. */
+async function fileOf($: Api, n: GNode): Promise<string | undefined> {
+  const p = await where($)
+  const from = sources(p).filter(x => x.kind === n.kind)
+  for (const s of from) if (await $.fs.exists(`${s.dir}/${n.agent}.md`).catch(() => false)) return `${s.dir}/${n.agent}.md`
+  return from[0] ? `${from[0].dir}/${n.agent}.md` : undefined
+}
+
+// ---------------------------------------------------------------- graphs on disk
+
+/** A seat of the team: an agent with its place in agentgraph's structure (group, pool, who a stuck one hands up to, when to use it). */
+type Seat = { name: string; group: string; pool?: number; up?: string; when: string }
+/**
+ * The team a graph starts with: the advisers above the sun and a council under
+ * it, each `at` its cells across and rows down from the sun; the councillors'
+ * are their places round the council, where `orbitSpots` puts them. The agents that do
+ * the work are not here: they join when the main chat starts one, or the person
+ * brings one in.
+ */
+const TEAM: readonly (Seat & { at: readonly [number, number] })[] = [
+  { name: 'explorer', group: 'understand', at: [-21, -9], when: 'Codebase search, mapping code, and library or API documentation lookups' },
+  { name: 'researcher', group: 'understand', at: [0, -12], when: 'Judgment about papers, published techniques or public writeups; a bounded research question with sources' },
+  { name: 'oracle', group: 'decide', at: [21, -9], when: 'Hard design, algorithm, mathematics and debugging questions when a wrong plan is costly; a cause two attempts could not find' },
+  { name: 'council', group: 'council', at: [0, 11], when: "Only for high-stakes decisions, or when the person wants ideas from several angles: combines the councillors' answers into one view" },
+  { name: 'councillor-fable', group: 'council', at: [0, 19], when: "A seat on the council: answers the council's question alone, arguing the strongest version of the idea" },
+  { name: 'councillor-opus', group: 'council', at: [-14, 7], when: "A seat on the council: answers the council's question alone, looking for the risk" },
+  { name: 'councillor-sonnet', group: 'council', at: [14, 7], when: "A seat on the council: answers the council's question alone, looking for the practical route" },
+]
+/** The council the team starts with: its manager and the seats whose answers it combines. */
+const COUNCIL = { id: 'team-council', name: 'council', lead: 'council', members: ['councillor-fable', 'councillor-opus', 'councillor-sonnet'] } as const
+/** The team's other agents, with their seats: none is on a new graph. One joins when the main chat starts it, or the person brings it in. */
+const BENCH: readonly Seat[] = [
+  { name: 'oracle-lite', group: 'decide', when: 'Moderately hard design, algorithm or performance questions, asked first; alongside oracle when two angles are worth having' },
+  { name: 'impl-openai', group: 'build', pool: 3, up: 'impl-claude', when: 'Engineer work by default: bounded, well-specified tasks with a clear scope and a check to run; a mechanical optimization' },
+  { name: 'impl-claude', group: 'build', pool: 2, up: 'impl-hard', when: 'Engineer work that is big or cross-module: changes across several files or modules, a lot of code reading, or design choices left open' },
+  { name: 'impl-hard', group: 'build', up: 'oracle', when: 'Subtle correctness, numerics or performance; large refactors; bugs that survived two attempts' },
+  { name: 'designer', group: 'build', when: 'Interface work: app UI, a new landing page, an audit of an existing interface' },
+  { name: 'verifier', group: 'verify', when: 'One implementer pass inside a work/check loop, every round: reruns its evaluation and audits the change' },
+  { name: 'reviewer', group: 'verify', when: 'The final gate, once after substantial or risky work: multi-file changes, core logic, security, data migrations' },
+]
+const SEATS = new Map<string, Seat>([...TEAM, ...BENCH].map(seat => [seat.name, seat]))
+/** A planet that joined because the main chat started its agent: its id starts so, and a new session starts without it. */
+const JOIN_ID = 's-'
+/** Where a joining agent goes, in cells across and rows down from the sun: the first place that is free. */
+const JOIN_SPOTS: readonly (readonly [number, number])[] = [[23, -1], [-23, -1], [23, 4], [-23, 4], [34, -5], [-34, -5], [34, 9], [-34, 9]]
+/** Agents that are the session itself, so never planets: the main chat is the orchestrator. */
+const NOT_PLANETS = new Set(['orchestrator'])
+/** The graph a new session starts from: the one changed last, in any session. */
+const LAST = 'last'
+
+/** The groups of a team, in the order work passes through them; a graph's own come after. */
+const GROUPS = ['understand', 'decide', 'council', 'build', 'verify'] as const
+const groupsOf = (g: Graph, also?: string): string[] => {
+  const used = [...new Set([...g.nodes.map(n => n.group), also].filter((v): v is string => !!v && GROUP.test(v)))]
+  return [...GROUPS, ...used.filter(v => !(GROUPS as readonly string[]).includes(v)).sort()]
+}
+
+/**
+ * An agent as a planet, without its id and place: the first file of that name
+ * (yours, the project's, then the team's; or only the `kinds` given), with its
+ * seat's settings when the team has a seat for it. None when no file has the name.
+ */
+async function planetOf($: Api, name: string, kinds?: readonly Kind[]): Promise<Omit<GNode, 'id' | 'x' | 'y'> | undefined> {
+  if (!NAME.test(name)) return undefined
+  const p = await where($)
+  for (const src of sources(p)) {
+    if (kinds && !kinds.includes(src.kind)) continue
+    const text = await $.fs.read(`${src.dir}/${name}.md`).then(String).catch(() => '')
+    if (text === '') continue
+    const { meta } = parseAgent(text)
+    const seat = src.kind === 'preset' ? SEATS.get(name) : undefined
+    return {
+      agent: name,
+      model: isModel(meta.model) ? meta.model : 'inherit',
+      kind: src.kind,
+      ...(seat ? { group: seat.group, when: seat.when, ...(seat.pool ? { pool: seat.pool } : {}), ...(seat.up ? { up: seat.up } : {}) } : {}),
+      ...(src.kind === 'preset' && OTHER_MODEL.test(meta.description ?? '') ? { warn: true } : {}),
+    }
+  }
+  return undefined
+}
+
+/** A free place beside the sun for an agent that joins the graph. */
+function joinSpot(g: Graph, name: string): { x: number; y: number } {
+  const sun = g.nodes.find(isHub)
+  const cx = sun?.x ?? HUB_HOME.x
+  const cy = sun?.y ?? HUB_HOME.y
+  const isTaken = (x: number, y: number) => g.nodes.some(n => Math.abs(n.x - x) < 14 && Math.abs(n.y - y) < NODE_ROWS)
+  const [dx, dy] = JOIN_SPOTS.find(([x, y]) => !isTaken(cx + x, Math.max(MIN_Y, cy + y))) ?? JOIN_SPOTS[0]!
+  return freeSpot(g, cx + dx, Math.max(MIN_Y, cy + dy), name)
+}
+
+/** The ops that put each seat of the starting team not yet on the canvas at its place by the sun, with its settings, then make the council of its seats. */
+async function teamOps($: Api, g: Graph): Promise<Op[]> {
+  const sun = g.nodes.find(isHub)
+  const cx = sun?.x ?? HUB_HOME.x
+  const cy = sun?.y ?? HUB_HOME.y
+  const ops: Op[] = []
+  let at = g
+  for (const seat of TEAM) {
+    if (at.nodes.some(n => n.agent === seat.name)) continue
+    const planet = await planetOf($, seat.name, ['preset'])
+    if (!planet) continue
+    const spot = freeSpot(at, cx + seat.at[0], Math.max(MIN_Y, cy + seat.at[1]), seat.name)
+    let id = `t-${seat.name}`
+    while (at.nodes.some(n => n.id === id)) id = newId(at)
+    const op: Op = { t: 'add', node: { id, x: spot.x, y: spot.y, ...planet } }
+    ops.push(op)
+    at = applyOp(at, op)
+  }
+  const idOf = (name: string) => at.nodes.find(n => n.agent === name)?.id
+  const lead = idOf(COUNCIL.lead)
+  const members = COUNCIL.members.map(idOf).filter((id): id is string => id !== undefined)
+  const seated = new Set(at.teams.flatMap(t => [t.lead, ...t.members]))
+  if (lead && members.length > 0 && !at.teams.some(t => t.id === COUNCIL.id) && ![lead, ...members].some(id => seated.has(id))) {
+    const op = teamOp(at, { id: COUNCIL.id, name: COUNCIL.name, lead, members, text: '', kind: 'council' })
+    ops.push(op)
+    at = applyOp(at, op)
+  }
+  return ops
+}
+
+/**
+ * The op that makes or changes a team. When a planet manages it and the change is
+ * to who is in it or who manages it, its members go to their orbit round the
+ * manager in the same step: one undo takes both back.
+ */
+function teamOp(g: Graph, team: Team): Op {
+  const op: Op = { t: 'team', team }
+  const old = g.teams.find(t => t.id === team.id)
+  if (old && old.lead === team.lead && old.members.length === team.members.length && old.members.every(m => team.members.includes(m))) return op
+  const to = orbitSpots(applyOp(g, op), team).filter(at => g.nodes.some(n => n.id === at.id && (n.x !== at.x || n.y !== at.y)))
+  return to.length > 0 ? { t: 'batch', ops: [op, { t: 'move', to }] } : op
+}
+
+/** A graph with every team's members round their manager: one drawn before they circled it, or left with a member far off, is put right as it is read. */
+function inOrbits(g: Graph): Graph {
+  let at = g
+  for (const team of g.teams) {
+    if (isInOrbit(at, team)) continue
+    const to = orbitSpots(at, team)
+    if (to.length > 0) at = applyOp(at, { t: 'move', to })
+  }
+  return at
+}
+
+/** A graph without the planets that joined in another session: what a new session starts from. */
+function withoutJoined(g: Graph): Graph {
+  const ids = g.nodes.filter(n => n.id.startsWith(JOIN_ID)).map(n => n.id)
+  return ids.length ? applyOp(g, { t: 'del', nodes: ids, edges: [] }) : g
+}
+
+/** The graph a session with none starts with: the team round the sun, no lines. */
+async function teamGraph($: Api): Promise<Graph> {
+  let g = emptyGraph('Team')
+  for (const op of await teamOps($, g)) g = applyOp(g, op)
+  return g
+}
+
+function docOf($: Api, slug: string): Promise<Doc> {
+  const p = paths!
+  const file = graphFile(p, slug)
+  let d = docs.get(file)
+  if (!d) {
+    const from = (path: string) => $.fs.read(path).then(t => cleanGraph(JSON.parse(String(t)) as unknown, slug))
+    d = from(file)
+      // A session with no graph of its own starts from the one changed last, else from the team.
+      .catch(() => from(graphFile(p, LAST)).then(withoutJoined))
+      .catch(() => teamGraph($))
+      .catch(() => emptyGraph('Team'))
+      .then(graph => ({ slug, graph: inOrbits(graph), undo: [], redo: [], flows: {}, notes: [] }))
+    docs.set(file, d)
+  }
+  return d
+}
+
+function save($: Api, d: Doc) {
+  const file = graphFile(paths!, d.slug)
+  const last = graphFile(paths!, LAST)
+  const text = JSON.stringify(d.graph, null, 1)
+  writes = writes
+    .then(() => $.fs.write(file, text))
+    .then(() => $.fs.write(last, text))
+    .catch(() => undefined)
+  return writes
+}
+
+/** A session's id as the name of its graph's file. */
+const slugOfSession = (id: string) =>
+  id
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'session'
+
+/**
+ * The session's graph: one for each session, so a change in one chat never
+ * redraws another's. Reads only (it is saved at its first change), so the pane
+ * may call it while it draws.
+ */
+async function current($: Api): Promise<Doc> {
+  await where($)
+  ready ??= (async () => {
+    await refreshTaken($)
+    slugNow = slugOfSession(await idNow($))
+  })()
+  await ready
+  return docOf($, slugNow)
+}
+
+// ---------------------------------------------------------------- changes, undo and sync
+
+function commit(d: Doc, op: Op, retired?: Step['retired']): boolean {
+  const inv = invertOp(d.graph, op)
+  if (!inv) return false
+  d.graph = applyOp(d.graph, op)
+  d.undo.push({ op, inv, ...(retired ? { retired } : {}) })
+  if (d.undo.length > UNDO_MAX) d.undo.shift()
+  d.redo = []
+  return true
+}
+
+const movedIds = (op: Op) => (op.t === 'move' ? op.to.map(t => t.id).sort().join(',') : '')
+
+/**
+ * A move of the same agents as the newest undo step, within MOVE_MERGE_MS of it
+ * (arrow keys held down), joins that step: one undo takes the whole run back.
+ * False when it is a step of its own.
+ */
+function mergeMove(d: Doc, op: Op, at: number): boolean {
+  const last = d.undo[d.undo.length - 1]
+  if (!lastMove || !last || last !== lastMove.step || d.redo.length > 0 || !Number.isFinite(at)) return false
+  if (at - lastMove.at < 0 || at - lastMove.at > MOVE_MERGE_MS || movedIds(last.op) !== movedIds(op)) return false
+  const after = applyOp(d.graph, op)
+  if (after === d.graph) return false
+  d.graph = after
+  last.op = op
+  lastMove.at = at
+  return true
+}
+
+async function undo($: Api, d: Doc, back: boolean): Promise<boolean> {
+  const step = (back ? d.undo : d.redo).pop()
+  if (!step) return false
+  lastMove = undefined
+  d.graph = applyOp(d.graph, back ? step.inv : step.op)
+  ;(back ? d.redo : d.undo).push(step)
+  if (step.retired && back) await builder($, { op: 'agent-restore', record: step.retired.record })
+  if (step.retired && !back) {
+    const again = await retire($, step.retired.name)
+    if (again) step.retired = again
+  }
+  if (step.retired) await refreshTaken($)
+  return true
+}
+
+/** After any change: save now, sync in a moment. */
+function changed($: Api, d: Doc) {
+  void save($, d)
+  // What Claude Code is told of the graph is made again at its next prompt.
+  routing = undefined
+  syncTimer?.cancel()
+  const slug = d.slug
+  syncTimer = $.clock.after(SYNC_MS, () => {
+    syncTimer = undefined
+    // A sync that outlives its session (a reload, a test's end) has nobody to tell.
+    void sync($, slug).catch(() => undefined)
+  })
+}
+
+/** Something outside the canvas changed the graph or the panel: draw the pane again. */
+const bump = ($: Api, more: Partial<PanelUi> = {}) => update($, ui, u => ({ ...u, ...more, rev: u.rev + 1 }))
+const say = ($: Api, note: string) => update($, ui, u => (u.note === note ? u : { ...u, note }))
+/**
+ * Draws the pane again after work a drawing started itself (a sheet reading its
+ * data). A write made while a drawing is still out is refused, so it is tried
+ * again a moment later, a few times.
+ */
+async function redraw($: Api, tries = 4): Promise<void> {
+  try {
+    await bump($)
+  } catch {
+    if (tries > 0) $.clock.after(REDRAW_MS, () => void redraw($, tries - 1))
+  }
+}
+
+/** Runs bin/ccbuild.py with one request; its answer, or `{ error }`. */
+async function builder($: Api, request: Record<string, unknown>, timeoutMs = 60000): Promise<Answer> {
+  const p = await where($)
+  const stdin = JSON.stringify({ ...request, cwd: p.cwd, config: p.config, ...(p.plugin ? { plugin: p.plugin } : {}) })
+  let why = 'Python 3 was not found'
+  for (const python of ['python3', 'python']) {
+    try {
+      const ran = await $.process.run([python, `${$.plugin.root}/bin/ccbuild.py`], { stdin, timeoutMs })
+      const doc = JSON.parse(ran.stdout || '{}') as Answer
+      if (doc.ok === true) return doc
+      const error = str(doc.error) || ran.stderr.trim().split('\n').pop() || `ccbuild exited ${ran.exitCode}`
+      await log($, [`ccbuild ${str(request.op)} failed: ${error}`])
+      return { error }
+    } catch (e) {
+      why = e instanceof Error ? e.message : String(e)
+    }
+  }
+  await log($, [`ccbuild ${str(request.op)} failed: ${why}`])
+  return { error: why }
+}
+
+async function sync($: Api, slug: string): Promise<Record<string, string> | undefined> {
+  const p = await where($)
+  const d = await docOf($, slug)
+  // The team's structure folder is written either way; flows and loops only where the agentgraph plugin runs them.
+  const got = await builder($, { op: 'sync', structure: structureOf(p, slug), graph: d.graph })
+  if (got.error !== undefined) {
+    await update($, ui, u => ({ ...u, sync: `Sync failed: ${got.error!.slice(0, 160)}`, isSyncFailed: true }))
+    return undefined
+  }
+  if (got.plugin === false) {
+    d.flows = {}
+    await update($, ui, u => (u.sync === 'Saved' && !u.isSyncFailed ? u : { ...u, sync: 'Saved', isSyncFailed: false }))
+    return undefined
+  }
+  d.flows = (got.flows as Record<string, string>) ?? {}
+  d.notes = Array.isArray(got.notes) ? got.notes.filter((n): n is string => typeof n === 'string').slice(0, 20) : []
+  const drafts = Array.isArray(got.skipped) ? got.skipped.length : 0
+  const text = drafts ? `Synced · ${drafts} unsaved agent${drafts > 1 ? 's' : ''} left out` : 'Synced'
+  await update($, ui, u => (u.sync === text && !u.isSyncFailed ? u : { ...u, sync: text, isSyncFailed: false }))
+  return d.flows
+}
+
+async function retire($: Api, name: string): Promise<Step['retired']> {
+  const got = await builder($, { op: 'agent-remove', name })
+  return got.error === undefined && typeof got.record === 'string' ? { record: got.record, name } : undefined
+}
+
+// ---------------------------------------------------------------- what the sheets do
+
+const nodeOf = (d: Doc, id: string) => d.graph.nodes.find(n => n.id === id)
+/** A node's name as people read it: the agent's, or Claude Code for the sun. */
+const who = (d: Doc, id: string) => {
+  const n = nodeOf(d, id)
+  return !n ? '?' : isHub(n) ? HUB_NAME : n.agent
+}
+const newId = (g: Graph) => {
+  let id = ''
+  do id = `n-h-${++hostIds}`
+  while (g.nodes.some(n => n.id === id))
+  return id
+}
+const newEdgeId = (g: Graph) => {
+  let id = ''
+  do id = `e-h-${++hostIds}`
+  while (g.edges.some(e => e.id === id))
+  return id
+}
+
+/** Draws the lines that make a loop through `n` (on itself, or with `peer` and back), then opens that loop's sheet. */
+async function makeLoop($: Api, n: string, peer?: string) {
+  const d = await current($)
+  const g = d.graph
+  const want: [string, string][] = peer ? [[n, peer], [peer, n]] : [[n, n]]
+  const ops: Op[] = []
+  let at = g
+  for (const [from, to] of want) {
+    if (at.edges.some(e => e.from === from && e.to === to)) continue
+    const edge = { id: newEdgeId(at), from, to, text: '' }
+    ops.push({ t: 'connect', edge })
+    at = { ...at, edges: [...at.edges, edge] }
+  }
+  const ids = new Set(peer ? [n, peer] : [n])
+  const c = cycles(at).find(x => x.nodes.length === ids.size && x.nodes.every(id => ids.has(id)))
+  if (ops.length) await edit($, ops.length === 1 ? ops[0]! : { t: 'batch', ops }, c ? { sel: { kind: 'loop', ids: [c.key] }, sheet: 'details' } : {})
+  else if (c) await bump($, { sel: { kind: 'loop', ids: [c.key] }, sheet: 'details' })
+  if (c) await say($, peer ? `Review loop: ${who(d, n)} works, ${who(d, peer)} judges. Set a goal and a check, or build it from blocks.` : `Work loop on ${who(d, n)}: it works, then the check runs, until the check passes.`)
+}
+
+/** `base-N`, from N = `from`, that no agent on the canvas and no agent file has; as agentgraph's own view names one. */
+function freeName(d: Doc, base: string, from: number): string {
+  const used = new Set([...d.graph.nodes.map(n => n.agent), ...taken])
+  const stem = base.slice(0, 58)
+  for (let i = from; ; i++) if (!used.has(`${stem}-${i}`)) return `${stem}-${i}`
+}
+
+/** Puts a draft on the canvas with its fields filled in, picks it and opens its details. */
+async function addDraft($: Api, f: Fields, note: string) {
+  const d = await current($)
+  const name = f.name!
+  const spot = freeSpot(d.graph, shown.x0 + 6, shown.y0 + 1, name, shown)
+  const id = newId(d.graph)
+  fields.set(`node:${id}:${name}`, { ...f })
+  commit(d, { t: 'add', node: { id, agent: name, x: spot.x, y: spot.y, model: isModel(f.model) ? f.model : 'sonnet', kind: 'draft' } })
+  changed($, d)
+  const u = await read($, ui)
+  await bump($, { sel: { kind: 'node', ids: [id] }, pick: { id, n: u.pick.n + 1 }, sheet: 'details', note })
+}
+
+const addBlank = async ($: Api) => {
+  const d = await current($)
+  const name = nextAgentName(d.graph, taken)
+  await addDraft($, { name, model: 'sonnet', description: '', prompt: '' }, `Added ${name}: name it, pick its model, and Save.`)
+}
+
+const addVerifier = async ($: Api) => {
+  const d = await current($)
+  const name = freeName(d, 'verifier', 2)
+  await addDraft($, { name, model: 'haiku', description: VERIFIER_DESCRIPTION, prompt: VERIFIER_PROMPT, base: VERIFIER_BASE }, `Added ${name}, a verifier that may not write: Save writes its file.`)
+}
+
+/** A draft that starts as a copy of an agent on the canvas (`node:ID`) or of one of your agent files (`file:NAME`). */
+async function addCopy($: Api, source: string) {
+  const d = await current($)
+  const p = await where($)
+  let from: { agent: string; model: string; description: string; prompt: string; base?: string } | undefined
+  if (source.startsWith('node:')) {
+    const n = nodeOf(d, source.slice(5))
+    if (n && !isHub(n)) {
+      const f = await fieldsOf($, d, n)
+      const file = n.kind === 'draft' ? undefined : await fileOf($, n)
+      const text = file ? String(await $.fs.read(file).catch(() => '')) : (f.base ?? '')
+      from = { agent: n.agent, model: f.model ?? n.model, description: f.description ?? '', prompt: f.prompt ?? '', ...(text ? { base: text } : {}) }
+    }
+  } else if (source.startsWith('file:') && NAME.test(source.slice(5))) {
+    const text = await $.fs.read(`${p.config}/agents/${source.slice(5)}.md`).then(String).catch(() => '')
+    if (text) {
+      const { meta, body } = parseAgent(text)
+      from = { agent: source.slice(5), model: isModel(meta.model) ? meta.model : 'inherit', description: meta.description ?? '', prompt: body, base: text }
+    }
+  }
+  if (!from) return say($, 'That agent is gone, so there is nothing to copy.')
+  const name = freeName(d, from.agent, 2)
+  await addDraft(
+    $,
+    { name, model: isModel(from.model) ? from.model : 'inherit', description: from.description, prompt: from.prompt || `You are ${name}, a copy of ${from.agent}.`, ...(from.base ? { base: from.base } : {}) },
+    `Added ${name}, a copy of ${from.agent}: Save writes its file.`,
+  )
+}
+
+/** Puts agents from files on the canvas, at free places: yours and the project's, or the agentgraph plugin's. */
+async function addAgents($: Api, which: 'add-mine' | 'import') {
+  const d = await current($)
+  const p = await where($)
+  const from = sources(p).filter(s => (which === 'import' ? s.kind === 'preset' : s.kind !== 'preset'))
+  // The starting team goes to its own places by the sun, with its groups; any other preset agent in rows. The bench stays off: Bring in adds one.
+  const ops: Op[] = which === 'import' ? await teamOps($, d.graph) : []
+  let g = d.graph
+  for (const op of ops) g = applyOp(g, op)
+  let i = g.nodes.filter(n => !isHub(n)).length
+  // In rows across the view, under the sun when it is in view, as in agentgraph's own layout.
+  const sun = g.nodes.find(isHub)
+  const top = sun && sun.y >= shown.y0 && sun.y < shown.y1 ? sun.y + NODE_ROWS : shown.y0 + 1
+  const across = Math.max(1, Math.floor((shown.x1 - shown.x0 - 4) / 14))
+  for (const s of from) {
+    for (const a of await agentsIn($, s.dir)) {
+      if (g.nodes.some(n => n.agent === a.name) || NOT_PLANETS.has(a.name) || (which === 'import' && SEATS.has(a.name))) continue
+      const spot = freeSpot(g, shown.x0 + 8 + (i % across) * 14, top + Math.floor(i / across) * 5, a.name)
+      i++
+      const id = newId(g)
+      const op: Op = { t: 'add', node: { id, agent: a.name, x: spot.x, y: spot.y, model: a.model, kind: s.kind, ...(s.kind === 'preset' && OTHER_MODEL.test(a.description) ? { warn: true } : {}) } }
+      ops.push(op)
+      g = applyOp(g, op)
+    }
+  }
+  await refreshTaken($)
+  if (ops.length === 0) return bump($, { sheet: 'none', note: which === 'import' ? 'The starting team is on the canvas already. Bring in adds one of the others.' : `No agent files to add: none in ${p.config}/agents${p.cwd ? ' or this project' : ''}.` })
+  commit(d, { t: 'batch', ops })
+  changed($, d)
+  await bump($, { sheet: 'none', note: `Added ${plural(ops.filter(op => op.t === 'add').length, 'agent')}. Drag one onto another to connect them.` })
+}
+
+/** Puts one agent of the team's bench on the canvas beside the sun, with its seat's settings. */
+async function bringIn($: Api, name: string) {
+  const d = await current($)
+  if (d.graph.nodes.some(n => n.agent === name)) return say($, `${name} is on the canvas already.`)
+  const planet = await planetOf($, name)
+  if (!planet) return say($, `There is no agent file called ${name}.`)
+  const spot = joinSpot(d.graph, name)
+  const id = newId(d.graph)
+  const u = await read($, ui)
+  await edit($, { t: 'add', node: { id, x: spot.x, y: spot.y, ...planet } }, { sel: { kind: 'node', ids: [id] }, pick: { id, n: u.pick.n + 1 }, sheet: 'none', note: `Brought in ${name}.` })
+}
+
+/**
+ * An agent the main chat started that is not on the canvas joins it beside the
+ * sun, for this session: no undo step, as nobody drew it. Only an agent with a
+ * file joins; Claude Code's built-in types have no role in the team.
+ */
+async function join($: Api, type: string): Promise<boolean> {
+  const name = shortType(type)
+  if (!NAME.test(name) || NOT_PLANETS.has(name)) return false
+  const d = await current($)
+  if (d.graph.nodes.some(n => n.agent === name)) return false
+  const planet = await planetOf($, name)
+  if (!planet) return false
+  const spot = joinSpot(d.graph, name)
+  let id = `${JOIN_ID}${name}`.slice(0, 48)
+  while (d.graph.nodes.some(n => n.id === id)) id = newId(d.graph)
+  const after = applyOp(d.graph, { t: 'add', node: { id, x: spot.x, y: spot.y, ...planet } })
+  if (after === d.graph) return false
+  d.graph = after
+  lastMove = undefined
+  changed($, d)
+  await say($, `${name} joined the graph: the main chat started it.`)
+  return true
+}
+
+/** Rings around the sun, in cells across and rows down: how many planets each holds. */
+const MAP_RINGS = [
+  { rx: 22, ry: 9, holds: 6 },
+  { rx: 36, ry: 15, holds: 10 },
+  { rx: 50, ry: 21, holds: 14 },
+  { rx: 64, ry: 27, holds: 18 },
+  { rx: 78, ry: 33, holds: 24 },
+] as const
+const REPORTS = 'reports back'
+
+/**
+ * The whole setup on the canvas, as one undo step: every agent file there is
+ * (yours, the project's and agentgraph's preset) in rings around the sun, and
+ * a line to the sun from each agent with no line of its own, as each reports
+ * back to Claude Code. Says what it did, and answers how many of each.
+ */
+async function mapSystem($: Api): Promise<{ added: number; linked: number }> {
+  const d = await current($)
+  const p = await where($)
+  await refreshTaken($)
+  const sun = d.graph.nodes.find(isHub)
+  const ops: Op[] = await teamOps($, d.graph)
+  let g = d.graph
+  for (const op of ops) g = applyOp(g, op)
+  const seated = ops.filter(op => op.t === 'add').length
+  const fresh: { name: string; model: string; kind: Kind; warn: boolean; seat?: Seat }[] = []
+  for (const s of sources(p)) for (const a of await agentsIn($, s.dir)) {
+    if (g.nodes.some(n => n.agent === a.name) || fresh.some(f => f.name === a.name) || NOT_PLANETS.has(a.name)) continue
+    const seat = s.kind === 'preset' ? SEATS.get(a.name) : undefined
+    fresh.push({ name: a.name, model: isModel(a.model) ? a.model : 'inherit', kind: s.kind, warn: s.kind === 'preset' && OTHER_MODEL.test(a.description), ...(seat ? { seat } : {}) })
+  }
+  const cx = sun?.x ?? shown.x0 + Math.round((shown.x1 - shown.x0) / 2)
+  const cy = sun?.y ?? shown.y0 + 6
+  let i = 0
+  for (const [k, ring] of MAP_RINGS.entries()) {
+    const here = fresh.slice(i, i + (k === MAP_RINGS.length - 1 ? fresh.length : ring.holds))
+    here.forEach((a, j) => {
+      const t = -Math.PI / 2 + (2 * Math.PI * j) / here.length + k * 0.4
+      const spot = freeSpot(g, cx + ring.rx * Math.cos(t), cy + ring.ry * Math.sin(t), a.name)
+      const st = a.seat
+      const op: Op = { t: 'add', node: { id: newId(g), agent: a.name, x: spot.x, y: spot.y, model: a.model, kind: a.kind, ...(a.warn ? { warn: true } : {}), ...(st ? { group: st.group, when: st.when, ...(st.pool ? { pool: st.pool } : {}), ...(st.up ? { up: st.up } : {}) } : {}) } }
+      ops.push(op)
+      g = applyOp(g, op)
+    })
+    i += here.length
+    if (i >= fresh.length) break
+  }
+  let linked = 0
+  if (sun) {
+    for (const n of g.nodes) {
+      if (isHub(n) || g.edges.some(e => e.from === n.id || e.to === n.id)) continue
+      const op: Op = { t: 'connect', edge: { id: newEdgeId(g), from: n.id, to: sun.id, text: REPORTS } }
+      ops.push(op)
+      g = applyOp(g, op)
+      linked++
+    }
+  }
+  const added = fresh.length + seated
+  if (ops.length === 0) {
+    await bump($, { sheet: 'none', note: 'Your whole setup is on the canvas already: every agent file, each with a line.' })
+    return { added, linked }
+  }
+  commit(d, { t: 'batch', ops })
+  changed($, d)
+  const said = [added && `${plural(added, 'agent')} from your files`, linked && `${plural(linked, 'line')} to ${HUB_NAME}`].filter(Boolean).join(' and ')
+  await bump($, { sel: NO_SEL, sheet: 'none', note: `Mapped your setup: ${said}. Drag between agents to connect them, or back for a loop; undo takes it all back.` })
+  return { added, linked }
+}
+
+async function fieldsOf($: Api, d: Doc, n: GNode): Promise<Fields> {
+  const key = `node:${n.id}:${n.agent}`
+  let f = fields.get(key)
+  if (f) return f
+  f = { name: n.agent, model: isModel(n.model) ? n.model : 'inherit', description: '', prompt: '' }
+  const file = n.kind === 'draft' ? undefined : await fileOf($, n)
+  if (file) {
+    const { meta, body } = parseAgent(String(await $.fs.read(file).catch(() => '')))
+    f = { ...f, description: meta.description ?? '', prompt: body }
+  }
+  fields.set(key, f)
+  return f
+}
+
+async function saveAgent($: Api, id: string) {
+  const d = await current($)
+  const p = await where($)
+  const n = nodeOf(d, id)
+  if (!n || isHub(n) || n.kind === 'preset' || n.kind === 'project') return
+  const f = await fieldsOf($, d, n)
+  const name = f.name!.trim()
+  if (!NAME.test(name)) return say($, 'A name is lowercase letters, digits and -, starting with a letter (planner, code-review).')
+  if (!isModel(f.model)) return say($, `Pick a model: ${MODELS.join(', ')}.`)
+  if (name !== n.agent && (taken.includes(name) || d.graph.nodes.some(m => m.agent === name))) return say($, `There is an agent called ${name} already.`)
+  const file = `${p.config}/agents/${name}.md`
+  const oldFile = n.kind === 'mine' ? `${p.config}/agents/${n.agent}.md` : undefined
+  // A draft keeps the settings of what it was made from: the verifier's, or the copied agent's.
+  const old = oldFile ? String(await $.fs.read(oldFile).catch(() => '')) : f.base
+  const description = f.description!.trim().replace(/\s+/g, ' ') || `${name}: an agent drawn in the agent graph.`
+  try {
+    await $.fs.write(file, agentText(old || undefined, name, description, f.model, f.prompt || `You are ${name}.`))
+  } catch (e) {
+    return say($, `Could not write ${file}: ${e instanceof Error ? e.message : String(e)}`)
+  }
+  const retired = oldFile && name !== n.agent ? await retire($, n.agent) : undefined
+  commit(d, { t: 'node', id, agent: name, model: f.model, kind: 'mine' }, retired)
+  fields.delete(`node:${n.id}:${n.agent}`)
+  taken = [...new Set([...taken, name])]
+  changed($, d)
+  await bump($, { note: `Saved ${tilde(p, file)}.` })
+}
+
+async function removeFile($: Api, id: string) {
+  const d = await current($)
+  const n = nodeOf(d, id)
+  if (!n || n.kind !== 'mine') return
+  const retired = await retire($, n.agent)
+  if (!retired) return say($, `Could not move ${n.agent}.md aside, so it is still there.`)
+  commit(d, { t: 'del', nodes: [id], edges: [] }, retired)
+  await refreshTaken($)
+  changed($, d)
+  await bump($, { sel: NO_SEL, sheet: 'none', note: `Moved ${n.agent}.md to agentgraph-panel/removed. Undo brings it back.` })
+}
+
+/** Applies an op made by a sheet, as one undo step. */
+async function edit($: Api, op: Op, more: Partial<PanelUi> = {}) {
+  const d = await current($)
+  if (commit(d, op)) changed($, d)
+  await bump($, more)
+}
+
+/** Draws the canvas again after it stopped. */
+async function restart($: Api) {
+  retryTimer?.cancel()
+  retryTimer = undefined
+  await update($, ui, u => (u.fault === '' ? u : { ...u, fault: '' }))
+  $.ui.invalidate('ui.render')
+}
+
+/** Picks an agent on the canvas too, as a click on it would. */
+async function pickNode($: Api, id: string) {
+  const u = await read($, ui)
+  await bump($, { sel: { kind: 'node', ids: [id] }, pick: { id, n: u.pick.n + 1 } })
+}
+
+// ---------------------------------------------------------------- loops
+
+const loopOf = (d: Doc, key: string) => ({ ...DEFAULT_LOOP, ...d.graph.loops[key] })
+
+/** A file the worker must write, as agentgraph takes one: a relative path in the project, on one line. */
+const isFile = (f: string) =>
+  f.length <= 200 && !/[\0-\x1f\\]/.test(f) && !/^[/~]/.test(f) && !/^[A-Za-z]:/.test(f) && f.split('/').every(part => part !== '' && part !== '.' && part !== '..')
+
+/** The loop's settings as the sheet shows them now (saved, then typed over), and what is wrong with them. */
+function loopDraft(d: Doc, c: Cycle): { cfg: LoopCfg; why: string } {
+  const f = fields.get(`loop:${c.key}`) ?? {}
+  const cfg: LoopCfg = { ...loopOf(d, c.key) }
+  let why = ''
+  const bad = (w: string) => void (why ||= w)
+  const num = (k: string, lo: number, hi: number, whole: boolean, rule: string): number | undefined => {
+    const raw = f[k]
+    if (raw === undefined) return undefined
+    const t = raw.trim()
+    if (t === '' && lo === 0) return 0
+    const v = Number(t)
+    if (t === '' || !Number.isFinite(v) || v < lo || v > hi || (whole && !Number.isInteger(v))) return void bad(rule)
+    return v
+  }
+  if (f.goal !== undefined) cfg.goal = f.goal
+  if (cfg.goal.length > GOAL_CHARS) bad(`Too long: the goal is ${thousands(cfg.goal.length)} of ${thousands(GOAL_CHARS)} characters.`)
+  if (f.check !== undefined) cfg.check = f.check.trim()
+  if (cfg.check.length > 500) bad('The check is a command of at most 500 characters.')
+  cfg.attempts = num('attempts', 1, 50, true, 'Attempts: a whole number from 1 to 50.') ?? cfg.attempts
+  cfg.maxCost = num('cost', 0.01, 10000, false, 'Most $: an amount from 0.01 to 10,000.') ?? cfg.maxCost
+  cfg.attemptSeconds = num('attemptSeconds', 0, 86400, true, 'Seconds per attempt: a whole number up to 86,400; 0 or empty for no limit.') ?? cfg.attemptSeconds
+  cfg.seconds = num('seconds', 0, 604800, true, 'Seconds in total: a whole number up to 604,800; 0 or empty for no limit.') ?? cfg.seconds
+  if (f.session !== undefined) cfg.session = f.session === 'fresh' ? 'fresh' : 'same'
+  if (f.worker !== undefined && c.nodes.includes(f.worker)) cfg.worker = f.worker
+  if (f.files !== undefined) {
+    const list = [...new Set(f.files.split('\n').map(x => x.trim()).filter(Boolean))]
+    const wrong = list.find(x => !isFile(x))
+    if (wrong !== undefined) bad(`${clip(wrong, 60)} is not a file in the project: write a relative path, without .. or ~.`)
+    if (list.length > FILES_MAX) bad(`At most ${FILES_MAX} files.`)
+    cfg.files = list
+  }
+  if (f.approval !== undefined) cfg.approval = f.approval === '1'
+  if (f.allowAsks !== undefined) cfg.allowAsks = f.allowAsks === '1'
+  return { cfg, why }
+}
+
+/** Saves what the loop's sheet holds; false (with the reason said) when a field is not right. */
+async function saveLoop($: Api, key: string, quiet = false): Promise<boolean> {
+  const d = await current($)
+  const c = cycles(d.graph).find(x => x.key === key)
+  if (!c) {
+    await say($, 'That loop is gone.')
+    return false
+  }
+  const { cfg, why } = loopDraft(d, c)
+  if (why) {
+    await say($, why)
+    return false
+  }
+  fields.delete(`loop:${key}`)
+  await edit($, { t: 'loop', key, cfg: cleanLoop(cfg) }, quiet ? {} : { note: `Saved the settings of loop ${c.n}.` })
+  return true
+}
+
+/** Why a loop cannot run now, or '' when it can. */
+function cannotRun(p: Paths, d: Doc, c: Cycle, cfg: LoopCfg): string {
+  if (!p.plugin) return 'Run is off: it needs the agentgraph plugin, which is not installed.'
+  if (!p.cwd || p.cwd === '/') return 'Run is off: this session has no project folder to run in.'
+  if (c.nodes.some(id => nodeOf(d, id)?.kind === 'draft')) return 'Save every agent in the loop first: a draft has no file to run.'
+  if (c.nodes.length === 1 && !cfg.check.trim()) return 'A loop on one agent needs a check command: it decides when the work is done.'
+  if (!cfg.goal.trim()) return 'Write the goal: what this run is for.'
+  return ''
+}
+
+/** Starts a run of a loop: with its saved settings (what the sheet holds is saved first), or, as a trial, with what the sheet holds, once. */
+async function runLoop($: Api, key: string, trial = false) {
+  const d = await current($)
+  const p = await where($)
+  const found = cycles(d.graph).find(x => x.key === key)
+  if (!found) return say($, 'That loop is gone.')
+  let cfg: LoopCfg
+  if (trial) {
+    const got = loopDraft(d, found)
+    if (got.why) return say($, got.why)
+    cfg = cleanLoop(got.cfg)
+  } else {
+    if (!(await saveLoop($, key, true))) return
+    cfg = loopOf(d, key)
+  }
+  const c = cycles(d.graph).find(x => x.key === key) ?? found
+  const why = cannotRun(p, d, c, cfg)
+  if (why) return say($, why)
+  syncTimer?.cancel()
+  await say($, 'Syncing, then starting the run…')
+  const flows = await sync($, d.slug)
+  const flow = flows?.[key]
+  if (!flow) return say($, 'The loop could not be synced to agentgraph, so it was not started.')
+  const got = await builder($, { op: 'loop-start', structure: structureOf(p, d.slug), flow, goal: cfg.goal, ...(trial ? { trial: cfg } : {}) })
+  if (got.error !== undefined) return say($, `Not started: ${got.error}`)
+  const run = (got.run ?? {}) as Record<string, unknown>
+  const row: RunRow = {
+    id: str(run.id),
+    key,
+    slug: d.slug,
+    flow,
+    status: str(run.status) || 'queued',
+    attempt: 0,
+    limit: cfg.attempts,
+    cost: -1,
+    seconds: 0,
+    costs: {},
+    phase: '',
+    asking: '',
+    question: '',
+    isSentBack: false,
+    isTrial: trial,
+    needsChoice: false,
+    reason: '',
+  }
+  await update($, runs, r => ({ list: [row, ...r.list.filter(x => x.id !== row.id)].slice(0, RUNS_KEPT) }))
+  await bump($, { sheet: 'runs', note: trial ? `Started a trial run ${row.id}: the saved loop is not changed.` : `Started run ${row.id} through Claude Code.` })
+  pollTimer ??= $.clock.every(POLL_MS, () => void poll($).catch(() => undefined))
+}
+
+const num0 = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
+const STATUSES = new Set(['running', 'completed', 'error'])
+/** What the builder says a run's turn is doing, as steps the canvas draws: newest first. Anything else is nothing. */
+function doingOf(v: unknown): RunRow['doing'] {
+  if (typeof v !== 'object' || v === null) return undefined
+  const { agent, calls } = v as { agent?: unknown; calls?: unknown }
+  if (typeof agent !== 'string' || !NAME.test(agent) || !Array.isArray(calls)) return undefined
+  const steps: LiveStep[] = []
+  for (const c of calls.slice(-6).reverse()) {
+    if (typeof c !== 'object' || c === null) continue
+    const { tool, input, status } = c as { tool?: unknown; input?: unknown; status?: unknown }
+    if (typeof tool !== 'string' || !tool) continue
+    const fields = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {}
+    steps.push({ ...stepOf(tool, fields), status: typeof status === 'string' && STATUSES.has(status) ? (status as LiveStep['status']) : 'running' })
+  }
+  return { agent, steps }
+}
+
+async function poll($: Api) {
+  const p = await where($)
+  const list = (await read($, runs)).list
+  const live = list.filter(r => ACTIVE.has(r.status))
+  if (live.length === 0) {
+    pollTimer?.cancel()
+    pollTimer = undefined
+    return
+  }
+  for (const r of live) {
+    const got = await builder($, { op: 'loop-status', structure: structureOf(p, r.slug), run: r.id }, 20000)
+    if (got.error !== undefined) continue
+    const s = (got.run ?? {}) as Record<string, unknown>
+    const costs: Record<string, number> = {}
+    if (typeof s.costs === 'object' && s.costs !== null) for (const [k, v] of Object.entries(s.costs as Record<string, unknown>)) if (typeof v === 'number' && Number.isFinite(v) && NAME.test(k)) costs[k] = v
+    const { doing: _was, ...was } = r
+    const now = doingOf(s.doing)
+    const next: RunRow = {
+      ...was,
+      ...(now ? { doing: now } : {}),
+      status: str(s.status) || r.status,
+      attempt: num0(s.attempt, r.attempt),
+      limit: num0(s.limit, 0) || r.limit,
+      cost: typeof s.cost === 'number' ? s.cost : r.cost,
+      seconds: num0(s.seconds, r.seconds),
+      costs: Object.keys(costs).length ? costs : r.costs,
+      phase: str(s.phase),
+      asking: str(s.asking),
+      question: str(s.question),
+      isSentBack: s.sentBack === true,
+      isTrial: r.isTrial || s.trial === true,
+      needsChoice: s.needsChoice === true,
+      reason: str(s.reason),
+    }
+    await update($, runs, v => ({ list: v.list.map(x => (x.id === r.id ? next : x)) }))
+  }
+}
+
+type RunAct = 'approve' | 'send-back' | 'stop' | 'pause' | 'resume' | 'redo' | 'accept'
+
+/** What a run's button does: answer it, pause it, go on with it, or stop it. */
+async function actOnRun($: Api, r: RunRow, act: RunAct) {
+  const p = await where($)
+  const base = { structure: structureOf(p, r.slug), run: r.id }
+  const note = (fields.get(`run:${r.id}`)?.note ?? '').trim()
+  const request =
+    act === 'approve'
+      ? { op: 'loop-answer', ...base, answer: 'approve' }
+      : act === 'send-back'
+        ? { op: 'loop-answer', ...base, answer: 'reject', ...(note ? { note } : {}) }
+        : act === 'stop'
+          ? r.status === 'waiting'
+            ? { op: 'loop-answer', ...base, answer: 'stop' }
+            : { op: 'loop-cancel', ...base }
+          : act === 'pause'
+            ? { op: 'loop-pause', ...base }
+            : { op: 'loop-resume', ...base, ...(act === 'redo' || act === 'accept' ? { choice: act } : {}) }
+  const got = await builder($, request)
+  if (got.error === undefined && act === 'send-back') fields.delete(`run:${r.id}`)
+  const done = { approve: 'Approved', 'send-back': 'Sent back', stop: 'Stopping', pause: 'Pausing', resume: 'Resumed', redo: 'Resumed, doing the step again,', accept: 'Resumed, keeping the step,' }[act]
+  await say($, got.error !== undefined ? `Not done: ${got.error}` : `${done} run ${r.id}.`)
+  if (got.error === undefined && (act === 'resume' || act === 'redo' || act === 'accept')) pollTimer ??= $.clock.every(POLL_MS, () => void poll($).catch(() => undefined))
+  await poll($)
+}
+
+// ---------------------------------------------------------------- paths
+
+/** A path's free-text name as a /command: lowercase words joined by -. */
+const commandOf = (name: string) =>
+  name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^[^a-z]+|-+$/g, '')
+    .slice(0, 32)
+    .replace(/-+$/, '')
+
+/** Why `name` cannot be this path's /command, or ''. */
+function commandProblem(d: Doc, p: Path, name: string): string {
+  if (!COMMAND_NAME.test(name)) return 'A /command is lowercase letters, digits and -, 2 to 32 of them, starting with a letter (ship-it).'
+  if (RESERVED.has(name)) return `/${name} is a Claude Code command already: pick another name.`
+  if (d.graph.paths.some(q => q.id !== p.id && q.command === name)) return `Another path is /${name} already.`
+  return ''
+}
+
+async function setPath($: Api, id: string, patch: Partial<Path>, note = '') {
+  const d = await current($)
+  const p = d.graph.paths.find(x => x.id === id)
+  if (!p) return say($, 'That path is gone.')
+  await edit($, { t: 'path', path: { ...p, ...patch } }, note ? { note } : {})
+}
+
+/** The toggle "Use as /command": on with the name typed (or one made from the path's name), off at once. */
+async function toggleCommand($: Api, id: string) {
+  const d = await current($)
+  const p = d.graph.paths.find(x => x.id === id)
+  if (!p) return say($, 'That path is gone.')
+  const f = fields.get(`path:${id}`) ?? {}
+  fields.set(`path:${id}`, f)
+  if (p.command || f.commandOn === '1') {
+    delete f.commandOn
+    delete f.command
+    if (!p.command) return bump($)
+    return setPath($, id, { command: '' }, `/${p.command} is off: its file is removed at the next sync.`)
+  }
+  const name = (f.command ?? '').trim() || commandOf(f.name ?? p.name)
+  if (name === '' || commandProblem(d, p, name)) {
+    f.commandOn = '1'
+    if (name) f.command = name
+    return bump($, { note: name ? commandProblem(d, p, name) : 'Name the /command, then press Enter.' })
+  }
+  delete f.commandOn
+  delete f.command
+  await setPath($, id, { command: name }, `The path runs as /${name} in Claude Code, from the next sync.`)
+}
+
+async function nameCommand($: Api, id: string, raw: string) {
+  const d = await current($)
+  const p = d.graph.paths.find(x => x.id === id)
+  if (!p) return say($, 'That path is gone.')
+  const name = raw.trim().replace(/^\//, '')
+  const why = commandProblem(d, p, name)
+  const f = fields.get(`path:${id}`) ?? {}
+  fields.set(`path:${id}`, f)
+  if (why) {
+    f.command = name
+    f.commandOn = '1'
+    return bump($, { note: why })
+  }
+  delete f.command
+  delete f.commandOn
+  await setPath($, id, { command: name }, `The path runs as /${name} in Claude Code, from the next sync.`)
+}
+
+/** The loop a path goes round, when it ends where it starts. */
+function loopOfPath(d: Doc, p: Path): Cycle | undefined {
+  if (p.nodes.length < 2 || p.nodes[0] !== p.nodes[p.nodes.length - 1]) return undefined
+  const key = cycleKey(pathEdges(d.graph, p))
+  return cycles(d.graph).find(c => c.key === key)
+}
+
+// ---------------------------------------------------------------- what the canvas says
+
+function cleanSel(d: Doc, raw: unknown): Pick {
+  const o = (typeof raw === 'object' && raw !== null ? raw : {}) as { kind?: unknown; ids?: unknown }
+  const ids = Array.isArray(o.ids) ? o.ids.filter((x): x is string => typeof x === 'string').slice(0, 200) : []
+  switch (o.kind) {
+    case 'node':
+    case 'nodes': {
+      const live = ids.filter(id => d.graph.nodes.some(n => n.id === id))
+      // Another chat, picked alone: its details show what it is doing.
+      if (live.length === 0 && ids.length === 1 && (chatsShown.has(ids[0]!) || sidesShown.has(ids[0]!) || helpersShown.has(ids[0]!))) return { kind: 'node', ids: [ids[0]!] }
+      return live.length === 0 ? NO_SEL : { kind: live.length === 1 ? 'node' : 'nodes', ids: live }
+    }
+    case 'edge':
+      return d.graph.edges.some(e => e.id === ids[0]) ? { kind: 'edge', ids: [ids[0]!] } : NO_SEL
+    case 'loop':
+      return cycles(d.graph).some(c => c.key === ids[0]) ? { kind: 'loop', ids: [ids[0]!] } : NO_SEL
+    case 'team':
+      return d.graph.teams.some(t => t.id === ids[0]) ? { kind: 'team', ids: [ids[0]!] } : NO_SEL
+    case 'path':
+      return d.graph.paths.some(p => p.id === ids[0]) ? { kind: 'path', ids: [ids[0]!] } : NO_SEL
+    default:
+      return NO_SEL
+  }
+}
+
+/**
+ * The graph as the canvas needs it: a line's text only as far as its label
+ * shows, and no loop, team or path settings beyond who works and what is drawn.
+ * A Client's props count toward the pane's 100,000 characters, and past them it unmounts.
+ */
+const forCanvas = (g: Graph): Graph => ({
+  ...g,
+  edges: g.edges.map(e => (e.text.length > 12 ? { ...e, text: e.text.slice(0, 12) } : e)),
+  loops: Object.fromEntries(Object.entries(g.loops).map(([k, c]) => [k, { ...c, check: '', goal: '', files: [] }])),
+  teams: g.teams.map(t => (t.text ? { ...t, text: '' } : t)),
+  paths: g.paths.map(p => (p.text ? { ...p, text: '' } : p)),
+})
+
+/** A loop's state as a word the canvas draws by its badge, from the newest run of it. */
+function stateOf(r: RunRow): string {
+  if (WORKING.has(r.status)) return r.phase === 'review' || r.phase === 'check' ? 'In review' : r.isSentBack ? 'Sent back' : r.attempt > 1 ? 'Revising' : 'Working'
+  if (r.status === 'waiting') return 'Waiting'
+  if (r.status === 'passed') return 'Done'
+  return STUCK.has(r.status) ? 'Stuck' : ''
+}
+
+type Loops = Awaited<ReturnType<Api['agent']['list']>>
+const moonId = (side: Side) => `${SIDE_ID}${side.id.replace(/[^A-Za-z0-9-]/g, '').slice(0, 40)}`
+const subId = (h: Helper) => `${SUB_ID}${h.id.replace(/[^A-Za-z0-9-]/g, '').slice(0, 40)}`
+const isAtWork = (a: Loops[number] | undefined) => a?.status === 'running' || a?.status === 'pending'
+/** Whether an agent type is a planet of the graph, by its whole name or its last word. */
+const planetOfType = (g: Graph) => {
+  const names = new Set(g.nodes.filter(n => !isHub(n)).map(n => n.agent))
+  return (type: string) => names.has(type) || names.has(shortType(type))
+}
+/** The side chats that run in this session as they stand now, oldest first: an ended one stays a while, still, and then leaves. */
+function sidesNow(agents: Loops, nowMs: number): Side[] {
+  const byId = new Map(agents.map(a => [a.id, a]))
+  for (const side of [...sides.values()]) {
+    side.busy = isAtWork(byId.get(side.id))
+    if (side.busy) side.doneAt = 0
+    else if (side.doneAt === 0) side.doneAt = nowMs
+    else if (nowMs - side.doneAt > SIDE_KEEP_MS) sides.delete(side.id)
+  }
+  return [...sides.values()].sort((a, b) => a.at - b.at)
+}
+/**
+ * The helpers as they stand now, oldest first. An agent at work that is no side chat and no planet of the graph joins
+ * (a fork nobody told this panel of is taken for the main chat's own, as the Agent tool's are); one whose type became
+ * a planet leaves; an ended one stays a while, still, and then leaves.
+ */
+function helpersNow(agents: Loops, nowMs: number, isPlanet: (type: string) => boolean): Helper[] {
+  const byId = new Map(agents.map(a => [a.id, a]))
+  // Oldest first: the first of a type of the graph's at work has its planet; each one more at once is a twin beside it.
+  const onPlanet = new Set<string>()
+  const atWork = agents.filter(a => isAtWork(a) && !sides.has(a.id)).sort((x, y) => (x.startTime || 0) - (y.startTime || 0))
+  for (const a of atWork) {
+    if (a.type === 'fork' || !isPlanet(a.type)) {
+      if (!helpers.has(a.id)) helpers.set(a.id, { id: a.id, label: oneLine(a.description || a.label || 'helper', 40), type: a.type, at: a.startTime || nowMs, busy: true, doneAt: 0, brief: '' })
+      continue
+    }
+    if (helpers.get(a.id)?.twin) continue
+    const t = shortType(a.type)
+    if (!onPlanet.has(t)) {
+      onPlanet.add(t)
+      continue
+    }
+    const taken = new Set([...helpers.values()].filter(h => h.twin === t).map(h => h.label))
+    let n = 2
+    while (taken.has(`${t} ${n}`)) n++
+    helpers.set(a.id, { id: a.id, label: `${t} ${n}`, type: a.type, twin: t, at: a.startTime || nowMs, busy: true, doneAt: 0, brief: briefs.get(a.id) || oneLine(a.description || '', 600) })
+  }
+  for (const h of [...helpers.values()]) {
+    h.busy = isAtWork(byId.get(h.id))
+    if (h.type !== 'fork' && !h.twin && isPlanet(h.type)) helpers.delete(h.id)
+    else if (h.busy) h.doneAt = 0
+    else if (h.doneAt === 0) h.doneAt = nowMs
+    else if (nowMs - h.doneAt > HELPER_KEEP_MS) helpers.delete(h.id)
+  }
+  return [...helpers.values()].sort((a, b) => a.at - b.at).slice(-HELPER_MAX)
+}
+/** Which side chats and helpers this session has and which of them work, as one string: the pane is drawn again when it changes. */
+const liveSig = (list: Side[], hs: Helper[]) => [...list.map(side => `${side.id}:${side.busy ? 1 : 0}`), '|', ...hs.map(h => `${h.id}:${h.busy ? 1 : 0}`)].join(',')
+
+async function canvasProps($: Api, d: Doc) {
+  const u = await read($, ui)
+  const all = (await read($, runs)).list
+  const mine = all.filter(r => r.slug === d.slug)
+  const loops = cycles(d.graph)
+  const live = mine.filter(r => ACTIVE.has(r.status))
+  const running = [...new Set(live.flatMap(r => loops.find(c => c.key === r.key)?.nodes ?? []))]
+  const active = [...new Set(mine.filter(r => WORKING.has(r.status)).flatMap(r => loops.find(c => c.key === r.key)?.edges ?? []))]
+  const byName = new Map(d.graph.nodes.map(n => [n.agent, n.id]))
+  const cost: Record<string, number> = {}
+  for (const r of mine)
+    for (const [agent, c] of Object.entries(r.costs)) {
+      const id = byName.get(agent)
+      if (id && c > 0) cost[id] = Math.round(((cost[id] ?? 0) + c) * 100) / 100
+    }
+  const states: Record<string, string> = {}
+  for (const r of mine) if (!(r.key in states) && loops.some(c => c.key === r.key)) states[r.key] = stateOf(r)
+  for (const k of Object.keys(states)) if (states[k] === '') delete states[k]
+  // Who a run waits on you for: the agent asking, else every agent of its loop.
+  const waiting = [
+    ...new Set(
+      mine
+        .filter(r => ATTENTION.has(r.status))
+        .flatMap(r => {
+          const id = r.asking ? byName.get(r.asking) : undefined
+          return id ? [id] : (loops.find(c => c.key === r.key)?.nodes ?? [])
+        }),
+    ),
+  ]
+  const spent = all.reduce((a, r) => a + (r.cost > 0 ? r.cost : 0), 0)
+  // What this session's loops are doing: the main chat on the sun, each running subagent on the planet of its type.
+  const lv = await read($, liveNow)
+  const hubId = d.graph.nodes.find(isHub)?.id
+  const doing: Record<string, LiveLoop> = {}
+  const main = lv.by.main
+  if (hubId && main) doing[hubId] = main
+  const agents = await $.agent.list().catch(() => [])
+  const idOfType = (type: string) => byName.get(type) ?? byName.get(type.slice(type.lastIndexOf(':') + 1))
+  // Side chats, forks of this chat the person made, circle the sun as moons: moving while they work, still for a while after.
+  const nowAt = Number(await $.clock.now().catch(() => 0)) || 0
+  let circling = sidesNow(agents, nowAt)
+  // Helpers, the subagents the main chat started that are no agents of the graph, are planets by the sun for as long.
+  const around = helpersNow(agents, nowAt, planetOfType(d.graph))
+  liveDrawn = liveSig(circling, around)
+  for (const a of agents) {
+    if (a.status !== 'running' || a.type === 'fork' || helpers.get(a.id)?.twin) continue
+    const id = idOfType(a.type)
+    if (!id || id === hubId) continue
+    if (!running.includes(id)) running.push(id)
+    const l = lv.by[a.id]
+    if (l && (!doing[id] || doing[id]!.at < l.at)) doing[id] = l
+  }
+  // A run started here: the agent whose turn it is, with that turn's newest call and the ones before.
+  for (const r of live) {
+    const id = r.doing ? byName.get(r.doing.agent) : undefined
+    const [newest, ...before] = r.doing?.steps ?? []
+    if (!id || id === hubId || !newest || doing[id]) continue
+    doing[id] = { ...newest, recent: before.slice(0, 5), at: 0 }
+    if (!running.includes(id)) running.push(id)
+  }
+  // The other chats linked to this one, beside the agents: their planets, who started whom, and what each is doing.
+  let graph = forCanvas(d.graph)
+  const minis: Record<string, { label: string; busy: boolean }[]> = {}
+  try {
+    const self = await meNow($)
+    const { list } = await readChats($)
+    const now = Number(await $.clock.now())
+    // The sun is lit for the whole of this chat's turn, from the prompt to the reply, not only while a tool runs.
+    if (hubId && self.status === 'running' && now - self.at < 10 * 60_000 && !running.includes(hubId)) running.push(hubId)
+    const read = list.some(c => c.id === self.id) ? list.map(c => (c.id === self.id ? self : c)) : [self, ...list]
+    // A record an older panel wrote says nothing of a fork: its transcript's first rows do.
+    const all: ChatRec[] = []
+    for (const c of read) {
+      const forkOf = c.id === self.id ? '' : await forkOfRec($, c).catch(() => '')
+      all.push(forkOf && !c.forkOf ? { ...c, forkOf } : c)
+    }
+    // The side chats the person made of this chat in the app: chats of their own, moons here.
+    const mine = namesOf(self)
+    const earlier = new Set(all.flatMap(c => c.was ?? []))
+    for (const c of all) {
+      if (c.id === self.id || !c.forkOf || !mine.has(c.forkOf) || earlier.has(c.id) || isStarted(all, c) || (c.status === 'ended' && now - c.at > SIDE_KEEP_MS)) continue
+      const busy = c.status === 'running' && now - c.at < 10 * 60_000
+      const does = busy && c.doing ? `${c.doing.verb}${c.doing.target ? ` ${c.doing.target}` : ''}` : ''
+      circling.push({ id: `c${c.id.replace(/^local-/, '')}`, label: oneLine(chatTitle(c), 40), at: c.startedAt, busy, doneAt: 0, brief: c.first, chat: c.id, ...(does ? { doing: does } : {}) })
+    }
+    const layer = chatLayer(d.graph, all, self.id, now)
+    chatsShown = new Map(layer.shown.map(c => [c.node, c]))
+    if (layer.nodes.length) {
+      graph = { ...graph, nodes: [...graph.nodes, ...layer.nodes], edges: [...graph.edges, ...layer.edges] }
+      for (const c of layer.shown) {
+        const r = c.rec
+        // A chat is a small sun with its own agents round it: the working ones move.
+        if (r?.agents?.length) minis[c.node] = r.agents.slice(0, MINI_MAX).map(a => ({ label: a.name.slice(0, 16), busy: a.busy && c.word === 'working' }))
+        if (!r || c.word !== 'working') continue
+        if (!running.includes(c.node)) running.push(c.node)
+        if (r.doing) doing[c.node] = { ...r.doing, status: 'running', recent: [], at: r.at }
+      }
+    }
+  } catch {
+    chatsShown = new Map()
+  }
+  circling = circling.sort((a, b) => a.at - b.at).slice(-SIDE_MAX)
+  sidesShown = new Map(circling.map(side => [moonId(side), side]))
+  helpersShown = new Map()
+  if (around.length) {
+    const placed: Graph = { ...graph, nodes: [...graph.nodes] }
+    for (const h of around) {
+      const key = subId(h)
+      const agent = chatName(h.label)
+      const home = h.twin ? placed.nodes.find(n => n.agent === h.twin && !n.id.startsWith(SUB_ID)) : undefined
+      const want = h.x !== undefined && h.y !== undefined ? { x: h.x, y: h.y } : home ? { x: home.x, y: home.y + NODE_ROWS } : joinSpot(placed, agent)
+      const at = freeSpot(placed, want.x, want.y, agent)
+      h.x = at.x
+      h.y = at.y
+      const model = home ? home.model : h.type === 'fork' ? 'helper' : shortType(h.type).toLowerCase().slice(0, 24)
+      placed.nodes.push({ id: key, agent, x: at.x, y: at.y, model, kind: 'preset' })
+      helpersShown.set(key, h)
+      if (!h.busy) continue
+      running.push(key)
+      const l = lv.by[h.id]
+      if (l) doing[key] = l
+    }
+    graph = placed
+  }
+  return {
+    graph,
+    ack: { nonce: lastNonce, seq: acked.get(lastNonce) ?? 0, log: logged.get(lastNonce) ?? 0 },
+    taken,
+    pick: u.pick,
+    running,
+    slug: d.slug,
+    // A blurred Box is refused by an engine that does not know the prop, as a mono Box is.
+    fine: await takesMono($),
+    vector: vectorOn,
+    sceneAck: { nonce: scene?.nonce ?? '', n: scene?.n ?? 0 },
+    activity: { working: all.filter(r => WORKING.has(r.status)).length, attention: all.filter(r => ATTENTION.has(r.status)).length, spent: Math.round(spent * 100) / 100, limit: 0, tokensIn: lv.tokensIn, tokensOut: lv.tokensOut },
+    cost,
+    active,
+    states,
+    waiting,
+    live: doing,
+    moons: circling.map(side => ({ id: moonId(side), label: side.label, busy: side.busy })),
+    minis,
+    ...(wheel ? { zoom: wheel } : {}), ...(fullRows > 0 ? { full: fullRows } : {}),
+  }
+}
+
+async function heard($: Api, data: unknown) {
+  const msg = (typeof data === 'object' && data !== null ? data : {}) as { nonce?: unknown; ops?: unknown; sel?: unknown; view?: unknown; log?: unknown; scene?: unknown }
+  const nonce = str(msg.nonce)
+  const v = (msg.view ?? {}) as Record<string, unknown>
+  const at = [v.x0, v.y0, v.x1, v.y1].map(Number)
+  if (at.every(n => Number.isInteger(n) && n >= 0 && n <= 10000) && at[2]! > at[0]! + 10 && at[3]! > at[1]! + 2) shown = { x0: at[0]!, y0: at[1]!, x1: at[2]!, y1: at[3]! }
+  const d = await current($)
+  if (!/^[a-z0-9]{1,12}$/.test(nonce)) return canvasProps($, d)
+  // A newer scene from this canvas: kept, and the pane drawn again to show it; an empty one, the graph too big for it, shows none.
+  const sc = (typeof msg.scene === 'object' && msg.scene !== null ? msg.scene : {}) as { n?: unknown; svg?: unknown; w?: unknown; h?: unknown }
+  const [sw, sh] = [Number(sc.w), Number(sc.h)]
+  if (
+    typeof sc.n === 'number' && Number.isInteger(sc.n) && sc.n > 0 &&
+    typeof sc.svg === 'string' && (sc.svg === '' || sc.svg.startsWith('<svg')) && sc.svg.length <= 131072 &&
+    sw > 0 && sw <= 20000 && sh > 0 && sh <= 20000 &&
+    (scene?.nonce !== nonce || sc.n > scene.n)
+  ) {
+    scene = { nonce, n: sc.n, svg: sc.svg, w: sw, h: sh }
+    $.ui.invalidate('ui.render')
+  }
+  let seen = acked.get(nonce) ?? 0
+  let isChanged = false
+  let isRedrawn = false
+  let draft = ''
+  const cmds: string[] = []
+  const lines: string[] = []
+  let heardLog = logged.get(nonce) ?? 0
+  for (const item of Array.isArray(msg.log) ? msg.log.slice(-40) : []) {
+    const { n, line } = (item ?? {}) as { n?: unknown; line?: unknown }
+    if (typeof n !== 'number' || !Number.isInteger(n) || n <= heardLog || typeof line !== 'string') continue
+    heardLog = n
+    lines.push(`canvas ${nonce} ${line.slice(0, 200)}`)
+  }
+  logged.set(nonce, heardLog)
+  const now = Number(await $.clock.now().catch(() => NaN))
+  for (const item of Array.isArray(msg.ops) ? msg.ops.slice(0, 500) : []) {
+    const seq = (item as { seq?: unknown }).seq
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq <= seen) continue
+    seen = seq
+    const raw = (item as { op?: unknown }).op
+    const op = validOp(raw)
+    if (!op) {
+      const t = str((raw as { t?: unknown } | null)?.t).slice(0, 20) || '?'
+      lines.push(`op ${seq} ${t} refused: not an op the canvas may send, or malformed`)
+      continue
+    }
+    if (op.t === 'undo' || op.t === 'redo') {
+      const ok = await undo($, d, op.t === 'undo')
+      if (ok) isChanged = isRedrawn = true
+      lines.push(`op ${seq} ${op.t} ${ok ? 'applied' : `refused: nothing to ${op.t}`}`)
+    } else if (op.t === 'cmd') {
+      cmds.push(op.cmd)
+      lines.push(`op ${seq} ${opLine(op)} taken`)
+    } else if (op.t === 'move' && mergeMove(d, op, now)) {
+      isChanged = true
+      lines.push(`op ${seq} ${opLine(op)} applied, one undo step with the move before`)
+    } else if (commit(d, op)) {
+      isChanged = true
+      if (op.t === 'move') lastMove = { step: d.undo[d.undo.length - 1]!, at: now }
+      if (op.t === 'add' && op.node.kind === 'draft') draft = op.node.id
+      lines.push(`op ${seq} ${opLine(op)} applied`)
+    } else lines.push(`op ${seq} ${opLine(op)} refused: it changes nothing here (already so, or it names what is gone)`)
+  }
+  await log($, lines)
+  acked.set(nonce, seen)
+  lastNonce = nonce
+  if (isChanged) changed($, d)
+  // A message without a pick in it (only ops) leaves the pick as it is.
+  const sel = msg.sel === undefined ? undefined : cleanSel(d, msg.sel)
+  const said = JSON.stringify(sel)
+  const isNewSel = sel !== undefined && said !== heardSel.get(nonce)
+  if (sel !== undefined) heardSel.set(nonce, said)
+  const u = await read($, ui)
+  const next: Partial<PanelUi> = {}
+  if (sel && isNewSel && said !== JSON.stringify(u.sel)) {
+    next.sel = sel
+    next.note = ''
+    // Nothing picked any more: the details of what was picked go.
+    if (sel.kind === 'none' && u.sheet === 'details') next.sheet = 'none'
+    // A side chat or a helper, picked: what it is and the way to open it show at once.
+    if (sel.kind === 'node' && (sidesShown.has(sel.ids[0]!) || helpersShown.has(sel.ids[0]!))) next.sheet = 'details'
+  }
+  if (draft) {
+    next.sel = { kind: 'node', ids: [draft] }
+    next.sheet = 'details'
+    next.note = 'Name it, pick its model, and Save.'
+  }
+  if (isRedrawn || Object.keys(next).length > 0) await update($, ui, w => ({ ...w, ...next, rev: w.rev + (isRedrawn ? 1 : 0) }))
+  for (const cmd of cmds) {
+    if (cmd === 'add-mine' || cmd === 'import') await addAgents($, cmd)
+    else if (cmd === 'add' || cmd === 'runs') await toSheet($, cmd, true)
+    else if (cmd === 'details') await toSheet($, 'details')
+    else if (cmd === 'close') await toSheet($, 'none')
+    else if (cmd === 'focus') {
+      const w = await toSheet($, 'details')
+      void $.ui.focus({ requestId: PANE, key: firstField(w.sel) }).catch(() => undefined)
+    }
+  }
+  return canvasProps($, d)
+}
+
+/** Opens a sheet under the canvas; `toggle` closes it when it is the one open. */
+const toSheet = ($: Api, sheet: Sheet, toggle = false) =>
+  update($, ui, w => {
+    const want: Sheet = toggle && w.sheet === sheet ? 'none' : sheet
+    return w.sheet === want ? w : { ...w, sheet: want }
+  })
+
+const firstField = (sel: Pick) =>
+  sel.kind === 'node' ? 'name' : sel.kind === 'edge' ? 'edge-text' : sel.kind === 'loop' ? 'goal' : sel.kind === 'team' ? 'team-name' : sel.kind === 'path' ? 'path-name' : 'graph-name'
+
+// ---------------------------------------------------------------- drawing the sheets
+
+const tilde = (p: Paths, file: string) => (p.home && file.startsWith(`${p.home}/`) ? `~${file.slice(p.home.length)}` : file)
+
+/** The pieces every sheet is made of: its title with the ✕ that closes it, a muted section head, a row, a toggle. */
+function kit($: Api, el: El) {
+  const { Box, Text, Button } = el
+  const label = (t: string) => (
+    <Text size="caption" weight="semibold" dimColor>
+      {t.toUpperCase()}
+    </Text>
+  )
+  return {
+    head: (t: string) => (
+      <Box justifyContent="space-between" alignItems="center">
+        {label(t)}
+        <Button key="close" label="✕" plain dimColor role="dismiss" onPress={() => bump($, { sheet: 'none' })} />
+      </Box>
+    ),
+    section: (t: string, ...kids: RenderChildren[]) => (
+      <Box flexDirection="column">
+        {label(t)}
+        {kids}
+      </Box>
+    ),
+    row: (...kids: RenderChildren[]) => (
+      <Box gap={1} flexWrap="wrap" alignItems="center">
+        {kids}
+      </Box>
+    ),
+    toggle: (key: string, on: boolean, text: string, flip: () => unknown) => <Button key={key} label={`${on ? '☑' : '☐'} ${text}`} plain onPress={flip} />,
+    hint: (t: string) => (
+      <Text dimColor wrap="wrap">
+        {t}
+      </Text>
+    ),
+  }
+}
+
+function addSheet($: Api, el: El, d: Doc, p: Paths, mine: string[]): RenderNode {
+  const { Box, Button, Select } = el
+  const k = kit($, el)
+  const onCanvas = d.graph.nodes.filter(n => !isHub(n))
+  const copies = [
+    ...onCanvas.map(n => ({ value: `node:${n.id}`, label: `Copy of ${n.agent}` })),
+    ...mine.filter(name => !onCanvas.some(n => n.agent === name)).map(name => ({ value: `file:${name}`, label: `Copy of ${name}` })),
+  ].sort((a, b) => a.label.localeCompare(b.label))
+  // The team's agents that are not on the canvas: the main chat brings one in when it starts it, or you do here.
+  const bench = BENCH.filter(seat => !onCanvas.some(n => n.agent === seat.name))
+  return (
+    <Box flexDirection="column" gap={1}>
+      {k.head('Add')}
+      {k.row(
+        <Button key="add-blank" label="Blank agent" variant="secondary" onPress={() => addBlank($)} />,
+        <Button key="add-verifier" label="Verifier" variant="secondary" onPress={() => addVerifier($)} />,
+        copies.length > 0 && <Select key="add-copy" value="" options={[{ value: '', label: 'Copy of…' }, ...copies]} onSelect={v => (v ? addCopy($, v) : undefined)} />,
+      )}
+      {bench.length > 0 && (
+        <Select key="bring-in" value="" options={[{ value: '', label: 'Bring in…' }, ...bench.map(seat => ({ value: seat.name, label: `${seat.name} · ${seat.group}` }))]} onSelect={v => (v ? bringIn($, v) : undefined)} />
+      )}
+      {k.row(
+        <Button key="add-all" label="◎ Your whole setup" variant="primary" onPress={() => void mapSystem($)} />,
+        <Button key="add-mine" label="Your agents" variant="secondary" onPress={() => addAgents($, 'add-mine')} />,
+        <Button key="import" label="The team" variant="secondary" onPress={() => addAgents($, 'import')} />,
+      )}
+    </Box>
+  )
+}
+
+/** The runs of a graph that touched these agents (or this loop), newest first, one line each. */
+function history(el: El, d: Doc, list: RunRow[], keep: (r: RunRow) => boolean): RenderNode {
+  const { Box, Text } = el
+  const rows = list.filter(r => r.slug === d.slug && keep(r)).slice(0, 5)
+  if (rows.length === 0) return <Text dimColor>No runs yet</Text>
+  return (
+    <Box flexDirection="column">
+      {rows.map(r => (
+        <Text wrap="truncate-end">
+          {[r.id, statusWord(r), attempts(r), elapsed(r.seconds), money(r.cost)].filter(Boolean).join(' · ')}
+        </Text>
+      ))}
+    </Box>
+  )
+}
+
+const attempts = (r: RunRow) => `${r.attempt} of ${r.limit > 0 ? r.limit : '?'} attempts`
+
+function statusWord(r: RunRow): string {
+  switch (r.status) {
+    case 'queued':
+      return 'Queued'
+    case 'running':
+      return r.phase === 'review' ? 'In review' : r.phase === 'check' ? 'Checking' : r.isSentBack ? 'Sent back' : 'Working'
+    case 'waiting':
+      return 'Waiting for you'
+    case 'paused':
+      return 'Paused'
+    case 'passed':
+      return 'Passed'
+    case 'failed':
+      return 'Failed'
+    case 'limit':
+      return 'Out of attempts'
+    case 'cancelled':
+      return 'Stopped'
+    case 'interrupted':
+      return 'Interrupted'
+    default:
+      return r.status ? `${r.status[0]!.toUpperCase()}${r.status.slice(1).replace(/_/g, ' ')}` : 'Unknown'
+  }
+}
+
+async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): Promise<RenderNode> {
+  const { Box, Text, Button, Input, Select } = el
+  const k = kit($, el)
+  const p = await where($)
+  const g = d.graph
+  const peers = (dir: 'in' | 'out') => {
+    const es = g.edges.filter(e => (dir === 'in' ? e.to === n.id : e.from === n.id))
+    if (es.length === 0) return <Text dimColor>None</Text>
+    return es.map(e => {
+      const peer = dir === 'in' ? e.from : e.to
+      const text = `${peer === n.id ? '↻ itself' : who(d, peer)}${e.text ? ` · ${clip(e.text, 48)}` : ''}`
+      return <Button key={`${dir}-${e.id}`} label={text} plain onPress={() => pickNode($, peer)} />
+    })
+  }
+  const teamWord = (t: Team) => (t.kind === 'council' ? 'Council' : 'Workforce')
+  const teamLabel = (t: Team) => (t.name.toLowerCase() === teamWord(t).toLowerCase() ? teamWord(t) : `${teamWord(t)} ${t.name}`)
+  const openTeam = (t: Team) => <Button key={`open-team-${t.id}`} label={teamLabel(t)} variant="secondary" onPress={() => bump($, { sel: { kind: 'team', ids: [t.id] } })} />
+  if (isHub(n)) {
+    const managed = g.teams.filter(t => t.lead === HUB)
+    return (
+      <Box flexDirection="column" gap={1}>
+        {k.head('Agent')}
+        <Box flexDirection="column">
+          <Text bold>{HUB_NAME}</Text>
+          {k.hint('This session. A path can end here, when an agent reports back; none starts here.')}
+        </Box>
+        {managed.length > 0 && k.section('Manages', k.row(...managed.map(openTeam)))}
+        {g.edges.some(e => e.to === n.id) && k.section('Receives from', peers('in'))}
+      </Box>
+    )
+  }
+  const f = await fieldsOf($, d, n)
+  const isReadOnly = n.kind === 'preset' || n.kind === 'project'
+  const team = g.teams.find(t => t.lead === n.id || t.members.includes(n.id))
+  const set = (key: string) => (v: string) => void (f[key] = v)
+  const from = n.kind === 'draft' ? 'draft, not saved yet' : n.kind === 'mine' ? tilde(p, `${p.config}/agents/${n.agent}.md`) : n.kind === 'project' ? `.claude/agents/${n.agent}.md, read-only` : "the team's agent, read-only"
+  const runsOf = list.filter(r => r.slug === d.slug && r.costs[n.agent] !== undefined)
+  const spent = runsOf.reduce((a, r) => a + (r.costs[n.agent] ?? 0), 0)
+  const inLoop = new Set(cycles(g).filter(c => c.nodes.includes(n.id)).map(c => c.key))
+  const others = g.nodes.filter(o => !isHub(o) && o.id !== n.id)
+  const handTo = g.nodes.filter(o => o.id !== n.id && !g.edges.some(e => e.from === n.id && e.to === o.id))
+  // What the file says beyond the line on when to use it, cut short: the sheet is for the agent's place, not its whole text.
+  const said = (n.when && f.description!.startsWith(n.when) ? f.description!.slice(n.when.length).replace(/^[.\s]+/, '') : f.description!).trim()
+  // Who takes over: an agent on the canvas, or the one its seat names though it has not joined yet.
+  const ups = [...new Set([...others.map(o => o.agent), ...(n.up ? [n.up] : [])])]
+  const past = history(el, d, list, r => r.costs[n.agent] !== undefined || inLoop.has(r.key))
+  const hasPast = list.some(r => r.slug === d.slug && (r.costs[n.agent] !== undefined || inLoop.has(r.key)))
+  return (
+    <Box flexDirection="column" gap={1}>
+      {k.head('Agent')}
+      <Box flexDirection="column">
+        <Box key="agent-line" gap={1} alignItems="center" flexWrap="wrap">
+          <Text bold>{n.agent}</Text>
+          <Text dimColor wrap="truncate-middle">
+            {[isReadOnly ? n.model : '', from].filter(Boolean).join(' · ')}
+          </Text>
+        </Box>
+        {n.warn === true && <Text color={WARN}>⚠ its description names another vendor's model; here it runs on Claude</Text>}
+        {isReadOnly && said !== '' && (
+          <Text dimColor wrap="wrap">
+            {clip(said, 140)}
+          </Text>
+        )}
+        {n.id.startsWith(JOIN_ID) && <Text dimColor>Joined when the main chat started it. New chats start without it.</Text>}
+      </Box>
+      {!isReadOnly && (
+        <Box flexDirection="column" gap={1}>
+          <Input key="name" label="Name" value={f.name} placeholder="planner" onInput={set('name')} onSubmit={set('name')} />
+          {k.section('Model', <Select key="model" value={f.model} options={MODELS.map(m => ({ value: m, label: m }))} onSelect={v => void ((f.model = v), bump($))} />)}
+          <Input key="description" label="Description" rows={2} value={f.description} placeholder="What it does, when to use it" onInput={set('description')} onSubmit={set('description')} />
+          <Input key="prompt" label="Prompt" rows={4} value={f.prompt} placeholder="How it works" onInput={set('prompt')} onSubmit={set('prompt')} />
+        </Box>
+      )}
+      {k.section(
+        'Role',
+        <Input key={`when-${n.id}`} label="Use when" rows={2} value={n.when ?? ''} placeholder="The work Claude Code sends this agent" onSubmit={v => edit($, { t: 'node', id: n.id, when: v.trim().slice(0, WHEN_MAX) })} />,
+        <Box key="team-row" gap={1} flexWrap="wrap" alignItems="center">
+          <Select key="group" value={n.group ?? ''} options={[{ value: '', label: 'No group' }, ...groupsOf(g, n.group).map(v => ({ value: v, label: v }))]} onSelect={v => edit($, { t: 'node', id: n.id, group: v })} />
+          <Select key="pool" value={String(n.pool ?? 1)} options={Array.from({ length: POOL_MAX }, (_, i) => ({ value: String(i + 1), label: i === 0 ? 'One at a time' : `×${i + 1} at once` }))} onSelect={v => edit($, { t: 'node', id: n.id, pool: Number(v) > 1 ? Number(v) : 0 })} />
+          <Select key="up" value={n.up ?? ''} options={[{ value: '', label: 'Stuck: nobody' }, ...ups.map(o => ({ value: o, label: `Stuck → ${o}` }))]} onSelect={v => edit($, { t: 'node', id: n.id, up: v })} />
+        </Box>,
+      )}
+      {k.section(
+        'Loops and hand-offs',
+        <Box key="build-row" flexDirection="column" gap={1}>
+          <Box key="loop-self-row">
+            <Button key="loop-self" label={g.edges.some(e => e.from === n.id && e.to === n.id) ? '↻ Its work loop' : '↻ Work loop on itself'} variant="secondary" onPress={() => makeLoop($, n.id)} />
+          </Box>
+          {others.length > 0 && (
+            <Select key="loop-with" label="Review loop with" value="" options={[{ value: '', label: 'Pick an agent…' }, ...others.map(o => ({ value: o.id, label: o.agent }))]} onSelect={v => (v ? makeLoop($, n.id, v) : undefined)} />
+          )}
+          {handTo.length > 0 && (
+            <Select key="hand-to" label="Hand off to" value="" options={[{ value: '', label: 'Pick an agent…' }, ...handTo.map(o => ({ value: o.id, label: isHub(o) ? HUB_NAME : o.agent }))]} onSelect={v => (v ? edit($, { t: 'connect', edge: { id: newEdgeId(g), from: n.id, to: v, text: '' } }) : undefined)} />
+          )}
+        </Box>,
+      )}
+      {k.row(
+        !isReadOnly && <Button key="save" label="Save" variant="primary" onPress={() => saveAgent($, n.id)} />,
+        team && openTeam(team),
+        isReadOnly && <Button key="own-copy" label="Make my own copy" variant="secondary" onPress={() => addCopy($, `node:${n.id}`)} />,
+        <Button key="remove" label="Remove" variant="secondary" onPress={() => edit($, { t: 'del', nodes: [n.id], edges: [] }, { sel: NO_SEL, sheet: 'none' })} />,
+        n.kind === 'mine' && <Button key="retire" label="Delete file" variant="secondary" onPress={() => removeFile($, n.id)} />,
+      )}
+      {g.edges.some(e => e.to === n.id) && k.section('Receives from', peers('in'))}
+      {g.edges.some(e => e.from === n.id) && k.section('Hands to', peers('out'))}
+      {runsOf.length > 0 && k.section('Spent', <Text>{`${money(spent)} in ${plural(runsOf.length, 'run')}`}</Text>)}
+      {hasPast && k.section('History', past)}
+    </Box>
+  )
+}
+
+function edgeDetails($: Api, el: El, d: Doc, id: string): RenderNode {
+  const { Box, Text, Button, Input } = el
+  const k = kit($, el)
+  const e = d.graph.edges.find(x => x.id === id)
+  if (!e) return <Box flexDirection="column">{k.head('Hand-off')}<Text dimColor>That line is gone.</Text></Box>
+  const a = who(d, e.from)
+  const b = who(d, e.to)
+  const c = cycles(d.graph).find(l => l.edges.includes(e.id))
+  return (
+    <Box flexDirection="column" gap={1}>
+      {k.head('Hand-off')}
+      <Text bold>{`${e.from === e.to ? `${a} ↻` : `${a} → ${b}`}${c ? ` · loop ${c.n}` : ''}`}</Text>
+      <Input key="edge-text" label="Hand-off" rows={2} value={e.text} placeholder={`What ${a} tells ${b}`} onSubmit={v => edit($, { t: 'edge', id: e.id, text: v.slice(0, 2000) })} />
+      {k.row(
+        e.from !== e.to && e.to !== HUB && <Button key="reverse" label="Reverse" variant="secondary" onPress={() => edit($, { t: 'edge', id: e.id, reverse: true })} />,
+        <Button key="delete-edge" label="Delete" variant="secondary" onPress={() => edit($, { t: 'del', nodes: [], edges: [e.id] }, { sel: NO_SEL, sheet: 'none' })} />,
+      )}
+    </Box>
+  )
+}
+
+function pathDetails($: Api, el: El, d: Doc, id: string): RenderNode {
+  const { Box, Text, Button, Input } = el
+  const k = kit($, el)
+  const p = d.graph.paths.find(x => x.id === id)
+  if (!p) return <Box flexDirection="column">{k.head('Path')}<Text dimColor>That path is gone.</Text></Box>
+  const f = fields.get(`path:${id}`) ?? {}
+  fields.set(`path:${id}`, f)
+  const keep = (key: string) => (v: string) => void (f[key] = v)
+  const isOn = p.command !== '' || f.commandOn === '1'
+  const loop = loopOfPath(d, p)
+  const text = f.text ?? p.text
+  const label = pathLabel(d.graph, { ...p, name: '' })
+  const said = d.notes.filter(n => n.includes(pathLabel(d.graph, p)) || (p.command !== '' && n.includes(`/${p.command}`)))
+  return (
+    <Box flexDirection="column" gap={1}>
+      {k.head('Path')}
+      <Text bold wrap="wrap">
+        {label}
+      </Text>
+      <Input key="path-name" label="Name" value={f.name ?? p.name} placeholder="ship-it" onInput={keep('name')} onSubmit={v => (delete f.name, setPath($, id, { name: v.trim().slice(0, 60) }))} />
+      <Input
+        key="path-text"
+        label="Instruction"
+        rows={3}
+        value={text}
+        placeholder="What the agents on this path do, in order"
+        onInput={keep('text')}
+        onSubmit={v => {
+          if (v.length > PATH_TEXT) return say($, `Too long: ${thousands(v.length)} of ${thousands(PATH_TEXT)} characters.`)
+          delete f.text
+          return setPath($, id, { text: v })
+        }}
+      />
+      {text.length > PATH_TEXT * 0.9 && <Text color={text.length > PATH_TEXT ? WARN : undefined} dimColor={text.length <= PATH_TEXT}>{`${thousands(text.length)} of ${thousands(PATH_TEXT)}`}</Text>}
+      {k.toggle('path-command', isOn, 'Use as /command', () => toggleCommand($, id))}
+      {isOn && (
+        <Input key="command-name" label="/" value={f.command ?? p.command} placeholder={commandOf(p.name) || 'ship-it'} onInput={keep('command')} onSubmit={v => nameCommand($, id, v)} />
+      )}
+      {p.command !== '' && k.hint(`/${p.command} <goal> runs this path from the prompt. Its file is in Claude Code's commands folder.`)}
+      {said.map(n => (
+        <Text color={WARN} wrap="wrap">
+          {n}
+        </Text>
+      ))}
+      {k.row(
+        loop && <Button key="run-path" label="Run" variant="primary" onPress={() => runPath($, p.id)} />,
+        <Button key="delete-path" label="Delete" variant="secondary" onPress={() => edit($, { t: 'unpath', id: p.id }, { sel: NO_SEL, sheet: 'none' })} />,
+      )}
+      {blocksSection($, el, d, d.flows[`path:${p.id}`], p.nodes.filter(n => n !== HUB).map(n => nodeOf(d, n)?.agent ?? n), 'path', p.id)}
+    </Box>
+  )
+}
+
+// ---------------------------------------------------------------- blocks: a loop body built from control blocks (agentgraph blocks)
+
+type Bk = Record<string, unknown>
+type BlockRun = { run: string; status: string; reason: string }
+type BlocksEntry = { blocks: Bk | null; problem: string; runs: BlockRun[]; at: number; error: string }
+type BkAt = (string | number)[]
+
+const BK_FRESH_MS = 15000
+const BK_KINDS = ['agent', 'judge', 'check', 'branch', 'parallel', 'for_each', 'escalate', 'call'] as const
+type BkKind = (typeof BK_KINDS)[number]
+const BK_WORDS: Record<BkKind, string> = { agent: 'Agent', judge: 'Judge', check: 'Check', branch: 'If / else', parallel: 'At once', for_each: 'For each', escalate: 'Escalate', call: 'Call a flow' }
+const BK_MARK: Record<BkKind, string> = { agent: '◆', judge: '⚖', check: '✓', branch: '⑂', parallel: '⇉', for_each: '∀', escalate: '⇡', call: '↪' }
+/** What each block in the palette starts as; an agent or judge starts on the flow's first agent. */
+function bkTemplate(kind: BkKind, agent: string): Bk {
+  switch (kind) {
+    case 'agent':
+      return { kind: 'agent', agent, task: 'Work toward the goal: {goal}' }
+    case 'judge':
+      return { kind: 'agent', agent, task: 'Judge the work against the goal from the files themselves.', verdict: true, session: 'fresh' }
+    case 'check':
+      return { kind: 'check', command: '' }
+    case 'branch':
+      return { kind: 'branch', if: { last: 'fail' }, then: [], else: [] }
+    case 'parallel':
+      return { kind: 'parallel', join: 'all', lanes: [[], []] }
+    case 'for_each':
+      return { kind: 'for_each', items: ['first'], as: 'item', body: [] }
+    case 'escalate':
+      return { kind: 'escalate', ladder: [{ after: 0, body: [] }, { after: 2, body: [] }] }
+    case 'call':
+      return { kind: 'call', flow: '' }
+  }
+}
+
+const bkData = new Map<string, BlocksEntry>()
+const bkLoading = new Set<string>()
+const bkRuns = new Map<string, Bk>()
+let bkOpen = ''
+
+const isBk = (v: unknown): v is Bk => typeof v === 'object' && v !== null && !Array.isArray(v)
+const bkKind = (b: Bk): BkKind => (b.kind === 'agent' && b.verdict === true ? 'judge' : (BK_KINDS as readonly string[]).includes(String(b.kind)) ? (b.kind as BkKind) : 'agent')
+const bkText = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : String(v))
+
+/** Reads a flow's blocks and block runs into the cache, then draws again. */
+async function bkLoad($: Api, slug: string, fid: string, force = false) {
+  const had = bkData.get(fid)
+  if (bkLoading.has(fid) || (!force && had && Date.now() - had.at < BK_FRESH_MS)) return
+  bkLoading.add(fid)
+  try {
+    const p = await where($)
+    const got = await builder($, { op: 'blocks-read', structure: structureOf(p, slug), flow: fid }, 30000)
+    bkData.set(fid, {
+      blocks: isBk(got.blocks) ? got.blocks : null,
+      problem: str(got.problem),
+      runs: Array.isArray(got.runs) ? (got.runs as BlockRun[]) : [],
+      at: Date.now(),
+      error: got.error ?? '',
+    })
+    if (bkOpen && (bkData.get(fid)?.runs ?? []).some(r => r.run === bkOpen)) await bkReadRun($, slug, bkOpen, false)
+  } finally {
+    bkLoading.delete(fid)
+  }
+  await redraw($)
+}
+
+async function bkReadRun($: Api, slug: string, run: string, draw = true) {
+  const p = await where($)
+  const got = await builder($, { op: 'blocks-status', structure: structureOf(p, slug), run }, 20000)
+  bkRuns.set(run, got.error !== undefined ? { error: got.error } : isBk(got.run) ? got.run : {})
+  if (draw) await bump($)
+}
+
+/** The draft of a flow's blocks: what the sheet holds, else what is saved, as JSON text. */
+function bkDraftText(fid: string): string {
+  const f = fields.get(`blocks:${fid}`)
+  if (f?.json !== undefined) return f.json
+  const saved = bkData.get(fid)?.blocks
+  if (!saved) return ''
+  const { version: _v, flow: _f, ...rest } = saved
+  return JSON.stringify(rest, null, 2)
+}
+
+function bkParse(text: string): { doc: Bk | null; why: string } {
+  if (!text.trim()) return { doc: null, why: '' }
+  try {
+    const doc: unknown = JSON.parse(text)
+    return isBk(doc) ? { doc, why: '' } : { doc: null, why: 'The blocks must be one JSON object.' }
+  } catch (e) {
+    return { doc: null, why: `Not valid JSON yet: ${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+const bkNew = (): Bk => ({ repeat: { attempts: 5, until: 'body' }, body: [] })
+
+/** The value at `at` inside `doc` (a sequence, a block or a field). */
+function bkGet(doc: Bk, at: BkAt): unknown {
+  let v: unknown = doc
+  for (const step of at) v = Array.isArray(v) ? v[step as number] : isBk(v) ? v[step as string] : undefined
+  return v
+}
+
+/** Changes the draft of a flow's blocks: parses it (an empty draft starts a new one), runs `fn` on it, and keeps the result. */
+function bkChange($: Api, fid: string, fn: (doc: Bk) => void, draw = true): unknown {
+  const f = fields.get(`blocks:${fid}`) ?? {}
+  fields.set(`blocks:${fid}`, f)
+  const text = bkDraftText(fid)
+  const { doc, why } = bkParse(text)
+  if (why) return say($, 'Fix the JSON before changing the blocks.')
+  const next = doc ?? bkNew()
+  if (!Array.isArray(next.body)) next.body = []
+  fn(next)
+  f.json = JSON.stringify(next, null, 2)
+  return draw ? bump($) : undefined
+}
+
+async function bkWrite($: Api, slug: string, fid: string, request: Record<string, unknown>, said: string) {
+  await say($, 'Working…')
+  const p = await where($)
+  const got = await builder($, { ...request, structure: structureOf(p, slug), flow: fid }, 60000)
+  if (got.error !== undefined) return say($, `Not done: ${got.error}`)
+  const f = fields.get(`blocks:${fid}`)
+  if (f) delete f.json
+  bkData.set(fid, { blocks: isBk(got.blocks) ? got.blocks : null, problem: str(got.problem), runs: Array.isArray(got.runs) ? (got.runs as BlockRun[]) : [], at: Date.now(), error: '' })
+  return say($, said)
+}
+
+async function bkStart($: Api, slug: string, fid: string) {
+  const f = fields.get(`blocks:${fid}`) ?? {}
+  const draft = bkDraftText(fid)
+  const saved = bkData.get(fid)?.blocks
+  if (!saved) return say($, 'Save the blocks first.')
+  if (f.json !== undefined && bkParse(draft).doc && JSON.stringify(bkParse(draft).doc) !== bkDraftOfSaved(saved)) return say($, 'Save your edits first: a run uses the saved blocks.')
+  const p = await where($)
+  if (!p.cwd) return say($, 'This session has no folder for the run to work in.')
+  await say($, 'Starting the blocks…')
+  const got = await builder($, { op: 'blocks-start', structure: structureOf(p, slug), flow: fid, goal: (f.goal ?? '').trim() }, 90000)
+  if (got.error !== undefined) return say($, `Not started: ${got.error}`)
+  bkOpen = str(got.run)
+  await bkLoad($, slug, fid, true)
+  return say($, `Started block run ${bkOpen}.`)
+}
+
+function bkDraftOfSaved(saved: Bk): string {
+  const { version: _v, flow: _f, ...rest } = saved
+  return JSON.stringify(rest)
+}
+
+/** What a block does, in a line. */
+function bkWhat(b: Bk): string {
+  const kind = bkKind(b)
+  const cond = isBk(b.if) ? b.if : {}
+  const what =
+    kind === 'agent' || kind === 'judge'
+      ? `${bkText(b.agent) || '?'}: ${bkText(b.task).split('\n')[0]}`
+      : kind === 'check'
+        ? bkText(b.command) || 'no command yet'
+        : kind === 'call'
+          ? `${bkText(b.flow) || 'no flow yet'}${b.goal ? ` · ${bkText(b.goal)}` : ''}`
+          : kind === 'branch'
+            ? `if ${cond.last ? `the last block ${cond.last === 'pass' ? 'passed' : 'failed'}` : `${bkText(cond.block)} ${cond.is === 'pass' ? 'passed' : 'failed'}`}`
+            : kind === 'parallel'
+              ? `${Array.isArray(b.lanes) ? b.lanes.length : 0} lanes · join ${bkText(b.join) || 'all'}`
+              : kind === 'for_each'
+                ? `${bkText(b.as) || 'item'} in ${Array.isArray(b.items) ? b.items.map(bkText).join(', ') : ''}`
+                : `${Array.isArray(b.ladder) ? b.ladder.length : 0} rungs`
+  return clip(`${what}${b.id ? ` #${bkText(b.id)}` : ''}${b.keep_going ? ' · keeps going' : ''}`, 140)
+}
+
+/** The sequences a block holds: [label, where it is]. */
+function bkMouths(b: Bk, at: BkAt): [string, BkAt][] {
+  const kind = bkKind(b)
+  if (kind === 'branch') return [['then', [...at, 'then']], ['else', [...at, 'else']]]
+  if (kind === 'parallel') return (Array.isArray(b.lanes) ? b.lanes : []).map((_, i) => [`lane ${i + 1}`, [...at, 'lanes', i]] as [string, BkAt])
+  if (kind === 'for_each') return [['each', [...at, 'body']]]
+  if (kind === 'escalate')
+    return (Array.isArray(b.ladder) ? b.ladder : []).map((r, i) => [`from attempt ${(Number(isBk(r) ? r.after : 0) || 0) + 1}`, [...at, 'ladder', i, 'body']] as [string, BkAt])
+  return []
+}
+
+/** Every sequence in the draft a palette block can go into, outermost first. */
+function bkTargets(doc: Bk | null): { value: string; label: string }[] {
+  const out = [{ value: '["body"]', label: 'the main steps' }]
+  const walk = (seq: unknown, at: BkAt, name: string, depth: number) => {
+    if (!Array.isArray(seq) || depth > 3) return
+    seq.forEach((b, i) => {
+      if (!isBk(b)) return
+      for (const [label, inner] of bkMouths(b, [...at, i])) {
+        const here = `${name}${name ? ' › ' : ''}${BK_WORDS[bkKind(b)]} ${i + 1} · ${label}`
+        out.push({ value: JSON.stringify(inner), label: here })
+        walk(bkGet(doc!, inner), inner, here, depth + 1)
+      }
+    })
+  }
+  if (doc) walk(doc.body, ['body'], '', 0)
+  return out
+}
+
+/** What each kind of block does, as the add menu says it. */
+const BK_SAYS: Record<BkKind, string> = {
+  agent: 'one agent takes a turn',
+  judge: 'an agent whose verdict passes or fails',
+  check: 'a command that must pass',
+  branch: 'one way if the step before passed, another if it failed',
+  parallel: 'lanes that run at the same time',
+  for_each: 'the same steps for each item',
+  escalate: 'stronger steps on later attempts',
+  call: 'another flow, run as one step',
+}
+const isBkKind = (v: string): v is BkKind => (BK_KINDS as readonly string[]).includes(v)
+
+/** The blocks sections opened, by graph and the loop or path they are on: shut, each is one line saying what it holds. */
+const bkShown = new Set<string>()
+
+function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: string[], who: 'loop' | 'path', of: string): RenderNode {
+  const { Box, Text, Button, Input, Select } = el
+  const k = kit($, el)
+  const place = `${d.slug}|${who}|${of}`
+  const isShown = bkShown.has(place)
+  const what = who === 'loop' ? 'each attempt' : 'this path'
+  const opener = (summary: string) => (
+    <Button key="bk-show" label={`${isShown ? '▾' : '▸'} Blocks · ${summary}`} plain onPress={() => (isShown ? bkShown.delete(place) : bkShown.add(place), bump($))} />
+  )
+  if (!fid)
+    return (
+      <Box key="bk" flexDirection="column" gap={1}>
+        {opener('not in agentgraph yet')}
+        {isShown && (
+          <Box flexDirection="column" gap={1} paddingLeft={2}>
+            {k.hint(`Blocks build ${what} from steps. This ${who} is not in agentgraph yet: save its agents, then it syncs.`)}
+            <Box>
+              <Button key="bk-sync" label="Sync now" variant="secondary" onPress={async () => (await sync($, d.slug), bump($))} />
+            </Box>
+          </Box>
+        )}
+      </Box>
+    )
+  const entry = bkData.get(fid)
+  void bkLoad($, d.slug, fid)
+  const f = fields.get(`blocks:${fid}`) ?? {}
+  fields.set(`blocks:${fid}`, f)
+  const draft = bkDraftText(fid)
+  const { doc, why } = bkParse(draft)
+  const isEdited = f.json !== undefined && (!entry?.blocks || !doc || JSON.stringify(doc) !== bkDraftOfSaved(entry.blocks))
+  const runs = entry?.runs ?? []
+  const isLive = runs.some(r => r.status === 'queued' || r.status === 'running')
+  const savedSteps = entry?.blocks && Array.isArray(entry.blocks.body) ? entry.blocks.body.length : 0
+  const summary = !entry
+    ? 'reading…'
+    : entry.error
+      ? 'could not be read'
+      : `${entry.blocks ? `${plural(savedSteps, 'step')} saved` : `none: build ${what} from steps`}${isEdited ? ' · edits not saved' : ''}${isLive ? ' · running' : ''}`
+  if (!isShown)
+    return (
+      <Box key="bk" flexDirection="column">
+        {opener(summary)}
+      </Box>
+    )
+  const targets = bkTargets(doc)
+  const target = f.target && targets.some(t => t.value === f.target) ? f.target : '["body"]'
+  const allAgents = [...new Set([...agents, ...d.graph.nodes.filter(n => !isHub(n) && n.kind !== 'draft').map(n => n.agent)])]
+  const flowIds = [...new Set(Object.values(d.flows))].filter(x => x !== fid)
+  const flowLabel = (id: string) => {
+    const pid = Object.entries(d.flows).find(([key, v]) => v === id && key.startsWith('path:'))?.[0]?.slice(5)
+    const path = pid ? d.graph.paths.find(x => x.id === pid) : undefined
+    return path ? `${pathLabel(d.graph, path)} (${id})` : id
+  }
+  const set = (at: BkAt, field: string, value: unknown, draw = true) =>
+    bkChange(
+      $,
+      fid,
+      doc => {
+        const b = bkGet(doc, at)
+        if (!isBk(b)) return
+        if (value === undefined || value === '') delete b[field]
+        else b[field] = value
+      },
+      draw,
+    )
+  const move = (at: BkAt, by: number) =>
+    bkChange($, fid, doc => {
+      const seq = bkGet(doc, at.slice(0, -1))
+      const i = at[at.length - 1] as number
+      if (!Array.isArray(seq) || i + by < 0 || i + by >= seq.length) return
+      ;[seq[i], seq[i + by]] = [seq[i + by], seq[i]]
+      f.open = [...at.slice(0, -1), i + by].join('.')
+    })
+  const drop = (at: BkAt) =>
+    bkChange($, fid, doc => {
+      const seq = bkGet(doc, at.slice(0, -1))
+      if (Array.isArray(seq)) seq.splice(at[at.length - 1] as number, 1)
+      f.open = ''
+    })
+  const add = (kind: BkKind) =>
+    bkChange($, fid, x => {
+      const into = JSON.parse(target) as BkAt
+      const seq = bkGet(x, into)
+      const block = bkTemplate(kind, agents[0] ?? allAgents[0] ?? '')
+      if (Array.isArray(seq)) seq.push(block)
+      else if (Array.isArray(x.body)) x.body.push(block)
+      f.open = Array.isArray(seq) ? `${into.join('.')}.${seq.length - 1}` : `body.${Array.isArray(x.body) ? x.body.length - 1 : 0}`
+    })
+  // One step: a line that opens it (its kind, then what it does), its fields and moves when open, and the steps it holds.
+  const row = (b: Bk, at: BkAt, depth: number): RenderChildren => {
+    const kind = bkKind(b)
+    const addr = at.join('.')
+    const ofBlock: RenderChildren[] = []
+    if (kind === 'agent' || kind === 'judge') {
+      ofBlock.push(
+        <Select key={`bk-agent-${addr}`} label="Agent" value={bkText(b.agent)} options={[...(allAgents.includes(bkText(b.agent)) ? [] : [{ value: bkText(b.agent), label: bkText(b.agent) || 'Pick an agent…' }]), ...allAgents.map(a => ({ value: a, label: a }))]} onSelect={v => set(at, 'agent', v)} />,
+        <Input key={`bk-task-${addr}`} label="Task" rows={2} value={bkText(b.task)} placeholder="What this turn does; {goal} is the run's goal" onInput={v => void set(at, 'task', v, false)} onSubmit={v => set(at, 'task', v)} />,
+        k.toggle(`bk-fresh-${addr}`, b.session === 'fresh', 'In a fresh session', () => set(at, 'session', b.session === 'fresh' ? undefined : 'fresh')),
+        k.toggle(`bk-verdict-${addr}`, b.verdict === true, 'Judges: its verdict passes or fails the step', () => set(at, 'verdict', b.verdict === true ? undefined : true)),
+      )
+    } else if (kind === 'check') {
+      ofBlock.push(<Input key={`bk-command-${addr}`} label="Command" value={bkText(b.command)} placeholder="npm test" onInput={v => void set(at, 'command', v, false)} onSubmit={v => set(at, 'command', v)} />)
+    } else if (kind === 'call') {
+      ofBlock.push(
+        <Select key={`bk-flow-${addr}`} label="Flow" value={bkText(b.flow)} options={[{ value: '', label: 'Pick a flow…' }, ...flowIds.map(id => ({ value: id, label: flowLabel(id) }))]} onSelect={v => set(at, 'flow', v)} />,
+        <Input key={`bk-goal-${addr}`} label="Goal" value={bkText(b.goal)} placeholder="Its goal (default: this run's)" onInput={v => void set(at, 'goal', v, false)} onSubmit={v => set(at, 'goal', v)} />,
+      )
+    } else if (kind === 'branch') {
+      const cond = isBk(b.if) ? b.if : {}
+      ofBlock.push(
+        <Select key={`bk-if-${addr}`} label="When" value={cond.last === 'pass' ? 'pass' : 'fail'} options={[{ value: 'fail', label: 'the step before failed' }, { value: 'pass', label: 'the step before passed' }]} onSelect={v => set(at, 'if', { last: v })} />,
+      )
+    } else if (kind === 'parallel') {
+      const lanes = Array.isArray(b.lanes) ? b.lanes : []
+      ofBlock.push(
+        <Select key={`bk-join-${addr}`} label="Passes when" value={b.join === 'any' ? 'any' : 'all'} options={[{ value: 'all', label: 'every lane passes' }, { value: 'any', label: 'any lane passes' }]} onSelect={v => set(at, 'join', v)} />,
+        <Box key={`bk-par-${addr}`} gap={1} alignItems="center">
+          <Text dimColor>{plural(lanes.length, 'lane')}</Text>
+          {lanes.length < 8 && <Button key={`bk-lane-${addr}`} label="+ Lane" plain onPress={() => set(at, 'lanes', [...lanes, []])} />}
+          {lanes.length > 2 && <Button key={`bk-unlane-${addr}`} label="− Lane" plain onPress={() => set(at, 'lanes', lanes.slice(0, -1))} />}
+        </Box>,
+      )
+    } else if (kind === 'for_each') {
+      const items = Array.isArray(b.items) ? b.items.map(bkText) : []
+      ofBlock.push(
+        <Input key={`bk-items-${addr}`} label="Items" value={items.join(', ')} placeholder="api, web, docs" onInput={v => void set(at, 'items', v.split(',').map(x => x.trim()).filter(Boolean), false)} onSubmit={v => set(at, 'items', v.split(',').map(x => x.trim()).filter(Boolean))} />,
+        <Input key={`bk-as-${addr}`} label="Each is called" value={bkText(b.as) || 'item'} placeholder="item" onInput={v => void set(at, 'as', v.trim(), false)} onSubmit={v => set(at, 'as', v.trim())} />,
+        k.toggle(`bk-each-par-${addr}`, b.parallel === true, 'Run the items at the same time', () => set(at, 'parallel', b.parallel === true ? undefined : true)),
+      )
+    } else if (kind === 'escalate') {
+      const ladder = Array.isArray(b.ladder) ? b.ladder.filter(isBk) : []
+      const last = Number(ladder[ladder.length - 1]?.after ?? 0) || 0
+      ofBlock.push(
+        <Box key={`bk-rungs-${addr}`}>
+          <Button key={`bk-rung-${addr}`} label="+ Rung" plain onPress={() => set(at, 'ladder', [...ladder, { after: last + 2, body: [] }])} />
+        </Box>,
+      )
+    }
+    ofBlock.push(k.toggle(`bk-keep-${addr}`, b.keep_going === true, 'Keep going when it fails', () => set(at, 'keep_going', b.keep_going === true ? undefined : true)))
+    const isOpen = f.open === addr
+    const seq = doc ? bkGet(doc, at.slice(0, -1)) : undefined
+    const i = at[at.length - 1] as number
+    const count = Array.isArray(seq) ? seq.length : 0
+    return (
+      <Box key={`bk-row-${addr}`} flexDirection="column">
+        <Box gap={1} alignItems="center">
+          <Button key={`bk-open-${addr}`} label={`${isOpen ? '▾' : '▸'} ${BK_MARK[kind]} ${BK_WORDS[kind]}`} plain onPress={() => ((f.open = isOpen ? '' : addr), bump($))} />
+          <Text dimColor wrap="truncate-end">
+            {bkWhat(b)}
+          </Text>
+        </Box>
+        {isOpen && (
+          <Box flexDirection="column" gap={1} paddingLeft={2} marginBottom={1}>
+            {ofBlock}
+            <Box key={`bk-moves-${addr}`} gap={2}>
+              {i > 0 && <Button key={`bk-up-${addr}`} label="↑ Up" plain dimColor onPress={() => move(at, -1)} />}
+              {i < count - 1 && <Button key={`bk-down-${addr}`} label="↓ Down" plain dimColor onPress={() => move(at, 1)} />}
+              <Button key={`bk-del-${addr}`} label="✕ Remove" plain dimColor onPress={() => drop(at)} />
+            </Box>
+          </Box>
+        )}
+        {depth < 4 &&
+          bkMouths(b, at).map(([label, inner]) => {
+            const held = doc ? bkGet(doc, inner) : undefined
+            const kids = Array.isArray(held) ? held.filter(isBk) : []
+            return (
+              <Box key={`bk-mouth-${inner.join('.')}`} flexDirection="column" paddingLeft={2}>
+                <Text dimColor>{`${label}${kids.length ? '' : ' · empty'}`}</Text>
+                <Box flexDirection="column" paddingLeft={2}>
+                  {kids.slice(0, 40).map((kb, j) => row(kb, [...inner, j], depth + 1))}
+                </Box>
+              </Box>
+            )
+          })}
+      </Box>
+    )
+  }
+  const repeat = doc && isBk(doc.repeat) ? doc.repeat : {}
+  const check = doc && isBk(doc.check) ? bkText(doc.check.command) : ''
+  const until = repeat.until === 'check' ? 'check' : 'body'
+  const body = doc && Array.isArray(doc.body) ? doc.body.filter(isBk) : []
+  const isRaw = f.raw === '1'
+  const setCheck = (v: string, draw = true) => bkChange($, fid, x => void (v.trim() ? (x.check = { ...(isBk(x.check) ? x.check : {}), command: v }) : delete x.check), draw)
+  return (
+    <Box key="bk" flexDirection="column" gap={1}>
+      {opener(summary)}
+      <Box flexDirection="column" gap={1} paddingLeft={2}>
+        {k.hint(`Build ${what} from steps instead of one prompt: agent turns, judges, checks, if / else, lanes at once, and more.`)}
+        {entry?.error && <Text color={WARN} wrap="wrap">{entry.error}</Text>}
+        {entry?.problem && <Text color={WARN} wrap="wrap">{`The saved blocks cannot be used: ${entry.problem}`}</Text>}
+        {!entry && <Text dimColor>Reading the blocks…</Text>}
+        {doc &&
+          who === 'loop' &&
+          k.section(
+            'Repeat',
+            <Box key="bk-repeat" flexDirection="column" gap={1}>
+              <Input key="bk-attempts" label="Attempts" value={bkText(repeat.attempts) || '5'} placeholder="5" onSubmit={v => bkChange($, fid, x => void (x.repeat = { ...(isBk(x.repeat) ? x.repeat : {}), attempts: Math.max(1, Math.min(50, Math.round(Number(v)) || 5)) }))} />
+              <Select key="bk-until" label="Until" value={until} options={[{ value: 'body', label: 'the steps pass' }, { value: 'check', label: 'a check passes' }]} onSelect={v => bkChange($, fid, x => void (x.repeat = { ...(isBk(x.repeat) ? x.repeat : {}), until: v }))} />
+              {until === 'check' && <Input key="bk-check" label="Check" value={check} placeholder="npm test" onInput={v => void setCheck(v, false)} onSubmit={v => setCheck(v)} />}
+            </Box>,
+          )}
+        {doc &&
+          k.section(
+            'Steps',
+            <Box key="bk-tree" flexDirection="column">
+              {body.length === 0 && <Text dimColor wrap="wrap">None yet: add one below, or start from the drawing.</Text>}
+              {body.slice(0, 60).map((b, i) => row(b, ['body', i], 1))}
+            </Box>,
+          )}
+        {!doc && entry && !why && k.hint('No steps yet: add one below, or start from the drawing.')}
+        {!why &&
+          k.section(
+            'Add a step',
+            <Box key="bk-palette" flexDirection="column" gap={1}>
+              {targets.length > 1 && <Select key="bk-target" label="Into" value={target} options={targets} onSelect={v => ((f.target = v), bump($))} />}
+              <Select key="bk-add" value="" options={[{ value: '', label: 'Choose a block…' }, ...BK_KINDS.map(kind => ({ value: kind, label: `${BK_MARK[kind]} ${BK_WORDS[kind]} · ${BK_SAYS[kind]}` }))]} onSelect={v => (isBkKind(v) ? add(v) : undefined)} />
+            </Box>,
+          )}
+        <Box key="bk-actions" flexDirection="column">
+          {k.row(
+            <Button
+              key="bk-save"
+              label="Save blocks"
+              variant={isEdited ? 'primary' : 'secondary'}
+              onPress={() => {
+                const got = bkParse(bkDraftText(fid))
+                if (!got.doc) return say($, got.why || 'There are no blocks to save.')
+                return bkWrite($, d.slug, fid, { op: 'blocks-save', blocks: got.doc }, 'Blocks saved.')
+              }}
+            />,
+            <Button key="bk-init" label={entry?.blocks ? 'Replace with the drawing' : 'Start from the drawing'} variant="secondary" onPress={() => bkWrite($, d.slug, fid, { op: 'blocks-init', ...(check ? { check } : {}) }, `Blocks drawn from ${agents.join(' → ')}. Add a check to repeat until it passes.`)} />,
+          )}
+          {k.row(
+            isEdited && <Button key="bk-discard" label="Discard edits" plain onPress={() => (delete f.json, bump($))} />,
+            entry?.blocks && <Button key="bk-remove" label="Remove blocks" plain dimColor onPress={() => bkWrite($, d.slug, fid, { op: 'blocks-remove' }, 'Blocks removed.')} />,
+            k.toggle('bk-raw', isRaw || why !== '', 'Edit as JSON', () => ((f.raw = isRaw ? '' : '1'), bump($))),
+          )}
+          {isEdited && k.hint('Not saved yet: a run uses the saved blocks.')}
+        </Box>
+        {(isRaw || why !== '') && <Input key={`bk-json-${fid}`} label="JSON" rows={8} value={draft} placeholder='{"repeat": {"attempts": 5, "until": "body"}, "body": []}' onInput={v => void (f.json = v)} onSubmit={v => ((f.json = v), bump($))} />}
+        {why && <Text color={WARN} wrap="wrap">{why}</Text>}
+        {entry?.blocks &&
+          k.section(
+            'Run the blocks',
+            <Box key="bk-run" flexDirection="column" gap={1}>
+              <Input key="bk-goal" label="Goal" value={f.goal ?? ''} placeholder={entry.blocks.goal ? `saved: ${clip(bkText(entry.blocks.goal), 40)}` : 'What this run is for'} onInput={v => void (f.goal = v)} onSubmit={v => ((f.goal = v), bkStart($, d.slug, fid))} />
+              <Box>
+                <Button key="bk-start" label="Run blocks" variant="primary" onPress={() => bkStart($, d.slug, fid)} />
+              </Box>
+            </Box>,
+          )}
+        {runs.length > 0 &&
+          k.section(
+            'Block runs',
+            <Box key="bk-runs" flexDirection="column">
+              {runs.map(r => {
+                const isOpen = bkOpen === r.run
+                const detail = bkRuns.get(r.run)
+                const steps = detail && Array.isArray(detail.steps) ? detail.steps.filter(isBk) : []
+                const live = r.status === 'queued' || r.status === 'running'
+                return (
+                  <Box key={`bk-run-${r.run}`} flexDirection="column">
+                    <Box gap={1} alignItems="center">
+                      <Button
+                        key={`bk-open-run-${r.run}`}
+                        label={`${isOpen ? '▾' : '▸'} ${r.run} · ${r.status}${r.reason && !/^(the check exited 0|the body passed)$/.test(r.reason) ? ` · ${clip(r.reason, 60)}` : ''}`}
+                        plain
+                        onPress={async () => {
+                          bkOpen = isOpen ? '' : r.run
+                          if (bkOpen) await bkReadRun($, d.slug, r.run)
+                          else await bump($)
+                        }}
+                      />
+                      {live && <Button key={`bk-cancel-${r.run}`} label="Cancel" plain onPress={async () => { const p = await where($); const got = await builder($, { op: 'blocks-cancel', structure: structureOf(p, d.slug), run: r.run }); await say($, got.error !== undefined ? `Not cancelled: ${got.error}` : 'Cancel requested.'); await bkLoad($, d.slug, fid, true) }} />}
+                      {live && <Button key={`bk-refresh-${r.run}`} label="Refresh" plain onPress={() => bkLoad($, d.slug, fid, true)} />}
+                    </Box>
+                    {isOpen && detail?.error !== undefined && <Text color={WARN}>{bkText(detail.error)}</Text>}
+                    {isOpen &&
+                      steps.slice(-40).map(s => (
+                        <Text dimColor wrap="truncate-end">
+                          {`  attempt ${bkText(s.attempt)} · ${bkText(s.path)} · ${s.kind === 'agent' ? `${s.verdict ? 'judge' : 'agent'} ${bkText(s.agent)}` : s.kind === 'check' ? 'check' : `call ${bkText(s.flow)}`} · ${bkText(s.outcome) || 'running'}`}
+                        </Text>
+                      ))}
+                  </Box>
+                )
+              })}
+            </Box>,
+          )}
+      </Box>
+    </Box>
+  )
+}
+
+/** Run on a path that is a loop: the loop's run; with no goal yet, its settings open on the goal. */
+async function runPath($: Api, id: string) {
+  const d = await current($)
+  const p = d.graph.paths.find(x => x.id === id)
+  const c = p && loopOfPath(d, p)
+  if (!c) return say($, 'That path is not a loop, so it has no run.')
+  const { cfg } = loopDraft(d, c)
+  if (!cfg.goal.trim()) {
+    await bump($, { sel: { kind: 'loop', ids: [c.key] }, sheet: 'details', note: 'Write the goal: what this run is for. Then Run.' })
+    void $.ui.focus({ requestId: PANE, key: 'goal' }).catch(() => undefined)
+    return
+  }
+  await runLoop($, c.key)
+}
+
+/** The loops whose settings are open, by graph and loop: shut, they are one line saying what they are. */
+const loopOpen = new Set<string>()
+
+async function loopDetails($: Api, el: El, d: Doc, key: string, list: RunRow[]): Promise<RenderNode> {
+  const { Box, Text, Button, Input, Select } = el
+  const k = kit($, el)
+  const p = await where($)
+  const c = cycles(d.graph).find(l => l.key === key)
+  if (!c) return <Box flexDirection="column">{k.head('Loop')}<Text dimColor>That loop is gone.</Text></Box>
+  const names = c.nodes.map(id => nodeOf(d, id)?.agent ?? '?')
+  const isWork = c.nodes.length === 1
+  const f = fields.get(`loop:${key}`) ?? {}
+  fields.set(`loop:${key}`, f)
+  const { cfg, why: wrong } = loopDraft(d, c)
+  const saved = loopOf(d, key)
+  const keep = (name: string) => (v: string) => void (f[name] = v)
+  const goalLen = (f.goal ?? saved.goal).length
+  const onGoal = (v: string) => {
+    const was = (f.goal ?? saved.goal).length
+    f.goal = v
+    // The count shows from 3,600 characters: draw again only when what it says changes.
+    if (was >= GOAL_WARN || v.length >= GOAL_WARN) void bump($)
+  }
+  const flip = (name: 'approval' | 'allowAsks', now: boolean) => () => {
+    f[name] = now ? '' : '1'
+    return bump($)
+  }
+  const why = cannotRun(p, d, c, cfg)
+  const isBlocked = why !== '' && !why.startsWith('Write the goal') && !why.startsWith('A loop on one')
+  // The settings stay shut, one line saying what they are, unless opened or one of them cannot be used.
+  const isSettingWrong = wrong !== '' && !/^Too long: the goal|^The check/.test(wrong)
+  const more = loopOpen.has(`${d.slug}|${key}`) || isSettingWrong
+  const summary = [
+    plural(cfg.attempts, 'attempt'),
+    cfg.session === 'fresh' ? 'a fresh session each' : 'one session',
+    ...(cfg.attemptSeconds || cfg.seconds ? ['time limits'] : []),
+    ...(cfg.allowAsks ? ['asks allowed'] : []),
+  ].join(' · ')
+  return (
+    <Box flexDirection="column" gap={1}>
+      {k.head('Loop')}
+      <Box flexDirection="column">
+        <Text bold>{`↻ loop ${c.n} · ${isWork ? `work loop on ${names[0]}` : 'review loop'}`}</Text>
+        {k.hint(isWork ? `${names[0]} works, then the check runs, again until it passes.` : `${[...names, names[0]].join(' → ')}: the others judge ${names[0]}'s work.`)}
+      </Box>
+      {k.section(
+        'Goal',
+        <Input key="goal" rows={3} value={f.goal ?? saved.goal} placeholder="What this run is for" onInput={onGoal} onSubmit={onGoal} />,
+        goalLen > GOAL_CHARS ? (
+          <Text color={WARN}>{`Too long: ${thousands(goalLen)} of ${thousands(GOAL_CHARS)} characters`}</Text>
+        ) : (
+          goalLen >= GOAL_WARN && <Text dimColor>{`${thousands(goalLen)} of ${thousands(GOAL_CHARS)}`}</Text>
+        ),
+      )}
+      {k.section(isWork ? 'Check' : 'Check · optional', <Input key="check" value={f.check ?? saved.check} placeholder={isWork ? 'npm test: passes when the work is done' : 'a command that must pass too'} onInput={keep('check')} onSubmit={keep('check')} />)}
+      <Box key="loop-go" flexDirection="column">
+        {isBlocked && (
+          <Text color={WARN} wrap="wrap">
+            {why}
+          </Text>
+        )}
+        {k.row(
+          !isBlocked && <Button key="run" label="Run" variant="primary" onPress={() => runLoop($, key)} />,
+          <Button key="save-loop" label="Save" variant="secondary" onPress={() => saveLoop($, key)} />,
+          !isBlocked && <Button key="try" label="Try without saving" plain onPress={() => runLoop($, key, true)} />,
+        )}
+        {!isBlocked && <Text dimColor>with Claude Code · at most {money(cfg.maxCost)}</Text>}
+      </Box>
+      <Box key="loop-settings" flexDirection="column" gap={1}>
+        <Button key="loop-more" label={`${more ? '▾' : '▸'} Settings · ${summary}`} plain onPress={() => (more ? loopOpen.delete(`${d.slug}|${key}`) : loopOpen.add(`${d.slug}|${key}`), bump($))} />
+        {more && (
+          <Box flexDirection="column" gap={1} paddingLeft={2}>
+            {isSettingWrong && (
+              <Text color={WARN} wrap="wrap">
+                {wrong}
+              </Text>
+            )}
+            <Input key="attempts" label="Attempts" value={f.attempts ?? String(saved.attempts)} placeholder="1 to 50" onInput={keep('attempts')} onSubmit={keep('attempts')} />
+            <Input key="cost" label="Most $" value={f.cost ?? String(saved.maxCost)} placeholder="2" onInput={keep('cost')} onSubmit={keep('cost')} />
+            <Input key="attempt-seconds" label="Seconds per attempt" value={f.attemptSeconds ?? (saved.attemptSeconds ? String(saved.attemptSeconds) : '')} placeholder="no limit" onInput={keep('attemptSeconds')} onSubmit={keep('attemptSeconds')} />
+            <Input key="seconds" label="Seconds in total" value={f.seconds ?? (saved.seconds ? String(saved.seconds) : '')} placeholder="no limit" onInput={keep('seconds')} onSubmit={keep('seconds')} />
+            <Select
+              key="session"
+              label="Each attempt"
+              value={cfg.session}
+              options={[
+                { value: 'same', label: 'goes on in the same session' },
+                { value: 'fresh', label: 'starts a fresh session' },
+              ]}
+              onSelect={v => void ((f.session = v), bump($))}
+            />
+            {!isWork && <Select key="worker" label="Worker" value={cfg.worker || c.worker} options={c.nodes.map(id => ({ value: id, label: nodeOf(d, id)?.agent ?? id }))} onSelect={v => void ((f.worker = v), bump($))} />}
+            {!isWork && <Input key="files" label="Files the worker must write" rows={3} value={f.files ?? saved.files.join('\n')} placeholder="one per line: src/login.ts" onInput={keep('files')} onSubmit={keep('files')} />}
+            {!isWork && k.hint('A turn that leaves one of them out goes back to the worker.')}
+            <Box flexDirection="column">
+              {!isWork && k.toggle('approval', cfg.approval, 'Ask me before it passes', flip('approval', cfg.approval))}
+              {k.toggle('allow-asks', cfg.allowAsks, 'Allow actions that would ask', flip('allowAsks', cfg.allowAsks))}
+              {cfg.allowAsks ? (
+                <Text color={WARN} wrap="wrap">
+                  On: the agent can do anything its agent file does not deny; use a folder you can afford to lose.
+                </Text>
+              ) : (
+                k.hint('Off: an action that would ask for permission is refused.')
+              )}
+            </Box>
+            {key in d.graph.loops && (
+              <Box>
+                <Button
+                  key="remove-loop"
+                  label="Reset to defaults"
+                  plain
+                  dimColor
+                  onPress={() => {
+                    fields.delete(`loop:${key}`)
+                    return edit($, { t: 'loop', key, cfg: null }, { note: `Loop ${c.n} is back to the defaults.` })
+                  }}
+                />
+              </Box>
+            )}
+          </Box>
+        )}
+      </Box>
+      {blocksSection($, el, d, d.flows[key], names, 'loop', key)}
+      {k.section('History', history(el, d, list, r => r.key === key))}
+    </Box>
+  )
+}
+
+/** What each kind of team does, as its sheet says it. */
+const TEAM_SAYS: Record<TeamKind, string> = {
+  council: 'Every member gets the same question at the same time, each alone; the manager combines the answers into one view.',
+  workforce: 'The manager splits the work, the members do the parts at the same time, and the manager checks and combines them.',
+}
+
+function teamDetails($: Api, el: El, d: Doc, id: string): RenderNode {
+  const { Box, Text, Button, Input, Select } = el
+  const k = kit($, el)
+  const t = d.graph.teams.find(x => x.id === id)
+  if (!t) return <Box flexDirection="column">{k.head('Team')}<Text dimColor>That team is gone.</Text></Box>
+  const kind: TeamKind = t.kind ?? 'workforce'
+  // Everyone in it but the sun, which may manage it and is never a member.
+  const all = [t.lead, ...t.members].filter(m => m !== HUB)
+  const put = (team: Team) => edit($, teamOp(d.graph, team))
+  const others = d.graph.nodes.filter(n => !isHub(n) && !all.includes(n.id))
+  return (
+    <Box flexDirection="column" gap={1}>
+      {k.head(kind === 'council' ? 'Council' : 'Workforce')}
+      <Input key="team-name" label="Name" value={t.name} onSubmit={v => put({ ...t, name: v.trim().slice(0, 60) || t.name })} />
+      <Box flexDirection="column">
+        <Box key="team-kind-row" gap={1} flexWrap="wrap" alignItems="center">
+          <Select key="team-kind" value={kind} options={[{ value: 'council', label: 'Council' }, { value: 'workforce', label: 'Workforce' }]} onSelect={v => put({ ...t, kind: v === 'council' ? 'council' : 'workforce' })} />
+          <Select key="lead" value={t.lead} options={[{ value: HUB, label: 'Managed by the main chat' }, ...all.map(m => ({ value: m, label: `Manager: ${who(d, m)}` }))]} onSelect={v => put({ ...t, lead: v, members: all.filter(m => m !== v) })} />
+        </Box>
+        {k.hint(TEAM_SAYS[kind])}
+      </Box>
+      <Input key="team-text" label="For" rows={2} value={t.text} placeholder="What the team is for" onSubmit={v => put({ ...t, text: v.slice(0, 4000) })} />
+      {k.section(
+        'Members',
+        t.members.length === 0 ? (
+          <Text dimColor>None</Text>
+        ) : (
+          <Box gap={1} flexWrap="wrap" alignItems="center">
+            {t.members.map(m => (
+              <Box alignItems="center">
+                <Text>{who(d, m)}</Text>
+                <Button key={`unmember-${m}`} label="✕" plain dimColor onPress={() => put({ ...t, members: t.members.filter(x => x !== m) })} />
+              </Box>
+            ))}
+          </Box>
+        ),
+        others.length > 0 && (
+          <Select key="add-member" value="" options={[{ value: '', label: 'Add member…' }, ...others.map(n => ({ value: n.id, label: n.agent }))]} onSelect={v => (v ? put({ ...t, members: [...t.members, v] }) : undefined)} />
+        ),
+      )}
+      <Button key="delete-team" label="Delete" variant="secondary" onPress={() => edit($, { t: 'unteam', id: t.id }, { sel: NO_SEL, sheet: 'none' })} />
+    </Box>
+  )
+}
+
+function nodesDetails($: Api, el: El, d: Doc, sel: Pick): RenderNode {
+  const { Box, Text, Button } = el
+  const k = kit($, el)
+  const g = d.graph
+  // The sun is never a member of a team and never removed.
+  const ids = sel.ids.filter(id => id !== HUB)
+  // A workforce is managed by the first agent picked; a council by the main chat, until its sheet names a manager.
+  const makeTeam = (kind: TeamKind) => {
+    let i = g.teams.length + 1
+    while (g.teams.some(t => t.id === `t-${i}`)) i++
+    const [first, ...rest] = ids
+    const team: Team = kind === 'council' ? { id: `t-${i}`, name: `council-${i}`, lead: HUB, members: ids, text: '', kind } : { id: `t-${i}`, name: `team-${i}`, lead: first!, members: rest, text: '', kind }
+    return edit($, teamOp(g, team), { sel: { kind: 'team', ids: [`t-${i}`] } })
+  }
+  return (
+    <Box flexDirection="column" gap={1}>
+      {k.head('Agents')}
+      <Text bold>{`${plural(ids.length, 'agent')}${ids.length < sel.ids.length ? ` and ${HUB_NAME}` : ''}`}</Text>
+      <Text dimColor wrap="wrap">
+        {ids.map(id => who(d, id)).join(', ')}
+      </Text>
+      {k.row(
+        ids.length > 1 && <Button key="make-council" label="Make council" variant="primary" onPress={() => makeTeam('council')} />,
+        ids.length > 1 && <Button key="make-team" label="Make workforce" variant="secondary" onPress={() => makeTeam('workforce')} />,
+        ids.length > 0 && <Button key="remove-many" label="Remove" variant="secondary" onPress={() => edit($, { t: 'del', nodes: ids, edges: [] }, { sel: NO_SEL, sheet: 'none' })} />,
+      )}
+      {ids.length > 1 && k.hint('A council asks them all the same question and combines the answers. A workforce splits one piece of work between them.')}
+    </Box>
+  )
+}
+
+function graphDetails($: Api, el: El, d: Doc): RenderNode {
+  const { Box, Text, Button, Input } = el
+  const k = kit($, el)
+  const g = d.graph
+  const agents = g.nodes.filter(n => !isHub(n)).length
+  const rename = async (v: string) => {
+    const name = v.trim().slice(0, 60)
+    if (!name) return
+    await edit($, { t: 'name', name })
+  }
+  return (
+    <Box flexDirection="column" gap={1}>
+      {k.head('Graph')}
+      <Input key="graph-name" label="Name" value={g.name} onSubmit={rename} />
+      <Text dimColor>{[plural(agents, 'agent'), plural(g.edges.length, 'line'), plural(cycles(g).length, 'loop'), plural(g.paths.length, 'path')].join(' · ')}</Text>
+      {g.paths.length > 0 &&
+        k.section(
+          'Paths',
+          g.paths.map(p => <Button key={`open-path-${p.id}`} label={`${pathLabel(g, p)}${p.command ? ` · /${p.command}` : ''}`} plain onPress={() => bump($, { sel: { kind: 'path', ids: [p.id] } })} />),
+        )}
+    </Box>
+  )
+}
+
+async function detailsSheet($: Api, el: El, d: Doc, u: PanelUi, list: RunRow[]): Promise<RenderNode> {
+  const { Box, Text } = el
+  const sel = u.sel
+  if (sel.kind === 'node' && isChat({ id: sel.ids[0]! })) return chatDetails($, el, sel.ids[0]!)
+  if (sel.kind === 'node' && sel.ids[0]!.startsWith(SIDE_ID)) return sideDetails($, el, sel.ids[0]!)
+  if (sel.kind === 'node' && sel.ids[0]!.startsWith(SUB_ID) && !nodeOf(d, sel.ids[0]!)) return helperDetails($, el, sel.ids[0]!)
+  if (sel.kind === 'node') {
+    const n = nodeOf(d, sel.ids[0]!)
+    if (!n)
+      return (
+        <Box flexDirection="column">
+          {kit($, el).head('Agent')}
+          <Text dimColor>That agent is gone.</Text>
+        </Box>
+      )
+    return agentDetails($, el, d, n, list)
+  }
+  if (sel.kind === 'nodes') return nodesDetails($, el, d, sel)
+  if (sel.kind === 'edge') return edgeDetails($, el, d, sel.ids[0]!)
+  if (sel.kind === 'path') return pathDetails($, el, d, sel.ids[0]!)
+  if (sel.kind === 'loop') return loopDetails($, el, d, sel.ids[0]!, list)
+  if (sel.kind === 'team') return teamDetails($, el, d, sel.ids[0]!)
+  return graphDetails($, el, d)
+}
+
+/** Puts an agent's own transcript in the main view, as a switch from the tasks list does; no agent: back to the main chat. */
+async function viewAgent($: Api, agentId?: string) {
+  const got = await $.ui.view(agentId ? { agentId } : {}).catch(err => ({ deny: err instanceof Error ? err.message : String(err) }))
+  if ('deny' in got && got.deny) await say($, `Could not show it here: ${oneLine(String(got.deny), 80)}`)
+}
+
+/** A side chat, picked on the canvas: what it was asked, whether it still works, the way to open it, and the other side chats. */
+/**
+ * The way to another chat of the app. A pane can hold no link to one (the app draws it as plain text) and no call
+ * opens one, so the way is Claude: the request goes in the prompt box, in the person's sight, and is sent only when
+ * they send it. Where the app takes no text in its prompt box, the note says where the chat is.
+ */
+async function askOpen($: Api, title: string, app: string): Promise<void> {
+  const text = `Open the side chat “${oneLine(title, 60)}” (#${app}) beside this chat, or give me its link.`
+  const got = await $.prompt.fill({ text, mode: 'append' }).catch(() => undefined)
+  await say($, got?.isFilled ? 'In the prompt box: send it and Claude opens that side chat.' : `The prompt box took no text here. That side chat is in the sidebar as “${oneLine(title, 40)}”.`)
+}
+
+function sideDetails($: Api, el: El, id: string): RenderNode {
+  const { Box, Text, Button } = el
+  const k = kit($, el)
+  const side = sidesShown.get(id)
+  const word = (s: Side) => (s.busy ? 'working' : s.chat ? 'idle' : 'ended')
+  // The way to a side chat: a request to Claude for a chat of its own, the agent's transcript for one that runs here.
+  const open = (key: string, s: Side, isPicked: boolean): RenderNode | false => {
+    const app = s.chat ? appIdOf(s.chat) : ''
+    if (app) return <Button key={`ask-${key}`} label={isPicked ? 'Ask Claude to open it' : 'Ask to open'} {...(isPicked ? {} : { plain: true as const })} onPress={() => askOpen($, s.label, app)} />
+    if (s.chat) return false
+    return <Button key={`open-${key}`} label={isPicked ? 'Show it here' : 'Show'} plain onPress={() => viewAgent($, s.id)} />
+  }
+  const others = [...sidesShown].filter(([key]) => key !== id)
+  const list =
+    others.length > 0 &&
+    k.section(
+      side ? 'Other side chats' : 'Side chats',
+      others.map(([key, s]) => (
+        <Box key={`side-row-${key}`} flexDirection="row" gap={1}>
+          <Button key={`pick-${key}`} label={`${oneLine(s.label, 40)} · ${word(s)}`} plain onPress={() => bump($, { sel: { kind: 'node', ids: [key] } })} />
+          {open(key, s, false)}
+        </Box>
+      )),
+    )
+  if (!side)
+    return (
+      <Box flexDirection="column">
+        {k.head('Side chat')}
+        <Text dimColor>That side chat has ended and left the canvas.</Text>
+        {list}
+      </Box>
+    )
+  return (
+    <Box flexDirection="column">
+      {k.head(`Side chat · ${oneLine(side.label, 50)}`)}
+      <Text>{side.busy ? (side.doing ? `Working now: ${oneLine(side.doing, 60)}` : 'Working now.') : side.chat ? 'Waiting for you.' : 'Ended.'}</Text>
+      {side.brief !== '' && <Text dimColor wrap="wrap">{`“${oneLine(side.brief, 240)}”`}</Text>}
+      <Box key="side-open" flexDirection="row" gap={1}>
+        {open(id, side, true)}
+        {!side.chat && <Button key="back-main" label="Back to the main chat" plain onPress={() => viewAgent($)} />}
+      </Box>
+      <Text dimColor wrap="wrap">
+        {side.chat
+          ? "A side chat you made of this chat: it began with this chat's context and is a chat of its own, in the app's sidebar under this name. The panel cannot open another chat itself, so the button writes the request to Claude in the prompt box."
+          : "A fork of this chat that a command started: it has this chat's context and answers beside it. It circles the sun while it works."}
+      </Text>
+      {list}
+    </Box>
+  )
+}
+
+/** A helper, picked on the canvas: what it is, what it was asked, and the way to its work. */
+function helperDetails($: Api, el: El, id: string): RenderNode {
+  const { Box, Text, Button } = el
+  const k = kit($, el)
+  const hp = helpersShown.get(id)
+  if (!hp)
+    return (
+      <Box flexDirection="column">
+        {k.head('Helper')}
+        <Text dimColor>That helper has finished and left the canvas.</Text>
+      </Box>
+    )
+  return (
+    <Box flexDirection="column">
+      {k.head(`Helper · ${oneLine(hp.label, 50)}`)}
+      <Text>{hp.busy ? 'Working now.' : 'Finished.'}</Text>
+      {hp.brief !== '' && <Text dimColor wrap="wrap">{`“${oneLine(hp.brief, 240)}”`}</Text>}
+      <Box key="helper-open" flexDirection="row" gap={1}>
+        <Button key={`open-${id}`} label="Show its work" onPress={() => viewAgent($, hp.id)} />
+        <Button key="back-main" label="Back to the main chat" plain onPress={() => viewAgent($)} />
+      </Box>
+      <Text dimColor wrap="wrap">
+        {hp.twin
+          ? `One more ${hp.twin} subagent the main chat started while another was at work: each subagent is a planet of its own. It is on the graph while it works and a short while after, and is never saved in it.`
+          : hp.type === 'fork'
+            ? 'A subagent of this chat, not a side chat: a copy of the main chat that it started itself to do this part in the background. It is on the graph while it works and a short while after.'
+            : `A ${shortType(hp.type)} subagent the main chat started. It has no agent file, so it is on the graph while it works and a short while after, and is never saved in it.`}
+      </Text>
+    </Box>
+  )
+}
+
+/** Another chat, picked on the canvas: what it is, where, what it is doing, and who started it. */
+function chatDetails($: Api, el: El, id: string): RenderNode {
+  const { Box, Text } = el
+  const k = kit($, el)
+  const c = chatsShown.get(id)
+  if (!c)
+    return (
+      <Box flexDirection="column">
+        {k.head('Chat')}
+        <Text dimColor>That chat is gone from the canvas.</Text>
+      </Box>
+    )
+  const r = c.rec
+  const where = r?.cwd ? tilde(paths ?? { home: '', config: '', cwd: '', plugin: '', own: '' }, r.cwd) : ''
+  const now = r?.doing && c.word === 'working' ? `${r.doing.verb}${r.doing.target ? ` ${r.doing.target}` : ''}` : ''
+  const said =
+    c.word === 'proposed'
+      ? 'Proposed: it starts when you start its card in the chat that proposed it.'
+      : c.word === 'starting'
+        ? 'Started: it shows what it does once its panel loads there.'
+        : c.word === 'started'
+          ? 'Started, but it has not said what it does: the Agent graph panel may not be loaded in that chat.'
+        : c.word === 'closed'
+          ? 'Closed.'
+          : c.word === 'working'
+            ? 'Working now.'
+            : 'Waiting for you.'
+  const brief = oneLine(c.spawn?.brief || r?.first || '', 240)
+  return (
+    <Box flexDirection="column">
+      {k.head(`Chat · ${oneLine(c.title, 50)}`)}
+      <Text>{said}</Text>
+      {now !== '' && <Text color="#e7a08a">{oneLine(now, 70)}</Text>}
+      {c.parentTitle && <Text dimColor>{`Started from ${oneLine(c.parentTitle, 50)}.`}</Text>}
+      {where !== '' && <Text dimColor>{`In ${oneLine(where, 70)}`}</Text>}
+      {brief !== '' && <Text dimColor wrap="wrap">{`“${brief}”`}</Text>}
+      {r?.agents?.length ? (
+        <Text dimColor wrap="wrap">
+          {`Its agents: ${r.agents.map(a => (a.busy && c.word === 'working' ? `${a.name} (working)` : a.name)).join(', ')}`}
+        </Text>
+      ) : null}
+      <Text dimColor>Open it from the app's sidebar. The panel only shows it: nothing here runs it or writes to it.</Text>
+    </Box>
+  )
+}
+
+function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
+  const { Box, Text, Button, Input } = el
+  const k = kit($, el)
+  const nameOf = (r: RunRow) => {
+    const loop = r.slug === d.slug ? cycles(d.graph).find(c => c.key === r.key) : undefined
+    return loop ? `↻ loop ${loop.n}` : `${r.flow}${r.slug !== d.slug ? ' · another chat' : ''}`
+  }
+  return (
+    <Box flexDirection="column" gap={1}>
+      {k.head('Runs')}
+      {list.length === 0 && k.hint('No runs yet. Pick a loop, open its details and press Run.')}
+      {list.map(r => {
+        const isWaiting = r.status === 'waiting'
+        const canPause = WORKING.has(r.status)
+        const canResume = r.status === 'paused' || r.status === 'interrupted'
+        const f = fields.get(`run:${r.id}`) ?? {}
+        fields.set(`run:${r.id}`, f)
+        const asker = r.asking ? `${r.asking[0]!.toUpperCase()}${r.asking.slice(1)}` : 'The loop'
+        return (
+          <Box key={`run-${r.id}`} flexDirection="column">
+            <Box gap={1} flexWrap="wrap">
+              <Text weight="semibold" color={ACTIVE.has(r.status) ? '#ff8c42' : r.status === 'passed' ? '#7bd389' : undefined}>
+                {statusWord(r)}
+              </Text>
+              <Text>{nameOf(r)}</Text>
+              <Text dimColor>{[attempts(r), elapsed(r.seconds), money(r.cost), r.isTrial ? 'trial' : ''].filter(Boolean).join(' · ')}</Text>
+            </Box>
+            {isWaiting && (
+              <Text wrap="wrap">
+                {`${asker} asks: ${r.question || 'pass it, or send it back with a note?'}`}
+              </Text>
+            )}
+            {r.reason !== '' && !isWaiting && (
+              <Text dimColor wrap="truncate-end">
+                {r.reason}
+              </Text>
+            )}
+            {isWaiting && <Input key={`note-${r.id}`} value={f.note ?? ''} placeholder="A note for the worker, sent back with the work" onInput={v => void (f.note = v)} onSubmit={v => void (f.note = v)} />}
+            {k.row(
+              isWaiting && <Button key={`approve-${r.id}`} label="Approve" variant="primary" onPress={() => actOnRun($, r, 'approve')} />,
+              isWaiting && <Button key={`send-back-${r.id}`} label="Send back" variant="secondary" onPress={() => actOnRun($, r, 'send-back')} />,
+              canPause && <Button key={`pause-${r.id}`} label="Pause" variant="secondary" onPress={() => actOnRun($, r, 'pause')} />,
+              canResume && !r.needsChoice && <Button key={`resume-${r.id}`} label="Resume" variant="secondary" onPress={() => actOnRun($, r, 'resume')} />,
+              canResume && r.needsChoice && <Button key={`redo-${r.id}`} label="Resume: do the step again" variant="secondary" onPress={() => actOnRun($, r, 'redo')} />,
+              canResume && r.needsChoice && <Button key={`accept-${r.id}`} label="Resume: keep the step" variant="secondary" onPress={() => actOnRun($, r, 'accept')} />,
+              (ACTIVE.has(r.status) || r.status === 'interrupted') && <Button key={`stop-${r.id}`} label="Stop" variant="secondary" onPress={() => actOnRun($, r, 'stop')} />,
+            )}
+          </Box>
+        )
+      })}
+    </Box>
+  )
+}
+
+// ---------------------------------------------------------------- hooks
+
+// ---------------------------------------------------------------- the graph as a tool Claude calls
+
+const GRAPH_TOOL = 'graph'
+const GRAPH_TOOL_FULL = 'mcp__agentgraph-panel__graph'
+// A pattern, as the engine's list of tool names is the one it knew at the last reload.
+const GRAPH_TOOL_MATCH = /^mcp__agentgraph-panel__graph$/
+const GRAPH_ACTIONS = ['show', 'map', 'add_agent', 'set', 'connect', 'loop', 'path', 'team', 'remove', 'open'] as const
+type GraphAction = (typeof GRAPH_ACTIONS)[number]
+
+const GRAPH_TOOL_DESCRIPTION = [
+  "Read and build this session's agent graph, drawn live in the Agent graph side panel: agents (subagents) as planets around Claude Code (the sun), in groups, with lines for hand-offs, loops and paths (flows).",
+  "The graph is the person's plan for how work in this session is split between subagents. Call show when you are about to hand work to subagents, or when the person asks you to use their team: it answers with the agents, what each is for, what is drawn between them and how to run work through them.",
+  'Use it also when the person wants to see, sketch or change how their agents work together: who is on the team, what each is for, a council, a review loop, a pipeline.',
+  'Every call answers with the whole graph as it is after the change, and the panel redraws at once.',
+  'Actions:',
+  '- show: the graph as it is, and how to run work through it.',
+  "- map: puts the person's whole setup on the canvas: the starting team at its places, then every other agent file (theirs, the project's, the team's) in rings around Claude Code, and a line to Claude Code from each agent with none.",
+  '- add_agent {name, model?, description?, prompt?, save?}: an agent on the canvas. name is lowercase letters, digits and -. An agent file of that name already on disk is put on the canvas as it is. Otherwise it is a draft; save: true also writes ~/.claude/agents/NAME.md, which a loop or path needs before it can run.',
+  '- set {agent, group?, pool?, up?, when?}: the agent\'s place in the team. group is a lowercase word (understand, decide, council, build, verify, or a new one); pool is how many copies may run at once (1 to 9); up is the agent that takes over when this one is stuck twice; when is one line on the work to send it. An empty string takes a setting away.',
+  '- connect {from, to, text?}: a line from one agent to another (a hand-off), with what is handed over. "claude-code" is the sun, which may receive and never send.',
+  '- loop {agent, with?, goal?, check?, attempts?}: a work loop on one agent, or a review loop where agent works and `with` judges. check is a shell command that passes when the work is done; attempts 1 to 50.',
+  '- path {agents, name?, text?, command?}: a path through agents in order (missing lines are drawn), with an instruction for the whole path and an optional /command that runs it. It may end at claude-code.',
+  '- team {agents, kind?, manager?, name?, text?}: groups agents on the canvas. kind is council (every member gets the same question at the same time, each alone, and the manager combines the answers) or workforce (the manager splits one piece of work, the members do the parts, the manager checks and combines; the default). manager is one agent, or left out when the main chat manages the team itself. A team of that name is changed, not made twice.',
+  '- remove {agent}: takes the agent and its lines off the canvas (its file stays; the person can undo).',
+  '- open: opens the panel.',
+  'It only draws: nothing runs and nothing costs money until the person starts a loop or path from the panel.',
+].join('\n')
+
+const GRAPH_TOOL_SCHEMA = {
+  type: 'object',
+  properties: {
+    action: { type: 'string', enum: [...GRAPH_ACTIONS] },
+    name: { type: 'string', description: 'add_agent: the agent name; path: the path name; team: the team name' },
+    model: { type: 'string', enum: [...MODELS] },
+    description: { type: 'string', description: 'add_agent: when to use the agent, one line' },
+    prompt: { type: 'string', description: "add_agent: the agent's instructions" },
+    save: { type: 'boolean', description: 'add_agent: also write the agent file' },
+    from: { type: 'string' },
+    to: { type: 'string' },
+    text: { type: 'string', description: 'connect: what is handed over; path: the instruction for the whole path; team: what the team is for' },
+    agent: { type: 'string', description: 'loop, remove, set: the agent' },
+    group: { type: 'string', description: 'set: the group, a lowercase word; empty for none' },
+    pool: { type: 'integer', minimum: 1, maximum: 9, description: 'set: how many copies may run at once' },
+    up: { type: 'string', description: 'set: the agent to hand up to when stuck; empty for none' },
+    when: { type: 'string', description: 'set: the work to send this agent, one line' },
+    with: { type: 'string', description: 'loop: the agent that judges the work, for a review loop' },
+    goal: { type: 'string' },
+    check: { type: 'string' },
+    attempts: { type: 'integer', minimum: 1, maximum: 50 },
+    agents: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 50, description: 'path: the agents in order, at least two; team: its members' },
+    kind: { type: 'string', enum: ['council', 'workforce'], description: 'team: what kind it is' },
+    manager: { type: 'string', description: 'team: the agent that manages it; leave out when the main chat manages it' },
+    command: { type: 'string', description: 'path: the /command name, lowercase, without the /' },
+  },
+  required: ['action'],
+  additionalProperties: false,
+} as const
+
+const newPathId = (g: Graph) => {
+  let id = ''
+  do id = `p-h-${++hostIds}`
+  while (g.paths.some(p => p.id === id))
+  return id
+}
+
+/** The node a name in a tool call means: an agent's name or id, or the sun. */
+function nodeNamed(d: Doc, raw: unknown): GNode | undefined {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (!s) return undefined
+  const low = s.toLowerCase()
+  if (low === 'claude-code' || low === 'claude code' || low === HUB) return d.graph.nodes.find(isHub)
+  return d.graph.nodes.find(n => n.agent === s) ?? d.graph.nodes.find(n => n.id === s) ?? d.graph.nodes.find(n => n.agent === low)
+}
+
+const KIND_WORD: Record<Kind, string> = { draft: 'draft, not saved', mine: 'saved in ~/.claude/agents', project: "the project's", preset: "the team's agent", hub: 'the session', chat: 'another chat' }
+
+/** The graph in words, as the tool answers it. */
+function graphText(d: Doc): string {
+  const g = d.graph
+  const name = (id: string) => who(d, id)
+  const agents = g.nodes.filter(n => !isHub(n))
+  const lines: string[] = [`Graph "${g.name}" in the Agent graph panel.`]
+  lines.push(agents.length ? `Agents (${agents.length}):` : 'Agents: none yet.')
+  for (const n of agents) lines.push(`- ${n.agent} · ${n.model} · ${KIND_WORD[n.kind]}${n.group ? ` · group ${n.group}` : ''}${n.pool ? ` · up to ${n.pool} at once` : ''}${n.up ? ` · hands up to ${n.up}` : ''}`)
+  lines.push(g.edges.length ? `Lines (${g.edges.length}):` : 'Lines: none.')
+  for (const e of g.edges) lines.push(`- ${name(e.from)} → ${name(e.to)}${e.text ? `: ${e.text.slice(0, 120)}` : ''}`)
+  const cs = cycles(g)
+  if (cs.length) lines.push(`Loops (${cs.length}):`)
+  for (const c of cs) {
+    const cfg = loopOf(d, c.key)
+    const bits = [cfg.goal && `goal: ${cfg.goal.slice(0, 120)}`, cfg.check && `check: ${cfg.check}`, `${cfg.attempts} attempts`].filter(Boolean)
+    lines.push(`- loop ${c.n}: ${c.nodes.map(name).join(' ↔ ')} · worker ${name(cfg.worker && c.nodes.includes(cfg.worker) ? cfg.worker : c.worker)} · ${bits.join(' · ')}`)
+  }
+  if (g.paths.length) lines.push(`Paths (${g.paths.length}):`)
+  for (const p of g.paths) lines.push(`- ${pathLabel(g, p)}${p.name ? ` (${p.nodes.map(name).join(' → ')})` : ''}${p.command ? ` · /${p.command}` : ''}${p.text ? `: ${p.text.slice(0, 120)}` : ''}`)
+  if (g.teams.length) lines.push(`Teams (${g.teams.length}):`)
+  for (const t of g.teams)
+    lines.push(`- ${t.kind === 'council' ? 'council' : 'workforce'} ${t.name}: ${t.lead === HUB ? 'managed by the main chat' : `manager ${name(t.lead)}`} · members ${t.members.map(name).join(', ') || 'none'}${t.text ? `: ${t.text.slice(0, 120)}` : ''}`)
+  const chats = [...chatsShown.values()]
+  if (chats.length) lines.push(`Chats linked to this one (${chats.length}), drawn beside the agents:`)
+  for (const c of chats) lines.push(`- ${oneLine(c.title, 60)} · ${c.word}${c.parentTitle ? ` · started from ${oneLine(c.parentTitle, 40)}` : ''}`)
+  const moons = [...sidesShown.values()]
+  if (moons.length) lines.push(`Side chats, forks of this chat the person made (${moons.length}), drawn as moons of the sun:`)
+  // A pane can open no other chat; a link in Claude's own answer can, so each one's address is here.
+  for (const side of moons) {
+    const app = side.chat ? appIdOf(side.chat) : ''
+    lines.push(`- ${oneLine(side.label, 60)} · ${side.busy ? 'working' : side.chat ? 'idle' : 'ended'}${app ? ` · to open it for the person, answer with the link [${oneLine(side.label, 40)}](#${app})` : ''}`)
+  }
+  const hs = [...helpersShown.values()].filter(h => !h.twin)
+  if (hs.length) lines.push(`Helpers, subagents you started that are no agents of the graph (${hs.length}), drawn as planets by the sun while they work:`)
+  for (const h of hs) lines.push(`- ${oneLine(h.label, 60)} · ${h.type === 'fork' ? 'a copy of the main chat' : shortType(h.type)} · ${h.busy ? 'working' : 'finished'}`)
+  const twins = [...helpersShown.values()].filter(h => h.twin)
+  if (twins.length) lines.push(`More of an agent at once (${twins.length}), each subagent a planet of its own beside its agent's while it works:`)
+  for (const h of twins) lines.push(`- ${h.label} · ${h.busy ? 'working' : 'finished'}${h.brief ? ` · ${oneLine(h.brief, 80)}` : ''}`)
+  return lines.join('\n')
+}
+
+// ---------------------------------------------------------------- the graph as Claude Code's orchestration
+
+const ROUTING_ID = 'agentgraph-panel:team'
+
+/**
+ * The graph as the main chat reads it, in its system prompt or as the graph
+ * tool's `show` answers it: who is on the team and what each is for, what is
+ * drawn between them, and how to run work through them at the least cost.
+ * '' for a graph with no agents.
+ */
+async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt'): Promise<string> {
+  const p = await where($)
+  const g = d.graph
+  const agents = g.nodes.filter(n => !isHub(n) && !isChat(n))
+  if (agents.length === 0) return ''
+  const own = new Set((await agentsIn($, p.own)).map(a => a.name))
+  const said = new Map<string, string>()
+  for (const src of [...sources(p)].reverse()) for (const a of await agentsIn($, src.dir)) said.set(`${src.kind}:${a.name}`, a.description)
+  const has = (name: string) => agents.some(n => n.agent === name && n.kind !== 'draft')
+  const name = (id: string) => {
+    const n = nodeOf(d, id)
+    return !n ? '?' : isHub(n) ? 'you' : n.agent
+  }
+  const entry = (n: GNode) => {
+    const use = (n.when || clip(said.get(`${n.kind}:${n.agent}`) ?? fields.get(`node:${n.id}:${n.agent}`)?.description ?? '', 200)).replace(/[.\s]+$/, '')
+    if (n.kind === 'draft') return `- ${n.agent}: a draft with no file yet, so it cannot be dispatched until the person saves it in the panel${use ? `. Meant for: ${use}` : ''}.`
+    const type = n.kind === 'preset' ? `${own.has(n.agent) ? 'agentgraph-panel' : 'agentgraph'}:${n.agent}` : n.agent
+    const bits = [`\`${type}\``, n.model !== 'inherit' ? n.model : '', n.pool ? `up to ${n.pool} at once` : ''].filter(Boolean)
+    return `- ${bits.join(', ')}${use ? `. Use for: ${use}.` : '.'}${n.up && has(n.up) ? ` Stuck twice: hand up to ${n.up}.` : ''}`
+  }
+  const out: string[] = [
+    '# Agent graph: the team of this session',
+    '',
+    `The person keeps an agent graph for this session in the Agent graph side panel ("${g.name}"), and it is the plan for how work here is orchestrated. You are its hub: you plan, dispatch, check and answer. The agents below are subagents you start with the Agent tool, with \`subagent_type\` as written. ${as === 'prompt' ? 'The person can redraw the graph at any time and this section is written again from it, so go by it as it reads now.' : 'The person can redraw the graph at any time, so call show again before the next piece of work you hand out.'} An agent of the team that is not listed joins the graph when you start it. When the person asks you to change the team, use the \`graph\` tool.`,
+    '',
+    '## Agents',
+  ]
+  for (const group of [...groupsOf(g), '']) {
+    const here = agents.filter(n => (n.group ?? '') === group)
+    if (here.length === 0) continue
+    out.push('', group ? `${group[0]!.toUpperCase()}${group.slice(1)}` : agents.some(n => n.group) ? 'Not in a group' : 'On the canvas')
+    for (const n of here) out.push(entry(n))
+  }
+  const cs = cycles(g)
+  const inLoop = new Set(cs.flatMap(c => c.edges))
+  const drawn: string[] = []
+  for (const e of g.edges) {
+    const to = nodeOf(d, e.to)
+    if (inLoop.has(e.id) || !to || (isHub(to) && (e.text === '' || e.text === REPORTS))) continue
+    drawn.push(`- Hand-off: ${name(e.from)} → ${name(e.to)}${e.text ? ` (${clip(e.text, 160)})` : ''}. When ${name(e.from)} finishes, its result goes to ${name(e.to)}.`)
+  }
+  for (const c of cs) {
+    const cfg = loopOf(d, c.key)
+    const worker = cfg.worker && c.nodes.includes(cfg.worker) ? cfg.worker : c.worker
+    const judges = c.nodes.filter(id => id !== worker).map(name)
+    const goal = cfg.goal ? ` Goal: ${clip(cfg.goal, 240).replace(/[.\s]+$/, '')}.` : ''
+    const check = cfg.check ? ` The check is \`${clip(cfg.check, 160)}\`.` : ''
+    drawn.push(
+      judges.length === 0
+        ? `- Work loop on ${name(worker)}: it works, the check runs, and the failure goes back to it, until the check passes or ${cfg.attempts} attempts are used.${goal}${check}`
+        : `- Review loop: ${name(worker)} works and ${judges.join(' and ')} judge${judges.length === 1 ? 's' : ''}; the findings go back to ${name(worker)} until the work passes or ${cfg.attempts} attempts are used.${goal}${check}`,
+    )
+  }
+  for (const t of g.teams) {
+    const members = t.members.filter(id => nodeOf(d, id)).map(name)
+    if (members.length === 0) continue
+    const what = t.text ? ` (${clip(t.text, 160)})` : ''
+    const lead = t.lead !== HUB && nodeOf(d, t.lead) ? name(t.lead) : ''
+    drawn.push(
+      t.kind === 'council'
+        ? `- Council ${t.name}: ${members.join(', ')}${what}. Put the same question to every member at the same time, each on its own and without the others' answers, then ${lead ? `hand the question and all their answers to ${lead}, which combines them into one view` : 'combine the answers yourself: where they agree, where they differ and why, and one recommendation'}.`
+        : `- Workforce ${t.name}: ${members.join(', ')}${what}. ${lead ? `Ask ${lead} to plan the split, start a member on each part at the same time, then give ${lead} the results to check and combine` : 'Plan the split yourself, start a member on each part at the same time, then check and combine the results'}.`,
+    )
+  }
+  for (const path of g.paths) drawn.push(`- Path ${pathLabel(g, path)}: ${path.nodes.map(name).join(' → ')}${path.command ? `, also run by /${path.command}` : ''}${path.text ? ` (${clip(path.text, 200)})` : ''}. Each agent gets the result of the one before.`)
+  if (drawn.length) out.push('', '## Drawn between them', '', 'Run these as drawn when the work fits or the person asks for one. You drive them: the agents do not call each other.', ...drawn)
+  const checker = has('verifier') ? 'verifier' : ''
+  const gate = has('reviewer') ? 'reviewer' : ''
+  out.push(
+    '',
+    '## How to run work through the team',
+    '',
+    "Aim for the best result at the least cost and wait. The person's own instructions come first.",
+    '- Small work is yours. Do it directly when the whole change fits in context you already hold and you can check it yourself: a quick fix, a question, up to about 150 changed lines in a few files. Sending work that small to an agent costs about twice as much and takes longer for the same result.',
+    '- Dispatch what is larger than that, what an agent here is better at, and searches or research that would fill your context. Choose the cheapest agent whose use fits. When unsure how big a piece is, start with the agent for bounded work and move up only when it fails its check.',
+    '- Run independent pieces at the same time: several Agent calls in one message, each with its own write scope, no two writing the same files. An agent marked "up to N at once" can run as that many copies. Do not split one piece of work to use more agents.',
+    '- Brief each agent so it can work alone, as it has none of this conversation: the goal, the scope and what is out of scope, the paths and facts it needs, what done looks like, and a check it can run itself.',
+    `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${checker ? ` When a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass, and send its findings back to the same worker (SendMessage) until it passes.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once: give it the goal and the changed files, not your conclusions.` : ''}`,
+    '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong. Otherwise hand the work up to the agent named for it above, with the failure evidence.',
+    '- Finish with one full check that you run yourself, and tell the person what was verified and what was not.',
+  )
+  return out.join('\n')
+}
+
+/** The section for one render of the system prompt: none for a model that cannot dispatch, a teammate, or a worker of a run. */
+async function routingFor($: Api, e: { traits: readonly string[]; tools: readonly string[] }): Promise<string> {
+  const canDispatch = e.tools.length === 0 || e.tools.some(t => t === 'Agent' || t === 'Task')
+  if (!isComposeLogged) {
+    isComposeLogged = true
+    void log($, [`prompt.compose traits [${e.traits.join(',')}] · ${e.tools.length} tools${canDispatch ? '' : ', none dispatches agents'}`]).catch(() => undefined)
+  }
+  if (!canDispatch || e.traits.includes('teammate') || e.traits.includes('bare')) return ''
+  workerRun ??= $.env
+    .get('AGENTGRAPH_PANEL_RUN')
+    .then(v => !!v)
+    .catch(() => false)
+  if (await workerRun) return ''
+  const d = await current($)
+  routing ??= routingText($, d).catch(() => '')
+  return routing
+}
+
+type ToolArgs = Record<string, unknown>
+const argStr = (a: ToolArgs, k: string, max = 4000) => (typeof a[k] === 'string' ? (a[k] as string).trim().slice(0, max) : '')
+
+/** One call of the graph tool: what it did, then the graph; or why it did nothing. */
+async function graphTool($: Api, a: ToolArgs): Promise<{ ok: boolean; text: string }> {
+  const action = a.action as GraphAction
+  if (!GRAPH_ACTIONS.includes(action)) return { ok: false, text: `action is one of ${GRAPH_ACTIONS.join(', ')}.` }
+  const d = await current($)
+  const fail = (text: string) => ({ ok: false, text })
+  const done = async (said: string) => {
+    void open($, false).catch(() => undefined)
+    const now = await current($)
+    return { ok: true, text: `${said}\n\n${graphText(now)}` }
+  }
+  switch (action) {
+    case 'show': {
+      await canvasProps($, d).catch(() => undefined)
+      const how = await routingText($, d, 'tool').catch(() => '')
+      return { ok: true, text: how ? `${graphText(d)}\n\n${how}` : graphText(d) }
+    }
+    case 'map': {
+      const got = await mapSystem($)
+      return done(got.added || got.linked ? `Mapped the setup: ${plural(got.added, 'agent')} added, ${plural(got.linked, 'line')} to ${HUB_NAME}.` : 'The whole setup is on the canvas already.')
+    }
+    case 'open':
+      await open($, true)
+      return { ok: true, text: `Opened the Agent graph panel.\n\n${graphText(d)}` }
+    case 'add_agent': {
+      const name = argStr(a, 'name', 64)
+      if (!NAME.test(name)) return fail('name is lowercase letters, digits and -, starting with a letter (planner, code-review).')
+      if (d.graph.nodes.some(n => n.agent === name)) return fail(`${name} is on the canvas already.`)
+      const model = argStr(a, 'model')
+      if (model && !isModel(model)) return fail(`model is one of ${MODELS.join(', ')}.`)
+      const p = await where($)
+      await refreshTaken($)
+      for (const s of sources(p)) {
+        const file = (await agentsIn($, s.dir)).find(x => x.name === name)
+        if (!file) continue
+        const spot = freeSpot(d.graph, shown.x0 + 6, shown.y0 + 1, name, shown)
+        const id = newId(d.graph)
+        await edit($, { t: 'add', node: { id, agent: name, x: spot.x, y: spot.y, model: isModel(file.model) ? file.model : 'inherit', kind: s.kind } }, { sel: { kind: 'node', ids: [id] } })
+        return done(`Put ${name} on the canvas from ${tilde(p, file.file)}.`)
+      }
+      const description = argStr(a, 'description', 1000)
+      const prompt = argStr(a, 'prompt', 20000)
+      await addDraft($, { name, model: model || 'sonnet', description, prompt }, `Claude added ${name}.`)
+      const node = (await current($)).graph.nodes.find(n => n.agent === name)
+      if (a.save === true && node) {
+        await saveAgent($, node.id)
+        const after = (await current($)).graph.nodes.find(n => n.id === node.id)
+        if (after?.kind !== 'mine') return fail(`Added ${name} as a draft but could not save it: ${(await read($, ui)).note}`)
+        return done(`Added ${name} and wrote ${tilde(p, `${p.config}/agents/${name}.md`)}.`)
+      }
+      return done(`Added ${name} as a draft${a.save === true ? '' : ' (not saved: add it again with save: true, or Save it in the panel, before a loop or path can run it)'}.`)
+    }
+    case 'connect': {
+      const from = nodeNamed(d, a.from)
+      const to = nodeNamed(d, a.to)
+      if (!from) return fail(`No agent called ${String(a.from ?? '')} on the canvas.`)
+      if (!to) return fail(`No agent called ${String(a.to ?? '')} on the canvas.`)
+      if (isHub(from)) return fail(`${HUB_NAME} may receive and never send: connect an agent to it instead.`)
+      const text = argStr(a, 'text', 2000)
+      const old = d.graph.edges.find(e => e.from === from.id && e.to === to.id)
+      if (old) {
+        if (text && text !== old.text) await edit($, { t: 'edge', id: old.id, text }, { sel: { kind: 'edge', ids: [old.id] } })
+        return done(`${who(d, from.id)} → ${who(d, to.id)} is there already${text ? '; its text is set' : ''}.`)
+      }
+      const edge = { id: newEdgeId(d.graph), from: from.id, to: to.id, text }
+      await edit($, { t: 'connect', edge }, { sel: { kind: 'edge', ids: [edge.id] } })
+      return done(`Connected ${who(d, from.id)} → ${who(d, to.id)}.`)
+    }
+    case 'loop': {
+      const n = nodeNamed(d, a.agent)
+      if (!n || isHub(n)) return fail(`No agent called ${String(a.agent ?? '')} on the canvas.`)
+      const peer = a.with === undefined || a.with === '' ? undefined : nodeNamed(d, a.with)
+      if (a.with !== undefined && a.with !== '' && (!peer || isHub(peer))) return fail(`No agent called ${String(a.with)} on the canvas to judge the work.`)
+      if (peer?.id === n.id) return fail('with is another agent; leave it out for a work loop on one agent.')
+      const goal = argStr(a, 'goal', GOAL_CHARS + 1)
+      if (goal.length > GOAL_CHARS) return fail(`The goal is at most ${thousands(GOAL_CHARS)} characters.`)
+      const check = argStr(a, 'check', 501)
+      if (check.length > 500) return fail('The check is a command of at most 500 characters.')
+      const attempts = a.attempts
+      if (attempts !== undefined && (typeof attempts !== 'number' || !Number.isInteger(attempts) || attempts < 1 || attempts > 50)) return fail('attempts is a whole number from 1 to 50.')
+      await makeLoop($, n.id, peer?.id)
+      const now = await current($)
+      const ids = new Set(peer ? [n.id, peer.id] : [n.id])
+      const c = cycles(now.graph).find(x => x.nodes.length === ids.size && x.nodes.every(id => ids.has(id)))
+      if (!c) return fail('Could not draw that loop.')
+      if (goal || check || attempts !== undefined || !now.graph.loops[c.key]) {
+        const cfg: LoopCfg = { ...loopOf(now, c.key), worker: n.id, ...(goal ? { goal } : {}), ...(check ? { check } : {}), ...(typeof attempts === 'number' ? { attempts } : {}) }
+        fields.delete(`loop:${c.key}`)
+        await edit($, { t: 'loop', key: c.key, cfg }, { sel: { kind: 'loop', ids: [c.key] }, sheet: 'details' })
+      }
+      return done(peer ? `Review loop ${c.n}: ${n.agent} works, ${peer.agent} judges.` : `Work loop ${c.n} on ${n.agent}.`)
+    }
+    case 'path': {
+      const raw = Array.isArray(a.agents) ? a.agents : []
+      if (raw.length < 2 || raw.length > 50) return fail('agents lists 2 to 50 agents in order.')
+      const nodes: GNode[] = []
+      for (const x of raw) {
+        const n = nodeNamed(d, x)
+        if (!n) return fail(`No agent called ${String(x)} on the canvas: add it first.`)
+        nodes.push(n)
+      }
+      if (nodes.slice(0, -1).some(isHub)) return fail(`${HUB_NAME} may only end a path.`)
+      const command = argStr(a, 'command', 41).replace(/^\//, '')
+      if (command && !/^[a-z][a-z0-9-]{0,39}$/.test(command)) return fail('command is lowercase letters, digits and -, starting with a letter, up to 40.')
+      const ops: Op[] = []
+      let g = d.graph
+      for (let i = 0; i + 1 < nodes.length; i++) {
+        const [from, to] = [nodes[i]!.id, nodes[i + 1]!.id]
+        if (g.edges.some(e => e.from === from && e.to === to)) continue
+        const op: Op = { t: 'connect', edge: { id: newEdgeId(g), from, to, text: '' } }
+        ops.push(op)
+        g = applyOp(g, op)
+      }
+      const path: Path = { id: newPathId(g), name: argStr(a, 'name', 60), text: argStr(a, 'text', 2000), nodes: nodes.map(n => n.id), command }
+      await edit($, { t: 'batch', ops: [...ops, { t: 'path', path }] }, { sel: { kind: 'path', ids: [path.id] }, sheet: 'details' })
+      if (!(await current($)).graph.paths.some(p => p.id === path.id)) return fail('Could not draw that path.')
+      return done(`Drew the path ${pathLabel((await current($)).graph, path)}${ops.length ? `, with ${plural(ops.length, 'new line')}` : ''}.`)
+    }
+    case 'team': {
+      const raw = Array.isArray(a.agents) ? a.agents : []
+      if (raw.length < 1 || raw.length > 50) return fail('agents lists the members of the team: 1 to 50 agents on the canvas.')
+      const picked: string[] = []
+      for (const x of raw) {
+        const n = nodeNamed(d, x)
+        if (!n || isHub(n)) return fail(`No agent called ${String(x)} on the canvas: add it first.`)
+        if (!picked.includes(n.id)) picked.push(n.id)
+      }
+      if (a.kind !== undefined && a.kind !== 'council' && a.kind !== 'workforce') return fail('kind is council or workforce.')
+      const kind: TeamKind = a.kind === 'council' ? 'council' : 'workforce'
+      const boss = typeof a.manager === 'string' && a.manager.trim() !== '' ? nodeNamed(d, a.manager) : d.graph.nodes.find(isHub)
+      if (!boss) return fail(`No agent called ${String(a.manager)} on the canvas to manage the team.`)
+      const lead = isHub(boss) ? HUB : boss.id
+      const members = picked.filter(id => id !== lead)
+      if (members.length === 0) return fail('A team needs at least one member besides its manager.')
+      const named = argStr(a, 'name', 60)
+      const old = named ? d.graph.teams.find(t => t.name === named) : undefined
+      let i = d.graph.teams.length + 1
+      while (d.graph.teams.some(t => t.id === `t-${i}`)) i++
+      const team: Team = { id: old?.id ?? `t-${i}`, name: named || `${kind === 'council' ? 'council' : 'team'}-${i}`, lead, members, text: argStr(a, 'text', 4000) || old?.text || '', kind }
+      await edit($, teamOp(d.graph, team), { sel: { kind: 'team', ids: [team.id] }, note: `Claude ${old ? 'changed' : 'made'} the ${kind} ${team.name}.` })
+      if (!(await current($)).graph.teams.some(t => t.id === team.id)) return fail('Could not make that team.')
+      return done(`${kind === 'council' ? 'Council' : 'Workforce'} ${team.name}: ${lead === HUB ? 'the main chat manages' : `${who(d, lead)} manages`} ${members.map(id => who(d, id)).join(', ')}.`)
+    }
+    case 'set': {
+      const n = nodeNamed(d, a.agent ?? a.name)
+      if (!n || isHub(n)) return fail(`No agent called ${String(a.agent ?? a.name ?? '')} on the canvas.`)
+      const op: Op = { t: 'node', id: n.id }
+      if (typeof a.group === 'string') {
+        const group = a.group.trim().toLowerCase()
+        if (group !== '' && !GROUP.test(group)) return fail('group is one lowercase word (letters, digits and -), or empty for none.')
+        op.group = group
+      }
+      if (typeof a.pool === 'number') {
+        if (!Number.isInteger(a.pool) || a.pool < 1 || a.pool > POOL_MAX) return fail(`pool is a whole number from 1 to ${POOL_MAX}.`)
+        op.pool = a.pool > 1 ? a.pool : 0
+      }
+      if (typeof a.up === 'string') {
+        const up = a.up.trim()
+        const to = up === '' ? undefined : nodeNamed(d, up)
+        if (up !== '' && (!to || isHub(to) || to.id === n.id)) return fail(`up names another agent on the canvas; ${up} is not one.`)
+        op.up = to?.agent ?? ''
+      }
+      if (typeof a.when === 'string') op.when = a.when.trim().slice(0, WHEN_MAX)
+      if (op.group === undefined && op.pool === undefined && op.up === undefined && op.when === undefined) return fail('set needs at least one of group, pool, up, when.')
+      await edit($, op, { note: `Claude changed ${n.agent}'s place in the team.` })
+      return done(`Set ${n.agent}'s place in the team.`)
+    }
+    case 'remove': {
+      const n = nodeNamed(d, a.agent ?? a.name)
+      if (!n) return fail(`No agent called ${String(a.agent ?? a.name ?? '')} on the canvas.`)
+      if (isHub(n)) return fail(`${HUB_NAME} stays: it is the session itself.`)
+      await edit($, { t: 'del', nodes: [n.id], edges: [] }, { sel: NO_SEL, sheet: 'none', note: `Claude took ${n.agent} off the canvas. Undo brings it back.` })
+      return done(`Took ${n.agent} and its lines off the canvas${n.kind === 'mine' ? '; its file stays' : ''}.`)
+    }
+  }
+}
+
+const open = ($: Api, focus: boolean) => $.ui.open({ id: PANE, title: TITLE, columns: PANE_COLUMNS, ...(focus ? { focus: true as const } : {}) })
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    paths = undefined
+    ready = undefined
+    docs.clear()
+    acked.clear()
+    fields.clear()
+    lastNonce = ''
+    scene = undefined
+    lastMove = undefined
+    heardSel.clear()
+    logged.clear()
+    logBook = undefined
+    liveQueue = Promise.resolve()
+    monoBox = undefined
+    slugNow = ''
+    routing = undefined
+    workerRun = undefined
+    isComposeLogged = false
+    isInPrompt = false
+    sides.clear()
+    sidesShown = new Map()
+    helpers.clear()
+    helpersShown = new Map()
+    liveDrawn = ''
+    shown = { x0: 0, y0: 0, x1: 44, y1: 15 }
+    syncTimer?.cancel()
+    pollTimer?.cancel()
+    syncTimer = pollTimer = undefined
+    retryTimer?.cancel()
+    retryTimer = undefined
+    retries = 0
+    // A canvas that stopped under the code before a reload gets another go under this one.
+    await update($, ui, u => (u.fault === '' ? u : { ...u, fault: '' }))
+    await $.command.register({ name: 'agentgraph', description: 'Open the agent graph side panel' })
+    // Claude in the chat reads and builds the same graph the panel draws.
+    await $.tool.register({ name: GRAPH_TOOL, description: GRAPH_TOOL_DESCRIPTION, inputSchema: GRAPH_TOOL_SCHEMA, isDeferred: false }).catch(async err => {
+      await log($, [`tool register failed: ${err instanceof Error ? err.message : String(err)}`])
+    })
+    // This chat's file, for the panels of the other chats; and theirs read again when one changes.
+    me = undefined
+    chatId = undefined
+    chatsSeen = undefined
+    chatsRead.clear()
+    chatsShown = new Map()
+    doingWrittenAt = 0
+    chatWrites = Promise.resolve()
+    void tellChats($, c => (c.status === 'ended' ? { ...c, status: 'idle' } : c)).catch(() => undefined)
+    watchChats($)
+    void open($, false).catch(() => undefined)
+    return next(e)
+  })
+
+  // What this chat is about: its first prompt names it for the other chats' panels.
+  on('prompt.submit', async ($, e, next) => {
+    const text = promptOf(typeof e.text === 'string' ? e.text : '')
+    // Any prompt starts a turn, a note from the app too: the sun lights; only words someone wrote name the chat.
+    if (!e.command && (text !== '' || String(e.text ?? '').trim() !== ''))
+      void tellChats($, c => (c.first || text === '' ? { ...c, status: 'running' } : { ...c, status: 'running', first: text.slice(0, 600), title: oneLine(text.split('\n')[0] ?? '', 60) }))
+        .then(() => $.ui.invalidate('ui.render'))
+        .catch(() => undefined)
+    return next(e)
+  })
+
+  // Each tool call of the main chat or a subagent: its sign on the sun or the agent's planet while it runs, then in the trail.
+  on('tool.call', async ($, e, next) => {
+    let step: LiveStep | undefined
+    const key = e.agentId ?? 'main'
+    try {
+      step = stepOf(e.tool, e as unknown as Record<string, unknown>)
+      void heardStep($, key, step, false).catch(() => undefined)
+    } catch {
+      step = undefined
+    }
+    if (step && key === 'main') {
+      const at = Number(await $.clock.now().catch(() => 0))
+      if (at - doingWrittenAt >= CHAT_DOING_MS) {
+        doingWrittenAt = at
+        const now = { zone: step.zone, verb: step.verb, target: step.target }
+        void tellChats($, c => ({ ...c, status: 'running', doing: now })).catch(() => undefined)
+      }
+    }
+    const ran = await next(e)
+    if (step) {
+      const status = ran.deny !== undefined || ran.isError === true ? 'error' : 'completed'
+      void heardStep($, key, { ...step, status }, true).catch(() => undefined)
+    }
+    if (SPAWN_TOOL.test(e.tool) && ran.deny === undefined && ran.isError !== true) void heardSpawn($, e as unknown as Record<string, unknown>, ran).catch(() => undefined)
+    return ran
+  })
+
+  // The graph in the system prompt: the main chat dispatches by it, as it reads at each prompt.
+  on('prompt.compose', async ($, e, next) => {
+    const got = await next(e)
+    try {
+      const text = await routingFor($, e)
+      if (text === '') return got
+      // The row above the canvas says so from now on.
+      if (!isInPrompt) $.ui.invalidate('ui.render')
+      isInPrompt = true
+      return { ...got, sections: [...got.sections.filter(x => x.id !== ROUTING_ID), { id: ROUTING_ID, text, scope: 'session' as const }] }
+    } catch (err) {
+      void log($, [`prompt.compose failed: ${err instanceof Error ? err.message : String(err)}`]).catch(() => undefined)
+      return got
+    }
+  })
+
+  // A fork a command of the person's starts is a side chat, a moon of the sun from now on. What the main chat starts
+  // itself is a subagent: an agent of the team joins the planets, and anything else (a copy of itself, a built-in
+  // type) is a helper by the sun while it works.
+  on('agent.spawn', async ($, e, next) => {
+    const got = await next(e)
+    try {
+      const isFork = e.fork === true || e.subagentType === 'fork'
+      const at = Number(await $.clock.now().catch(() => 0)) || 0
+      const label = oneLine(e.description || e.prompt || '', 40)
+      const brief = oneLine(e.prompt || '', 600)
+      const id = got.agentId
+      if (isFork && !e.tool_use_id) {
+        if (id) sides.set(id, { id, label: label || 'side chat', at, busy: true, doneAt: 0, brief })
+        $.ui.invalidate('ui.render')
+      } else if (isFork) {
+        if (id) helpers.set(id, { id, label: label || 'helper', type: 'fork', at, busy: true, doneAt: 0, brief })
+        $.ui.invalidate('ui.render')
+      } else if (typeof e.subagentType === 'string' && e.subagentType !== '') {
+        const type = e.subagentType
+        if (id && brief) {
+          briefs.set(id, brief)
+          if (briefs.size > 40) briefs.delete(briefs.keys().next().value!)
+        }
+        // An agent the main chat starts that is not on the canvas joins it; the other chats' panels hear who is working.
+        void join($, type)
+          .then(async () => {
+            if (id && !planetOfType((await current($)).graph)(type)) helpers.set(id, { id, label: label || shortType(type), type, at, busy: true, doneAt: 0, brief })
+          })
+          .then(() => tellChats($, c => c))
+          .then(() => $.ui.invalidate('ui.render'))
+          .catch(() => undefined)
+      }
+    } catch {
+      // The moon or the planet is only a drawing: the agent starts either way.
+    }
+    return got
+  })
+
+  // What each turn used, summed: the tokens beside the cost, top right.
+  on('turn.complete', async ($, e, next) => {
+    if (!(e as { agentId?: string }).agentId)
+      void tellChats($, c => ({ ...c, status: 'idle', doing: undefined }))
+        .then(() => $.ui.invalidate('ui.render'))
+        .catch(() => undefined)
+    const u = e.usage
+    if (u) {
+      const tin = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0)
+      const tout = u.output_tokens || 0
+      if (tin > 0 || tout > 0) void update($, liveNow, v => ({ ...v, tokensIn: v.tokensIn + tin, tokensOut: v.tokensOut + tout })).catch(() => undefined)
+    }
+    return next(e)
+  })
+
+  on('tool.run', { tool: GRAPH_TOOL_MATCH }, async ($, e) => {
+    const { tool: _tool, tool_use_id: _id, agentId: _agent, requestMeta: _meta, ...args } = e as unknown as Record<string, unknown>
+    try {
+      const got = await graphTool($, args)
+      return got.ok ? { result: got.text } : { deny: got.text }
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err)
+      await log($, [`graph tool failed: ${why}`])
+      return { deny: `The graph tool failed: ${why}` }
+    }
+  }).catch(() => ({ deny: 'The graph tool failed; the panel log has why.' }))
+
+  on('command.run', { command: 'agentgraph' }, async $ => {
+    await open($, true)
+    return { text: 'Agent graph panel opened.' }
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+    const { Box, Button } = $.ui.resolve(e)
+    return (
+      <Box gap={1} alignItems="center">
+        <Button key="open-graph" label="◉ Agent graph" variant="secondary" onPress={async () => void (await open($, true))} />
+      </Box>
+    )
+  })
+
+  on('ui.message', async ($, e, next) => {
+    if (e.requestId !== PANE || e.element !== CANVAS) return next(e)
+    // A canvas that posts is running.
+    retries = 0
+    return { props: await heard($, e.data) }
+  })
+
+  on('ui.fault', async ($, e, next) => {
+    if (e.element === CANVAS) {
+      await log($, [`fault canvas ${e.phase}: ${e.reason}`])
+      // One that did not start is started again by itself, a little later each time; one that failed while it ran,
+      // and one out of tries, waits for the person.
+      const wait = e.phase === 'run' ? undefined : RETRY_MS[retries]
+      retryTimer?.cancel()
+      retryTimer = undefined
+      if (wait !== undefined) {
+        retries += 1
+        retryTimer = $.clock.after(wait, () => {
+          retryTimer = undefined
+          void restart($).catch(() => undefined)
+        })
+      }
+      await update($, ui, u => ({ ...u, fault: `${e.phase}: ${e.reason}`.slice(0, 200) }))
+    }
+    return next(e)
+  })
+
+  // The person's wheel over the canvas zooms it about the pointer, and the pane stays where it is; elsewhere in the
+  // pane it scrolls the pane.
+  on('ui.scroll', { requestId: PANE }, ($, e, next) => {
+    const p = e.pointer
+    const row = p ? paneTop + p.row - canvasAt.top : -1
+    if (!p || e.origin.kind !== 'person' || e.by === 0 || row < 0 || row >= canvasAt.rows || p.column < 0) return next(e)
+    wheel = { n: (wheel?.n ?? 0) + 1, by: Math.max(-3, Math.min(3, e.by)), x: p.column + 0.5, y: row + 0.5 }
+    $.ui.invalidate('ui.render')
+    return {}
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const d = await current($)
+    const u = await read($, ui)
+    const list = (await read($, runs)).list
+    const g = d.graph
+    if ((e.surface !== 'desktop' && e.surface !== 'terminal') || e.props.placement === 'widget') {
+      const { Text } = $.ui.resolve(e)
+      return <Text>{`${g.name} · ${g.nodes.filter(n => !isHub(n)).length} agents · ${g.edges.length} lines · ${cycles(g).length} loops`}</Text>
+    }
+    const el = $.ui.resolve(e) as unknown as El
+    const { Box, Text, Button, Client } = el
+    const isMono = await takesMono($)
+    // On the desktop the canvas draws its scene as one SVG, shown under it here; the terminal draws it in cells.
+    vectorOn = e.surface === 'desktop' && isMono
+    const Svg = vectorOn ? ($.ui.resolve(e) as unknown as Elements['desktop']).Svg : undefined
+    const sc = vectorOn && scene && scene.nonce === lastNonce && scene.svg !== '' ? scene : undefined
+    const p = await where($)
+    const body = e.props.scroll?.bodyRows ?? 30
+    // The canvas first: all but the graph row and a line under it; half, with a sheet open under it.
+    fullRows = Math.max(12, body - 2)
+    const rows = u.sheet === 'none' ? fullRows : Math.max(10, Math.round(body * 0.5))
+    paneTop = e.props.scroll?.offset ?? 0
+    canvasAt = { top: 1, rows: u.fault === '' ? rows : 0 }
+    // The canvas's props before the sheet: they settle which side chats, helpers and chats there are, which a sheet lists.
+    const drawn = u.fault === '' ? await canvasProps($, d) : undefined
+    const sheet =
+      u.sheet === 'add'
+        ? addSheet($, el, d, p, (await agentsIn($, `${p.config}/agents`)).map(a => a.name))
+        : u.sheet === 'details'
+          ? await detailsSheet($, el, d, u, list)
+          : u.sheet === 'runs'
+            ? runsSheet($, el, d, list)
+            : null
+    return (
+      <Box flexDirection="column">
+        <Box key="graph-row" gap={1} alignItems="center">
+          <Button key="graph" label={g.name} plain onPress={() => bump($, { sel: NO_SEL, sheet: 'details' })} />
+          <Text dimColor wrap="truncate-end">
+            {`${plural(g.nodes.filter(n => !isHub(n)).length, 'agent')} · this session's team: ${isInPrompt ? 'Claude Code works by it from its next prompt' : 'Claude reads it with its graph tool'}`}
+          </Text>
+        </Box>
+        {u.fault === '' ? (
+          // A mono Box, so the Client's cells are the monospaced ones its text is drawn in, and pointer cells match.
+          <Box {...(isMono ? { mono: true } : {})} width="100%" height={rows}>
+            {Svg ? (
+              [
+                <Box key="scene" position="absolute" top={0} left={0}>
+                  {sc ? <Svg key="scene-svg" source={sc.svg} alt="The agent graph" width={sc.w} height={sc.h} /> : null}
+                </Box>,
+                <Box key="canvas" position="relative" width="100%" height={rows}>
+                  <Client key={CANVAS} module="./canvas.tsx" width="100%" height={rows} props={drawn!} />
+                </Box>,
+              ]
+            ) : (
+              <Client key={CANVAS} module="./canvas.tsx" width="100%" height={rows} props={drawn!} />
+            )}
+          </Box>
+        ) : (
+          <Box gap={1} alignItems="center" height={rows}>
+            {retryTimer ? <Text dimColor>The canvas was slow to start. Starting it again…</Text> : <Text color={WARN}>The canvas stopped ({u.fault}).</Text>}
+            <Button key="restart" label={retryTimer ? 'Start it now' : 'Start it again'} variant="secondary" onPress={() => restart($)} />
+          </Box>
+        )}
+        {u.isSyncFailed && (
+          <Text key="sync" dimColor wrap="truncate-end">
+            {u.sync}
+          </Text>
+        )}
+        {u.note !== '' && (
+          <Text dimColor wrap="wrap">
+            {u.note}
+          </Text>
+        )}
+        {sheet && (
+          <Box flexDirection="column" marginTop={1}>
+            {sheet}
+          </Box>
+        )}
+      </Box>
+    )
+  })
+
+  on('session.end', async ($, e, next) => {
+    syncTimer?.cancel()
+    pollTimer?.cancel()
+    chatTimer?.cancel()
+    syncTimer = pollTimer = chatTimer = undefined
+    await tellChats($, c => ({ ...c, status: 'ended', doing: undefined }))
+      .then(() => $.ui.invalidate('ui.render'))
+      .catch(() => undefined)
+    await writes
+    return next(e)
+  })
+}

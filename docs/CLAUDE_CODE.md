@@ -28,6 +28,29 @@ before you enable the plugin; without it the agents, skill and commands still lo
 | Session hook | `claude/hooks/session-start.sh` | Sets `AGENTGRAPH_ROOT` (the plugin folder), `AGENTGRAPH_HOST=claude` and puts `bin/` on PATH, so `agentgraph ...` works in Bash. Installed from a marketplace, the ledger goes to the plugin's data folder (`AGENTGRAPH_HOME`), which updates keep. |
 | Skills | `skills/` | The toolkit's skills, as on OpenCode. |
 
+## The side panel (a plugin of its own)
+
+`claude-panel/` is a second plugin in the same marketplace, `agentgraph-panel`: the agentgraph view as a Claude Code side
+panel, drawn by Claude Code itself (no browser, no server) from Claude Code's own data (nothing of OpenCode is read). Its
+top is the agentgraph picture in 3D: the session as the sun and the agents on their rings, live, with the drawn flows; drag
+it to turn and tilt it, click an agent, the sun, the side chat or the spend to show it. Its Build section is a builder
+on the picture: click agents to draw a flow, back to an earlier one for a loop, one agent twice for a loop on itself; make
+agents (real files in `~/.claude/agents`), set a loop's check and limits and run it (`agentgraph loop start --host
+claude`), make teams, and undo. Flows, loops and teams are written by `agentgraph structure` and `agentgraph loop` into
+agentgraph's own structure folder, so the orchestrator in every session follows them. Under it: each agent's model, runs
+and estimated cost; Claude Code's own work (background agents and teammates, background shells, monitors and workflows,
+scheduled wake-ups, the task list, and the other Claude sessions it can reach, with Stop and a message box); every
+session's tokens; and the settings that act when the session starts a subagent: presets, a model per agent, agents switched
+off, a spend limit, saved setups. A side chat answers questions about the session. It is separate from `agentgraph`, so
+either can be installed, updated or removed without the other:
+
+```
+/plugin install agentgraph-panel@agentgraph
+```
+
+It ships its own reader (`bin/ccsessions.py`, Python 3) and needs no launcher. `/agentgraph` opens the panel again. See
+[claude-panel/README.md](../claude-panel/README.md) for the tabs, where the data comes from and what is not ported yet.
+
 ## Loops and blocks on Claude Code
 
 `agentgraph loop start` and `agentgraph blocks start` take `--host opencode|claude`. Without it the host is `$AGENTGRAPH_HOST`, else

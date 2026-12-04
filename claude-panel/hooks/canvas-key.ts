@@ -1,0 +1,3 @@
+// Made by bin/inline-core.py from canvas.tsx; do not edit. The app keeps a canvas running while its key
+// stays the same, a reload of the plugin included, so the key changes with the canvas's code.
+export const CANVAS = 'canvas-f7353f2a5203'
