@@ -156,11 +156,22 @@ function cellsOf(tree: unknown, cols: number, rows: number) {
     const [x, y] = k.split(',').map(Number) as [number, number]
     return x >= x0 && x < x1 && y >= y0 && y < y1 && c.props.color === color && c.ch.trim() !== ''
   }).length
-  // The status line spans the whole row (no glyph buttons sit on it any more).
-  return { at, line, planet, tinted, status: () => line(rows - 1).slice(0, cols - 1).trim() }
+  // The status line, without the canvas's own buttons at its right end (as 0.7.3 read it).
+  return { at, line, planet, tinted, status: () => line(rows - 1).slice(0, cols - 7).replace(/ *− \+ *$/, '').trim() }
 }
 const picture = async (ui: Mounted, cols = COLS, rows = ROWS) => cellsOf(await ui.drawn({ in: CANVAS }), cols, rows)
 
+/**
+ * The status line where it is drawn: in the bottom row of cells, or, where the desktop draws the scene, in the scene,
+ * in the canvas's own small type.
+ */
+const statusOf = async (ui: Mounted) => {
+  const cells = (await picture(ui)).status()
+  if (cells !== '') return cells
+  const svg = (await sceneOf(ui))?.source ?? ''
+  const said = /<text class="st"[^>]*>([^<]*)<\/text>/.exec(svg)?.[1] ?? ''
+  return said.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&')
+}
 const click = async (ui: Mounted, x: number, y: number, more: { alt?: true } = {}) => {
   await ui.pointer({ type: 'down', x, y, button: 'left', ...more, in: CANVAS })
   await ui.pointer({ type: 'up', x, y, button: 'left', ...more, in: CANVAS })
@@ -335,24 +346,23 @@ test('details: a right-click, the i key, or a press held still picks what is und
 
 // ---------------------------------------------------------------- the overlay and the view
 
-test('the overlay: no glyph buttons are drawn, and presses where they were do nothing; f fits the graph in the view; no pane header is drawn', async ($, on) => {
+test('the overlay: + asks for an agent, ≡ for the runs, ⌖ and f fit the graph in the view; no pane header is drawn', async ($, on) => {
   const w = world(on, files([['e1', 'n1', 'n2']]))
   const ui = await pane($, w)
   let pic = await picture(ui)
-  // The row at the bottom is the status line alone: none of the old glyphs, and nothing to press there.
-  expect(pic.line(ROWS - 1).trim()).toBe('')
-  for (const glyph of ['−', '+', '◌', '⌖', '≡']) expect(JSON.stringify(await ui.drawn({ in: CANVAS }))).not.toContain(`"${glyph}"`)
+  expect(pic.line(ROWS - 1).slice(COLS - 7)).toBe(' ◌ ⌖ ≡ ')
   await click(ui, COLS - 6, ROWS - 1)
   await click(ui, COLS - 2, ROWS - 1)
   await w.clock.settle()
-  expect(w.log()).not.toMatch(/op \d+ cmd /)
+  expect(w.log()).toMatch(/op 1 cmd add taken/)
+  expect(w.log()).toMatch(/op 2 cmd runs taken/)
   // Fitted: the view centred on the graph.
   await ui.key({ key: 'f', in: CANVAS })
   const fitted = (await picture(ui)).planet('coder')
   for (let i = 0; i < 2; i++) await ui.key({ key: 'right', in: CANVAS })
   pic = await picture(ui)
   expect(pic.planet('coder')).not.toEqual(fitted)
-  await ui.key({ key: 'f', in: CANVAS })
+  await click(ui, COLS - 4, ROWS - 1)
   expect((await picture(ui)).planet('coder')).toEqual(fitted)
   // Nothing in the canvas is a Button: the overlay is drawn, and hit by the canvas.
   expect(await ui.find({ type: 'Button', in: CANVAS })).toBeUndefined()
@@ -678,7 +688,7 @@ test('3D: D turns the graph into rings round the sun and back; a drag turns the 
   // Changing things is for 2D: n, Delete and a double-click say so, and change nothing.
   for (const key of ['n', 'delete', 'l']) {
     await ui.key({ key, in: CANVAS })
-    expect((await picture(ui)).status()).toBe('3D is for looking: press D to change things in 2D.'.slice(0, COLS - 1).trim())
+    expect((await picture(ui)).status()).toBe('3D is for looking: press D to change things in 2D.'.slice(0, COLS - 9).trim())
   }
   await tap(ui, { x: 20.5, y: 13.5 })
   await tap(ui, { x: 20.5, y: 13.5 })
@@ -696,36 +706,89 @@ test('3D: D turns the graph into rings round the sun and back; a drag turns the 
   await ui.unmount()
 })
 
-test('3D: the toolbar\'s 3D view and the key D are one act: it turns 3D on and off, and the canvas draws no button or hint of its own', async ($, on) => {
+test('3D: its button is first in the overlay, lit while 3D is on, each button says what it does under the pointer; whole cells have no 3D', async ($, on) => {
   const w = world(on, files([['e1', 'n1', 'n2']]), true)
   const ui = await finePane($, w, COLS, ROWS)
   if (!ui) return
   const hover = async (x: number) => {
     await ui.pointer({ type: 'move', x, y: ROWS - 1, fine: { x: x + 0.5, y: ROWS - 0.5 }, in: CANVAS })
-    return (await picture(ui)).status()
+    return statusOf(ui)
   }
-  // Nothing at the bottom right is a button now: pointing there says nothing.
-  for (const x of [COLS - 12, COLS - 10, COLS - 8, COLS - 6, COLS - 4]) expect(await hover(x)).toBe('')
+  expect(await hover(COLS - 8)).toBe('3D view · D')
+  expect(await hover(COLS - 6)).toBe('add an agent · N')
+  expect(await hover(COLS - 4)).toBe('fit the graph · F')
   await ui.pointer({ type: 'leave', x: COLS - 4, y: ROWS - 1, in: CANVAS })
   await tap(ui, { x: COLS - 7.5, y: ROWS - 0.5 })
-  expect((await picture(ui)).status()).toBe('')
-  // D turns it on, and says so.
-  await ui.key({ key: 'd', in: CANVAS })
-  expect((await picture(ui)).status()).toBe('3D: drag to turn it · D for 2D')
+  expect(await statusOf(ui)).toBe('3D: drag to turn it · D for 2D')
   await wait(MORPH)
   await ui.advance(200)
-  // And again, off.
-  await ui.key({ key: 'd', in: CANVAS })
-  await wait(MORPH)
-  await ui.advance(200)
-  expect(await ui.find({ type: 'Button', in: CANVAS })).toBeUndefined()
+  expect(await hover(COLS - 8)).toBe('2D view · D')
+  expect(await hover(COLS - 6)).toBe('add an agent (in 2D) · N')
+  expect(await hover(COLS - 4)).toBe('face the front · F')
   await ui.unmount()
 })
 
-test('3D: an engine before 2.1.331 draws whole cells, with no spokes, and D says why', async ($, on) => {
+test('the six controls on the desktop: − + 3D ◌ ⌖ ≡ in the canvas\'s bottom-right corner, each named under the pointer, each pressed by a click and by its key', async ($, on) => {
+  const w = world(on, files([['e1', 'n1', 'n2']]), true)
+  const ui = await finePane($, w, COLS, ROWS)
+  if (!ui) return
+  // Drawn by the canvas, in its own cells, two apart at the end of its bottom row: no Button anywhere in it.
+  const row = (await picture(ui)).line(ROWS - 1)
+  expect([row[COLS - 12], row[COLS - 10], row[COLS - 6], row[COLS - 4], row[COLS - 2]]).toEqual(['−', '+', '◌', '⌖', '≡'])
+  expect(await ui.find({ type: 'Button', in: CANVAS })).toBeUndefined()
+  const hover = async (x: number) => {
+    await ui.pointer({ type: 'move', x, y: ROWS - 1, fine: { x: x + 0.5, y: ROWS - 0.5 }, in: CANVAS })
+    return statusOf(ui)
+  }
+  expect(await hover(COLS - 12)).toBe('zoom out · -')
+  expect(await hover(COLS - 10)).toBe('zoom in · +')
+  expect(await hover(COLS - 8)).toBe('3D view · D')
+  expect(await hover(COLS - 6)).toBe('add an agent · N')
+  expect(await hover(COLS - 4)).toBe('fit the graph · F')
+  expect(await hover(COLS - 2)).toBe('runs')
+  await ui.pointer({ type: 'leave', x: COLS - 2, y: ROWS - 1, in: CANVAS })
+  // − and + zoom about the middle, and say by how much; so do the - and + keys.
+  const zoom = async () => Number(/^zoom (\d+)% · F to fit$/.exec(await statusOf(ui))?.[1] ?? NaN)
+  await tap(ui, { x: COLS - 11.5, y: ROWS - 0.5 })
+  const out = await zoom()
+  expect(out).toBeGreaterThan(0)
+  await tap(ui, { x: COLS - 9.5, y: ROWS - 0.5 })
+  expect(await zoom()).toBeGreaterThan(out)
+  await ui.key({ key: '-', in: CANVAS })
+  expect(await zoom()).toBe(out)
+  await ui.key({ key: '+', in: CANVAS })
+  expect(await zoom()).toBeGreaterThan(out)
+  // ⌖ fits the graph, and F does: the zoom is the fit's again, and the line says nothing.
+  await tap(ui, { x: COLS - 3.5, y: ROWS - 0.5 })
+  expect(await statusOf(ui)).toBe('')
+  await ui.key({ key: '+', in: CANVAS })
+  await ui.key({ key: 'f', in: CANVAS })
+  expect(await statusOf(ui)).toBe('')
+  // ◌ asks for an agent and ≡ for the runs; N adds one at once.
+  await tap(ui, { x: COLS - 5.5, y: ROWS - 0.5 })
+  await tap(ui, { x: COLS - 1.5, y: ROWS - 0.5 })
+  await w.clock.settle()
+  expect(w.log()).toMatch(/cmd add taken/)
+  expect(w.log()).toMatch(/cmd runs taken/)
+  await ui.key({ key: 'n', in: CANVAS })
+  await w.clock.settle()
+  expect(w.saved().nodes.some(n => n.agent === 'agent-1' && n.kind === 'draft')).toBe(true)
+  // The 3D button, and D, turn the view to 3D and back.
+  await tap(ui, { x: COLS - 7.5, y: ROWS - 0.5 })
+  expect(await statusOf(ui)).toBe('3D: drag to turn it · D for 2D')
+  await wait(MORPH)
+  await ui.advance(200)
+  await ui.key({ key: 'd', in: CANVAS })
+  await wait(MORPH)
+  await ui.advance(200)
+  expect(await hover(COLS - 8)).toBe('3D view · D')
+  await ui.unmount()
+})
+
+test('3D: an engine before 2.1.331 draws whole cells, with no 3D button, no spokes, and D says why', async ($, on) => {
   const w = world(on, files([['e1', 'n1', 'n2']]))
   const ui = await pane($, w)
-  expect((await picture(ui)).line(ROWS - 1).trim()).toBe('')
+  expect((await picture(ui)).line(ROWS - 1).slice(COLS - 7)).toBe(' ◌ ⌖ ≡ ')
   expect(JSON.stringify(await ui.drawn({ in: CANVAS }))).not.toContain('#65564e99')
   await ui.key({ key: 'd', in: CANVAS })
   expect((await picture(ui)).status()).toBe('3D needs Claude Code 2.1.331 or later')
@@ -787,7 +850,8 @@ async function sceneOf(ui: Mounted) {
   const walk = (n: unknown) => {
     if (n === null || typeof n !== 'object') return
     const e = n as El
-    if (e.type === 'Svg') svg = e
+    // The scene's Svg: on the desktop each of a sheet's buttons is a picture as well.
+    if (e.type === 'Svg' && e.props?.alt === 'The agent graph') svg = e
     for (const k of kidsOf(e)) walk(k)
   }
   walk(await ui.drawn())
@@ -913,6 +977,16 @@ function canvasOn(props: Record<string, unknown>, cols = COLS, rows = ROWS) {
   }
 }
 
+/**
+ * What the canvas says: what it draws and, where the desktop draws its scene, the scene too, which carries the status
+ * line in the canvas's own small type.
+ */
+const said = async (c: ReturnType<typeof canvasOn>) => {
+  const drawn = JSON.stringify(c.draw())
+  await wait(0)
+  return drawn + (c.posted.filter(p => p.scene).at(-1)?.scene?.svg ?? '')
+}
+
 /** The sun in the middle of 80 by 30, two agents in one group to its left, one in another to its right, one in none. */
 const grouped = () =>
   ({
@@ -1022,7 +1096,7 @@ test('a click on a moon picks it, as a click on a chat does: its id is the selec
   expect(Math.hypot(moved.x - a.x, moved.y - a.y)).toBeGreaterThan(1)
   c.tap(moved)
   c.key('delete')
-  expect(JSON.stringify(c.draw())).toContain('a chat is drawn from what it does')
+  expect(await said(c)).toContain('a chat is drawn from what it does')
   c.key('l')
   c.key('c')
   c.tap(moved)
@@ -1239,7 +1313,7 @@ const zoomOf = (svg: string) => Number(/<g transform="scale\((0\.\d+)\)">/.exec(
 test('a pane too small for the graph pulls it in together, planets and names smaller with the distances; smaller still, it turns to the planets view, and back', async () => {
   const base = { graph: spread(), ack: { nonce: '', seq: 0 }, taken: [], pick: { id: '', n: 0 }, running: [], slug: 'test', fine: true, vector: true }
   const c = canvasOn(base, 100, 50)
-  const notice = () => JSON.stringify(c.draw())
+  const notice = () => said(c)
   // It fits: flat, at full size.
   const whole = await c.scene()
   expect(whole).not.toContain('url(#sp)')
@@ -1261,14 +1335,14 @@ test('a pane too small for the graph pulls it in together, planets and names sma
     expect(p.y).toBeLessThan(31)
   }
   expect(pulled).toMatch(/<text class="nm" transform="translate\(0 [\d.]+\) scale\(0\.\d+\)"/)
-  expect(notice()).not.toContain('planets view')
+  expect(await notice()).not.toContain('planets view')
   // Too small for that: the planets view, on its own, and it says so.
   c.resize(40, 20)
   c.draw()
   await wait(MORPH + 100)
   const small = await c.scene()
   expect(small).toContain('url(#sp)')
-  expect(notice()).toContain('planets view · D for flat')
+  expect(await notice()).toContain('planets view · D for flat')
   expect(small).not.toMatch(/[⟪⟫⟦⟧§]/)
   // The person's own choice stands at this size.
   c.key('d')
@@ -1401,7 +1475,7 @@ test('dragging a manager moves its members with it, and theirs in turn: one move
   expect(moves.length).toBe(1)
   // n3 manages a team too: its members n4 and n5 come along. The sun's team does not.
   expect(wentBy(moves[0]!)).toEqual(['n1:4,3', 'n2:4,3', 'n3:4,3', 'n4:4,3', 'n5:4,3'])
-  expect(JSON.stringify(c.draw())).toContain('moved 5 agents')
+  expect(await said(c)).toContain('moved 5 agents')
 })
 
 test('a member dragged on its own moves alone; one that manages a team moves it with it', async () => {
@@ -1423,7 +1497,7 @@ test('a selection that holds a manager moves with its members, each planet once'
   const to = movesOf(c.posted).at(-1)!
   expect(to.map(n => n.id).sort()).toEqual(['n1', 'n2', 'n3', 'n4', 'n5', 'n7'])
   expect(wentBy(to)).toEqual(['n1:4,3', 'n2:4,3', 'n3:4,3', 'n4:4,3', 'n5:4,3', 'n7:4,3'])
-  expect(JSON.stringify(c.draw())).toContain('moved 6 agents')
+  expect(await said(c)).toContain('moved 6 agents')
 })
 
 test('the arrow keys on a picked manager move its members with it; on a member, it alone', async () => {
@@ -1619,7 +1693,6 @@ const lookAt = (svg: string) => {
   return { z, ox, oy, at: (sx: number, sy: number) => ({ x: sx / z + ox, y: sy / z + oy }), mid: { x: ZW / 2 / z + ox, y: (ZH - 1) / 2 / z + oy } }
 }
 const near = (a: number, b: number, eps = 0.05) => expect(Math.abs(a - b)).toBeLessThan(eps)
-const said = (c: ReturnType<typeof canvasOn>) => JSON.stringify(c.draw())
 const zoomOn = (extra: Record<string, unknown> = {}, cols = ZW, rows = ZH, graph: Graph = middle()) => {
   const props: Record<string, unknown> = { ...ZBASE, graph, ...extra }
   return { props, c: canvasOn(props, cols, rows) }
@@ -1641,7 +1714,7 @@ test('zoom: + and = zoom in by a fifth, - and _ out, about the pane\'s middle: t
   let at = lookAt(await c.scene())
   near(at.z, 1.2, 0.01)
   keep(at)
-  expect(said(c)).toContain('zoom 120% · F to fit')
+  expect(await said(c)).toContain('zoom 120% · F to fit')
   c.key('=')
   at = lookAt(await c.scene())
   near(at.z, 1.44, 0.01)
@@ -1655,18 +1728,18 @@ test('zoom: + and = zoom in by a fifth, - and _ out, about the pane\'s middle: t
   at = lookAt(await c.scene())
   near(at.z, 0.83, 0.01)
   keep(at)
-  expect(said(c)).toContain('zoom 83% · F to fit')
+  expect(await said(c)).toContain('zoom 83% · F to fit')
   // Whole cells have no zoom: the keys say so, and the buttons are not drawn.
   const cells = canvasOn({ ...ZBASE, graph: middle(), fine: false, vector: false }, ZW, ZH)
   cells.draw()
   cells.key('+')
-  expect(said(cells)).toContain('zoom works on the desktop')
-  expect(said(cells)).not.toContain('−')
+  expect(await said(cells)).toContain('zoom works on the desktop')
+  expect(await said(cells)).not.toContain('−')
   // Nor is there anything to zoom on an empty graph.
   const none = canvasOn({ ...ZBASE, graph: emptyGraph('Test') }, ZW, ZH)
   none.draw()
   none.key('+')
-  expect(said(none)).toContain('nothing to zoom yet')
+  expect(await said(none)).toContain('nothing to zoom yet')
 })
 
 test('zoom: it stops at 35% and 250% and says so; names never grow past full size, and below 50% only the sun\'s, the picked one\'s and the pointed-at one\'s are drawn', async () => {
@@ -1675,9 +1748,9 @@ test('zoom: it stops at 35% and 250% and says so; names never grow past full siz
   presses(c, '+', 5)
   let svg = await c.scene()
   expect(scaleOf(svg)).toBe(2.5)
-  expect(said(c)).toContain('zoom 250% · F to fit')
+  expect(await said(c)).toContain('zoom 250% · F to fit')
   c.key('+')
-  expect(said(c)).toContain('zoom 250% is the most')
+  expect(await said(c)).toContain('zoom 250% is the most')
   expect(scaleOf(await c.scene())).toBe(2.5)
   // Zoomed in the names stay at full size: set at a place under the planet, in no scale of their own.
   expect(svg).toMatch(/<text class="nm" y="[\d.]+"[^>]*>explorer</)
@@ -1685,9 +1758,9 @@ test('zoom: it stops at 35% and 250% and says so; names never grow past full siz
   presses(c, '-', 11)
   svg = await c.scene()
   expect(scaleOf(svg)).toBe(0.35)
-  expect(said(c)).toContain('zoom 35% · F to fit')
+  expect(await said(c)).toContain('zoom 35% · F to fit')
   c.key('-')
-  expect(said(c)).toContain('zoom 35% is the least')
+  expect(await said(c)).toContain('zoom 35% is the least')
   // Too small for names: the sun's only.
   expect(svg).toContain('>Claude Code<')
   for (const name of ['explorer', 'researcher', 'builder', 'checker']) expect(svg).not.toContain(`>${name}<`)
@@ -1737,7 +1810,7 @@ test('zoom: a person\'s zoom holds through a redraw, a resize and a graph edit, 
   const small = await c.scene()
   expect(small).not.toContain('url(#sp)')
   expect(scaleOf(small)).toBe(at0)
-  expect(said(c)).not.toContain('planets view')
+  expect(await said(c)).not.toContain('planets view')
   // A graph edit that makes the graph bigger: the zoom stays.
   c.resize(100, 50)
   const g = spread()
@@ -1808,7 +1881,7 @@ test('act: zoomIn and zoomOut zoom about the pane\'s middle, once for each n, an
   at = await act(4, 'zoomOut')
   expect(at.z).toBe(1)
   near((await act(5, 'zoomOut')).z, 0.83, 0.01)
-  expect(said(c)).toContain('zoom 83% · F to fit')
+  expect(await said(c)).toContain('zoom 83% · F to fit')
   // None of the acts went to the panel as a command or an op.
   const sent = JSON.stringify(c.posted.map(p => p.ops))
   expect(sent).toBe(JSON.stringify(c.posted.map(() => [])))
@@ -1836,7 +1909,7 @@ test('act: zoomIn and zoomOut are for the desktop\'s SVG alone, as the keys are;
   props.act = { n: 1, act: 'zoomIn' }
   c.draw()
   await wait(0)
-  expect(said(c)).toContain('zoom works on the desktop')
+  expect(await said(c)).toContain('zoom works on the desktop')
 })
 
 test('act: fit fits the view once for each n, and not on a first draw; orbit turns 3D on and off', async () => {
@@ -1871,12 +1944,12 @@ test('act: fit fits the view once for each n, and not on a first draw; orbit tur
   o.props.act = { n: 1, act: 'orbit' }
   o.c.draw()
   await wait(0)
-  expect(said(o.c)).toContain('3D: drag to turn it')
+  expect(await said(o.c)).toContain('3D: drag to turn it')
   await wait(MORPH + 100)
   o.props.act = { n: 2, act: 'orbit' }
   o.c.draw()
   await wait(MORPH + 100)
-  expect(said(o.c)).not.toContain('3D: drag to turn it')
+  expect(await said(o.c)).not.toContain('3D: drag to turn it')
   // Orbit on whole cells has no 3D, and says why.
   const cellProps: Record<string, unknown> = { ...ZBASE, fine: false, vector: false, graph: middle() }
   const cells = canvasOn(cellProps, ZW, ZH)
@@ -1884,7 +1957,7 @@ test('act: fit fits the view once for each n, and not on a first draw; orbit tur
   cellProps.act = { n: 1, act: 'orbit' }
   cells.draw()
   await wait(0)
-  expect(said(cells)).toContain('3D needs Claude Code 2.1.331 or later')
+  expect(await said(cells)).toContain('3D needs Claude Code 2.1.331 or later')
 })
 
 test('zoom: the zoom prop zooms once for each n, about the pointer\'s cell, ×1.1 a row and three rows at most; not on a first draw; malformed ones are ignored', async () => {
@@ -1900,7 +1973,7 @@ test('zoom: the zoom prop zooms once for each n, about the pointer\'s cell, ×1.
   near(at.z, 1.1, 0.01)
   near(at.at(30.5, 10.5).x, before0.at(30.5, 10.5).x, 0.15)
   near(at.at(30.5, 10.5).y, before0.at(30.5, 10.5).y, 0.15)
-  expect(said(c)).toContain('zoom 110% · F to fit')
+  expect(await said(c)).toContain('zoom 110% · F to fit')
   // Drawn again with the same n: once only.
   expect(lookAt(await c.scene()).z).toBe(at.z)
   expect(lookAt(await c.scene()).z).toBe(at.z)
@@ -2077,7 +2150,7 @@ test('zoom: in the planets view it scales the figure about the pane\'s middle, a
   const bigger = await c.scene()
   expect(bigger).toContain('url(#sp)')
   near(scaleOf(bigger) / auto, 1.2, 0.02)
-  expect(said(c)).toContain('zoom 120% · F to fit')
+  expect(await said(c)).toContain('zoom 120% · F to fit')
   near(sunAt(bigger).x, sunAt(first).x, 0.1)
   near(sunAt(bigger).y, sunAt(first).y, 0.1)
   // It stays through a redraw.
@@ -2085,11 +2158,11 @@ test('zoom: in the planets view it scales the figure about the pane\'s middle, a
   // The limits: 250% and 50% of the scale the view chose.
   presses(c, '+', 12)
   near(scaleOf(await c.scene()) / auto, 2.5, 0.03)
-  expect(said(c)).toContain('zoom 250% is the most')
+  expect(await said(c)).toContain('zoom 250% is the most')
   presses(c, '-', 20)
   const least = await c.scene()
   near(scaleOf(least) / auto, 0.5, 0.01)
-  expect(said(c)).toContain('zoom 50% is the least')
+  expect(await said(c)).toContain('zoom 50% is the least')
   expect(least).toContain('url(#sp)')
   // F faces the front and gives the zoom up; so does 0.
   for (const k of ['f', '0']) {
@@ -2245,7 +2318,7 @@ test('a chat star dragged goes where it is let go, as a move of its id; dropped 
   d.pointer('move', { x: star.x - 2, y: star.y - 3 })
   d.pointer('move', planet)
   // While it is over it, no line is drawn to say it would connect.
-  expect(JSON.stringify(d.draw())).not.toContain('connect')
+  expect(await said(d)).not.toContain('connect')
   d.pointer('up', planet)
   moves = movesIn(d)
   expect(moves.length).toBe(1)
@@ -2542,7 +2615,7 @@ test('a planet dragged by its body and let go over another is a move set down be
   c.pointer('move', { x: from.x + 10, y: from.y + 1 })
   c.pointer('move', over)
   // Over it, the status says where it will go, and no line is drawn to the other planet.
-  const drawn = JSON.stringify(c.draw())
+  const drawn = await said(c)
   expect(drawn).toContain('place explorer beside builder')
   expect(drawn).not.toContain('connect explorer')
   expect(await c.scene()).not.toContain('stroke-dasharray="5 5"')
@@ -2556,7 +2629,7 @@ test('a planet dragged by its body and let go over another is a move set down be
   const there = wandering().nodes.find(n => n.id === 'n2')!
   expect(clash(footprint(moved), footprint(there))).toBe(false)
   expect(Math.abs(to[0]!.x - there.x)).toBeLessThan(30)
-  expect(JSON.stringify(c.draw())).toContain('moved explorer')
+  expect(await said(c)).toContain('moved explorer')
 })
 
 test('over another planet, a body drag that carries a team moves the whole team by the same step, and still adds no line', async () => {
@@ -2585,9 +2658,9 @@ test('a line is still drawn from the port, and by Alt on the body, and a loop fr
   const over = bodyIn(scene, 'builder')
   c.pointer('down', { x: from.x + 2.6, y: from.y })
   c.pointer('move', { x: from.x + 10, y: from.y + 1 })
-  expect(JSON.stringify(c.draw())).toContain('connect explorer → ?')
+  expect(await said(c)).toContain('connect explorer → ?')
   c.pointer('move', over)
-  expect(JSON.stringify(c.draw())).toContain('connect explorer → builder')
+  expect(await said(c)).toContain('connect explorer → builder')
   c.pointer('up', over)
   expect(kindsSent(c)).toEqual(['connect'])
   expect(opsSent(c)).toContain('"from":"n1","to":"n2"')
@@ -2707,5 +2780,5 @@ test('with no room beside the planet, nothing moves and the status says so', asy
   await dropOn(c, 'a1', 'a12')
   expect(kindsSent(c)).toEqual([])
   expect(movesIn(c)).toEqual([])
-  expect(JSON.stringify(c.draw())).toContain('no room beside a12')
+  expect(await said(c)).toContain('no room beside a12')
 })

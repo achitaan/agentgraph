@@ -1,6 +1,6 @@
 {
   "name": "agentgraph-panel",
-  "version": "0.7.8",
+  "version": "0.7.9",
   "description": "A side panel that holds your session's agent graph: the team of agents round Claude Code that it works by, and a graph tool Claude uses from the chat to build it with you. Each session has one graph. It starts with three advisers (explorer, researcher, oracle) and a council (the council and three councillors), each on a Claude model; the implementer, verifier, designer and the rest join when the main chat starts one or you bring one in. What you draw is how Claude Code orchestrates from its next prompt: small work itself, the cheapest agent that fits, independent pieces at once, every pass checked. Double-click to add an agent. Dragging a planet by its body only moves it (dropped on another planet, it is set down beside it); port drags and Alt-drags connect, drag back to make a loop, or release on the same agent for a loop on it. Build a loop's body from blocks (agents, judges, checks, branches, lanes, for-each, escalation). Pick a Claude model per agent, write its prompt, and group agents into teams and paths. Chats this one starts show as linked planets with what each is doing; side chats circle the sun as moons.",
   "author": {
     "name": "achitaan"

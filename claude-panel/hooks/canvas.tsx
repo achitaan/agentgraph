@@ -1043,7 +1043,7 @@ type Machine = {
   /** The 3D figure for a graph and a canvas size. */
   fig: Fig | undefined
   /** The newest scene drawn, as SVG with its animations' phases left as tokens, and its size in pixels; the one the hooks module draws. */
-  scene: { n: number; base: string; w: number; h: number } | undefined
+  scene: { n: number; base: string; w: number; h: number; c: number } | undefined
   sceneAck: number
   /** Whether the hooks module says which scene it drew: then one scene is on its way at a time, so none queue behind the pointer. */
   acks: boolean
@@ -1117,7 +1117,7 @@ type Fig = {
 type State = { m: Machine; v: number }
 
 /** The plugin's version, written by bin/inline-core.py from plugin.json; shown top right, so a picture of the pane says which canvas drew it. */
-const VERSION = '0.7.8'
+const VERSION = '0.7.9'
 
 // agentgraph's own dark scheme.
 const GROUND = '#131111'
@@ -1391,6 +1391,25 @@ const MAX_STEP = 16
 const RUN_CHARS = 130
 /** How far each run reaches past its ends, in pixels, so a line has no gaps. */
 const OVERLAP = 0.4
+/** The overlay's buttons, left to right to the corner; the 3D view's is drawn in pixels, and only where there are pixels. */
+const GLYPHS: { ch: string; act: Act }[] = [
+  { ch: '−', act: 'zoomOut' },
+  { ch: '+', act: 'zoomIn' },
+  { ch: '', act: 'orbit' },
+  // Not a plus, which is zoom in: an empty planet's place, the agent to be.
+  { ch: '◌', act: 'add' },
+  { ch: '⌖', act: 'fit' },
+  { ch: '≡', act: 'runs' },
+]
+/** What each button does, in the status line while the pointer is on it: in 2D, and in 3D. */
+const HINTS: Record<Act, [string, string]> = {
+  orbit: ['3D view · D', '2D view · D'],
+  add: ['add an agent · N', 'add an agent (in 2D) · N'],
+  fit: ['fit the graph · F', 'face the front · F'],
+  runs: ['runs', 'runs'],
+  zoomOut: ['zoom out · -', 'zoom out · -'],
+  zoomIn: ['zoom in · +', 'zoom in · +'],
+}
 /** What a zoom says when it cannot go on, and where it does not work. */
 const ZOOM_DESKTOP = 'zoom works on the desktop'
 const ZOOM_NONE = 'nothing to zoom yet: add an agent'
@@ -1537,6 +1556,8 @@ const SCENE_HEAD =
   `.el{fill:#b0a39c;font:400 11px ${SANS};paint-order:stroke;stroke:#131111;stroke-width:6px;stroke-linejoin:round}` +
   `.ch{font:10px ${MONO_FONT};dominant-baseline:central}` +
   `.gp{fill:#8f8178;font:600 9.5px ${SANS};letter-spacing:1.5px;paint-order:stroke;stroke:#131111;stroke-width:5px;stroke-linejoin:round}` +
+  // The status line and the empty graph's hint, in the original's small type: its status line's 11px mono, its hint's 11px sans.
+  `.st{fill:#b0a39c;font:400 11px ${MONO_FONT}}.eh{fill:#b0a39c;font:400 11px ${SANS};text-anchor:middle}` +
   `.fl{fill:none;stroke:#d28a6b;stroke-width:3;stroke-dasharray:2 30;stroke-linecap:round;animation:fl 2.4s linear infinite;animation-delay:${ph(2400)}}` +
   `.sp{animation:sp 2.6s linear infinite;animation-delay:${ph(2600)}}` +
   `.wk{animation:wk 6s linear infinite;animation-delay:${ph(6000)}}` +
@@ -1903,7 +1924,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     const post = () => {
       m.lastPost = Math.max(1, Date.now())
       // The scene goes with every post until the hooks module draws it, its animations at the phase they are at now.
-      const sc = m.scene && m.sceneAck !== m.scene.n ? { n: m.scene.n, svg: phased(m.scene.base, Date.now()), w: m.scene.w, h: m.scene.h } : undefined
+      const sc = m.scene && m.sceneAck !== m.scene.n ? { n: m.scene.n, svg: phased(m.scene.base, Date.now()), w: m.scene.w, h: m.scene.h, c: m.scene.c } : undefined
       if (sc) {
         m.scenePosted = sc.n
         m.scenePostAt = Date.now()
@@ -4268,6 +4289,38 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     }
     return kids.map(q => part(q, false)).join('') + svgNode(n) + kids.map(q => part(q, true)).join('')
   }
+
+  // ---- the overlay's buttons, bottom right, and the status line beside them; the empty graph's hint. Worked out before
+  // the scene: where the desktop draws it, the status line and the hint are in the scene's own small type, as the
+  // original's are, and the buttons stay this instance's, over it.
+  const glyphs = GLYPHS.filter(g => (g.act !== 'orbit' || fine) && ((g.act !== 'zoomOut' && g.act !== 'zoomIn') || vector))
+  const statusW = Math.max(1, cols - glyphs.length * 2 - 1)
+  // The status line: quiet, but for a gesture, a path being drawn, a button under the pointer, or a few seconds after something is said.
+  const room = Math.max(0, statusW - 1)
+  const trailLine = () => {
+    const names = trail.map(id => (id === HUB ? HUB_NAME : (byId.get(id)?.agent ?? '?')))
+    const tails = trail.length >= 2 ? ['Enter saves · c cancels', 'Enter saves', ''] : ['click the next agent · c cancels', 'c cancels', '']
+    for (const tail of tails)
+      for (let k = 0; k < Math.max(1, names.length - 1); k++) {
+        const chain = `${k > 0 ? '… → ' : ''}${names.slice(k).join(' → ')} → …`
+        const line = tail ? `${chain}  ${tail}` : chain
+        if (line.length <= room) return line
+      }
+    return `${names[names.length - 1]} → …`
+  }
+  const isRecent = m.status !== '' && Date.now() - m.statusAt < STATUS_MS
+  const hint = m.hover.startsWith('ui:') ? HINTS[m.hover.slice(3) as Act]?.[in3d ? 1 : 0] : undefined
+  const said = (d.k !== 'none' || isRecent) && m.status ? m.status : trail.length > 0 ? trailLine() : hint ? hint : ''
+  // The empty graph's hint goes under the sun's chip and the trail of calls under it, so neither covers the other.
+  let hintTop = sunRow + (fine ? 5 : 4)
+  const sunNow = isEmpty && hub && fine ? doingOf(hub.id) : undefined
+  if (sunNow && hub) {
+    const C = at(hub)
+    const below = vector ? C.y + rad(hub) + 34 + (sunNow.recent.length ? 37 : 18) : (labelTop(hub) - m.oy + (sunNow.recent.length ? 3 : 2)) * CELL_H
+    hintTop = Math.max(hintTop, Math.ceil(below / CELL_H + 0.25))
+  }
+  const hintLines = isEmpty && !in3d && hintTop < H ? ['Double-click to add an agent', ...(hintTop + 1 < H ? ['or ◌ then Your whole setup maps all your agents'] : [])] : []
+
   let svgBase = ''
   if (vector) {
     // The moons under the sun, the sun, the moons over it: flat, over every planet. A team's members, in a scene that
@@ -4356,13 +4409,22 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
         : ''
       const body = [...sv.sky, ...sv.flare, ...sv.under, ...sv.edges, ...sv.hot, ...sv.loops, ...sv.wire, ...sv.nodes, ...sv.top].join('')
       const moonsNow = moonList.length > 0 ? moonSvg(steps > 0, Math.max(1, every)) : { under: '', over: '' }
+      // The status line, cut to the room left of the buttons (11px mono: 6.62px a character), and the hint under the sun.
+      const most = Math.max(0, Math.floor((statusW * CELL_W - 8) / 6.62))
+      const line = said.length > most ? `${said.slice(0, Math.max(0, most - 1))}…` : said
+      const words =
+        (line ? `<text class="st" x="8" y="${f1(H * CELL_H + 11.5)}">${esc(line)}</text>` : '') +
+        hintLines.map((t, i) => `<text class="eh" x="${f1(W / 2)}" y="${f1((hintTop + i) * CELL_H + 11.5)}">${esc(t)}</text>`).join('')
+      // The picture fills the canvas's region, whatever the width of the desktop's cells: drawn to its cells (CELL_W
+      // pixels each), it is stretched to the cells the region really has, so what is drawn is where the pointer hits.
       return (
-        `<svg xmlns="http://www.w3.org/2000/svg" width="${f1(W)}" height="${HS}" viewBox="0 0 ${f1(W)} ${HS}">${SCENE_HEAD}<rect width="100%" height="100%" fill="${GROUND}"/>` +
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${f1(W)}" height="${HS}" viewBox="0 0 ${f1(W)} ${HS}" preserveAspectRatio="none">${SCENE_HEAD}<rect width="100%" height="100%" fill="${GROUND}"/>` +
         sky +
         body
           .replace(/⟦(\d+)⟧/g, (_, i: string) => (every > 0 ? animOf(tracks[Number(i)]!, every) : ''))
           .replace('⟪u⟫', () => moonsNow.under)
           .replace('⟪o⟫', () => moonsNow.over) +
+        words +
         '</svg>'
       )
     }
@@ -4384,7 +4446,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   // A new scene goes to the hooks module; an empty one, when the graph is too big for it, takes the old one away. Where
   // the hooks module says which scene it drew, one is on its way at a time: the newest goes once the last is drawn (or a
   // while after), so a drag's scenes never queue up behind the pointer and the pane is drawn as often as it can be.
-  if (vector && svgBase !== (m.scene?.base ?? '')) m.scene = { n: (m.scene?.n ?? 0) + 1, base: svgBase, w: Math.round(W * 10) / 10, h: rows * CELL_H }
+  if (vector && svgBase !== (m.scene?.base ?? '')) m.scene = { n: (m.scene?.n ?? 0) + 1, base: svgBase, w: Math.round(W * 10) / 10, h: rows * CELL_H, c: cols }
   if (vector && m.scene && m.scene.n > m.scenePosted && (!m.acks || m.sceneAck >= m.scenePosted || Date.now() - m.scenePostAt > SCENE_WAIT_MS)) {
     m.scenePosted = m.scene.n
     m.scenePostAt = Date.now()
@@ -4575,8 +4637,27 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       }
     }
   }
-  // The buttons are the panel's toolbar of words under the canvas, so the status line has the whole row.
-  const statusW = Math.max(1, cols - 1)
+  // The buttons, bottom right, as the original has them: small muted glyphs that light up under the pointer.
+  glyphs.forEach((g, i) => {
+    const x = cols - glyphs.length * 2 + i * 2
+    if (x < 1) return
+    const lit = m.hover === `ui:${g.act}`
+    const on = lit || (g.act === 'orbit' && o.on)
+    if (on && fine) pillAt(chrome, (x - 0.4) * CELL_W, (H + 0.06) * CELL_H, 1.8 * CELL_W, 0.88 * CELL_H, PILL)
+    if (g.act === 'orbit') {
+      const p = { x: (x + 0.5) * CELL_W, y: (H + 0.5) * CELL_H }
+      const ink = on ? INK : MUTED
+      const tilt = (-20 * Math.PI) / 180
+      for (let j = 0; j < 14; j++) {
+        const a = (j / 14) * 2 * Math.PI
+        const ex = 6.2 * Math.cos(a)
+        const ey = 2.6 * Math.sin(a)
+        chrome.push(rectAt(p.x + ex * Math.cos(tilt) - ey * Math.sin(tilt) - 0.6, p.y + ex * Math.sin(tilt) + ey * Math.cos(tilt) - 0.6, 1.2, 1.2, ink))
+      }
+      discAt(chrome, p, 2.4, ink)
+    } else chrome.push(textFrom(x, H, g.ch, { color: lit ? INK : MUTED, ...(lit && !fine ? { backgroundColor: PILL_CELL } : {}) }))
+    spots.push({ x0: x - 0.5, y0: H, x1: i === glyphs.length - 1 ? cols : x + 1.5, y1: H + 1, hit: { k: 'ui', act: g.act } })
+  })
 
   /**
    * Lines in whole cells: a glyph for each cell a stroke crosses, by its slope,
@@ -4655,20 +4736,6 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       )
     }
     return out
-  }
-
-  // The status line: quiet, but for a gesture, a path being drawn, or a few seconds after something is said.
-  const room = Math.max(0, statusW - 1)
-  const trailLine = () => {
-    const names = trail.map(id => (id === HUB ? HUB_NAME : (byId.get(id)?.agent ?? '?')))
-    const tails = trail.length >= 2 ? ['Enter saves · c cancels', 'Enter saves', ''] : ['click the next agent · c cancels', 'c cancels', '']
-    for (const tail of tails)
-      for (let k = 0; k < Math.max(1, names.length - 1); k++) {
-        const chain = `${k > 0 ? '… → ' : ''}${names.slice(k).join(' → ')} → …`
-        const line = tail ? `${chain}  ${tail}` : chain
-        if (line.length <= room) return line
-      }
-    return `${names[names.length - 1]} → …`
   }
 
   // ---- the line runs: each stroke as short boxes stepped along it, as many as the tree has room for
@@ -4766,16 +4833,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   m.spots = spots
   m.rings = rings
 
-  const isRecent = m.status !== '' && Date.now() - m.statusAt < STATUS_MS
-  // The empty graph's hint goes under the sun's chip and the trail of calls under it, so neither covers the other.
-  let hintTop = sunRow + (fine ? 5 : 4)
-  const sunNow = isEmpty && hub && fine ? doingOf(hub.id) : undefined
-  if (sunNow && hub) {
-    const C = at(hub)
-    const below = vector ? C.y + rad(hub) + 34 + (sunNow.recent.length ? 37 : 18) : (labelTop(hub) - m.oy + (sunNow.recent.length ? 3 : 2)) * CELL_H
-    hintTop = Math.max(hintTop, Math.ceil(below / CELL_H + 0.25))
-  }
-  const status = (d.k !== 'none' || isRecent) && m.status ? m.status : trail.length > 0 ? trailLine() : isCut ? TOO_BUSY : ''
+  const status = said || (isCut ? TOO_BUSY : '')
   return (
     <Box width="100%" height="100%" {...(isVector ? {} : { backgroundColor: GROUND })} overflow="hidden">
       {sky}
@@ -4788,21 +4846,21 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       {marks}
       {lasso}
       {chrome}
-      <Box position="absolute" top={H} left={0} width={statusW}>
-        <Text mono wrap="clip" color={MUTED}>
-          {(status.length < statusW ? ` ${status}` : status).slice(0, statusW)}
-        </Text>
-      </Box>
-      {isEmpty && !in3d && hintTop < H && (
-        <Box position="absolute" top={hintTop} left={0} right={0} flexDirection="column" alignItems="center">
-          <Text mono color={MUTED}>
-            Double-click to add an agent
+      {/* Where the scene is the desktop's SVG, the status line and the hint are in it, in its small type. */}
+      {!isVector && (
+        <Box position="absolute" top={H} left={0} width={statusW}>
+          <Text mono wrap="clip" color={MUTED}>
+            {(status.length < statusW ? ` ${status}` : status).slice(0, statusW)}
           </Text>
-          {hintTop + 1 < H && (
+        </Box>
+      )}
+      {!isVector && hintLines.length > 0 && (
+        <Box position="absolute" top={hintTop} left={0} right={0} flexDirection="column" alignItems="center">
+          {hintLines.map(t => (
             <Text mono color={MUTED}>
-              or press Add agent under the picture
+              {t}
             </Text>
-          )}
+          ))}
         </Box>
       )}
     </Box>

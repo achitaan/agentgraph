@@ -46,6 +46,10 @@ const COMMAND_NAME = /^[a-z][a-z0-9-]{1,31}$/
 /** Claude Code's own commands, and this panel's: a path's /command would hide one or be hidden by it. */
 const RESERVED = new Set(['agentgraph', 'agents', 'clear', 'compact', 'config', 'context', 'cost', 'doctor', 'exit', 'help', 'hooks', 'init', 'login', 'logout', 'mcp', 'memory', 'model', 'permissions', 'plugin', 'resume', 'review', 'status', 'loop', 'goal'])
 const WARN = '#e0a030'
+/** agentgraph's dark scheme (its style sheet's `[data-ag-scheme="dark"]`): the ground, the ink, the muted words, the line. */
+const GROUND = '#131111'
+const AG_INK = '#e8e0da'
+const AG_MUTED = '#b0a39c'
 
 const VERIFIER_DESCRIPTION = 'Checks work against a goal and reports pass or fail, with the evidence for each.'
 const VERIFIER_PROMPT = [
@@ -63,8 +67,8 @@ const VERIFIER_PROMPT = [
   '- Evidence: for each part, what you ran or read and what it showed',
   '- Findings: for a FAIL, the file and line, what is wrong and what would make it pass',
 ].join('\n')
-/** The verifier's front matter beyond its name, description and model: it may not write. */
-const VERIFIER_BASE = '---\nname: verifier\nmodel: haiku\ndisallowedTools: Edit, Write, NotebookEdit\n---\n'
+/** The verifier's front matter beyond its name, description and model: it runs at high effort and may not write. */
+const VERIFIER_BASE = '---\nname: verifier\nmodel: opus\neffort: high\ndisallowedTools: Edit, Write, NotebookEdit\n---\n'
 
 type Api = Parameters<Hook<'session.start'>>[0]
 type El = Elements['terminal']
@@ -793,7 +797,7 @@ const docs = new Map<string, Promise<Doc>>()
 const acked = new Map<string, number>()
 let lastNonce = ''
 /** The scene a canvas instance last posted, its sky, lines and planets as one SVG: the desktop draws it behind that canvas. */
-let scene: { nonce: string; n: number; svg: string; w: number; h: number } | undefined
+let scene: { nonce: string; n: number; svg: string; w: number; h: number; c?: number } | undefined
 /** Whether the pane is drawn where the canvas lays itself over that SVG: the desktop, in a mono Box. */
 let vectorOn = false
 let taken: string[] = []
@@ -876,7 +880,7 @@ const SUB_ID = 'sub-'
 let wheel: { n: number; by: number; x: number; y: number } | undefined
 /** The toolbar's newest press for the canvas to act on (zoom, fit, the 3D view): `n` counts the presses. */
 let pressed: { n: number; act: 'zoomIn' | 'zoomOut' | 'fit' | 'orbit' } | undefined
-/** The width of one toolbar block: its words, a column of padding each side and the border. */
+/** The width of one toolbar Button, as the terminal draws it: `[ words ]`. */
 const blockWidth = (text: string) => text.length + 4
 /** How many lines the toolbar's blocks fill when they wrap at the pane's width, a column between them. */
 const toolbarLines = (labels: string[], cols: number | undefined) => {
@@ -892,8 +896,10 @@ const toolbarLines = (labels: string[], cols: number | undefined) => {
   }
   return lines
 }
-/** The rows those lines take: 3 for a block, and a row between lines. */
-const toolbarRows = (lines: number) => 3 * lines + (lines - 1)
+/** The rows those lines take: one for a line of plain Buttons, and a row between lines. */
+const toolbarRows = (lines: number) => lines + (lines - 1)
+/** The widest an Svg may be drawn: the desktop holds it to the box it is in, so this is as wide as that box. */
+const SVG_WIDEST = 4096
 /** The first row of the pane's body the window shows, and where the canvas is in the pane's rows, as last drawn. */
 let paneTop = 0
 let canvasAt = { top: 1, rows: 0 }
@@ -1529,7 +1535,7 @@ const addBlank = async ($: Api) => {
 const addVerifier = async ($: Api) => {
   const d = await current($)
   const name = freeName(d, 'verifier', 2)
-  await addDraft($, { name, model: 'haiku', description: VERIFIER_DESCRIPTION, prompt: VERIFIER_PROMPT, base: VERIFIER_BASE }, `Added ${name}, a verifier that may not write: Save writes its file.`)
+  await addDraft($, { name, model: 'opus', description: VERIFIER_DESCRIPTION, prompt: VERIFIER_PROMPT, base: VERIFIER_BASE }, `Added ${name}, a verifier that may not write: Save writes its file.`)
 }
 
 /** A draft that starts as a copy of an agent on the canvas (`node:ID`) or of one of your agent files (`file:NAME`). */
@@ -2064,7 +2070,7 @@ function cleanSel(d: Doc, raw: unknown): Pick {
     case 'nodes': {
       const live = ids.filter(id => d.graph.nodes.some(n => n.id === id))
       // Another chat, picked alone: its details show what it is doing.
-      if (live.length === 0 && ids.length === 1 && (chatsShown.has(ids[0]!) || sidesShown.has(ids[0]!) || helpersShown.has(ids[0]!))) return { kind: 'node', ids: [ids[0]!] }
+      if (live.length === 0 && ids.length === 1 && (chatsShown.has(ids[0]!) || sidesShown.has(ids[0]!) || helpersShown.has(ids[0]!) || isRingOfCheck(ids[0]!))) return { kind: 'node', ids: [ids[0]!] }
       return live.length === 0 ? NO_SEL : { kind: live.length === 1 ? 'node' : 'nodes', ids: live }
     }
     case 'edge':
@@ -2298,7 +2304,7 @@ async function canvasProps($: Api, d: Doc) {
       return h && (h.twin || !planet(type)) ? subId(h) : idOfType(type)
     }
     const planetId = idOfType(VERIFIER_TYPE)
-    const got = checkLines([...checks.values()], graph, nodeOf, { model: (planetId ? graph.nodes.find(n => n.id === planetId)?.model : undefined) || 'haiku' })
+    const got = checkLines([...checks.values()], graph, nodeOf, { model: (planetId ? graph.nodes.find(n => n.id === planetId)?.model : undefined) || 'opus' })
     Object.assign(states, got.states)
     active.push(...got.active)
     // The verifier of a check goes round with its implementer: a planet of its own on their ring (never saved), lit while
@@ -2441,15 +2447,17 @@ async function heard($: Api, data: unknown) {
   const d = await current($)
   if (!/^[a-z0-9]{1,12}$/.test(nonce)) return canvasProps($, d)
   // A newer scene from this canvas: kept, and the pane drawn again to show it; an empty one, the graph too big for it, shows none.
-  const sc = (typeof msg.scene === 'object' && msg.scene !== null ? msg.scene : {}) as { n?: unknown; svg?: unknown; w?: unknown; h?: unknown }
+  const sc = (typeof msg.scene === 'object' && msg.scene !== null ? msg.scene : {}) as { n?: unknown; svg?: unknown; w?: unknown; h?: unknown; c?: unknown }
   const [sw, sh] = [Number(sc.w), Number(sc.h)]
+  // The canvas's columns: the scene is drawn that many of the desktop's cells wide, whatever their width in pixels.
+  const sCols = typeof sc.c === 'number' && Number.isInteger(sc.c) && sc.c > 0 && sc.c <= 2000 ? sc.c : undefined
   if (
     typeof sc.n === 'number' && Number.isInteger(sc.n) && sc.n > 0 &&
     typeof sc.svg === 'string' && (sc.svg === '' || sc.svg.startsWith('<svg')) && sc.svg.length <= 131072 &&
     sw > 0 && sw <= 20000 && sh > 0 && sh <= 20000 &&
     (scene?.nonce !== nonce || sc.n > scene.n)
   ) {
-    scene = { nonce, n: sc.n, svg: sc.svg, w: sw, h: sh }
+    scene = { nonce, n: sc.n, svg: sc.svg, w: sw, h: sh, ...(sCols ? { c: sCols } : {}) }
     $.ui.invalidate('ui.render')
   }
   let seen = acked.get(nonce) ?? 0
@@ -2536,7 +2544,7 @@ async function heard($: Api, data: unknown) {
     // Nothing picked any more: the details of what was picked go.
     if (sel.kind === 'none' && u.sheet === 'details') next.sheet = 'none'
     // A side chat or a helper, picked: what it is and the way to open it show at once.
-    if (sel.kind === 'node' && (sidesShown.has(sel.ids[0]!) || helpersShown.has(sel.ids[0]!))) next.sheet = 'details'
+    if (sel.kind === 'node' && (sidesShown.has(sel.ids[0]!) || helpersShown.has(sel.ids[0]!) || isRingOfCheck(sel.ids[0]!))) next.sheet = 'details'
   }
   if (draft) {
     next.sel = { kind: 'node', ids: [draft] }
@@ -2630,15 +2638,16 @@ const toneOfKind = (kind: string): Tone =>
 /**
  * The element table with each labelled field's label drawn above it, small, as the app's own forms have it, and the field
  * in a slot, Scratch's white oval. A label drawn beside a field squeezes the field and pushes a narrow card sideways.
+ * `dark` draws the slot as agentgraph's own input in its dark scheme, and the label in its muted colour.
  */
-export function withFields(el: El): El {
+export function withFields(el: El, dark = false): El {
   const { Box, Text, Input, Select } = el
   const above = (key: string, label: string, field: RenderNode) => (
     <Box key={`${key}-field`} flexDirection="column">
-      <Text key={`${key}-label`} size="caption" dimColor>
+      <Text key={`${key}-label`} size="caption" {...(dark ? { color: AG_MUTED } : { dimColor: true as const })}>
         {label}
       </Text>
-      <Box key={`${key}-slot`} backgroundColor={SLOT} borderStyle="round" borderColor={SLOT_EDGE} paddingX={1}>
+      <Box key={`${key}-slot`} backgroundColor={dark ? AG_CONTROL : SLOT} borderStyle="round" borderColor={dark ? AG_CONTROL_EDGE : SLOT_EDGE} paddingX={1}>
         {field}
       </Box>
     </Box>
@@ -2655,6 +2664,147 @@ export function withFields(el: El): El {
 }
 
 /**
+ * agentgraph's own buttons, for the sheets on the desktop: its `.ag-form-submit` and its `.ag-close`, in its dark scheme.
+ * The desktop always draws the app's Button as its native button, which no colour reaches, so each one here is a picture
+ * with a clear Client over it (buttons.tsx), which says whether the pointer is over it and counts its presses. `button` is
+ * a plain one, `danger` one that removes or stops (its words in agentgraph's danger colour), `close` the card's ×.
+ */
+type Look = 'button' | 'danger' | 'close'
+/** A Button's props as a sheet writes them: `text` is what is drawn when it is not the label. */
+type Drawn = { key: string; label?: string; text?: string; onPress?: () => unknown; children?: unknown }
+/** The button's Client key: its Button's key after this. */
+export const BTN = 'agb:'
+/** Each drawn button's press, by its Client key, as last drawn. */
+const btnPress = new Map<string, () => unknown>()
+/** What each drawn button's Client last said: its instance, its presses and keys, and whether the pointer is over it. */
+const btnUi = new Map<string, { at: string; n: number; k: number; hover: boolean }>()
+/** The drawn button the keyboard is on, ringed as agentgraph rings it; none after a press with the pointer. */
+let btnFocus = ''
+/** The element tables that draw agentgraph's buttons, and how each draws one: the kit draws its own with it. */
+const looks = new WeakMap<El, (b: Drawn, look: Look) => RenderNode>()
+const AG_CONTROL = '#28211e'
+const AG_CONTROL_EDGE = '#594a42'
+const AG_CONTROL_HOVER = '#3b302a'
+const AG_CONTROL_HOVER_EDGE = '#a68a79'
+const AG_FOCUS = '#dfa183'
+const AG_DANGER = '#ed9583'
+/** The canvas's sans type, which agentgraph's buttons are set in. */
+const AG_SANS = "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif"
+/** Rows a drawn button takes (16px each), and the cells the Close × takes: 24px. */
+const BTN_ROWS = 2
+const ROW_PX = 16
+const CLOSE_COLS = 4
+const escXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+/** The words of a Button's children, for one that has no label. */
+const wordsOf = (c: unknown): string =>
+  typeof c === 'string' || typeof c === 'number'
+    ? String(c)
+    : Array.isArray(c)
+      ? c.map(wordsOf).join('')
+      : c !== null && typeof c === 'object'
+        ? wordsOf((c as { children?: unknown }).children)
+        : ''
+/** The cells a button takes: its words at 12px in the sans type (about 0.85 of a cell each), its 10px sides and border. */
+const buttonCells = (t: string) => Math.ceil(t.length * 0.85) + 3
+/** Words cut with … to fit a button of `w` cells. */
+const fitWords = (t: string, w: number) => {
+  if (buttonCells(t) <= w) return t
+  const n = Math.max(1, Math.floor((w - 3) / 0.85) - 1)
+  return `${t.slice(0, n).trimEnd()}…`
+}
+/**
+ * One drawn button: agentgraph's control fill, its 1px border and radius 6, its ink at 12px; under the pointer the hover
+ * fill and border; with the keyboard on it a 2px ring in agentgraph's work colour. The Close is agentgraph's ×: no fill, a
+ * 24px square with radius 6 filled under the pointer, the × muted at 17px, in ink under the pointer.
+ */
+export const buttonSvg = (t: string, look: Look, isHover: boolean, isFocus: boolean) => {
+  const h = BTN_ROWS * ROW_PX
+  const open = `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="${h}">`
+  if (look === 'close') {
+    const top = (h - 24) / 2
+    return (
+      open +
+      (isHover ? `<rect x="0" y="${top}" width="24" height="24" rx="6" fill="${AG_CONTROL_HOVER}"/>` : '') +
+      (isFocus ? `<rect x="1" y="${top + 1}" width="22" height="22" rx="5" fill="none" stroke="${AG_FOCUS}" stroke-width="2"/>` : '') +
+      `<text x="12" y="${h / 2}" text-anchor="middle" dominant-baseline="central" font-family="${AG_SANS}" font-size="17" fill="${isHover ? AG_INK : AG_MUTED}">×</text></svg>`
+    )
+  }
+  const fill = isHover ? AG_CONTROL_HOVER : AG_CONTROL
+  const edge = isFocus ? AG_FOCUS : isHover ? AG_CONTROL_HOVER_EDGE : AG_CONTROL_EDGE
+  // The border is drawn twice as wide inside a clip of the button, so half of it shows: 1px, or the 2px ring.
+  return (
+    open +
+    `<defs><clipPath id="b"><rect x="0" y="2" width="100%" height="${h - 4}" rx="6"/></clipPath></defs>` +
+    `<rect x="0" y="2" width="100%" height="${h - 4}" rx="6" fill="${fill}" stroke="${edge}" stroke-width="${isFocus ? 4 : 2}" clip-path="url(#b)"/>` +
+    `<text x="50%" y="${h / 2}" text-anchor="middle" dominant-baseline="central" font-family="${AG_SANS}" font-size="12" fill="${look === 'danger' ? AG_DANGER : AG_INK}">${escXml(t)}</text></svg>`
+  )
+}
+
+/**
+ * The element table for the sheets on the desktop, in agentgraph's dark style: every Button is drawn as agentgraph's
+ * (above), and every Text without a colour of its own is set in agentgraph's ink, or its muted colour where it was dim.
+ * `cols` is the pane's width: no button is drawn wider. `seen` gathers the Client keys of the buttons drawn.
+ */
+function agentgraphLook(el: El, Svg: Elements['desktop']['Svg'], cols: number, seen: Set<string>): El {
+  const { Box, Text, Client } = el
+  const widest = Math.max(8, cols - 4)
+  const draw = (b: Drawn, look: Look): RenderNode => {
+    const id = `${BTN}${b.key}`
+    seen.add(id)
+    const shown = (b.text ?? b.label ?? '').trim() || wordsOf(b.children).replace(/\s+/g, ' ').trim()
+    if (b.onPress) btnPress.set(id, b.onPress)
+    const w = look === 'close' ? CLOSE_COLS : Math.min(widest, buttonCells(shown))
+    const source = buttonSvg(look === 'close' ? '×' : fitWords(shown, w), look, btnUi.get(id)?.hover === true, btnFocus === id)
+    return (
+      <Box key={`${id}-box`} mono position="relative" width={w} height={BTN_ROWS} flexShrink={0}>
+        <Box key={`${id}-art`} position="absolute" top={0} left={0} mono width={w} height={BTN_ROWS}>
+          <Svg key={`${id}-svg`} source={source} alt={b.label || shown} width={SVG_WIDEST} height={BTN_ROWS * ROW_PX} />
+        </Box>
+        <Client key={id} module="./buttons.tsx" width="100%" height={BTN_ROWS} />
+      </Box>
+    )
+  }
+  const button = ((b: Drawn) => draw(b, 'button')) as unknown as El['Button']
+  const text = ((p: Parameters<El['Text']>[0]) => {
+    if (p.color !== undefined) return Text(p)
+    const { dimColor, ...rest } = p
+    return Text({ ...rest, color: dimColor ? AG_MUTED : AG_INK })
+  }) as unknown as El['Text']
+  const out: El = { ...el, Button: button, Text: text }
+  looks.set(out, draw)
+  return out
+}
+
+/**
+ * After a drawing: what was said by buttons no longer drawn is let go, so one drawn again (the Close of the next card)
+ * starts as a button the pointer is not over and the keyboard is not on.
+ */
+function forgetButtons(seen: Set<string>) {
+  for (const id of [...btnUi.keys()]) if (!seen.has(id)) btnUi.delete(id)
+  if (!seen.has(btnFocus)) btnFocus = ''
+}
+
+/** A drawn button's Client said something: a press runs the button's own press; the pointer over it redraws it. */
+async function heardButton($: Api, id: string, data: unknown) {
+  if (data === null || typeof data !== 'object') return
+  const o = data as Record<string, unknown>
+  const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0
+  if (typeof o.at !== 'string' || !isCount(o.n) || !isCount(o.k)) return
+  const was = btnUi.get(id)
+  const now = { at: o.at, n: o.n, k: o.k, hover: o.hover === true }
+  // A new instance counts from 0.
+  const same = was?.at === now.at
+  const isPressed = now.n > (same ? was.n : 0)
+  const isKeyed = now.k > (same ? was.k : 0)
+  btnUi.set(id, now)
+  const focus = isKeyed ? id : isPressed ? '' : btnFocus
+  const isChanged = focus !== btnFocus || was?.hover !== now.hover
+  btnFocus = focus
+  if (isPressed) await btnPress.get(id)?.()
+  if (isChanged || isPressed) $.ui.invalidate('ui.render')
+}
+
+/**
  * The pieces every sheet is made of, drawn as Scratch blocks: the title with the Close block, a muted section head, a row,
  * a toggle; and the blocks themselves: `block` (a stack block, or a hat), `slot` (a white oval holding a field or a value),
  * `cblock` (a C-shaped block with a mouth), `blockButton` (a pressable block), `reporter` (a small pressable pill).
@@ -2662,6 +2812,8 @@ export function withFields(el: El): El {
  */
 function kit($: Api, el: El) {
   const { Box, Text, Button } = el
+  // On the desktop the sheets' buttons are agentgraph's own (agentgraphLook), and its pressable blocks are those buttons.
+  const draw = looks.get(el)
   // Sentence case, as the app labels its own lists ("Running", "Finished").
   const label = (t: string) => (
     <Text size="caption" weight="semibold" dimColor>
@@ -2676,13 +2828,16 @@ function kit($: Api, el: El) {
   )
   /** Ink inside a slot; `mono` for a model id, a number, a path. */
   const ink = (t: string, key: string, mono = false) => (
-    <Text key={key} color={INK} wrap="truncate-end" {...(mono ? { mono: true } : {})}>
+    <Text key={key} color={draw ? AG_INK : INK} wrap="truncate-end" {...(mono ? { mono: true } : {})}>
       {t}
     </Text>
   )
-  /** Scratch's white input oval round a field or a value; `line` puts it on a line of its own inside its block. */
+  /**
+   * Scratch's white input oval round a field or a value; `line` puts it on a line of its own inside its block. On the
+   * desktop it is agentgraph's own input, dark, as its fields are.
+   */
   const slot = (child: RenderChildren, key: string, line = false) => (
-    <Box key={`${key}-slot`} backgroundColor={SLOT} borderStyle="round" borderColor={SLOT_EDGE} paddingX={1} flexShrink={1} {...(line ? { width: '100%' } : {})}>
+    <Box key={`${key}-slot`} backgroundColor={draw ? AG_CONTROL : SLOT} borderStyle="round" borderColor={draw ? AG_CONTROL_EDGE : SLOT_EDGE} paddingX={1} flexShrink={1} {...(line ? { width: '100%' } : {})}>
       {child}
     </Box>
   )
@@ -2717,7 +2872,8 @@ function kit($: Api, el: El) {
     )
   }
   /** A pressable block: one Button of white words in a filled round Box. */
-  const blockButton = (tone: Tone, text: string, onPress: () => unknown, key: string, said = text) => (
+  const blockButton = (tone: Tone, text: string, onPress: () => unknown, key: string, said = text) =>
+    draw ? draw({ key, label: said, text, onPress }, tone === TONE.danger ? 'danger' : 'button') : (
     <Box key={`${key}-block`} alignSelf="flex-start" paddingX={1} backgroundColor={tone.fill} borderStyle="round" borderColor={tone.edge} hover={{ backgroundColor: darken(tone.fill) }}>
       <Button key={key} label={said} plain onPress={onPress}>
         <Text color={WHITE} weight="semibold">
@@ -2743,7 +2899,8 @@ function kit($: Api, el: El) {
     </Button>
   )
   /** A small pressable pill, Scratch's reporter: a filled Box with no border, one row. */
-  const reporter = (tone: Tone, text: string, onPress: () => unknown, key: string) => (
+  const reporter = (tone: Tone, text: string, onPress: () => unknown, key: string) =>
+    draw ? draw({ key, label: text, onPress }, tone === TONE.danger ? 'danger' : 'button') : (
     <Box key={`${key}-pill`} alignSelf="flex-start" paddingX={1} backgroundColor={tone.fill} hover={{ backgroundColor: darken(tone.fill) }}>
       <Button key={key} label={text} plain onPress={onPress}>
         <Text color={WHITE} weight="semibold">
@@ -2860,13 +3017,17 @@ function kit($: Api, el: El) {
             </Text>
           )}
         </Box>
-        <Box key="close-block" alignSelf="flex-start" paddingX={1} backgroundColor={TONE.tools.fill} borderStyle="round" borderColor={TONE.tools.edge} hover={{ backgroundColor: darken(TONE.tools.fill) }}>
-          <Button key="close" label="Close" plain role="dismiss" onPress={() => bump($, { sheet: 'none' })}>
-            <Text color={WHITE} weight="semibold">
-              Close
-            </Text>
-          </Button>
-        </Box>
+        {draw ? (
+          draw({ key: 'close', label: 'Close', onPress: () => bump($, { sheet: 'none' }) }, 'close')
+        ) : (
+          <Box key="close-block" alignSelf="flex-start" paddingX={1} backgroundColor={TONE.tools.fill} borderStyle="round" borderColor={TONE.tools.edge} hover={{ backgroundColor: darken(TONE.tools.fill) }}>
+            <Button key="close" label="Close" plain role="dismiss" onPress={() => bump($, { sheet: 'none' })}>
+              <Text color={WHITE} weight="semibold">
+                Close
+              </Text>
+            </Button>
+          </Box>
+        )}
       </Box>
     ),
     section: (t: string, ...kids: RenderChildren[]) => (
@@ -2883,6 +3044,7 @@ function kit($: Api, el: El) {
     /** A checkbox drawn as a block: filled with the check colour when on, a white slot when off. */
     toggle: (key: string, on: boolean, text: string, flip: () => unknown) => {
       const said = `${on ? '☑' : '☐'} ${text}`
+      if (draw) return draw({ key, label: said, onPress: flip }, 'button')
       return (
         <Box key={`${key}-block`} alignSelf="flex-start" paddingX={1} backgroundColor={on ? TONE.tasks.fill : SLOT} borderStyle="round" borderColor={on ? TONE.tasks.edge : SLOT_EDGE}>
           <Button key={key} label={said} plain onPress={flip}>
@@ -4218,25 +4380,153 @@ function sideDetails($: Api, el: El, id: string): RenderNode {
   )
 }
 
-/** A helper, picked on the canvas: what it is, its state, what it was asked, and a button to its work. */
-function helperDetails($: Api, el: El, id: string): RenderNode {
-  const { Box, Text, Button } = el
+/** Tools that change files: an agent denied them, or not given them, is read-only. */
+const WRITE_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit']
+/** Words of an agent that checks work, in its name or description. */
+const CHECK_WORDS = /\b(?:check|verif|review|audit|judg|grad|evaluat|test|qa\b)/i
+
+/** Whether an agent file's front matter is a checker: read-only, able to run a check (Bash), saying it checks, and a Claude agent. */
+function isChecker(meta: Record<string, string>): boolean {
+  const list = (v: string | undefined) => (v ?? '').split(/[\s,[\]'"]+/).filter(Boolean)
+  const denied = list(meta.disallowedTools)
+  const allowed = meta.tools !== undefined ? list(meta.tools) : undefined
+  const isReadOnly = allowed ? !WRITE_TOOLS.some(t => allowed.includes(t)) : denied.includes('Edit') && denied.includes('Write')
+  const canRun = allowed ? allowed.some(t => t === 'Bash' || t.startsWith('Bash(')) : !denied.includes('Bash')
+  const model = meta.model ?? ''
+  const isClaude = (model === '' || isModel(model) || /^(?:claude-|opus|sonnet|haiku|fable)/i.test(model)) && !OTHER_MODEL.test(`${meta.description ?? ''} ${model}`)
+  return isReadOnly && canRun && isClaude && CHECK_WORDS.test(`${meta.name ?? ''} ${meta.description ?? ''}`)
+}
+
+/**
+ * The agents that can check a subagent's work, as its loop's checker select offers them: the panel's verifier (the
+ * default) and reviewer, then each checker agent of yours or the project's (`isChecker`). `also`, the checker set now,
+ * stays in the list.
+ */
+async function checkersOf($: Api, also: string): Promise<{ value: string; label: string }[]> {
+  const out = [
+    { value: VERIFIER_TYPE, label: 'verifier' },
+    { value: `${PLUGIN_NAME}:reviewer`, label: 'reviewer' },
+  ]
+  try {
+    const p = await where($)
+    for (const src of sources(p)) {
+      if (src.kind !== 'mine' && src.kind !== 'project') continue
+      for (const f of await $.fs.list(src.dir).catch(() => [])) {
+        const name = f.name.replace(/\.md$/, '')
+        if (f.kind !== 'file' || !f.name.endsWith('.md') || !NAME.test(name) || out.some(o => o.value === name)) continue
+        const { meta } = parseAgent(String(await $.fs.read(`${src.dir}/${f.name}`).catch(() => '')))
+        if (isChecker(meta)) out.push({ value: name, label: `${name} (${src.kind === 'mine' ? 'yours' : 'project'})` })
+      }
+    }
+  } catch {
+    // The panel's own two are offered whatever else can be read.
+  }
+  if (also !== '' && !out.some(o => o.value === also)) out.push({ value: also, label: shortType(also) })
+  return out
+}
+
+/**
+ * The check loop a subagent runs in, on its card, as the team agent card draws a loop: a C-block "Repeat until <checker>
+ * passes, up to <n> rounds" with who works, the checker and the round limit in its mouth; a toggle that checks its work
+ * or not; and a block that makes these settings this session's default for new coding subagents. `key` is the agent id of
+ * the subagent's first pass, `type` its type; `ofImpl` says the card is its checker's, which edits its loop.
+ */
+async function loopCard($: Api, el: El, key: string, type: string, o: { worker: string; ofImpl: boolean }): Promise<RenderNode> {
+  const { Box, Select } = el
+  const k = kit($, el)
+  const s = loopFor(key, type)
+  const checkers = await checkersOf($, s.checker)
+  const name = (checkers.find(c => c.value === s.checker)?.label ?? shortType(s.checker)).replace(/ \((?:yours|project)\)$/, '')
+  const isDefault = loopDefault !== undefined && loopDefault.on === s.on && loopDefault.rounds === s.rounds && loopDefault.checker === s.checker
+  return (
+    <Box key="subloop-card" flexDirection="column" gap={1}>
+      {k.row(
+        k.toggle('loop-on', s.on, 'Check its work', () => setLoop($, key, type, { on: !s.on })),
+        k.blockButton(
+          TONE.loop,
+          'Use for new subagents',
+          () => {
+            loopDefault = { ...s }
+            void bump($)
+          },
+          'loop-default',
+        ),
+      )}
+      {s.on
+        ? k.cblock(
+            TONE.loop,
+            'subloop',
+            [k.words(`Repeat until ${name} passes, up to ${plural(s.rounds, 'round')}`, 'subloop-head')],
+            k.block(TONE.work, { key: 'subloop-work' }, k.words(cap(`${o.worker} does the work`), 'subloop-work-words')),
+            k.block(
+              TONE.tasks,
+              { key: 'subloop-check' },
+              k.words('Checked by', 'subloop-check-words'),
+              k.slot(<Select key="loop-checker" value={s.checker} options={checkers} onSelect={v => setLoop($, key, type, { checker: v })} />, 'loop-checker'),
+            ),
+            k.block(
+              TONE.loop,
+              { key: 'subloop-rounds' },
+              k.words('Up to', 'subloop-rounds-words'),
+              k.slot(
+                <Select key="loop-rounds" value={String(s.rounds)} options={Array.from({ length: ROUNDS_MAX }, (_, i) => ({ value: String(i + 1), label: String(i + 1) }))} onSelect={v => setLoop($, key, type, { rounds: Number(v) })} />,
+                'loop-rounds',
+              ),
+              k.words(s.rounds === 1 ? 'round; a FAIL goes back to a new pass' : 'rounds; a FAIL goes back to a new pass', 'subloop-rounds-after'),
+            ),
+          )
+        : k.hint('Not checked: its report goes to Claude as it is.')}
+      {k.hint(
+        `${o.ofImpl ? `This edits the loop of the ${o.worker} it checks, for that subagent alone.` : 'For this subagent alone.'} While a check runs, a new limit or checker applies from the next round, and turning it off stops the check after the current round.${isDefault ? ' New coding subagents of this session start with this loop.' : ''}`,
+      )}
+    </Box>
+  )
+}
+
+/**
+ * A helper, picked on the canvas: what it is, its state, what it was asked, a button to its work, and the check loop it
+ * runs in while that can still change. A check's verifier on its ring (`pair-…`) shows and edits the loop of the subagent it checks.
+ */
+async function helperDetails($: Api, el: El, id: string): Promise<RenderNode> {
+  const { Box, Text } = el
   const k = kit($, el)
   const hp = helpersShown.get(id)
-  if (!hp)
+  // The check this card belongs to: the ring's own, or the one this subagent is a pass or the checker of.
+  const tied = [...checks.entries()].find(([, c]) => (isPair({ id }) ? `${PAIR_ID}${c.n}` === id : hp !== undefined && (c.implId === hp.id || c.verifierId === hp.id)))
+  if (!hp && !tied)
     return (
       <Box flexDirection="column" gap={1}>
         {k.head('Subagent')}
         <Text dimColor>That subagent has finished and left the graph.</Text>
       </Box>
     )
+  const isChecking = tied !== undefined && (tied[1].phase === 'verify' || tied[1].phase === 'fix')
+  const ofImpl = tied !== undefined && (isPair({ id }) || tied[1].verifierId === hp?.id)
+  // A loop at work is changed through its first pass's id; a subagent the loop started has none of its own.
+  const loop = tied
+    ? isChecking
+      ? await loopCard($, el, tied[0], tied[1].implType, { worker: shortType(tied[1].implType), ofImpl })
+      : undefined
+    : hp && hp.busy && !mine.has(hp.id)
+      ? await loopCard($, el, hp.id, hp.type, { worker: hp.type === 'fork' ? 'the copy of this chat' : shortType(hp.type), ofImpl: false })
+      : undefined
   const tie = isPair({ id })
     ? 'The verifier of a check, drawn going round with the subagent it checks.'
-    : hp.twin
+    : hp?.twin
       ? `Another ${hp.twin} subagent of this chat, working beside the first one.`
-      : hp.type === 'fork'
+      : hp?.type === 'fork'
         ? 'A copy of this chat, doing one part in the background.'
-        : `A ${shortType(hp.type)} subagent this chat started.`
+        : `A ${shortType(hp?.type ?? '')} subagent this chat started.`
+  // A ring's verifier whose subagent this panel has not seen (no agent id yet): the check itself.
+  if (!hp)
+    return (
+      <Box flexDirection="column" gap={1}>
+        {k.head('Subagent', tied ? shortType(loopFor(tied[0], tied[1].implType).checker) : undefined)}
+        {stateLines(el, isChecking ? chatState('working', '') : { text: 'Finished', color: '#8a7f78', more: '' }, tie)}
+        {loop}
+        {k.hint('On the graph while it works and a short while after. It is not saved in the graph.')}
+      </Box>
+    )
   return (
     <Box flexDirection="column" gap={1}>
       {k.head('Subagent', oneLine(hp.label, 80))}
@@ -4252,6 +4542,7 @@ function helperDetails($: Api, el: El, id: string): RenderNode {
             {clip(hp.brief, 280)}
           </Text>,
         )}
+      {loop}
       {k.hint('On the graph while it works and a short while after. It is not saved in the graph.')}
     </Box>
   )
@@ -4783,7 +5074,15 @@ async function graphTool($: Api, a: ToolArgs): Promise<{ ok: boolean; text: stri
   }
 }
 
-const open = ($: Api, focus: boolean) => $.ui.open({ id: PANE, title: TITLE, columns: PANE_COLUMNS, ...(focus ? { focus: true as const } : {}) })
+/**
+ * Opens the pane. In the desktop app its body is painted the canvas's ground, so the pane is one colour edge to edge and
+ * none of the app's own grey shows round the canvas or under the cards; the terminal keeps its own look.
+ */
+const open = async ($: Api, focus: boolean) => {
+  const surfaces: readonly string[] = await $.session.surfaces().catch(() => [])
+  const inApp = surfaces.includes('desktop')
+  return $.ui.open({ id: PANE, title: TITLE, columns: PANE_COLUMNS, ...(inApp ? { backgroundColor: GROUND } : {}), ...(focus ? { focus: true as const } : {}) })
+}
 
 // ---------------------------------------------------------------- the default implementer and its verifier loop
 
@@ -4825,11 +5124,27 @@ function modeOf(options: Opts): Mode {
 
 let mode: Mode = modeOf(undefined)
 
+/** A subagent's check loop as the person sets it on its card: whether its work is checked, up to how many rounds, and which agent checks it. */
+type LoopSet = { on: boolean; rounds: number; checker: string }
+/** The loops the person changed, each for one subagent alone, by the agent id of its first pass. In memory only, for this session. */
+const loopSets = new Map<string, LoopSet>()
+/** The loop this session's new coding subagents start with, set from a card ("Use for new subagents"): it overrides userConfig's verifierRounds. In memory only. */
+let loopDefault: LoopSet | undefined
+
+/** What a checker is called in a line: the panel's verifier is "a verifier", any other agent its own name. */
+const checkerWord = (type: string) => (type === VERIFIER_TYPE ? 'a verifier' : shortType(type))
+
 /** The line under the toolbar while nothing else is said: how this panel changes the subagents Claude starts, in plain words. */
-const modeLine = (m: Mode) =>
+const modeLine = (m: Mode, s: LoopSet | undefined = loopDefault) =>
   [
     m.defaultImplementer ? 'Coding subagents work as the implementer' : 'New subagents run as Claude starts them',
-    m.verifierRounds > 0 ? `a verifier checks their work, up to ${plural(m.verifierRounds, 'time')}` : 'no verifier check',
+    s
+      ? s.on
+        ? `${checkerWord(s.checker)} checks their work, up to ${plural(s.rounds, 'time')}, for this session`
+        : 'no verifier check, for this session'
+      : m.verifierRounds > 0
+        ? `a verifier checks their work, up to ${plural(m.verifierRounds, 'time')}`
+        : 'no verifier check',
   ].join(' · ')
 
 /** A count of tokens, short: 950, 12.4k, 1.2M. */
@@ -4920,8 +5235,33 @@ function keep<K, V>(m: Map<K, V>, k: K, v: V, max: number) {
   while (m.size > max) m.delete(m.keys().next().value as K)
 }
 
-/** What each implementer was asked, by agent id: the verifier is shown it. */
+/** What each subagent was asked, by agent id: the verifier of a check is shown it. */
 const tasks = new Map<string, { prompt: string; call: string; model?: string }>()
+
+/**
+ * The loop a subagent runs in: the one the person set for it; else, for an implementer, the one userConfig sets (on with
+ * verifierRounds, off at 0); else none, with the rounds and checker turning it on would give (this session's default, or
+ * userConfig's). An implementer started after "Use for new subagents" has that default as its own.
+ */
+function loopFor(id: string, type: string): LoopSet {
+  const own = loopSets.get(id)
+  if (own) return own
+  if (IMPL_TYPES.has(type)) return { on: mode.verifierRounds > 0, rounds: mode.verifierRounds > 0 ? mode.verifierRounds : ROUNDS_DEFAULT, checker: VERIFIER_TYPE }
+  return { on: false, rounds: loopDefault?.rounds ?? (mode.verifierRounds > 0 ? mode.verifierRounds : ROUNDS_DEFAULT), checker: loopDefault?.checker ?? VERIFIER_TYPE }
+}
+
+/**
+ * Changes one subagent's loop, from its card, for it alone. A loop at work reads it each round, so a new limit and checker
+ * apply from its next round and "off" stops it after the current one; the ring shows a new limit on its next draw.
+ */
+function setLoop($: Api, key: string, type: string, change: Partial<LoopSet>) {
+  const next: LoopSet = { ...loopFor(key, type), ...change }
+  next.rounds = Math.max(1, Math.min(ROUNDS_MAX, Math.floor(Number(next.rounds)) || ROUNDS_DEFAULT))
+  keep(loopSets, key, next, LOOP_KEPT)
+  const c = checks.get(key)
+  if (c && (c.phase === 'verify' || c.phase === 'fix') && c.max !== next.rounds) void markCheck($, key, { max: next.rounds })
+  void bump($)
+}
 /** Agents this plugin started for a loop (a verifier, a new pass): their reports are not looped on again. */
 const mine = new Set<string>()
 /** What a loop waits on, by agent id: the `turn.complete` hook resolves it. */
@@ -4941,6 +5281,10 @@ const CHECK_KEEP_MS = 20_000
 const CHECK_MAX = 12
 const checks = new Map<string, Check>()
 let checkSeq = 0
+/** A check's ring planet (`pair-…`) while the check is drawn: picked like a subagent, before its verifier has an agent id too, its card shows and edits the loop. */
+function isRingOfCheck(id: string): boolean {
+  return isPair({ id }) && [...checks.values()].some(c => `${PAIR_ID}${c.n}` === id)
+}
 /**
  * A running check as drawn: its verifier's own planet (`node`) on a ring with the implementer's (`impl`), the two opposite
  * each other, the check going one way round it and the fix the other. `was` is the node the verifier would have been drawn
@@ -5032,6 +5376,9 @@ function dropLoops(why: string) {
   tasks.clear()
   mine.clear()
   checks.clear()
+  // The loops set on cards, and this session's default, are the session's alone.
+  loopSets.clear()
+  loopDefault = undefined
 }
 
 /** An agent's turn ended: whoever waits for it hears it, or it is kept a short while for one that asks late. */
@@ -5267,21 +5614,45 @@ export type LoopDeps = {
   say: (text: string) => void
   /** What the check is at, for the canvas: each round's verifier, a pass sent back, the end. */
   mark?: (m: { phase: CheckPhase; round: number; max: number }) => void
+  /**
+   * The loop's settings as the panel has them now, read before each round and before a FAIL goes back: a new round limit
+   * or checker applies from the next round, and `off` stops the loop after the current one. With none, the loop runs on
+   * the rounds it was given with the panel's verifier.
+   */
+  live?: () => { rounds?: number; checker?: string; off?: boolean }
 }
 
+/** Why a loop stopped when the person turned its check off. */
+const OFF_WHY = 'the person turned the check off in the panel'
+
 /**
- * The work/check loop on one implementer's report: a verifier checks it each round, a FAIL goes back to a new pass of the
- * same implementer, until PASS, the rounds are used, or something cannot run. The text it answers always holds the
- * implementer's latest report.
+ * The work/check loop on one subagent's report: a checker (the panel's verifier unless the person picked another) checks
+ * it each round, a FAIL goes back to a new pass of the same subagent type, until PASS, the rounds are used, the person
+ * turns the check off, or something cannot run. The text it answers always holds the subagent's latest report.
  */
 export async function runVerifierLoop(deps: LoopDeps, type: string, task: string, first: string, rounds: number, model?: string): Promise<string> {
   const who = shortType(type)
   let report = first
   let findings = ''
   let round = 1
+  let max = rounds
+  let checker = VERIFIER_TYPE
+  /** Reads the settings as they are now into `max` and `checker`; true when the person turned the check off. */
+  const read = (): boolean => {
+    let now: ReturnType<NonNullable<LoopDeps['live']>> | undefined
+    try {
+      now = deps.live?.()
+    } catch {
+      now = undefined
+    }
+    if (!now) return false
+    if (typeof now.rounds === 'number' && Number.isFinite(now.rounds)) max = Math.max(1, Math.min(ROUNDS_MAX, Math.floor(now.rounds)))
+    if (typeof now.checker === 'string' && now.checker !== '') checker = now.checker
+    return now.off === true
+  }
   const mark = (phase: CheckPhase) => {
     try {
-      deps.mark?.({ phase, round, max: rounds })
+      deps.mark?.({ phase, round, max })
     } catch {
       // A drawing only.
     }
@@ -5291,11 +5662,18 @@ export async function runVerifierLoop(deps: LoopDeps, type: string, task: string
     deps.say(`verifier loop could not run: ${why}`)
     return `${report}\n\n---\nagentgraph-panel verifier loop could not run: ${why}.${findings ? `\nThe last findings:\n${cut(findings.trim(), FOOTER_CHARS)}` : ''}\n`
   }
-  for (let k = 1; k <= rounds; k++) {
+  /** The person changed the loop so it ends here: after round `k`, with the report as it is (`unchecked`: a new pass no round checked). */
+  const halt = (k: number, why: string, unchecked: boolean) => {
+    mark('fail')
+    deps.say(`verifier loop stopped after round ${k}: ${why}`)
+    return `${report}\n\n---\nagentgraph-panel verifier loop: stopped after ${k} round(s), ${why}.${unchecked ? ' The pass above was not checked.' : ''}${findings ? `\nThe last findings:\n${cut(findings.trim(), FOOTER_CHARS)}` : ''}\n`
+  }
+  read()
+  for (let k = 1; k <= max; k++) {
     round = k
     mark('verify')
     deps.say(`verifier round ${k}: checking ${who}`)
-    const v = await deps.run({ subagentType: VERIFIER_TYPE, description: `verify ${who} pass ${k}`, prompt: verifierPrompt(type, task, report, k, rounds) })
+    const v = await deps.run({ subagentType: checker, description: `verify ${who} pass ${k}`, prompt: verifierPrompt(type, task, report, k, max) })
     if (!v.ok) return stop(`round ${k}: ${v.why}`)
     const verdict = verdictOf(v.answer)
     if (verdict === 'PASS') {
@@ -5306,16 +5684,21 @@ export async function runVerifierLoop(deps: LoopDeps, type: string, task: string
     findings = v.answer
     if (verdict === 'UNVERIFIABLE') return stop(`round ${k}: the verifier could not run the check (UNVERIFIABLE)`)
     if (verdict !== 'FAIL') return stop(`round ${k}: no PASS, FAIL or UNVERIFIABLE verdict was found in the verifier's answer`)
-    if (k >= rounds) {
+    const isOff = read()
+    if (k >= max) {
       mark('fail')
       deps.say(`verifier round ${k}: FAIL, no rounds left`)
       return `${report}\n\n---\nagentgraph-panel verifier loop: FAIL after ${k} round(s).\nThe last findings:\n${cut(findings.trim(), FOOTER_CHARS)}\n`
     }
+    if (isOff) return halt(k, OFF_WHY, false)
     mark('fix')
     deps.say(`verifier round ${k}: FAIL, sending back to ${who}`)
     const r = await deps.run({ subagentType: type, description: `${who} pass ${k + 1}`, prompt: retryPrompt(task, k, findings, report), ...(model ? { model } : {}) })
     if (!r.ok) return stop(`${who} pass ${k + 1}: ${r.why}`)
     report = r.answer
+    // The next round as the panel has it now: off, or a limit set below it while this pass worked, ends the loop here.
+    if (read()) return halt(k, OFF_WHY, true)
+    if (k + 1 > max) return halt(k, `the person set the round limit to ${max} in the panel`, true)
   }
   return report
 }
@@ -5446,7 +5829,14 @@ export const register: Register = (on, options) => {
     let got: Awaited<ReturnType<typeof next>> | undefined
     if (mode.defaultImplementer && isPlainAgentCall(e, next.origin?.plugin) && isCodingBrief(e.description, e.prompt)) {
       const swapped = { ...e, subagentType: IMPL_DEFAULT }
-      said($, e.tool_use_id, `agentgraph-panel: started as implementer, the default for coding work;${mode.verifierRounds > 0 ? ' a verifier checks its work.' : ' no verifier (verifierRounds is 0).'} Off: set defaultImplementer to false in this plugin's options (/config).`)
+      const checked = loopDefault
+        ? loopDefault.on
+          ? ` ${checkerWord(loopDefault.checker)} checks its work, as set in the panel for this session.`
+          : ' no verifier, as set in the panel for this session.'
+        : mode.verifierRounds > 0
+          ? ' a verifier checks its work.'
+          : ' no verifier (verifierRounds is 0).'
+      said($, e.tool_use_id, `agentgraph-panel: started as implementer, the default for coding work;${checked} Off: set defaultImplementer to false in this plugin's options (/config).`)
       try {
         const r = await next(swapped)
         if (r.deny === undefined) {
@@ -5458,7 +5848,10 @@ export const register: Register = (on, options) => {
       }
     }
     got ??= await next(e)
-    if (got.agentId && IMPL_TYPES.has(a.subagentType)) keep(tasks, got.agentId, { prompt: a.prompt, call: a.tool_use_id, ...(typeof a.model === 'string' && a.model !== '' ? { model: a.model } : {}) }, LOOP_KEPT)
+    // What it was asked, for a check: an implementer's always runs, any other subagent's when the person turns it on on its card.
+    if (got.agentId) keep(tasks, got.agentId, { prompt: a.prompt, call: a.tool_use_id, ...(typeof a.model === 'string' && a.model !== '' ? { model: a.model } : {}) }, LOOP_KEPT)
+    // A coding subagent started after "Use for new subagents" has this session's default as its own loop.
+    if (got.agentId && loopDefault && IMPL_TYPES.has(a.subagentType)) keep(loopSets, got.agentId, { ...loopDefault }, LOOP_KEPT)
     try {
       const isFork = a.fork === true || a.subagentType === 'fork'
       const at = Number(await $.clock.now().catch(() => 0)) || 0
@@ -5481,27 +5874,43 @@ export const register: Register = (on, options) => {
     return got
   })
 
-  // An implementer's report is held while a verifier checks it, and a FAIL goes back to a new pass of the same implementer
-  // (verifier loop). The report is always delivered: with the verdict under it, or with why the loop could not run.
+  // A subagent's report is held while a checker checks it, and a FAIL goes back to a new pass of the same type (verifier
+  // loop): an implementer's by default, any other's when the person turns its check on, as its card sets the loop. The
+  // report is always delivered: with the verdict under it, or with why the loop could not run or stopped.
   on('agent.report', async ($, e, next) => {
-    if (!IMPL_TYPES.has(e.subagentType) || e.status !== 'completed' || mode.verifierRounds < 1 || mine.has(e.agentId)) return next(e)
+    if (e.status !== 'completed' || mine.has(e.agentId)) return next(e)
+    const plan = loopFor(e.agentId, e.subagentType)
+    if (!plan.on) return next(e)
     const base = await next(e)
     if (base.consumed !== undefined) return base
-    // An implementer that stopped on purpose is not sent a verifier: BLOCKED has nothing to check yet.
+    // A subagent that stopped on purpose is not sent a verifier: BLOCKED has nothing to check yet.
     if (typeof e.text === 'string' && BLOCKED_REPORT.test(e.text)) {
       tasks.delete(e.agentId)
-      return { ...base, text: `${e.text}\n\n---\nagentgraph-panel verifier loop: not run, the implementer reported BLOCKED.\n` }
+      return { ...base, text: `${e.text}\n\n---\nagentgraph-panel verifier loop: not run, the ${shortType(e.subagentType)} reported BLOCKED.\n` }
     }
     try {
       const task = tasks.get(e.agentId)
       const key = e.agentId
-      void markCheck($, key, { implId: key, implType: e.subagentType, round: 1, max: mode.verifierRounds, phase: 'verify' })
+      void markCheck($, key, { implId: key, implType: e.subagentType, round: 1, max: plan.rounds, phase: 'verify' })
+      // Which start is the checker: the loop marks 'verify' before the checker's and 'fix' before a new pass's.
+      let phase: CheckPhase = 'verify'
       const deps: LoopDeps = {
-        run: input => spawnAndWait($, input, id => void markCheck($, key, input.subagentType === VERIFIER_TYPE ? { verifierId: id } : { implId: id })),
+        run: input => {
+          const isCheck = phase === 'verify'
+          return spawnAndWait($, input, id => void markCheck($, key, isCheck ? { verifierId: id } : { implId: id }))
+        },
         say: text => said($, task?.call, text),
-        mark: m => void markCheck($, key, m),
+        mark: m => {
+          phase = m.phase
+          void markCheck($, key, m)
+        },
+        // The card's settings for this subagent, read by the loop each round.
+        live: () => {
+          const now = loopFor(key, e.subagentType)
+          return { rounds: now.rounds, checker: now.checker, off: !now.on }
+        },
       }
-      return { text: await runVerifierLoop(deps, e.subagentType, task?.prompt ?? '', e.text, mode.verifierRounds, task?.model) }
+      return { text: await runVerifierLoop(deps, e.subagentType, task?.prompt ?? '', e.text, plan.rounds, task?.model) }
     } catch (err) {
       const why = err instanceof Error ? err.message : String(err)
       void log($, [`verifier loop failed: ${why}`]).catch(() => undefined)
@@ -5566,6 +5975,10 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.message', async ($, e, next) => {
+    if (e.requestId === PANE && e.element.startsWith(BTN)) {
+      await heardButton($, e.element, e.data)
+      return {}
+    }
     if (e.requestId !== PANE || e.element !== CANVAS) return next(e)
     // A canvas that posts is running.
     retries = 0
@@ -5612,28 +6025,29 @@ export const register: Register = (on, options) => {
       const { Text } = $.ui.resolve(e)
       return <Text>{`${g.name} · ${g.nodes.filter(n => !isHub(n)).length} agents · ${g.edges.length} lines · ${cycles(g).length} loops`}</Text>
     }
-    // Every labelled field of the sheets gets its label above it.
-    const el = withFields($.ui.resolve(e) as unknown as El)
-    const { Box, Text, Button, Client } = el
     const isMono = await takesMono($)
-    const blocks = kit($, el)
     // On the desktop the canvas draws its scene as one SVG, shown under it here; the terminal draws it in cells.
     vectorOn = e.surface === 'desktop' && isMono
     const Svg = vectorOn ? ($.ui.resolve(e) as unknown as Elements['desktop']).Svg : undefined
+    // Every labelled field of the sheets gets its label above it. On the desktop, where pictures are drawn, the sheets
+    // are in agentgraph's dark style: its buttons, its inputs, its ink.
+    const own = $.ui.resolve(e) as unknown as El
+    const seen = new Set<string>()
+    const el = Svg ? agentgraphLook(withFields(own, true), Svg, e.props.bodyColumns, seen) : withFields(own)
+    const { Box, Text, Client } = el
+    // The graph's name is the app's own plain Button, as the toolbar under a terminal's canvas is.
+    const { Button } = own
+    const blocks = kit($, el)
     const sc = vectorOn && scene && scene.nonce === lastNonce && scene.svg !== '' ? scene : undefined
     const p = await where($)
     const body = e.props.scroll?.bodyRows ?? 30
-    // The canvas first: all but the graph row, the toolbar and the line under it; half, with a sheet open under it.
-    // The toolbar's blocks are 3 rows each (a border above and below), so it takes more where the pane is too narrow for one line.
-    const toolbar = [
-      ...(vectorOn ? ['Zoom out', 'Zoom in'] : []),
-      'Fit',
-      ...(isMono ? ['3D view'] : []),
-      'Add agent',
-      'Runs',
-    ]
-    const toolLines = toolbarLines(toolbar, e.props.bodyColumns)
-    fullRows = Math.max(12, body - 2 - toolbarRows(toolLines))
+    const isDesktop = e.surface === 'desktop'
+    // The canvas first: all but the graph row and the line under it; half, with a sheet open under it. The desktop has the
+    // canvas's own buttons in its corner, as the original has them; the terminal keeps a row of plain Buttons under its
+    // canvas as well, one row a line, which takes more where the pane is too narrow for one line.
+    const toolbar = isDesktop ? [] : ['Fit', ...(isMono ? ['3D view'] : []), 'Add agent', 'Runs']
+    const toolLines = toolbar.length > 0 ? toolbarLines(toolbar, e.props.bodyColumns) : 0
+    fullRows = Math.max(12, body - 2 - (toolLines > 0 ? toolbarRows(toolLines) : 0))
     const rows = u.sheet === 'none' ? fullRows : Math.max(10, Math.round(body * 0.5))
     paneTop = e.props.scroll?.offset ?? 0
     canvasAt = { top: 1, rows: u.fault === '' ? rows : 0 }
@@ -5654,8 +6068,11 @@ export const register: Register = (on, options) => {
           : u.sheet === 'runs'
             ? runsSheet($, el, d, list)
             : null
+    // The fault row's button is drawn below; then what buttons no longer drawn said is let go.
+    const restartButton = u.fault !== '' && blocks.blockButton(TONE.work, retryTimer ? 'Start it now' : 'Start it again', () => restart($), 'restart')
+    forgetButtons(seen)
     return (
-      <Box flexDirection="column">
+      <Box flexDirection="column" {...(isDesktop ? { backgroundColor: GROUND } : {})}>
         <Box key="graph-row" gap={1} alignItems="center" justifyContent="space-between">
           <Box key="graph-name-row" gap={1} alignItems="center" flexShrink={1}>
             <Button key="graph" label={g.name} plain onPress={() => bump($, { sel: NO_SEL, sheet: 'details' })} />
@@ -5669,11 +6086,14 @@ export const register: Register = (on, options) => {
         </Box>
         {u.fault === '' ? (
           // A mono Box, so the Client's cells are the monospaced ones its text is drawn in, and pointer cells match.
-          <Box {...(isMono ? { mono: true } : {})} width="100%" height={rows} overflow="hidden">
+          <Box {...(isMono ? { mono: true } : {})} width="100%" height={rows} overflow="hidden" {...(isDesktop ? { backgroundColor: GROUND } : {})}>
             {Svg ? (
               [
-                <Box key="scene" position="absolute" top={0} left={0}>
-                  {sc ? <Svg key="scene-svg" source={sc.svg} alt="The agent graph" width={sc.w} height={sc.h} /> : null}
+                // The scene is exactly as many cells wide as the canvas, as the desktop's cells are: the picture is drawn
+                // as wide as it may be and held to that box, so it fills the canvas edge to edge and every hit lands on
+                // what is drawn under it.
+                <Box key="scene" position="absolute" top={0} left={0} {...(sc?.c ? { mono: true, width: sc.c } : {})}>
+                  {sc ? <Svg key="scene-svg" source={sc.svg} alt="The agent graph" width={sc.c ? SVG_WIDEST : sc.w} height={sc.h} /> : null}
                 </Box>,
                 <Box key="canvas" position="relative" width="100%" height={rows}>
                   <Client key={CANVAS} module="./canvas.tsx" width="100%" height={rows} props={drawn!} />
@@ -5686,17 +6106,15 @@ export const register: Register = (on, options) => {
         ) : (
           <Box gap={1} alignItems="center" height={rows}>
             {retryTimer ? <Text dimColor>The canvas was slow to start. Starting it again…</Text> : <Text color={WARN}>The canvas stopped ({u.fault}).</Text>}
-            {blocks.blockButton(TONE.work, retryTimer ? 'Start it now' : 'Start it again', () => restart($), 'restart')}
+            {restartButton}
           </Box>
         )}
-        {u.fault === '' && (
+        {u.fault === '' && !isDesktop && (
           <Box key="tools" gap={1} alignItems="center" flexWrap="wrap">
-            {vectorOn && blocks.blockButton(TONE.tools, 'Zoom out', () => press('zoomOut'), 'zoom-out')}
-            {vectorOn && blocks.blockButton(TONE.tools, 'Zoom in', () => press('zoomIn'), 'zoom-in')}
-            {blocks.blockButton(TONE.tools, 'Fit', () => press('fit'), 'fit')}
-            {drawn?.fine !== false && blocks.blockButton(TONE.tools, '3D view', () => press('orbit'), 'view-3d')}
-            {blocks.blockButton(TONE.work, 'Add agent', () => toSheet($, 'add', true), 'add-agent')}
-            {blocks.blockButton(TONE.search, 'Runs', () => toSheet($, 'runs', true), 'show-runs')}
+            <Button key="fit" label="Fit" onPress={() => press('fit')} />
+            {drawn?.fine !== false && <Button key="view-3d" label="3D view" onPress={() => press('orbit')} />}
+            <Button key="add-agent" label="Add agent" onPress={() => toSheet($, 'add', true)} />
+            <Button key="show-runs" label="Runs" onPress={() => toSheet($, 'runs', true)} />
           </Box>
         )}
         {u.isSyncFailed && (

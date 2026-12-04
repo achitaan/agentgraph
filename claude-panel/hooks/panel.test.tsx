@@ -20,8 +20,8 @@ const GRAPHS = `${CONFIG}/agentgraph-panel/graphs`
 const COLS = 44
 const ROWS = 16
 const BODY_ROWS = 26
-/** The canvas's rows at 44 columns: all but the graph row, the mode line and the toolbar (Fit, Add agent and Runs on one line, 3 rows high: 7 + 13 + 8 columns and two gaps). */
-const FULL = BODY_ROWS - 2 - 3
+/** The canvas's rows on the desktop: all but the graph row and the mode line (its buttons are in its own corner, so there is no toolbar). */
+const FULL = BODY_ROWS - 2
 
 const PANE = {
   plugin: 'agentgraph-panel',
@@ -136,6 +136,15 @@ async function pane($: Engine, w: ReturnType<typeof world>) {
   return ui
 }
 
+/** The pane on the terminal, which draws its canvas in cells and keeps a toolbar of plain Buttons under it. */
+async function terminalPane($: Engine, w: ReturnType<typeof world>) {
+  await $.session.start({ cwd: PROJECT, surface: 'terminal', isInteractive: true })
+  const ui = (await $.ui.mount({ ...PANE, surface: 'terminal' })) as unknown as Mounted
+  await ui.resize({ columns: COLS, rows: ROWS, in: CANVAS })
+  await w.clock.settle()
+  return ui
+}
+
 const kidsOf = (e: El): unknown[] => (Array.isArray(e.children) ? e.children : Array.isArray(e.props?.children) ? (e.props!.children as unknown[]) : e.props?.children !== undefined ? [e.props.children] : [])
 /** Every element of the pane's own tree (the canvas's is a tree of its own). */
 async function elements(ui: Mounted): Promise<El[]> {
@@ -167,18 +176,15 @@ const canvasProps = async (ui: Mounted) => (await ui.find({ type: 'Client', key:
 
 // ---------------------------------------------------------------- the pane
 
-test("the pane: one quiet header row with the session's one graph, its agents and its use, then the canvas, then a toolbar of words; no sync text", async ($, on) => {
+test("the pane: one quiet header row with the session's one graph, its agents and its use, then the canvas with its own buttons in its corner; no toolbar on the desktop; no sync text", async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await pane($, w)
   const all = await elements(ui)
   // The buttons of the pane while no sheet is open: the graph's own name, which opens its details (a session has one graph, so there is
-  // no list of them), and the toolbar under the canvas. Where the engine is old (no pixels), no zoom and no 3D.
-  expect(all.filter(e => e.type === 'Button').map(e => [e.props?.key, e.props?.label, e.props?.plain])).toEqual([
-    ['graph', 'Test', true],
-    ['fit', 'Fit', true],
-    ['add-agent', 'Add agent', true],
-    ['show-runs', 'Runs', true],
-  ])
+  // no list of them). The canvas's buttons are drawn in its corner by the canvas itself, so the desktop has no toolbar of words.
+  expect(all.filter(e => e.type === 'Button').map(e => [e.props?.key, e.props?.label, e.props?.plain])).toEqual([['graph', 'Test', true]])
+  expect(all.some(e => e.props?.key === 'tools')).toBe(false)
+  for (const word of ['Fit', 'Add agent', 'Runs', 'Zoom in', 'Zoom out', '3D view']) expect(await ui.find({ type: 'Text', text: word })).toBeUndefined()
   expect(all.some(e => e.type === 'Select')).toBe(false)
   // The header row: the name, the count, and (on the right) the version; no sentence about how Claude reads the team.
   const row = (await byKey(ui, 'graph-row'))!
@@ -273,13 +279,13 @@ test('add: the verifier draft has the verifier body and may not write; Save writ
   await w.clock.settle()
   // verifier is the preset's name, so the draft is verifier-2.
   expect(await value(ui, 'name')).toBe('verifier-2')
-  expect(await value(ui, 'model')).toBe('haiku')
+  expect(await value(ui, 'model')).toBe('opus')
   expect(await value(ui, 'description')).toBe('Checks work against a goal and reports pass or fail, with the evidence for each.')
   expect(String(await value(ui, 'prompt'))).toMatch(/^You are given a goal and the work done for it\./)
   await ui.press({ key: 'save' })
   await w.clock.settle()
   const file = w.files.get(`${CONFIG}/agents/verifier-2.md`)!
-  expect(file).toMatch(/^---\nname: verifier-2\ndescription: "Checks work against a goal and reports pass or fail, with the evidence for each."\nmodel: haiku\ndisallowedTools: Edit, Write, NotebookEdit\n---\n\nYou are given a goal/)
+  expect(file).toMatch(/^---\nname: verifier-2\ndescription: "Checks work against a goal and reports pass or fail, with the evidence for each."\nmodel: opus\neffort: high\ndisallowedTools: Edit, Write, NotebookEdit\n---\n\nYou are given a goal/)
   expect(file).toMatch(/Do not edit, write or delete files\./)
   expect(w.saved().nodes.find(n => n.agent === 'verifier-2')?.kind).toBe('mine')
   await ui.unmount()
@@ -916,7 +922,7 @@ test("add: the sheet is its first row, Bring in…, then the second row; Bring i
   const w = world(on, plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'reviewer', kind: 'preset', model: 'opus' }] }))
   const ui = await pane($, w)
   await say(ui, w, [cmd('add')])
-  expect(await controls(ui)).toEqual(['graph', 'fit', 'add-agent', 'show-runs', 'close', 'add-blank', 'add-verifier', 'add-copy', 'bring-in', 'add-all', 'add-mine', 'import'])
+  expect(await controls(ui)).toEqual(['graph', 'close', 'add-blank', 'add-verifier', 'add-copy', 'bring-in', 'add-all', 'add-mine', 'import'])
   expect((await optionsOf(ui, 'bring-in')).map(o => o[1])).toEqual(['Bring in…', ...bench.slice(0, 4)])
   expect((await optionsOf(ui, 'bring-in'))[1]).toEqual(['oracle-lite', 'oracle-lite · decide'])
   expect((await ui.find({ type: 'Button', key: 'add-all' }))?.props.label).toBe('Your whole setup')
@@ -959,7 +965,7 @@ test('add: with every team agent on the canvas there is no Bring in', async ($, 
   const ui = await pane($, w)
   await say(ui, w, [cmd('add')])
   expect(await ui.find({ type: 'Select', key: 'bring-in' })).toBeUndefined()
-  expect(await controls(ui)).toEqual(['graph', 'fit', 'add-agent', 'show-runs', 'close', 'add-blank', 'add-verifier', 'add-copy', 'add-all', 'add-mine', 'import'])
+  expect(await controls(ui)).toEqual(['graph', 'close', 'add-blank', 'add-verifier', 'add-copy', 'add-all', 'add-mine', 'import'])
   await ui.unmount()
 })
 
@@ -1376,49 +1382,30 @@ test('the header: one agent is "1 agent", not "1 agents"', async ($, on) => {
   await ui.unmount()
 })
 
-test('the toolbar: where the engine draws in pixels it has Zoom out, Zoom in, Fit, 3D view, Add agent and Runs, in that order, as words', async ($, on) => {
+test('the toolbar: the terminal has Fit, 3D view, Add agent and Runs under its canvas as plain Buttons, with no coloured block round them', async ($, on) => {
   const w = world(on, twoAgents())
   fine(on)
-  const ui = await pane($, w)
-  const tools = (await elements(ui)).find(e => e.props?.key === 'tools')!
-  // Each control is a block button: a filled round Box holding one plain Button of white words.
-  const blocks = kidsOf(tools).map(k => k as El)
-  const buttons = blocks.map(b => kidsOf(b)[0] as El)
-  expect(blocks.map(b => [b.type, b.props?.key, b.props?.backgroundColor, b.props?.borderColor, b.props?.borderStyle])).toEqual([
-    ['Box', 'zoom-out-block', ...PAINT.tools, 'round'],
-    ['Box', 'zoom-in-block', ...PAINT.tools, 'round'],
-    ['Box', 'fit-block', ...PAINT.tools, 'round'],
-    ['Box', 'view-3d-block', ...PAINT.tools, 'round'],
-    ['Box', 'add-agent-block', ...PAINT.work, 'round'],
-    ['Box', 'show-runs-block', ...PAINT.search, 'round'],
-  ])
-  expect(buttons.map(b => [b.type, b.props?.key, b.props?.label])).toEqual([
-    ['Button', 'zoom-out', 'Zoom out'],
-    ['Button', 'zoom-in', 'Zoom in'],
+  const ui = await terminalPane($, w)
+  const all = await elements(ui)
+  const tools = all.find(e => e.props?.key === 'tools')!
+  const kids = kidsOf(tools).map(k => k as El)
+  expect(kids.map(b => [b.type, b.props?.key, b.props?.label])).toEqual([
     ['Button', 'fit', 'Fit'],
     ['Button', 'view-3d', '3D view'],
     ['Button', 'add-agent', 'Add agent'],
     ['Button', 'show-runs', 'Runs'],
   ])
-  for (const b of buttons) expect(b.props?.plain).toBe(true)
-  // Their words are white, and a hover darkens the fill by 16% (a lighter fill would lower the white words' contrast); the fill itself is the palette's.
-  for (const b of buttons) expect((kidsOf(b)[0] as El).props).toMatchObject({ color: '#ffffff', weight: 'semibold' })
-  const channels = (hex: string) => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16))
-  for (const b of blocks) {
-    const fill = String(b.props?.backgroundColor)
-    const hover = (b as El & { hover?: { backgroundColor?: string } }).hover?.backgroundColor
-    expect(hover).toMatch(/^#[0-9a-f]{6}$/)
-    expect(channels(hover!)).toEqual(channels(fill).map(c => Math.round(c * 0.84)))
-  }
-  // The graph's name, then the toolbar: the whole control list.
-  expect(await controls(ui)).toEqual(['graph', 'zoom-out', 'zoom-in', 'fit', 'view-3d', 'add-agent', 'show-runs'])
+  // Plain Buttons as the terminal draws them, `[ Fit ]`: no block Box round them and no colour of their own.
+  for (const b of kids) expect(b.props).not.toHaveProperty('backgroundColor')
+  for (const key of ['fit-block', 'view-3d-block', 'add-agent-block', 'show-runs-block', 'zoom-in-block', 'zoom-out-block']) expect(all.some(e => e.props?.key === key)).toBe(false)
+  expect(await controls(ui)).toEqual(['graph', 'fit', 'view-3d', 'add-agent', 'show-runs'])
   await ui.unmount()
 })
 
-test('the toolbar presses are acts for the canvas: Fit, Zoom in, Zoom out and 3D view set the act prop, its n one more each time, and none changes the graph', async ($, on) => {
+test('the terminal toolbar presses are acts for the canvas: Fit and 3D view set the act prop, its n one more each time, and none changes the graph', async ($, on) => {
   const w = world(on, twoAgents())
   fine(on)
-  const ui = await pane($, w)
+  const ui = await terminalPane($, w)
   // No press yet: no act at all.
   expect((await canvasProps(ui)).act).toBeUndefined()
   const before = JSON.stringify(w.saved())
@@ -1430,57 +1417,48 @@ test('the toolbar presses are acts for the canvas: Fit, Zoom in, Zoom out and 3D
   const first = await press('fit')
   expect(first).toEqual({ n: expect.any(Number), act: 'fit' })
   expect(first.n).toBe(1)
-  expect(await press('zoom-in')).toEqual({ n: 2, act: 'zoomIn' })
-  expect(await press('zoom-in')).toEqual({ n: 3, act: 'zoomIn' })
-  expect(await press('zoom-out')).toEqual({ n: 4, act: 'zoomOut' })
-  expect(await press('view-3d')).toEqual({ n: 5, act: 'orbit' })
-  expect(await press('fit')).toEqual({ n: 6, act: 'fit' })
+  expect(await press('view-3d')).toEqual({ n: 2, act: 'orbit' })
+  expect(await press('view-3d')).toEqual({ n: 3, act: 'orbit' })
+  expect(await press('fit')).toEqual({ n: 4, act: 'fit' })
   // An act is a view act: the saved graph is as it was, and no sheet opened.
   expect(JSON.stringify(w.saved())).toBe(before)
   expect(await ui.find({ type: 'Button', key: 'close' })).toBeUndefined()
   await ui.unmount()
 })
 
-test('Add agent and Runs open their sheets under the canvas and shrink it; pressed again they close it, and each takes the other\'s place', async ($, on) => {
+test('the canvas\'s ◌ and ≡ (cmd add and cmd runs) open their sheets under the canvas and shrink it; pressed again they close it, and each takes the other\'s place', async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await pane($, w)
   const height = async () => (await ui.find({ type: 'Client', key: CANVAS }))?.props.height
   expect(await height()).toBe(FULL)
   expect(await ui.find({ key: 'add-blank' })).toBeUndefined()
-  // Add agent: the add sheet, and a canvas of half the body.
-  await ui.press({ key: 'add-agent' })
-  await w.clock.settle()
+  // ◌: the add sheet, and a canvas of half the body.
+  await say(ui, w, [cmd('add')])
   expect(await ui.find({ type: 'Text', text: 'Add agents' })).toBeDefined()
   expect(await ui.find({ key: 'add-blank' })).toBeDefined()
   expect(await height()).toBe(Math.round(BODY_ROWS * 0.5))
   // Again: it closes.
-  await ui.press({ key: 'add-agent' })
-  await w.clock.settle()
+  await say(ui, w, [cmd('add')])
   expect(await ui.find({ key: 'add-blank' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: 'Add agents' })).toBeUndefined()
   expect(await height()).toBe(FULL)
-  // Runs: its sheet, with a hint while there is none.
-  await ui.press({ key: 'show-runs' })
-  await w.clock.settle()
+  // ≡: its sheet, with a hint while there is none.
+  await say(ui, w, [cmd('runs')])
   expect(await ui.find({ type: 'Text', text: 'Runs' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'No runs yet. Pick a loop, open its details and press Run.' })).toBeDefined()
   expect(await height()).toBe(Math.round(BODY_ROWS * 0.5))
-  // Add agent while Runs is open: it takes the place, it does not close it.
-  await ui.press({ key: 'add-agent' })
-  await w.clock.settle()
+  // ◌ while Runs is open: it takes the place, it does not close it.
+  await say(ui, w, [cmd('add')])
   expect(await ui.find({ key: 'add-blank' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'No runs yet. Pick a loop, open its details and press Run.' })).toBeUndefined()
-  await ui.press({ key: 'show-runs' })
-  await w.clock.settle()
+  await say(ui, w, [cmd('runs')])
   expect(await ui.find({ key: 'add-blank' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: 'No runs yet. Pick a loop, open its details and press Run.' })).toBeDefined()
-  await ui.press({ key: 'show-runs' })
-  await w.clock.settle()
+  await say(ui, w, [cmd('runs')])
   expect(await ui.find({ type: 'Text', text: 'No runs yet. Pick a loop, open its details and press Run.' })).toBeUndefined()
   expect(await height()).toBe(FULL)
   // The Close in a sheet's head closes it too.
-  await ui.press({ key: 'add-agent' })
-  await w.clock.settle()
+  await say(ui, w, [cmd('add')])
   await ui.press({ key: 'close' })
   await w.clock.settle()
   expect(await ui.find({ key: 'add-blank' })).toBeUndefined()
@@ -1521,4 +1499,220 @@ test('withFields: a labelled Input or Select gets its label above it as a dim ca
   const plainSelect = el.Select({ key: 'model', value: 'a', options, onSelect: f })
   expect(plainSelect.type).toBe('Select')
   expect(plainSelect.props).toMatchObject({ key: 'model', value: 'a' })
+})
+
+// ---------------------------------------------------------------- the desktop's sheets in agentgraph's own style
+
+/** agentgraph's dark scheme: the ground, its controls, the control under the pointer, the focus ring, the danger words. */
+const AG = { ground: '#131111', ink: '#e8e0da', muted: '#b0a39c', fill: '#28211e', edge: '#594a42', hover: '#3b302a', hoverEdge: '#a68a79', focus: '#dfa183', danger: '#ed9583' }
+/** The pane on an engine that draws pictures (2.1.331), where the sheets' buttons are drawn as agentgraph's own. */
+async function drawnPane($: Engine, on: On, w: ReturnType<typeof world>, cols = COLS) {
+  fine(on)
+  await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: cols }, surface: 'desktop' })
+  await ui.resize({ columns: cols, rows: ROWS, in: CANVAS })
+  await w.clock.settle()
+  return ui
+}
+/** A drawn button: its Box, the picture in it and the Client over it. */
+async function drawnButton(ui: Mounted, key: string) {
+  const all = await elements(ui)
+  const box = all.find(e => e.type === 'Box' && e.props?.key === `agb:${key}-box`)
+  const art = all.find(e => e.type === 'Box' && e.props?.key === `agb:${key}-art`)
+  const svg = art ? (kidsOf(art).find(k => (k as El)?.type === 'Svg') as El | undefined) : undefined
+  const client = all.find(e => e.type === 'Client' && e.props?.key === `agb:${key}`)
+  return { box, svg: String(svg?.props?.source ?? ''), alt: svg?.props?.alt, client }
+}
+let drawnN = 0
+/** What a drawn button's Client says (buttons.tsx): its presses and keys counted, and the pointer over it or not. */
+async function drawnSays(ui: Mounted, w: ReturnType<typeof world>, key: string, said: { n?: number; k?: number; hover?: boolean }) {
+  expect((await drawnButton(ui, key)).client, `no drawn button ${key}`).toBeDefined()
+  await ui.post({ at: `test-${key}`, n: said.n ?? 0, k: said.k ?? 0, hover: said.hover ?? false } as never, { in: `agb:${key}` })
+  await w.clock.settle()
+}
+/** Presses a drawn button as a click on it does: its Client posts one press more. */
+async function pressDrawn(ui: Mounted, w: ReturnType<typeof world>, key: string) {
+  expect((await drawnButton(ui, key)).client, `no drawn button ${key}`).toBeDefined()
+  drawnN += 1
+  await ui.post({ at: 'test-press', n: drawnN, k: 0, hover: true } as never, { in: `agb:${key}` })
+  await w.clock.settle()
+}
+
+test('the ground: on the desktop the pane\'s root and its canvas are agentgraph\'s ground, edge to edge, with the scene as wide as the canvas', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await drawnPane($, on, w)
+  const root = (await ui.drawn()) as El
+  expect(root.props?.backgroundColor).toBe(AG.ground)
+  const canvasBox = (await elements(ui)).find(e => e.type === 'Box' && kidsOf(e).some(k => (k as El)?.props?.key === 'scene'))
+  expect(canvasBox?.props).toMatchObject({ backgroundColor: AG.ground, width: '100%', mono: true })
+  // The scene's Box is the canvas's width in cells, and its picture as wide as the box lets it be.
+  const scene = (await elements(ui)).find(e => e.props?.key === 'scene')!
+  expect(scene.props).toMatchObject({ mono: true, width: COLS })
+  const svg = kidsOf(scene).find(k => (k as El)?.type === 'Svg') as El
+  expect(svg.props).toMatchObject({ alt: 'The agent graph', width: 4096 })
+  expect(String(svg.props?.source)).toContain('preserveAspectRatio="none"')
+  // On the terminal there is no ground of the panel's own: the terminal's colours.
+  await ui.unmount()
+  const t = await terminalPane($, w)
+  expect(((await t.drawn()) as El).props?.backgroundColor).toBeUndefined()
+  await t.unmount()
+})
+
+test('the desktop\'s sheets: no native Button in a sheet; each button is agentgraph\'s, drawn with a clear Client over it; the Close is its × and closes', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await drawnPane($, on, w)
+  await say(ui, w, [cmd('add')])
+  // The graph's name stays the app's own plain Button; the sheet has none.
+  expect((await elements(ui)).filter(e => e.type === 'Button').map(e => e.props?.key)).toEqual(['graph'])
+  for (const key of ['add-blank', 'add-verifier', 'add-all', 'add-mine', 'import', 'close']) {
+    const b = await drawnButton(ui, key)
+    expect(b.box?.props, key).toMatchObject({ mono: true, position: 'relative', height: 2, flexShrink: 0 })
+    expect(b.client?.props, key).toMatchObject({ module: 'hooks/buttons.tsx', width: '100%', height: 2 })
+    expect(b.svg.startsWith('<svg'), key).toBe(true)
+  }
+  // agentgraph's button: its control fill, its 1px border and radius 6, its ink at 12px in the canvas's sans type.
+  const blank = await drawnButton(ui, 'add-blank')
+  expect(blank.svg).toContain(`fill="${AG.fill}" stroke="${AG.edge}" stroke-width="2" clip-path="url(#b)"`)
+  expect(blank.svg).toContain('rx="6"')
+  expect(blank.svg).toContain(`font-size="12" fill="${AG.ink}">Blank agent</text>`)
+  expect(blank.svg).toContain("font-family=\"-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif\"")
+  expect(blank.alt).toBe('Blank agent')
+  // The Close: agentgraph's ×, muted at 17px, no fill at rest, 24px square; labelled Close, and no dismiss role anywhere.
+  const close = await drawnButton(ui, 'close')
+  expect(close.box?.props).toMatchObject({ width: 4 })
+  expect(close.svg).not.toContain('<rect')
+  expect(close.svg).toContain(`font-size="17" fill="${AG.muted}">×</text>`)
+  expect(close.alt).toBe('Close')
+  expect((await elements(ui)).some(e => e.props?.role === 'dismiss')).toBe(false)
+  // The fields are agentgraph's inputs: its control fill and border, in the blocks too.
+  const slot = (await elements(ui)).find(e => e.props?.key === 'add-copy-slot')
+  expect(slot?.props).toMatchObject({ backgroundColor: AG.fill, borderColor: AG.edge, borderStyle: 'round' })
+  // Text with no colour of its own is set in agentgraph's ink or its muted colour: never left to the app.
+  const texts = (await elements(ui)).filter(e => e.type === 'Text')
+  expect(texts.filter(t => t.props?.color === undefined)).toEqual([])
+  expect(texts.some(t => t.props?.color === AG.muted)).toBe(true)
+  expect(texts.some(t => t.props?.dimColor === true)).toBe(false)
+  // Close closes.
+  await drawnSays(ui, w, 'close', { hover: true })
+  await pressDrawn(ui, w, 'close')
+  expect((await drawnButton(ui, 'add-blank')).client).toBeUndefined()
+  expect((await drawnButton(ui, 'close')).client).toBeUndefined()
+  // A press runs the button's own press: a blank agent, its details open on it.
+  await say(ui, w, [cmd('add')])
+  // The next card's Close is drawn at rest: the pointer that was over the last one is forgotten with it.
+  expect((await drawnButton(ui, 'close')).svg).not.toContain('<rect')
+  await pressDrawn(ui, w, 'add-blank')
+  expect(w.saved().nodes.find(n => n.agent === 'agent-1')?.kind).toBe('draft')
+  expect(await value(ui, 'name')).toBe('agent-1')
+  await ui.unmount()
+})
+
+test('the desktop\'s sheets: under the pointer a button takes agentgraph\'s hover colours, a key ringed in its focus colour, and Return presses it; a remove is in its danger colour', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await drawnPane($, on, w)
+  await say(ui, w, [cmd('add')])
+  await drawnSays(ui, w, 'add-blank', { hover: true })
+  let blank = await drawnButton(ui, 'add-blank')
+  expect(blank.svg).toContain(`fill="${AG.hover}" stroke="${AG.hoverEdge}" stroke-width="2"`)
+  expect((await drawnButton(ui, 'add-verifier')).svg).toContain(`fill="${AG.fill}" stroke="${AG.edge}"`)
+  await drawnSays(ui, w, 'close', { hover: true })
+  const close = await drawnButton(ui, 'close')
+  expect(close.svg).toContain(`width="24" height="24" rx="6" fill="${AG.hover}"`)
+  expect(close.svg).toContain(`fill="${AG.ink}">×</text>`)
+  // The pointer leaves: back as it was.
+  await drawnSays(ui, w, 'add-blank', { hover: false })
+  blank = await drawnButton(ui, 'add-blank')
+  expect(blank.svg).toContain(`fill="${AG.fill}" stroke="${AG.edge}" stroke-width="2"`)
+  // A key reaches it (a click gave it the keyboard): ringed 2px in the focus colour; no other button is.
+  await drawnSays(ui, w, 'add-blank', { k: 1 })
+  expect((await drawnButton(ui, 'add-blank')).svg).toContain(`stroke="${AG.focus}" stroke-width="4"`)
+  expect((await drawnButton(ui, 'add-verifier')).svg).not.toContain(AG.focus)
+  // Return presses it: one press more, one key more.
+  expect(w.saved().nodes.some(n => n.agent === 'agent-1')).toBe(false)
+  await drawnSays(ui, w, 'add-blank', { n: 1, k: 2 })
+  expect(w.saved().nodes.find(n => n.agent === 'agent-1')?.kind).toBe('draft')
+  // Its details: Remove is a danger, its words in agentgraph's danger colour.
+  const remove = await drawnButton(ui, 'remove')
+  expect(remove.svg).toContain(`font-size="12" fill="${AG.danger}">Remove</text>`)
+  await ui.unmount()
+})
+
+test('a drawn button\'s own Client (buttons.tsx): the pointer over it lights it, a click on it presses it; a key rings it and Return presses it', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await drawnPane($, on, w)
+  const settle = async () => {
+    await ui.advance(50)
+    await w.clock.settle()
+  }
+  await say(ui, w, [cmd('add')])
+  await ui.pointer({ type: 'move', x: 2, y: 1, fine: { x: 2.5, y: 1.5 }, in: 'agb:add-verifier' })
+  await settle()
+  expect((await drawnButton(ui, 'add-verifier')).svg).toContain(`fill="${AG.hover}" stroke="${AG.hoverEdge}"`)
+  await ui.pointer({ type: 'leave', x: 2, y: 1, in: 'agb:add-verifier' })
+  await settle()
+  expect((await drawnButton(ui, 'add-verifier')).svg).toContain(`fill="${AG.fill}" stroke="${AG.edge}"`)
+  // A key: the keyboard is on it, ringed; Return presses it.
+  await ui.key({ key: 'tab', in: 'agb:add-blank' })
+  await settle()
+  expect((await drawnButton(ui, 'add-blank')).svg).toContain(`stroke="${AG.focus}" stroke-width="4"`)
+  await ui.key({ key: 'return', in: 'agb:add-blank' })
+  await settle()
+  expect(w.saved().nodes.find(n => n.agent === 'agent-1')?.kind).toBe('draft')
+  // A click: down and up on it.
+  await say(ui, w, [cmd('add')])
+  await ui.pointer({ type: 'move', x: 2, y: 1, fine: { x: 2.5, y: 1.5 }, in: 'agb:add-blank' })
+  await ui.pointer({ type: 'down', x: 2, y: 1, fine: { x: 2.5, y: 1.5 }, button: 'left', in: 'agb:add-blank' })
+  await ui.pointer({ type: 'up', x: 2, y: 1, fine: { x: 2.5, y: 1.5 }, button: 'left', in: 'agb:add-blank' })
+  await settle()
+  expect(w.saved().nodes.find(n => n.agent === 'agent-2')?.kind).toBe('draft')
+  await ui.unmount()
+})
+
+test('the desktop\'s sheets at a narrow width: no button is drawn wider than the pane, a long one is cut with …, and its row wraps', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await drawnPane($, on, w, 20)
+  await say(ui, w, [cmd('add')])
+  const all = await elements(ui)
+  const boxes = all.filter(e => e.type === 'Box' && String(e.props?.key ?? '').startsWith('agb:') && String(e.props?.key).endsWith('-box'))
+  expect(boxes.length).toBeGreaterThan(4)
+  for (const b of boxes) expect(Number(b.props?.width)).toBeLessThanOrEqual(16)
+  const setup = await drawnButton(ui, 'add-all')
+  expect(setup.box?.props?.width).toBe(16)
+  expect(setup.svg).toContain('…</text>')
+  expect(setup.alt).toBe('Your whole setup')
+  // Each button sits in a column, or in a row that wraps, so the next one goes under when there is no room beside it;
+  // the Close stays beside the card's name, which gives way to it.
+  const head = all.find(e => e.props?.key === 'head')!
+  expect(kidsOf(head).map(k => (k as El)?.props?.key)).toEqual(['head-text', 'agb:close-box'])
+  expect((kidsOf(head)[0] as El).props).toMatchObject({ flexShrink: 1 })
+  const parentsIn = (els: El[]) =>
+    els
+      .filter(b => b.type === 'Box' && String(b.props?.key ?? '').startsWith('agb:') && String(b.props?.key).endsWith('-box') && b.props?.key !== 'agb:close-box')
+      .map(b => els.find(e => e.type === 'Box' && kidsOf(e).includes(b))!)
+  for (const p of parentsIn(all)) expect(p.props?.flexDirection === 'column' || p.props?.flexWrap === 'wrap', String(p.props?.key)).toBe(true)
+  // An agent's details: Save, Remove and Delete file in one row, which wraps.
+  await detailsOf(ui, w, 'n1')
+  const details = await elements(ui)
+  const rows = parentsIn(details)
+  expect(rows.length).toBeGreaterThan(1)
+  for (const p of rows) expect(p.props?.flexDirection === 'column' || p.props?.flexWrap === 'wrap', String(p.props?.key)).toBe(true)
+  expect(rows.some(p => p.props?.flexWrap === 'wrap')).toBe(true)
+  for (const b of details.filter(e => e.type === 'Box' && String(e.props?.key ?? '').endsWith('-box') && String(e.props?.key).startsWith('agb:'))) expect(Number(b.props?.width)).toBeLessThanOrEqual(16)
+  await ui.unmount()
+})
+
+test('the terminal keeps the app\'s own Buttons in its sheets: no drawn button, no picture, and its Close is the app\'s Button', async ($, on) => {
+  const w = world(on, twoAgents())
+  fine(on)
+  const ui = await terminalPane($, w)
+  await say(ui, w, [cmd('add')])
+  const all = await elements(ui)
+  expect(all.some(e => e.type === 'Svg')).toBe(false)
+  expect(all.some(e => e.type === 'Client' && String(e.props?.key).startsWith('agb:'))).toBe(false)
+  for (const key of ['add-blank', 'add-verifier', 'add-mine', 'import', 'close']) expect(await ui.find({ type: 'Button', key })).toBeDefined()
+  expect((await ui.find({ type: 'Button', key: 'close' }))?.props).toMatchObject({ label: 'Close' })
+  await ui.press({ key: 'close' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Button', key: 'add-blank' })).toBeUndefined()
+  await ui.unmount()
 })

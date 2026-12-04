@@ -27,23 +27,34 @@ plugin you can still draw, save graphs and write agent files.
 
 - **Graph row** (one quiet row at the top): the graph's name (press it for the graph's details), how many agents it has,
   and, on the right, the tokens used and the plugin's version.
-- **Canvas**: nearly the whole height. The agents as planets, the sun, and the lines and paths you drew. The
-  blocks under the canvas (each a word on a block: **Zoom out**, **Zoom in**, **Fit**, **3D view**, **Add agent**, **Runs**) zoom,
-  fit the graph in the view, turn on **3D**, ask for the **Add** sheet and ask for the **Runs** sheet.
+- **Canvas**: nearly the whole height. The agents as planets, the sun, and the lines and paths you drew. Six small
+  buttons sit in its bottom-right corner, as in the agentgraph view: **−** zooms out, **+** zooms in, the orbit icon turns
+  on **3D**, **◌** asks for the **Add** sheet, **⌖** fits the graph in the view, and **≡** asks for the **Runs** sheet. With
+  the pointer on one, the status line says what it does and its key. On the terminal, which has no zoom, the canvas has
+  **◌ ⌖ ≡** in its corner (and the 3D icon from Claude Code 2.1.331), and a row of plain buttons under it: **Fit**,
+  **3D view**, **Add agent** and **Runs**.
+- On the desktop the whole pane is on agentgraph's dark ground (#131111), edge to edge, with no other colour or border
+  round the canvas. Its words are in agentgraph's ink, and its quieter words in agentgraph's muted colour.
   While a verifier loop runs, the canvas draws the implementer and its verifier together on a ring, the check going one way
   round it and the fix the other, with the round written inside ("verify 2/3", "fix 2/3", "passed", "failed"). In the planets view the two go round
   their common centre while it runs. The ring is only drawn: it is never saved, and its verifier cannot be wired, dragged or deleted.
-- **A sheet** opens under the canvas only when it is asked for, and its **Close** block closes it. Every button that does something is a block, and a block takes the colour of the kind of thing it does or makes:
+- **A sheet** opens under the canvas only when it is asked for, on the same ground with no seam, and its **Close** closes it.
+  On the desktop (Claude Code 2.1.331 or later) a sheet looks like the agentgraph view's detail panel. Every button is
+  agentgraph's own button: a dark fill, a thin border, round corners and light words. Under the pointer it gets lighter.
+  When a key has reached it, it has an orange ring, and Return or Space presses it. A button that deletes, removes,
+  cancels or stops has coral words. **Close** is agentgraph's ×. Fields are agentgraph's dark inputs. The card's content
+  is still Scratch blocks: the hat, the slots, the C-blocks and the coloured tags.
+  On the terminal, and on an older Claude Code, every button that does something is a block, and a block takes the colour of the kind of thing it does or makes:
   - work colour: agents and running: **Blank agent**, an agent's **Save**, **Run**, **Try without saving**, **Run blocks**, **Approve**,
-    **Resume**, **Resume: do the step again**, **Add agent**, **Start it again** (**Start it now** while a retry waits);
+    **Resume**, **Resume: do the step again**, **Start it again** (**Start it now** while a retry waits);
   - tasks colour: verifiers, teams and keeping a step: **Verifier**, **The default team**, **Make workforce**, **Resume: keep the step**, a team's name;
   - terminal colour: bringing in agents from your files: **Your whole setup**, **Your agents**;
   - loop colour: loops: **Repeat until checked**, **Start from the drawing**, **Replace with the drawing**;
   - messaging colour: chats and what passes between agents: **Reverse**, **Open chat**, **Open beside this one**, **Show its work**, **Send back**;
-  - search colour: **Make council**, **Runs**;
+  - search colour: **Make council**;
   - files colour: saving and syncing a loop or its blocks: a loop's **Save**, **Save blocks**, **Sync now**;
   - tools colour: housekeeping: **Make my own copy**, **Discard edits**, **Refresh**, **Reset to defaults**, **Pause**, **Back to this chat**,
-    **Agent graph**, **Close**, **Zoom out**, **Zoom in**, **Fit**, **3D view**;
+    **Agent graph**, **Close**;
   - danger colour: a block that only deletes, removes, cancels or stops: **Delete**, **Delete file**, **Remove**, **Remove blocks**, **Cancel**, **Stop**.
 
   A tick box is a block too: the tasks colour when it is on, a white slot when it is off.
@@ -56,7 +67,7 @@ plugin you can still draw, save graphs and write agent files.
   a side chat in the list of side chats, a run in the list of block runs, and the **Blocks** and **Settings** lines, which fold a
   part of the sheet open or shut. A pressable word that sits inside a block (a value in a slot, the head of a C-block) is part
   of that block. The sheets:
-  - **Add** (the canvas's **Add agent** block): a blank agent, a verifier, a copy of an agent on the canvas or of one of your agent
+  - **Add** (the canvas's **◌**, or **Add agent** on the terminal): a blank agent, a verifier, a copy of an agent on the canvas or of one of your agent
     files, **Bring in…** (one of the team's other agents), **Your whole setup**, **Your agents** (yours and the
     project's), and **The default team** (the starting team, if you removed some of it).
   - **Details** (asked for on the canvas, or opened by a new draft): the settings of what is picked, drawn as a script
@@ -70,7 +81,7 @@ plugin you can still draw, save graphs and write agent files.
     then **Spent** and **History**. **Receives from**, **Spent** and **History** show only when there is something in
     them. Picking something and then picking nothing closes the details of that pick. The graph's own details, opened from
     its name above the sheet, stay open until **Close**.
-  - **Runs** (the canvas's **Runs** block): each run's status, "N of M attempts", time and cost, and what it allows: Pause,
+  - **Runs** (the canvas's **≡**, or **Runs** on the terminal): each run's status, "N of M attempts", time and cost, and what it allows: Pause,
     Resume, Approve, Send back (with a note), Stop. A run that waits says who is asking and what.
 - A sync that fails is one muted line under the canvas. A sync that works says nothing.
 - When the app is slow to start the canvas (it can be, just after a reload), the panel says "The canvas was slow to
@@ -96,13 +107,13 @@ and glows.
 | Pick | Click a planet, a line or a loop badge. Shift-click adds or removes a planet. |
 | Pick many | Drag a box on empty canvas. Then **Make council** and **Make workforce** are in the details. |
 | Pan | Shift-drag or right-drag on empty canvas, or middle-drag anywhere. With nothing picked, the arrow keys pan. |
-| Zoom | The mouse wheel or trackpad over the canvas zooms about the pointer (over the canvas it zooms instead of scrolling the pane). The **Zoom in** and **Zoom out** blocks, or the **+** and **-** keys, zoom about the middle. It goes from 35% to 250%. **0**, **F** or the **Fit** block fits the graph again. |
+| Zoom | The mouse wheel or trackpad over the canvas zooms about the pointer (over the canvas it zooms instead of scrolling the pane). The **+** and **−** buttons in the canvas's corner, or the **+** and **-** keys, zoom about the middle. It goes from 35% to 250%. **0**, **F** or the **⌖** button fits the graph again. Zoom is on the desktop only. |
 | Nudge | With agents picked, the arrow keys move them one cell. |
 | Delete | **Delete** or **Backspace** removes what is picked. The sun stays. |
 | Undo, redo | **u** or **z** undoes. **Z** (Shift-z) redoes. Arrow-key moves of the same agents less than 0.6 s apart are one step. |
 | Edit | **Enter** opens the details and moves focus to their first field. |
 | Cancel a drag | Press any key while dragging. |
-| 3D | Press **D**, or the **3D view** block. **D** again goes back to 2D. |
+| 3D | Press **D**, or the orbit icon in the canvas's corner (**3D view** on the terminal). **D** again goes back to 2D. |
 
 While you drag a line, a dashed wire follows the pointer and the planet under it gets a halo. The status line at the
 bottom says what will happen when you let go.
@@ -115,7 +126,7 @@ its place. Click the marker to pan to it.
 
 ## 3D
 
-**D**, or the **3D view** block, turns the graph into the agentgraph view's 3D orbit view. The sun moves to the middle.
+**D**, or the orbit icon in the canvas's corner, turns the graph into the agentgraph view's 3D orbit view. The sun moves to the middle.
 Each team the main chat manages, or else each path, gets its own tilted ring round the sun, and its agents sit on that
 ring in the direction they had in 2D. The agents in no team or path share one more ring. The members of a team that an
 agent manages have no ring: they go round their manager like moons, on a small tilted circle that goes with it round
@@ -127,7 +138,7 @@ and over the farther ones.
 - Click a planet, or its name, to pick it. **I**, a right-click, or a press held still opens its details.
 - 3D is for looking. On the canvas, adding and deleting are refused there, and the status line says "3D is for
   looking: press D to change things in 2D." A drag on a planet or port turns the view, so nothing moves or connects.
-  The **Add agent** block still opens its sheet. Undo and redo still work there, and they can add, delete or move
+  The **◌** button still opens the **Add** sheet. Undo and redo still work there, and they can add, delete or move
   agents. Press **D** to go back.
 
 Nothing about 3D is saved: going there and back changes no file.
@@ -157,7 +168,7 @@ writes the agent file. A new agent is a draft until you save it. Its **Hand resu
 pick the agent at its other end. **Spent** adds up what the agent cost in this graph's runs.
 
 - **Blank agent** is `agent-1`, `agent-2`, ... on sonnet.
-- **Verifier** is `verifier-2`, ... on haiku, with a prompt that checks work against a goal and reports pass or fail. Its
+- **Verifier** is `verifier-2`, ... on opus at high effort, with a prompt that checks work against a goal and reports pass or fail. Its
   file denies Edit, Write and NotebookEdit.
 - **Copy of** an agent starts from that agent's file (its other settings kept) under the name `<agent>-2`, ...
 - **Your agents** puts your own agents and the project's agents on the canvas.
@@ -354,6 +365,22 @@ then "passed" or "failed", kept about 20 seconds). It uses the lines between the
 otherwise two lines of its own, drawn only: they are never saved, and you cannot delete, wire or edit them. Each agent
 the loop starts is a planet of its own, or a twin beside its type's planet when another of the type is at work. The
 loop's agents are never grouped.
+
+**A subagent's own loop.** Click a subagent's planet and its card shows the loop it runs in, drawn the way the team
+card draws a loop: "Repeat until verifier passes, up to 3 rounds", with who does the work, the checker and the round
+limit inside it. **Check its work** turns the loop on or off for that subagent alone. An implementer's loop is on, with
+the options above. Any other subagent's loop is off until you turn it on; then its report goes through the same loop,
+and a FAIL goes back to a new pass of the same type. The checker is the panel's verifier unless you pick `reviewer` or
+one of your own or the project's agents that is read-only, can run Bash, runs on Claude and says in its name or
+description that it checks, verifies, reviews, audits, judges or tests. The round limit is 1 to 10. While a check
+runs, a new limit or checker applies from the next round, and the ring shows the new limit at once. Turning the check
+off stops it after the current round, and the report ends with "stopped after 1 round(s), the person turned the check
+off in the panel". The verifier on a check's ring has the same card, and changing it there changes the loop of the
+implementer it checks. A subagent drawn on its team's own planet has no card of its own; its loop is on the ring's
+verifier card while a check runs. **Use for new subagents** makes the card's settings the loop for the coding
+subagents this session starts next, in place of `verifierRounds`, and the mode line says so. Subagents already
+started keep their loop. All of this is kept in memory for the session only: nothing is written to agent files, the
+graph or the plugin's options, and a new session starts with the options again.
 
 **Skills.** The panel carries nine skills from OpenCode's agentgraph team in `skills/`, and each agent file names the
 ones it uses: `implementer` has `engineering-delivery`, `code-assurance`, `supabase-postgres-best-practices`,

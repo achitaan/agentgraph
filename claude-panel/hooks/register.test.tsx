@@ -90,7 +90,7 @@ const BENCH: [string, string][] = [
   ['oracle-lite', 'sonnet'],
   ['implementer', 'sonnet'],
   ['designer', 'sonnet'],
-  ['verifier', 'haiku'],
+  ['verifier', 'opus'],
   ['reviewer', 'opus'],
 ]
 function teamFiles(files = bare()): Map<string, string> {
@@ -258,6 +258,16 @@ const walkAll = (n: unknown, f: (e: El) => void) => {
   for (const k of kidsOf(n as El)) walkAll(k, f)
 }
 
+/** The scene the desktop draws under the canvas, where there is one: it carries the status line in the canvas's small type. */
+const sceneOf = async (ui: Mounted) => {
+  let svg = ''
+  // The scene's Svg: on the desktop each of a sheet's buttons is a picture as well.
+  walkAll(await ui.drawn(), e => {
+    if (e.type === 'Svg' && e.props?.alt === 'The agent graph') svg = String(e.props.source ?? '')
+  })
+  return svg
+}
+
 /** The canvas as cells: what each shows and its Text props (the innermost Text's, where a row is one Text of parts). */
 async function picture(ui: Mounted, cols = COLS, rows = ROWS) {
   const cells = new Map<string, { ch: string; props: Record<string, unknown> }>()
@@ -290,7 +300,7 @@ async function picture(ui: Mounted, cols = COLS, rows = ROWS) {
     }
     throw new Error(`no ${name} drawn`)
   }
-  return { at, line, planet, ch: (x: number, y: number) => at(x, y)?.ch ?? ' ', status: () => line(rows - 1).slice(0, cols - 1).trim() }
+  return { at, line, planet, ch: (x: number, y: number) => at(x, y)?.ch ?? ' ', status: () => line(rows - 1).slice(0, cols - 7).trim() }
 }
 
 type Shape = { left: number; top: number; width: number; height: number; cx: number; cy: number; fill?: string; stroke?: string; blur?: number; round: boolean }
@@ -359,10 +369,10 @@ test('1. empty start: with no team to seat, the sun and the hint, and nothing na
   const ui = await pane($, w)
   expect(await ui.find({ type: 'Text', text: 'Double-click to add an agent', in: CANVAS })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'Claude Code', in: CANVAS })).toBeDefined()
-  // No glyph buttons on the canvas for an empty graph: the toolbar's Add agent under the picture is how an agent is asked for, and the hint says so.
-  expect((await picture(ui)).ch(COLS - 6, ROWS - 1)).toBe(' ')
-  expect(await ui.find({ type: 'Text', text: 'or press Add agent under the picture', in: CANVAS })).toBeDefined()
-  expect(await ui.find({ type: 'Button', key: 'add-agent' })).toBeDefined()
+  // No buttons for an empty graph: the overlay's ◌ is how an agent is asked for, and the hint says so. The desktop has no toolbar of words.
+  expect((await picture(ui)).ch(COLS - 6, ROWS - 1)).toBe('◌')
+  expect(await ui.find({ type: 'Text', text: 'or ◌ then Your whole setup maps all your agents', in: CANVAS })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'add-agent' })).toBeUndefined()
   const text = await allText(ui)
   expect(/oracle-lite|gemini|gpt/i.test(text)).toBe(false)
   expect(/\$\d|tok\b/.test(text)).toBe(false)
@@ -1153,6 +1163,14 @@ test('15. no drawn text mentions Esc, a chip, oracle-lite, Gemini or GPT, in any
   await ui.unmount()
 })
 
+test('16a. on the desktop the pane is opened on agentgraph\'s ground, so no other colour shows round it; elsewhere on the app\'s own', async ($, on) => {
+  on('session.surfaces', () => ({ value: ['desktop'] }) as never)
+  const w = world(on, machine())
+  await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
+  await w.clock.settle()
+  expect(w.opened).toEqual([{ id: 'agentgraph', title: 'Agent graph', columns: 120, backgroundColor: '#131111' }])
+})
+
 test('16. the "Agent graph" button above the prompt opens the pane with focus; so does /agentgraph', async ($, on) => {
   const w = world(on, machine())
   await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
@@ -1403,8 +1421,8 @@ async function busy($: Engine, on: On, fine: boolean) {
   expect(size).toBeLessThan(100000)
   const pic = await picture(ui, 200, 58)
   expect(pic.planet('agent-number-1')).toEqual([29, 2])
-  // The overlay has no buttons now: the bottom row is the status line, which says so when the graph is too busy to draw whole.
-  expect(pic.line(57)).not.toMatch(/[−+◌⌖≡]/)
+  // The overlay's buttons stay at the bottom right, and the status line says so when the graph is too busy to draw whole.
+  expect(pic.line(57)).toContain('≡')
   if (fine) expect(pic.line(57)).toContain('too busy to draw it all here')
   const all = await shapes(ui)
   for (let i = 0; i < 60; i++) {
@@ -1438,8 +1456,9 @@ test('a busy graph in a big pane stays inside the bound in 3D, on the way there 
   }
   console.log(`60 agents, 150 lines, 200 by 58, in 3D: ${sizes.join(', ')} characters (half way, there, turning)`)
   for (const s of sizes) expect(s).toBeLessThan(100000)
-  expect((await picture(ui, 200, 58)).line(57)).toContain('3D: drag to turn it · D for 2D')
-  expect((await picture(ui, 200, 58)).line(57)).not.toMatch(/[−+◌⌖≡]/)
+  // The status line is in the scene where the desktop draws one, in the canvas's small type; else in the bottom row.
+  expect((await picture(ui, 200, 58)).line(57) + (await sceneOf(ui))).toContain('3D: drag to turn it · D for 2D')
+  expect((await picture(ui, 200, 58)).line(57)).toContain('≡')
   await ui.unmount()
 })
 
@@ -1764,7 +1783,7 @@ test('orchestration: the team and how to run work through it are a section of th
   const first = (await team())!.text
   expect(first).toContain('- `agentgraph-panel:oracle`, opus, up to 3 at once. Use for: Hard design')
   expect(first).toMatch(/`agentgraph-panel:oracle`.*Stuck twice: hand up to researcher\./)
-  expect(first).toMatch(/\nVerify\n- `agentgraph-panel:verifier`, haiku\. Use for: One implementer pass/)
+  expect(first).toMatch(/\nVerify\n- `agentgraph-panel:verifier`, opus\. Use for: One implementer pass/)
   expect(first).toContain('have `verifier` check each pass')
   // The verifier is on the canvas, yet the check by Claude is for the other workers only: the loop checks the implementers.
   expect(first).toContain("is checked by the panel's verifier on its own")
@@ -4298,14 +4317,14 @@ test('check lines: nothing is drawn to a node that is not there, to itself, or t
 /** Roomy: an implementer and a team verifier planet far apart, a second implementer and its twin below them. */
 const roomy = () =>
   ({ ...emptyGraph('T'), nodes: [node('n1', 'implementer', 40, 12), node('n2', 'verifier', 140, 12), node('sub-a-2', 'implementer-2', 40, 50), node('sub-v-2', 'verifier-2', 140, 50), sun(90, 30)] }) as Graph
-const RING = { model: 'haiku' }
+const RING = { model: 'opus' }
 
 test('check pairs: the verifier is a planet of its own, opposite the implementer on one ring, the check one half and the fix the other', () => {
   const g = roomy()
   const got = checkLines([rec({})], g, planets, RING)
   expect(got.nodes).toHaveLength(1)
   const v = got.nodes![0]!
-  expect(v).toMatchObject({ id: 'pair-1', agent: 'verifier-3', model: 'haiku', kind: 'preset' })
+  expect(v).toMatchObject({ id: 'pair-1', agent: 'verifier-3', model: 'opus', kind: 'preset' })
   expect(isPair(v)).toBe(true)
   expect(got.pairs).toEqual([{ n: 1, node: 'pair-1', impl: 'n1', was: 'n2' }])
   // Its lines run implementer → verifier (the check) and back (the fix), lit as the phase says.
@@ -4424,26 +4443,379 @@ test('check pairs: the ring and its planet are drawn only: the saved graph, the 
   await ui.unmount()
 })
 
-// [columns, surface, the engine draws in pixels, the toolbar's lines]. The zoom blocks need the desktop on a fine engine; 3D view needs a fine engine.
+// ---------------------------------------------------------------- a subagent's own check loop, on its card
+
+const REVIEWER = 'agentgraph-panel:reviewer'
+/** An agent file with front matter lines of its own (`more`: tools, disallowedTools, model). */
+const agentWith = (name: string, description: string, more: string) => `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n${more}---\n\nYou are ${name}.\n`
+/** The agent files and the saved graphs, as text: what a card's loop settings must never write. */
+const filesKept = (w: ReturnType<typeof world>) => JSON.stringify([...w.files].filter(([k]) => k.includes('/agents/') || k.startsWith(GRAPHS)))
+/** A Select of the pane: its value, and its options as [value, label]. */
+const selectOf = async (ui: Mounted, key: string) => {
+  const s = await ui.find({ type: 'Select', key })
+  return s ? { value: s.props.value, options: (s.props.options as { value: string; label: string }[]).map(o => [o.value, o.label]) } : undefined
+}
+let picks = 0
+/** Picks a planet on the canvas, as a click on it does. */
+const pick = async (ui: Mounted, w: ReturnType<typeof world>, id: string) => {
+  await ui.post({ nonce: `pick${++picks}`, sel: { kind: 'node', ids: [id] } } as never, { in: CANVAS })
+  await w.clock.settle()
+}
+const toggleSaid = async (ui: Mounted) => (await ui.find({ type: 'Button', key: 'loop-on' }))?.props.label
+/** The loop's rounds scripted, with the panel's settings for it answered by `live` from how many agents it has started, and what it marked. */
+function liveScripted(answers: (string | { ok: false; why: string })[], live: (asked: number) => { rounds?: number; checker?: string; off?: boolean }) {
+  const s = scripted(answers)
+  const marks: string[] = []
+  const deps = { ...s.deps, mark: (m: { phase: string; round: number; max: number }) => void marks.push(`${m.phase} ${m.round}/${m.max}`), live: () => live(s.asked.length) }
+  return { ...s, marks, deps }
+}
+
+test('subagent loop: a subagent card shows its check loop as a C-block, off for a helper until turned on, with the checker and the round limit in slots; nothing is written', async ($, on) => {
+  const files = twoAgents()
+  files.set(`${CONFIG}/agents/code-checker.md`, agentWith('code-checker', 'Reviews diffs and checks tests.', 'disallowedTools: Edit, Write\nmodel: sonnet\n'))
+  // Not checkers: one that names another vendor's model, one that cannot run a check, one that can write.
+  files.set(`${CONFIG}/agents/gemini-check.md`, agentWith('gemini-check', 'Checks the work with Gemini 3.', 'disallowedTools: Edit, Write\n'))
+  files.set(`${CONFIG}/agents/read-check.md`, agentWith('read-check', 'Checks by reading only.', 'disallowedTools: Edit, Write, Bash\n'))
+  files.set(`${CONFIG}/agents/fix-check.md`, agentWith('fix-check', 'Checks and fixes.', 'tools: Read, Edit, Bash\n'))
+  files.set(`${PROJECT}/.claude/agents/test-judge.md`, agentWith('test-judge', 'Judges the test runs.', 'tools: Read, Grep, Bash\n'))
+  const w = world(on, files)
+  const ui = await pane($, w)
+  w.loops.push({ id: 'h-2', type: 'general-purpose', status: 'running', description: 'Find the callers', label: 'general-purpose', startTime: w.clock.now() })
+  await w.clock.advance(6000)
+  await w.clock.settle()
+  const before = filesKept(w)
+  const saved = JSON.stringify(w.saved())
+  await pick(ui, w, 'sub-h-2')
+  expect(await ui.find({ type: 'Text', text: 'Find the callers' })).toBeDefined()
+  // A helper that is no implementer is not checked until the person turns it on.
+  expect(await toggleSaid(ui)).toBe('☐ Check its work')
+  expect(await ui.find({ type: 'Text', text: 'Not checked: its report goes to Claude as it is.' })).toBeDefined()
+  expect(await boxOf(ui, 'subloop')).toBeUndefined()
+  await blockIs(ui, 'loop-default', 'Use for new subagents', TONES.loop)
+  await ui.press({ key: 'loop-on' })
+  await w.clock.settle()
+  expect(await toggleSaid(ui)).toBe('☑ Check its work')
+  // The C-block of the team agent card's loop: its head, and who works, the checker and the limit in its mouth.
+  const c = await boxOf(ui, 'subloop')
+  expect(c).toBeDefined()
+  expect((await boxOf(ui, 'subloop-top'))!.props).toMatchObject({ backgroundColor: TONES.loop[0], borderColor: TONES.loop[1] })
+  expect(keysUnder(c)).toEqual(expect.arrayContaining(['subloop-top', 'subloop-work', 'subloop-check', 'loop-checker', 'subloop-rounds', 'loop-rounds']))
+  expect(await ui.find({ type: 'Text', text: 'Repeat until verifier passes, up to 3 rounds' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'General-purpose does the work' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Checked by' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'rounds; a FAIL goes back to a new pass' })).toBeDefined()
+  // The checkers: the panel's verifier (the default) and reviewer, then each read-only Claude checker of yours or the project's.
+  expect(await selectOf(ui, 'loop-checker')).toEqual({
+    value: VERIFIER,
+    options: [
+      [VERIFIER, 'verifier'],
+      [REVIEWER, 'reviewer'],
+      ['code-checker', 'code-checker (yours)'],
+      ['test-judge', 'test-judge (project)'],
+    ],
+  })
+  expect(await selectOf(ui, 'loop-rounds')).toEqual({ value: '3', options: Array.from({ length: 10 }, (_, i) => [String(i + 1), String(i + 1)]) })
+  expect(await ui.find({ type: 'Text', text: 'For this subagent alone. While a check runs, a new limit or checker applies from the next round, and turning it off stops the check after the current round.' })).toBeDefined()
+  await ui.select({ key: 'loop-checker', value: 'code-checker' })
+  await w.clock.settle()
+  await ui.select({ key: 'loop-rounds', value: '1' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Repeat until code-checker passes, up to 1 round' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'round; a FAIL goes back to a new pass' })).toBeDefined()
+  expect(await selectOf(ui, 'loop-checker')).toMatchObject({ value: 'code-checker' })
+  expect(await selectOf(ui, 'loop-rounds')).toMatchObject({ value: '1' })
+  // Off again, the C-block goes and the settings are kept for when it is turned on.
+  await ui.press({ key: 'loop-on' })
+  await w.clock.settle()
+  expect(await boxOf(ui, 'subloop')).toBeUndefined()
+  await ui.press({ key: 'loop-on' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Repeat until code-checker passes, up to 1 round' })).toBeDefined()
+  // Nothing of it is written, and the session's default is as it was.
+  expect(filesKept(w)).toBe(before)
+  expect(JSON.stringify(w.saved())).toBe(saved)
+  expect(await ui.find({ type: 'Text', text: 'Coding subagents work as the implementer · a verifier checks their work, up to 3 times' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('subagent loop: a helper turned on goes through the loop when it reports, checked by the checker and up to the limit its card set, for it alone', async ($, on) => {
+  const w = world(on, twoAgents())
+  const seen: { type: string; prompt: string }[] = []
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  let n = 1
+  on('agent.spawn', async (_, e) => {
+    const input = e as unknown as Req
+    const type = String(input.subagentType ?? input.subagent_type)
+    seen.push({ type, prompt: String(input.prompt ?? '') })
+    if (type === REVIEWER) await gate
+    return { model: 'claude-sonnet-5-5', agentId: `h-${++n}` } as never
+  })
+  on('agent.report', (_, e) => ({ text: e.text }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('ui.notice', () => ({ value: undefined }) as never)
+  const ui = await pane($, w)
+  const at = w.clock.now()
+  const ask = (id: string, description: string, prompt: string) =>
+    $.agent.spawn({ tool_use_id: `toolu_${id}`, prompt, description, subagentType: 'Explore', provider: 'anthropic', parentModel: 'claude-opus-5-5', background: true } as never)
+  await ask('2', 'Find the callers', 'Find every caller of parseConfig and list them with file and line.')
+  await ask('3', 'Find the tests', 'Find the tests of parseConfig.')
+  w.loops.push({ id: 'h-2', type: 'Explore', status: 'running', description: 'Find the callers', label: 'Explore', startTime: at }, { id: 'h-3', type: 'Explore', status: 'running', description: 'Find the tests', label: 'Explore', startTime: at + 1 })
+  await w.clock.advance(6000)
+  await w.clock.settle()
+  const before = filesKept(w)
+  await pick(ui, w, 'sub-h-2')
+  await ui.press({ key: 'loop-on' })
+  await w.clock.settle()
+  await ui.select({ key: 'loop-checker', value: REVIEWER })
+  await w.clock.settle()
+  await ui.select({ key: 'loop-rounds', value: '5' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Repeat until reviewer passes, up to 5 rounds' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Explore does the work' })).toBeDefined()
+  // Its report is held while the reviewer checks it: round 1 of 5, with its task and its report.
+  const report = (agentId: string, text: string) => $.agent.report({ parentAgentId: undefined, provider: 'anthropic', status: 'completed', text, agentId, subagentType: 'Explore' } as never) as Promise<{ text?: string }>
+  const done = report('h-2', 'parseConfig is called from src/cli.ts:40 and src/app.ts:12.')
+  await w.clock.settle()
+  const check = seen.at(-1)!
+  expect(check.type).toBe(REVIEWER)
+  expect(check.prompt).toContain('Find every caller of parseConfig and list them with file and line.')
+  expect(check.prompt).toContain('parseConfig is called from src/cli.ts:40 and src/app.ts:12.')
+  expect(check.prompt).toContain('You check pass 1 of Explore in a work/check loop (round 1 of 5)')
+  expect(Object.values((await canvasProps(ui)).states ?? {})).toContain('verify 1/5')
+  // While it runs the card is the loop's, with the same settings.
+  expect(await ui.find({ type: 'Text', text: 'Repeat until reviewer passes, up to 5 rounds' })).toBeDefined()
+  release()
+  // The kit gives a plugin's spawn no agent id: the loop says so under the report, which is whole.
+  expect((await done).text).toBe('parseConfig is called from src/cli.ts:40 and src/app.ts:12.\n\n---\nagentgraph-panel verifier loop could not run: round 1: reviewer started with no agent id to wait on.\n')
+  await w.clock.settle()
+  // The other helper of the same type was not turned on: its report goes as it is, and no checker is started.
+  const spawned = seen.length
+  expect((await report('h-3', 'The tests are in tests/config.test.ts.')).text).toBe('The tests are in tests/config.test.ts.')
+  expect(seen).toHaveLength(spawned)
+  expect(filesKept(w)).toBe(before)
+  await ui.unmount()
+})
+
+test('subagent loop: a new checker and round limit set while a round runs apply from the next round', async () => {
+  const s = liveScripted(['FAIL\nbad 1', 'Pass two.', 'FAIL\nbad 2', 'Pass three.', 'PASS\nok'], asked => (asked >= 1 ? { rounds: 5, checker: REVIEWER } : { rounds: 3, checker: VERIFIER }))
+  const out = await runVerifierLoop(s.deps, IMPL, TASK, 'Pass one.', 3)
+  expect(s.asked.map(a => a.subagentType)).toEqual([VERIFIER, IMPL, REVIEWER, IMPL, REVIEWER])
+  expect(s.asked[0]!.prompt).toContain('round 1 of 3')
+  expect(s.asked[2]!.prompt).toContain('round 2 of 5')
+  expect(s.marks).toEqual(['verify 1/3', 'fix 1/5', 'verify 2/5', 'fix 2/5', 'verify 3/5', 'pass 3/5'])
+  expect(out).toBe('Pass three.\n\n---\nagentgraph-panel verifier loop: PASS after 3 round(s).\nPASS\nok\n')
+  // A limit set lower while round 1 runs ends the loop at it, with the FAIL footer as ever.
+  const lower = liveScripted(['FAIL\nbad 1', 'Pass two.', 'FAIL\nbad 2', 'never asked'], asked => ({ rounds: asked >= 1 ? 2 : 3 }))
+  expect(await runVerifierLoop(lower.deps, IMPL, TASK, 'Pass one.', 3)).toBe('Pass two.\n\n---\nagentgraph-panel verifier loop: FAIL after 2 round(s).\nThe last findings:\nFAIL\nbad 2\n')
+  expect(lower.asked).toHaveLength(3)
+  // Set to a round already used while the new pass works: the loop ends there, and says that pass was not checked.
+  const used = liveScripted(['FAIL\nbad 1', 'Pass two.', 'never asked'], asked => ({ rounds: asked >= 2 ? 1 : 3 }))
+  expect(await runVerifierLoop(used.deps, IMPL, TASK, 'Pass one.', 3)).toBe(
+    'Pass two.\n\n---\nagentgraph-panel verifier loop: stopped after 1 round(s), the person set the round limit to 1 in the panel. The pass above was not checked.\nThe last findings:\nFAIL\nbad 1\n',
+  )
+  expect(used.asked).toHaveLength(2)
+  expect(used.said).toContain('verifier loop stopped after round 1: the person set the round limit to 1 in the panel')
+  expect(used.marks.at(-1)).toBe('fail 1/1')
+  // Settings that cannot be read leave the loop as it was started: the panel's verifier and the rounds it was given.
+  const broken = liveScripted(['FAIL\nbad', 'Pass two.', 'PASS\nok'], () => {
+    throw new Error('gone')
+  })
+  expect(await runVerifierLoop(broken.deps, IMPL, TASK, 'Pass one.', 3)).toBe('Pass two.\n\n---\nagentgraph-panel verifier loop: PASS after 2 round(s).\nPASS\nok\n')
+  expect(broken.asked.map(a => a.subagentType)).toEqual([VERIFIER, IMPL, VERIFIER])
+  expect(broken.marks).toEqual(['verify 1/3', 'fix 1/3', 'verify 2/3', 'pass 2/3'])
+})
+
+test('subagent loop: the check turned off while it runs stops after the current round, and the report says the person stopped it', async () => {
+  const s = liveScripted(['FAIL\nbad', 'never asked'], asked => ({ off: asked >= 1 }))
+  const out = await runVerifierLoop(s.deps, IMPL, TASK, 'Report 1.', 3)
+  expect(out).toBe('Report 1.\n\n---\nagentgraph-panel verifier loop: stopped after 1 round(s), the person turned the check off in the panel.\nThe last findings:\nFAIL\nbad\n')
+  expect(s.asked).toHaveLength(1)
+  expect(s.said).toContain('verifier loop stopped after round 1: the person turned the check off in the panel')
+  expect(s.marks).toEqual(['verify 1/3', 'fail 1/3'])
+  // Turned off while a new pass works: that pass's report, not checked, and the findings it was sent.
+  const fixing = liveScripted(['FAIL\nbad', 'Report 2.', 'never asked'], asked => ({ off: asked >= 2 }))
+  expect(await runVerifierLoop(fixing.deps, IMPL, TASK, 'Report 1.', 3)).toBe(
+    'Report 2.\n\n---\nagentgraph-panel verifier loop: stopped after 1 round(s), the person turned the check off in the panel. The pass above was not checked.\nThe last findings:\nFAIL\nbad\n',
+  )
+  expect(fixing.asked.map(a => a.subagentType)).toEqual([VERIFIER, IMPL])
+  // A round that passes still passes.
+  const passing = liveScripted(['PASS\nok'], asked => ({ off: asked >= 1 }))
+  expect(await runVerifierLoop(passing.deps, IMPL, TASK, 'Report 1.', 3)).toBe('Report 1.\n\n---\nagentgraph-panel verifier loop: PASS after 1 round(s).\nPASS\nok\n')
+})
+
+test('subagent loop: any subagent type goes round: the checker set for it checks, and a FAIL goes back to a new pass of the same type with its model', async () => {
+  const input: { subagentType: string; description: string; model?: string }[] = []
+  const answers = ['FAIL\nmissed one caller', 'Found three callers.', 'PASS\nall three are real']
+  const deps = {
+    run: async (i: { subagentType: string; description: string; prompt: string; model?: string }) => {
+      input.push(i)
+      return { ok: true as const, answer: answers.shift()! }
+    },
+    say: () => undefined,
+    live: () => ({ checker: 'code-checker', rounds: 2 }),
+  }
+  const out = await runVerifierLoop(deps, 'Explore', 'Find the callers.', 'Found two callers.', 2, 'haiku')
+  expect(input.map(i => [i.subagentType, i.model, i.description])).toEqual([
+    ['code-checker', undefined, 'verify Explore pass 1'],
+    ['Explore', 'haiku', 'Explore pass 2'],
+    ['code-checker', undefined, 'verify Explore pass 2'],
+  ])
+  expect(out).toBe('Found three callers.\n\n---\nagentgraph-panel verifier loop: PASS after 2 round(s).\nPASS\nall three are real\n')
+})
+
+test('subagent loop: the verifier on a check ring edits the loop of the implementer it checks; a new limit shows on the ring at once, and nothing is saved', async ($, on) => {
+  const r = holdRig(on, checkFiles())
+  const { w } = r
+  const ui = await pane($, w)
+  const before = filesKept(w)
+  const saved = JSON.stringify(w.saved())
+  const done = r.report($)
+  await w.clock.settle()
+  const key = cycleKey(['chk-1-c', 'chk-1-f'])
+  expect((await canvasProps(ui)).states).toEqual({ [key]: 'verify 1/3' })
+  await pick(ui, w, 'pair-1')
+  expect(await ui.find({ type: 'Text', text: /^verifier$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'The verifier of a check, drawn going round with the subagent it checks.' })).toBeDefined()
+  expect(await toggleSaid(ui)).toBe('☑ Check its work')
+  expect(await ui.find({ type: 'Text', text: 'Repeat until verifier passes, up to 3 rounds' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Implementer does the work' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^This edits the loop of the implementer it checks, for that subagent alone\. While a check runs/ })).toBeDefined()
+  // A new limit: the ring says it on its next draw.
+  await ui.select({ key: 'loop-rounds', value: '5' })
+  await w.clock.settle()
+  expect((await canvasProps(ui)).states).toEqual({ [key]: 'verify 1/5' })
+  expect(await ui.find({ type: 'Text', text: 'Repeat until verifier passes, up to 5 rounds' })).toBeDefined()
+  // A new checker, for the next round.
+  await ui.select({ key: 'loop-checker', value: REVIEWER })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: /^reviewer$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^verifier$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Repeat until reviewer passes, up to 5 rounds' })).toBeDefined()
+  // Round 1 had started its verifier before: it ends as it was (the kit gives it no agent id).
+  r.release()
+  expect((await done).text).toBe('I added the flag.\n\n---\nagentgraph-panel verifier loop could not run: round 1: verifier started with no agent id to wait on.\n')
+  await w.clock.settle()
+  expect((await canvasProps(ui)).states).toEqual({ [key]: 'failed' })
+  expect(filesKept(w)).toBe(before)
+  expect(JSON.stringify(w.saved())).toBe(saved)
+  await ui.unmount()
+})
+
+test("subagent loop: Use for new subagents makes a card's loop this session's default for new coding subagents, said in the mode line; those already started keep theirs", async ($, on) => {
+  const r = spawnRig(on)
+  const { w } = r
+  const ui = await pane($, w)
+  // Two implementers started before the default is set (the first joins the graph, the second is a planet of its own by the sun), and a research helper.
+  await r.spawn($, 'general-purpose')
+  await r.spawn($, 'general-purpose', { tool_use_id: 'toolu_2', description: 'Research caching', prompt: 'Find out how other teams cache API responses and summarize what you find.' })
+  await r.spawn($, 'general-purpose', { tool_use_id: 'toolu_4', description: 'Rename the helper', prompt: 'Rename getUser to loadUser across src/ and update the call sites.' })
+  expect(r.started.map(s => s.type)).toEqual([IMPL, 'general-purpose', IMPL])
+  const at = w.clock.now()
+  w.loops.push(
+    { id: 'ag-1', type: IMPL, status: 'running', description: 'Add the flag', label: 'implementer', startTime: at },
+    { id: 'ag-2', type: 'general-purpose', status: 'running', description: 'Research caching', label: 'general-purpose', startTime: at + 1 },
+    { id: 'ag-3', type: IMPL, status: 'running', description: 'Rename the helper', label: 'implementer', startTime: at + 2 },
+  )
+  await w.clock.advance(6000)
+  await w.clock.settle()
+  const before = filesKept(w)
+  // An implementer's card has its loop on, as userConfig sets it.
+  await pick(ui, w, 'sub-ag-3')
+  expect(await ui.find({ type: 'Text', text: 'Another implementer subagent of this chat, working beside the first one.' })).toBeDefined()
+  expect(await toggleSaid(ui)).toBe('☑ Check its work')
+  expect(await ui.find({ type: 'Text', text: 'Repeat until verifier passes, up to 3 rounds' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Implementer does the work' })).toBeDefined()
+  // The helper's loop, turned on with a reviewer and two rounds, made the default.
+  await pick(ui, w, 'sub-ag-2')
+  await ui.press({ key: 'loop-on' })
+  await w.clock.settle()
+  await ui.select({ key: 'loop-rounds', value: '2' })
+  await w.clock.settle()
+  await ui.select({ key: 'loop-checker', value: REVIEWER })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Coding subagents work as the implementer · a verifier checks their work, up to 3 times' })).toBeDefined()
+  await ui.press({ key: 'loop-default' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Coding subagents work as the implementer · reviewer checks their work, up to 2 times, for this session' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /New coding subagents of this session start with this loop\.$/ })).toBeDefined()
+  // The next coding subagent starts with it, and says so under its call.
+  await r.spawn($, 'general-purpose', { tool_use_id: 'toolu_3', description: 'Fix the bug', prompt: 'Fix the off-by-one in src/page.ts.' })
+  expect(r.started[3]!).toMatchObject({ id: 'ag-4', type: IMPL })
+  expect(r.notices.at(-1)).toMatchObject({ tool_use_id: 'toolu_3' })
+  expect(r.notices.at(-1)!.text).toContain('started as implementer, the default for coding work; reviewer checks its work, as set in the panel for this session.')
+  const fresh = await r.report($, { agentId: 'ag-4', subagentType: IMPL, text: 'Fixed it.' })
+  expect(r.started[4]!.type).toBe(REVIEWER)
+  expect(String(r.started[4]!.input.prompt)).toContain('round 1 of 2')
+  expect(fresh.text).toBe('Fixed it.\n\n---\nagentgraph-panel verifier loop could not run: round 1: reviewer started with no agent id to wait on.\n')
+  // The implementers started before keep the panel's verifier and userConfig's three rounds.
+  const old = await r.report($, { agentId: 'ag-1', subagentType: IMPL, text: 'I added the flag.' })
+  expect(r.started[5]!.type).toBe(VERIFIER)
+  expect(String(r.started[5]!.input.prompt)).toContain('round 1 of 3')
+  expect(old.text).toBe('I added the flag.\n\n---\nagentgraph-panel verifier loop could not run: round 1: verifier started with no agent id to wait on.\n')
+  await r.report($, { agentId: 'ag-3', subagentType: IMPL, text: 'Renamed it.' })
+  expect(r.started[6]!.type).toBe(VERIFIER)
+  // In memory only: no agent file and no saved graph is written.
+  expect(filesKept(w)).toBe(before)
+  // The session started again has userConfig's loop again.
+  await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Coding subagents work as the implementer · a verifier checks their work, up to 3 times' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('subagent loop: an implementer whose check is turned off on its card reports as it is; the other implementer is still checked', async ($, on) => {
+  const r = spawnRig(on)
+  const { w } = r
+  const ui = await pane($, w)
+  await r.spawn($, 'general-purpose')
+  await r.spawn($, 'general-purpose', { tool_use_id: 'toolu_2', description: 'Rename the helper', prompt: 'Rename getUser to loadUser across src/ and update the call sites.' })
+  const at = w.clock.now()
+  w.loops.push({ id: 'ag-1', type: IMPL, status: 'running', description: 'Add the flag', label: 'implementer', startTime: at }, { id: 'ag-2', type: IMPL, status: 'running', description: 'Rename the helper', label: 'implementer', startTime: at + 1 })
+  await w.clock.advance(6000)
+  await w.clock.settle()
+  await pick(ui, w, 'sub-ag-2')
+  await ui.press({ key: 'loop-on' })
+  await w.clock.settle()
+  expect(await toggleSaid(ui)).toBe('☐ Check its work')
+  expect((await r.report($, { agentId: 'ag-2', subagentType: IMPL, text: 'Renamed it.' })).text).toBe('Renamed it.')
+  expect(r.started.map(s => s.type)).toEqual([IMPL, IMPL])
+  expect((await r.report($, { agentId: 'ag-1', subagentType: IMPL, text: 'I added the flag.' })).text).toBe('I added the flag.\n\n---\nagentgraph-panel verifier loop could not run: round 1: verifier started with no agent id to wait on.\n')
+  expect(r.started.map(s => s.type)).toEqual([IMPL, IMPL, VERIFIER])
+  await ui.unmount()
+})
+
+// [columns, surface, the engine draws in pixels, the toolbar's lines]. The desktop has no toolbar: the canvas's own buttons are in its
+// corner. The terminal keeps one of plain Buttons, `[ Fit ]`, one row a line; 3D view needs a fine engine.
 const FIT_CASES: [number, Surface, boolean, number][] = [
-  [44, 'desktop', true, 2],
-  [80, 'desktop', true, 1],
-  [44, 'desktop', false, 1],
-  [80, 'desktop', false, 1],
+  [44, 'desktop', true, 0],
+  [80, 'desktop', true, 0],
+  [44, 'desktop', false, 0],
+  [24, 'desktop', false, 0],
   [44, 'terminal', true, 1],
   [30, 'terminal', true, 2],
-  [24, 'desktop', false, 2],
+  [24, 'terminal', false, 2],
 ]
 for (const [cols, surface, fine, lines] of FIT_CASES) {
-  test(`19. the canvas leaves room for the whole toolbar at ${cols} columns on the ${surface}${fine ? ', on a fine engine' : ''}: the graph row, the canvas, ${lines} line${lines > 1 ? 's' : ''} of blocks and the mode line fit the body`, async ($, on) => {
+  test(`19. the canvas leaves room for the whole toolbar at ${cols} columns on the ${surface}${fine ? ', on a fine engine' : ''}: the graph row, the canvas, ${lines} line${lines === 1 ? '' : 's'} of buttons and the mode line fit the body`, async ($, on) => {
     const BODY = 26
     const w = world(on, twoAgents(), false, fine)
     const ui = await finePane($, w, cols, ROWS, surface)
     if (ui === undefined) return
+    const height = ((await ui.find({ type: 'Client', key: CANVAS }))!.props as { height: number }).height
+    if (lines === 0) {
+      // No toolbar: the graph row, the canvas and the mode line.
+      expect(await boxOf(ui, 'tools')).toBeUndefined()
+      expect(1 + height + 1).toBe(BODY)
+      await ui.unmount()
+      return
+    }
     const tools = (await boxOf(ui, 'tools'))!
-    // Each block is its words, a column of padding each side and the border; they wrap at the pane's width with a column between.
-    const widths = kidsIn(tools).filter(k => k !== false && k !== undefined && k !== null).map(k => textOf(k).length + 4)
-    expect(widths.length).toBe(fine && surface === 'desktop' ? 6 : fine ? 4 : 3)
+    // Each Button is its words in `[ ` and ` ]`; they wrap at the pane's width with a column between.
+    const widths = kidsIn(tools).filter(k => k !== false && k !== undefined && k !== null).map(k => String((k as { props?: { label?: string } }).props?.label ?? textOf(k)).length + 4)
+    expect(widths.length).toBe(fine ? 4 : 3)
     let got = 1
     let x = 0
     for (const wd of widths) {
@@ -4453,9 +4825,8 @@ for (const [cols, surface, fine, lines] of FIT_CASES) {
       } else x += (x > 0 ? 1 : 0) + wd
     }
     expect(got).toBe(lines)
-    const height = ((await ui.find({ type: 'Client', key: CANVAS }))!.props as { height: number }).height
-    // The graph row, the canvas, the toolbar (3 rows a line and a row between lines) and the mode line.
-    const used = 1 + height + (3 * lines + (lines - 1)) + 1
+    // The graph row, the canvas, the toolbar (a row a line and a row between lines) and the mode line.
+    const used = 1 + height + (lines + (lines - 1)) + 1
     expect(used).toBe(BODY)
     await ui.unmount()
   })
