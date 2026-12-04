@@ -7511,6 +7511,23 @@
         data.learning = { total: 1, pending: 0, due: false, runs: 2, improvements: 1, last_improvement: 10, lessons: [], notes: [] }; // n24: the proposals sit in the learning panel
         return data;
       };
+      // The blocks action (agentgraph.blocksapi): reads answer a row for every drawn flow (fix-loop's with saved blocks, so Remove shows);
+      // save, remove, init, start and cancel change that row and answer it, as the server does.
+      const blocksFake = data => {
+        const saved = { version: 1, flow: 'fix-loop', repeat: { attempts: 3, until: 'body' }, body: [{ kind: 'agent', agent: 'impl-openai', task: 'Work toward the goal: {goal}' }] };
+        const rows = new Map(data.structure.flows.map(flow => [flow.id, { flow: flow.id, name: '', path: flow.path, blocks: flow.id === 'fix-loop' ? saved : null, rev: flow.id === 'fix-loop' ? 'rev-b1' : '', problem: '', outline: [] }]));
+        const runs = [];
+        return async request => {
+          if (request.op === 'read') return JSON.parse(JSON.stringify(request.run ? { run: { run: request.run }, definition: { flow: 'fix-loop' } } : { project: '/work/project', flows: [...rows.values()], runs }));
+          const row = rows.get(request.flow);
+          if (request.op === 'cancel') return { ok: true };
+          if (!row) throw Object.assign(new Error('no such flow'), { status: 404 });
+          if (request.op === 'start') { runs.push({ run: 'b-' + runs.length, flow: row.flow, status: 'passed', reason: '', created: 1, ended: 2, totals: {}, trial: false, steps: 1 }); return { run: runs.at(-1).run }; }
+          row.blocks = request.op === 'remove' ? null : request.op === 'save' ? request.blocks : { version: 1, flow: row.flow, repeat: { attempts: 5, until: 'body' }, body: [] };
+          row.rev = 'rev-b' + Math.random().toString(36).slice(2, 6);
+          return JSON.parse(JSON.stringify(row));
+        };
+      };
       const SWEEP_CASES = {
         'a path of two drawn': async root => { tap(root, 'impl-claude'); tap(root, 'verifier'); },
         'a path picked': async root => { const spot = pathSpot(root, 'f2'); assert(spot, 'f2 has no clear point'); clickAt(root, spot); },
@@ -7593,7 +7610,7 @@
           const n10 = setupFakes(data); // n10: setup and spend
           const n24 = improveFakes(); // n24: proposals
           const v4 = loopFakes(); // v4: loops
-          const fakes = { ...world.actions, flow: path.flow, run: path.run, output: output.output, setup: n10.setup, spend: n10.spend, improve: n24.improve, loops: v4.loops };
+          const fakes = { ...world.actions, flow: path.flow, run: path.run, output: output.output, setup: n10.setup, spend: n10.spend, improve: n24.improve, loops: v4.loops, blocks: blocksFake(data) };
           let mounted = null;
           const actions = Object.fromEntries(actionNames.map(action => [action, request => {
             log.push({ action, op: request?.op, flat: !mounted || flat(mounted) });
@@ -7614,7 +7631,7 @@
         const bound = [...viewSource.matchAll(/(\w+) = (?:action\('(\w+)'\)|options\.actions && typeof options\.actions\.(\w+))/g)].filter(m => !CHAT_ACTIONS.includes(m[2] || m[3])).map(m => m[1]);
         const direct = bound.filter(name => new RegExp('\\b' + name + '\\s*\\(').test(viewSource)).concat(/options\.actions(\.\w+|\[[^\]]+\])\s*\(/.test(viewSource) ? ['options.actions'] : []);
         assert(actionNames.length >= 7 && bound.length === actionNames.length && !direct.length, 'an action is asked other than through call(): ' + direct.join(', ') + ' (actions ' + actionNames.join(', ') + '; bound ' + bound.join(', ') + ')');
-        const missing = actionNames.filter(action => !['roster', 'skillfile', 'team', 'skills', 'flow', 'run', 'output', 'setup', 'spend', 'improve', 'loops'].includes(action));
+        const missing = actionNames.filter(action => !['roster', 'skillfile', 'team', 'skills', 'flow', 'run', 'output', 'setup', 'spend', 'improve', 'loops', 'blocks'].includes(action));
         assert(!missing.length, 'the sweep has no fake for ' + missing.join(', '));
         const cases = await sweepCases(async root => { sweep(root); return flat(root); });
         const reached = new Set(cases.flatMap(item => writesOf(item.asked).map(call => call.action)));
@@ -11589,6 +11606,36 @@
         if (Math.abs(Number(root.dataset.agElevation) - .5) > 1e-6) problems.push('1400 in 3D: the tilt is ' + root.dataset.agElevation + ', not .5');
       });
       assert(!problems.length, problems.slice(0, 8).join('; ') + (problems.length > 8 ? '; and ' + (problems.length - 8) + ' more' : ''));
+    });
+    // Dragging the pane's edge while a narrow 3D figure shows: the planets' spread is not searched for again from scratch on every step (a
+    // cooling search of 0.2 to 0.7 s each), only once the size has stopped changing; so no step stalls, and the figure that is left is whole.
+    await test('view gaps 7: resizing a narrow 3D figure step by step (360 to 400 px wide and back) does not stall on every step, and the figure left at the end has no two discs meeting and all six implementer names under their planets', async () => {
+      const problems = [];
+      await using(gapData(), async root => {
+        await resizeTo(root, 360, 800); await gapSettle();
+        viewportOf(root).focus({ preventScroll: true }); press(viewportOf(root), 'd');
+        if (!await chatUntil(() => root.dataset.agView === '3d' && root.dataset.agBlend === '1', 5000)) { problems.push('3D did not show'); return; }
+        await gapSettle();
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        let worst = 0, last = performance.now();
+        for (const width of [364, 368, 372, 376, 380, 384, 388, 392, 396, 400, 396, 392, 388, 384, 380, 376, 372, 368, 364, 360]) {
+          root.style.width = width + 'px'; await frame(); await frame();
+          const now = performance.now(); worst = Math.max(worst, now - last); last = now;
+        }
+        // (0.95 s and more before the spread was kept between steps; a step takes about 0.2 s here, with its layout)
+        if (worst > 600) problems.push('a resize step took ' + Math.round(worst) + ' ms');
+        await gapSettle();
+        const m = gapMeasure(root), moons = new Set([...root.querySelectorAll('.ag-moon-ring[data-moon]')].map(ring => ring.dataset.moon));
+        m.agents.forEach((a, i) => m.agents.slice(i + 1).forEach(b => {
+          if ((moons.has(a.who) && (moons.has(b.who) || b.who === 'council')) || (moons.has(b.who) && a.who === 'council')) return;
+          const ca = gapCircle(a.core), cb = gapCircle(b.core);
+          if (Math.hypot(ca.x - cb.x, ca.y - cb.y) < ca.r + cb.r - 1) problems.push('after the drag the discs of ' + a.who + ' and ' + b.who + ' meet');
+        }));
+        const loops = gapIloops(m.agents);
+        if (loops.length !== 6) problems.push(loops.length + ' implementer planets, six wanted');
+        loops.forEach(a => { if (!a.label || !gapUnder(a) || !gapInside(a.label, m.view)) problems.push('after the drag the name of ' + a.who + ' is not shown under its planet inside the canvas'); });
+      });
+      assert(!problems.length, problems.slice(0, 8).join('; '));
     });
     // The chip moves to another side of the sun when a planet comes under it; the picture's bounds change with it.
     const gapStore = places => localStorage.setItem('agentgraph.positions.v1', JSON.stringify({ version: 1, layouts: { 'main:compact': places } }));
