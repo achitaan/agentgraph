@@ -258,10 +258,12 @@ export function createChatRunner(deps) {
     return deps.home;
   }
 
-  function run(session, cwd) {
+  function run(session, cwd, first = false, side = false) {
     return new Promise((resolve) => {
-      const args = ["-P", "-m", "agentgraph.chatfeed", "--session", session, "--json", "--limit", String(CHAT_LIMIT)];
+      const args = ["-P", "-m", "agentgraph.chatfeed", "--session", session, "--json", "--limit", String(first ? 1 : CHAT_LIMIT)];
       if (deps.demo) args.push("--demo");
+      if (first) args.push("--first"); // only the session's first message (the brief it was given), at most 4000 characters
+      if (side) args.push("--side"); // the side chat's own session: each question cut before its brief
       const env = Object.assign({}, deps.env, { PYTHONPATH: deps.home, PYTHONIOENCODING: "utf-8" });
       const out = [];
       const err = [];
@@ -342,7 +344,7 @@ export function createChatRunner(deps) {
   }
 
   return {
-    // input: { session, directory }. Never rejects.
+    // input: { session, directory, first?, side? }. `first` reads only the session's first message. Never rejects.
     async chat(input) {
       try {
         if (stopped) return { error: "The plugin stopped." };
@@ -351,12 +353,15 @@ export function createChatRunner(deps) {
         }
         const session = input && typeof input.session === "string" ? input.session : "";
         if (!SESSION_ID.test(session)) return { error: "The session id is not valid." };
-        let pending = inflight.get(session);
+        const first = !!(input && input.first === true);
+        const side = !!(input && input.side === true);
+        const key = (first ? "first:" : "") + (side ? "side:" : "") + session;
+        let pending = inflight.get(key);
         if (!pending) {
-          pending = run(session, directoryFor(input)).finally(() => {
-            if (inflight.get(session) === pending) inflight.delete(session);
+          pending = run(session, directoryFor(input), first, side).finally(() => {
+            if (inflight.get(key) === pending) inflight.delete(key);
           });
-          inflight.set(session, pending);
+          inflight.set(key, pending);
         }
         return await pending;
       } catch (error) {

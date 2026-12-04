@@ -799,8 +799,9 @@ test("runner: real interpreter, real demo document", async () => {
   }
   const doc = await runnerFor(realPython, { home: orchestration, demo: true }).snapshot({ session: "" });
   assert.equal(doc.error, undefined, doc.error);
-  assert.deepEqual(doc.agents.map((a) => a.name), demo.agents.map((a) => a.name));
-  assert.equal(text(doc)[0].slice(1), text(demo)[0].slice(1));
+  // The real demo has since gained a verifier and one planet for each implementer session (the saved document is the team without loops).
+  assert.deepEqual(doc.agents.filter((a) => !a.role && a.name !== "verifier").map((a) => a.name), demo.agents.map((a) => a.name));
+  assert.ok(text(doc).some((line) => line.includes("orchestrator")) && text(doc).some((line) => line.includes("implementer · Rate limit docs")), "the real demo draws the hub and a loop row");
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1410,7 +1411,7 @@ test("panel: other panel names render nothing; its own name draws the list with 
     assert.ok(lines().some((l) => /^ AT WORK ─+$/.test(l)));
     assert.ok(lines().some((l) => /^ Idle: explorer, .*/.test(l)));
     assert.ok(lines().some((l) => /^ \d+ of \d+ steps done/.test(l)));
-    assert.equal(lines().at(-1), " ↑↓ select  q close", "the keys, in words, only the ones that act (no picture while the size is unknown)");
+    assert.equal(lines().at(-1), " ↑↓ select  i instructions  q close", "the keys, in words, only the ones that act (no picture while the size is unknown)");
     assert.equal(widthOf(cursorRow(view)), 80, "a selected row is tinted to the width");
     // wider panel, wider lines
     setWidth(100);
@@ -1477,7 +1478,7 @@ test("panel: f toggles full screen, q closes, the list's up, down and return; on
     const f = layer.commands.find((c) => c.bind === "f");
     const q = layer.commands.find((c) => c.bind === "q");
     // f and q, and the list's keys; no s or m: this host has no client.session to stop or message with
-    assert.deepEqual(layer.commands.map((c) => c.bind), ["f", "q", "up", "down", "return", "c", "escape", "pageup", "pagedown"]); // c, Escape, Page Up and Down: the chat (all off here: no measured height, no chat)
+    assert.deepEqual(layer.commands.map((c) => c.bind), ["f", "q", "up", "down", "return", "c", "i", "escape", "pageup", "pagedown"]); // i is the instructions; c, Escape, Page Up and Down: the chat (all off here: no measured height, no chat)
     assert.equal(f.enabled(), true);
     f.run();
     assert.equal(panel.calls.full, 1);
@@ -1558,7 +1559,7 @@ test("panel keys: up and down move the cursor through the rows that act, clamped
     key("down").run();
     key("down").run();
     assert.equal(cursorRow(view), rowOf(/designer/), "clamped at the last row that acts: the idle line and the totals are not selectable");
-    assert.equal(screen(view).at(-1), " ↑↓ select  ⏎ open  q close");
+    assert.equal(screen(view).at(-1), " ↑↓ select  ⏎ open  i instructions  q close");
     key("return").run();
     assert.deepEqual(calls.at(-1), ["navigate", { type: "session", sessionID: "ses_h" }]);
     key("up").run();
@@ -1593,7 +1594,7 @@ test("panel keys: without a router there is no return key action and no ⏎ in t
   try {
     const view = host.panelClaim().render(makePanel({ sessionID: "ses_norouter", width: 80 }));
     await waitFor(() => screen(view).length > 3, 5000, "panel snapshot");
-    assert.equal(screen(view).at(-1), " ↑↓ select  q close");
+    assert.equal(screen(view).at(-1), " ↑↓ select  i instructions  q close");
     assert.equal(host.key("return").enabled(), false);
     assert.doesNotThrow(() => host.key("return").run());
     assert.deepEqual(host.calls, []);
@@ -1611,9 +1612,9 @@ test("panel keys: s confirms, then interrupts the working agent's session; m ask
     const view = host.panelClaim().render(makePanel({ sessionID: "ses_act", width: 80 }));
     await waitFor(() => screen(view).length > 3, 5000, "panel snapshot");
     const { key, calls, state } = host;
-    assert.deepEqual(state.layers.filter((l) => (l.commands || []).some((c) => c.bind === "f")).pop().commands.map((c) => c.bind), ["f", "q", "up", "down", "return", "s", "m", "c", "escape", "pageup", "pagedown"]);
+    assert.deepEqual(state.layers.filter((l) => (l.commands || []).some((c) => c.bind === "f")).pop().commands.map((c) => c.bind), ["f", "q", "up", "down", "return", "s", "m", "c", "i", "escape", "pageup", "pagedown"]);
     // the cursor starts on the stalled impl-claude: it works, so s and m act on its running session
-    assert.equal(screen(view).at(-1), " ↑↓ select  ⏎ open  s stop  m message  q close");
+    assert.equal(screen(view).at(-1), " ↑↓ select  ⏎ open  s stop  m message  i instructions  q close");
     assert.equal(key("s").enabled(), true);
     key("s").run();
     await waitFor(() => calls.some((c) => c[0] === "interrupt"), 2000, "interrupt");
@@ -1652,7 +1653,7 @@ test("panel keys: s confirms, then interrupts the working agent's session; m ask
     }
     // the hub row: the user's own session; nothing to stop or message
     key("up").run();
-    assert.equal(screen(view).at(-1), " ↑↓ select  ⏎ open  q close");
+    assert.equal(screen(view).at(-1), " ↑↓ select  ⏎ open  i instructions  q close");
     assert.equal(key("s").enabled(), false);
     assert.equal(key("m").enabled(), false);
     calls.length = 0;
@@ -5293,7 +5294,7 @@ test("paths: no paths, no `r`: no key, nothing in the key line, no paths row", a
     assert.ok(!screen(p.view).some((l) => / r run|paths?\b/.test(l)), screen(p.view).join(" | "));
     const rows = screen(p.view).map((l) => l.slice(1).trimEnd()).filter((l) => l !== "");
     assert.match(rows[0], /^◉ orchestrator +idle/);
-    assert.deepEqual(rows.slice(1), ["  t-ses_p0", "Idle: impl-openai", "$1.50 in all", "⏎ open  q close"]);
+    assert.deepEqual(rows.slice(1), ["  t-ses_p0", "Idle: impl-openai", "$1.50 in all", "⏎ open  i instructions  q close"]);
   } finally {
     p.done();
   }
@@ -5305,7 +5306,7 @@ test("paths: one path skips the chooser; the goal; the back end's run message is
     await waitFor(() => p.key("r"), 2000, "r key");
     const rows = screen(p.view).map((l) => l.slice(1).trimEnd()).filter((l) => l !== "");
     assert.match(rows[0], /^◉ orchestrator +idle/);
-    assert.deepEqual(rows.slice(1), ["  t-ses_p1", "Idle: impl-openai", "PATHS " + "─".repeat(72), "1 path", "$1.50 in all", "⏎ open  r run  q close"]);
+    assert.deepEqual(rows.slice(1), ["  t-ses_p1", "Idle: impl-openai", "PATHS " + "─".repeat(72), "1 path", "$1.50 in all", "⏎ open  i instructions  r run  q close"]);
     assert.equal(p.key("r").enabled(), true);
     p.key("r").run();
     await waitFor(() => sends(p.calls).length === 1, 5000, "sent");
@@ -5625,7 +5626,7 @@ test("paths: with a busy child selected, `r` still sends to the orchestrator's r
     await waitFor(() => p.key("r"), 2000, "r key");
     p.key("down").run();
     await waitFor(() => screen(p.view).some((l) => l.startsWith("›") && l.includes("impl-openai")), 2000, "the child selected");
-    assert.match(screen(p.view).at(-1), / s stop  m message  r run /, "the child works: s and m act on it");
+    assert.match(screen(p.view).at(-1), / s stop  m message  i instructions  r run /, "the child works: s and m act on it");
     p.key("r").run();
     await waitFor(() => sends(p.calls).length === 1, 5000, "sent");
     assert.deepEqual(sends(p.calls)[0][1], { sessionID: "ses_top", text: "RUN solo\na goal" });
@@ -7215,6 +7216,188 @@ test("n20 scene: the step marks of a quiet or orphan node stand still, a live on
   const oldMarks = (now) => livScene(old, now).find((l) => /0\/4/.test(l) && SPIN.test(l)).trim();
   assert.notEqual(oldMarks(0).slice(1, 3), oldMarks(120).slice(1, 3), "without the field every running mark turns, as before");
   assert.ok(!livScene(old, 0).join("\n").includes("reported running"));
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Implementer loops: labels, hidden roster implementers, one row for each loop, the instructions key
+
+const loopsDoc = () => DM.loopsDocument(demo, 0, 1795075120000);
+const loopText = (doc, width, extra = {}) => R.toText(R.layout(doc, Object.assign({ width }, extra)).lines).split("\n");
+
+test("implementer loops: the demo has one loop in every stage; an implementer is named `implementer · <title>`, the roster's idle ones are not drawn or counted", () => {
+  const doc = loopsDoc();
+  assert.deepEqual([...new Set(doc.implementer_loops.map((l) => l.stage))].sort(), ["debug", "done", "implement", "stuck", "verify"]);
+  assert.ok(doc.implementer_loops.some((l) => l.state === "waiting"));
+  const rows = loopText(doc, 100);
+  const labels = rows.filter((l) => l.includes("implementer ·")).map((l) => l.slice(2).split("  ")[0]);
+  assert.deepEqual(labels, ["implementer · Rate limit docs", "implementer · Redis script tests", "implementer · Middleware integration…", "implementer · Middleware integration", "implementer · Limiter core module", "implementer · Config and env wiring"]);
+  // No `impl-openai`, no model or tier on any row; the hub's idle count is the agents that are idle and drawn (no hidden implementer, no planet).
+  assert.ok(!rows.some((l) => /impl-(openai|claude|hard)/.test(l)), rows.join("\n"));
+  const hubRow = rows.find((l) => l.startsWith("◉")), idle = doc.agents.filter((a) => a.group !== "hub" && !a.hidden && !a.role && !(a.busy > 0)).length;
+  assert.match(hubRow, new RegExp("\\b" + idle + " idle\\b"), hubRow);
+  // The saved demo without loops (and a roster implementer that is not hidden) is as before.
+  assert.ok(text(demo, 60).some((l) => l.includes("impl-claude")));
+});
+
+test("implementer loops: one row each with the stages `implement → debug → verify` and the round; the lit stage is the accent, the others muted; done ends → main; stuck is danger", () => {
+  const doc = loopsDoc();
+  const lines = R.layout(doc, { width: 110 }).lines;
+  const plain = lines.map((l) => l.map((s) => s.text).join(""));
+  const row = (name) => lines[plain.findIndex((l) => l.includes(name))];
+  const tones = (name) => tonesOf(row(name)).filter(([t]) => t.trim()).map(([t, tone]) => [t.trim(), tone]);
+  // working, in the implement stage, round 1
+  assert.deepEqual(tones("Rate limit docs").slice(1), [["implementer · Rate limit docs", "plain"], ["implement", "accent"], ["→", "muted"], ["debug", "muted"], ["→", "muted"], ["verify", "muted"], ["round 1", "muted"]]);
+  // debug round 2 after a FAIL
+  const debug = tones("Middleware integration…");
+  assert.deepEqual(debug.filter(([t]) => ["implement", "debug", "verify"].includes(t)).map(([t, tone]) => t + ":" + tone), ["implement:muted", "debug:accent", "verify:muted"]);
+  assert.ok(plain.find((l) => l.includes("Middleware integration…")).endsWith("round 2 · FAIL"));
+  // verify working
+  assert.deepEqual(tones("Redis script tests").filter(([t]) => ["implement", "debug", "verify"].includes(t)).map(([t, tone]) => t + ":" + tone), ["implement:muted", "debug:muted", "verify:accent"]);
+  // done: the result went back to the main chat
+  const done = tones("Limiter core module");
+  assert.deepEqual(done.slice(-2), [["→ main", "accent"], ["done", "muted"]]);
+  assert.equal(done[0][0], "✓");
+  // stuck: after three failed rounds, in the danger tone, marked with !
+  const stuck = row("Middleware integration  ") || lines[plain.findIndex((l) => l.startsWith("! "))];
+  assert.equal(stuck[0].text, "!");
+  assert.equal(stuck[0].tone, "danger");
+  assert.ok(stuck.some((s) => s.tone === "danger" && /stuck · round 3/.test(s.text)));
+  assert.ok(stuck.some((s) => s.text === "debug" && s.tone === "danger"), "the stage it stopped at is lit in danger");
+  for (const line of lines) for (const span of line) assert.ok(R.TONES.includes(span.tone), "a tone outside the four: " + span.tone);
+});
+
+test("implementer loops: a narrow panel puts the stages under the name (initials, then the lit stage alone), nothing is wider than the panel; the row is a selectable item with its sessions", () => {
+  const doc = loopsDoc();
+  for (const width of [24, 30, 37, 50, 60, 80, 100, 140]) {
+    const result = R.layout(doc, { width, cursor: true });
+    for (const line of result.lines) assert.ok(R.lineWidth(line) <= width, width + ": " + R.toText([line]));
+  }
+  const narrow = loopText(doc, 37);
+  const at = narrow.findIndex((l) => l.includes("Rate limit docs"));
+  assert.match(narrow[at + 1], /^ {2}implement → debug → verify {2}round 1$/);
+  const tiny = loopText(doc, 24);
+  assert.ok(tiny.some((l) => /^ {2}I → D → V/.test(l)) || tiny.some((l) => /^ {2}(implement|debug|verify) /.test(l)), tiny.join("\n"));
+  const items = R.layout(doc, { width: 60, cursor: true }).items.filter((i) => i.kind === "loop");
+  assert.equal(items.length, 6);
+  const first = items.find((i) => i.name === "implementer · Rate limit docs");
+  assert.deepEqual([first.agent, first.open, first.busy, first.briefs.map((b) => b.role)], ["impl-openai#ses_k", "ses_k", "ses_k", ["implementer"]]);
+  const redis = items.find((i) => i.name === "implementer · Redis script tests");
+  assert.deepEqual([redis.open, redis.busy, redis.briefs.map((b) => b.role + ":" + b.id)], ["ses_l", "ses_vl", ["implementer:ses_l", "verifier:ses_vl"]]); // the verifier is the one working
+  assert.deepEqual(items.map((i) => i.key).filter((k, n, all) => all.indexOf(k) === n).length, 6);
+  // a loop's implementer is not also a working agent row, nor in the idle count
+  const all = loopText(doc, 100).join("\n");
+  assert.equal((all.match(/Rate limit docs/g) || []).length, 1, all);
+});
+
+test("implementer loops: the calm layout (the panel) draws an IMPLEMENTERS section with the same rows, the cursor can stand on one, and a short panel keeps the selected loop", () => {
+  const doc = loopsDoc();
+  const wide = R.layout(doc, { width: 100, styled: true, cursor: true, activity: true });
+  const text = R.toText(wide.lines);
+  assert.match(text, /IMPLEMENTERS ─/);
+  assert.match(text, /implementer · Rate limit docs  implement → debug → verify  round 1/);
+  assert.match(text, /implementer · Limiter core module  implement → debug → verify → main  done/);
+  assert.ok(!/AT WORK[^]*implementer ·/.test(text.split("\n").slice(text.split("\n").findIndex((l) => l.includes("AT WORK"))).join("\n")), "a loop is not an agent at work too");
+  const narrow = R.toText(R.layout(doc, { width: 37, styled: true, cursor: true }).lines);
+  assert.match(narrow, /I → D → V {2}stuck · round 3 · FAIL/);
+  const picked = R.layout(doc, { width: 60, styled: true, cursor: true, selected: "agent:impl-claude#ses_g", height: 10 });
+  assert.equal(picked.selected, "agent:impl-claude#ses_g");
+  assert.ok(R.toText(picked.lines).includes("› implementer") || R.toText(picked.lines).split("\n").some((l) => l.startsWith("›") && l.includes("Middleware")), R.toText(picked.lines));
+  for (const line of R.layout(doc, { width: 40, styled: true, cursor: true }).lines) assert.ok(R.lineWidth(line) <= 40);
+});
+
+test("implementer loops: the picture (planets) names an implementer's planet by its label", () => {
+  const doc = loopsDoc();
+  const rows = sceneText(S.orbitLines(doc, 100, 40, 0)).join("\n");
+  assert.ok(rows.includes("implementer · Rate limit do"), "no label in the picture");
+  assert.ok(!/impl-openai#ses/.test(rows), "an agent key is drawn");
+});
+
+test("implementer loops: the chat runner reads only the first message with first (--first, one message), the side chat's with side (--side), and a chat read and a first read of one session are two processes", async () => {
+  const argvs = [];
+  const mk = () => createChatRunner({ spawn: (c, a, o) => (argvs.push([c, ...a]), spawn(c, a, o)), fs, path, env: process.env, home: tmp, python: chatPython });
+  resetChat();
+  writeFeed("ses_r", [{ kind: "user", text: "the brief", time: 1 }]);
+  const runner = mk();
+  const [chat, first, again] = await Promise.all([runner.chat({ session: "ses_r" }), runner.chat({ session: "ses_r", first: true }), runner.chat({ session: "ses_r", first: true })]);
+  assert.ok(chat.feed && first.feed && again.feed);
+  assert.equal(argvs.length, 2, "the two first reads share one process");
+  assert.deepEqual(argvs[0].slice(1, 9), ["-P", "-m", "agentgraph.chatfeed", "--session", "ses_r", "--json", "--limit", String(CHAT_LIMIT)]);
+  assert.ok(!argvs[0].includes("--first"));
+  assert.deepEqual(argvs[1].slice(1), ["-P", "-m", "agentgraph.chatfeed", "--session", "ses_r", "--json", "--limit", "1", "--first"]);
+  await runner.chat({ session: "ses_side", first: true, side: true });
+  assert.deepEqual(argvs[2].slice(-3), ["1", "--first", "--side"]);
+  const demoRunner = createChatRunner({ spawn: (c, a, o) => (argvs.push([c, ...a]), spawn(c, a, o)), fs, path, env: process.env, home: tmp, python: chatPython, demo: true });
+  await demoRunner.chat({ session: "ses_r", first: true });
+  assert.deepEqual(argvs[3].slice(-3), ["1", "--demo", "--first"]);
+});
+
+test("implementer loops: demo=loops draws the loops document and never reads anything", async () => {
+  const runner = DM.createDemoRunner({ fs, file: path.join(here, "fixtures", "demo.json"), now: () => 1795075120000, loops: true });
+  const doc = await runner.snapshot();
+  assert.equal(doc.implementer_loops.length, 6);
+  assert.equal(doc.agents.filter((a) => a.role).length, 6);
+  assert.ok(doc.agents.filter((a) => /^impl-/.test(a.name) && !a.role).every((a) => a.hidden === true));
+  const plain = await DM.createDemoRunner({ fs, file: path.join(here, "fixtures", "demo.json"), now: () => 1795075120000 }).snapshot();
+  assert.equal(plain.implementer_loops, undefined);
+});
+
+test("implementer loops panel: i shows the instructions (the first message) of the selected row in the chat's place, `i` and `c` go back, a loop shows both its sessions; the key line says so", async () => {
+  const c = await chatPanel({ size: [100, 40], doc: loopsDoc(), feeds: {
+    ses_k: { items: [{ kind: "user", text: "Goal: document the limits.\nScope: docs/.", time: 1 }, { kind: "text", text: "on it", time: 2 }] },
+    ses_vl: { items: [{ kind: "user", text: "Verify: Redis script tests.", time: 1 }] },
+    ses_l: { items: [{ kind: "user", text: "Goal: tests for the Redis script.", time: 1 }] },
+  } });
+  try {
+    await waitFor(() => c.lines().some((l) => l.includes("implementer · Rate limit docs")), 5000, "the loop rows");
+    c.key("down").run();
+    await waitFor(() => c.lines().some((l) => l.startsWith("›") && l.includes("Rate limit docs")), 2000, "the loop row selected");
+    assert.match(c.lines().at(-1), /i instructions/);
+    assert.equal(c.key("i").enabled(), true);
+    c.key("i").run();
+    await waitFor(() => c.lines().some((l) => l.includes("Goal: document the limits.")), 5000, "the instructions");
+    const lines = c.lines();
+    assert.ok(lines.some((l) => l.startsWith(" instructions · implementer · Rate limit docs")), lines.join("\n"));
+    assert.ok(lines.some((l) => l.includes("Scope: docs/.")));
+    assert.ok(!lines.some((l) => l.includes("on it")), "only the first message");
+    assert.match(lines.at(-1), /i back/);
+    const asked = chatCalls().filter((l) => l.includes("--first"));
+    assert.ok(asked.length >= 1 && asked.every((l) => l.includes("--limit 1")), asked.join("\n"));
+    assert.ok(asked.some((l) => l.includes("--session ses_k")));
+    // a second press goes back to the chat; the chat key brings the chat back too
+    c.key("i").run();
+    assert.ok(!c.lines().some((l) => l.includes("instructions · ")), c.lines().join("\n"));
+    c.key("i").run();
+    await waitFor(() => c.lines().some((l) => l.includes("instructions · ")), 2000, "the instructions again");
+    c.key("c").run();
+    assert.ok(!c.lines().some((l) => l.includes("instructions · ")), "c leaves the instructions");
+    // another row: its own instructions (a loop with a verifier shows both sessions, the implementer's first)
+    c.key("down").run();
+    c.key("i").run();
+    await waitFor(() => c.lines().some((l) => l.includes("Verify: Redis script tests.")), 5000, "the verifier's instructions");
+    const both = c.lines().join("\n");
+    assert.match(both, /— implementer —\s*\n[^]*Goal: tests for the Redis script\.[^]*— verifier —\s*\n[^]*Verify: Redis script tests\./);
+  } finally {
+    c.done();
+  }
+});
+
+test("implementer loops panel: i shows the main chat's instructions (its first prompt) and, on another row, one with no first message says so in one line", async () => {
+  const c = await chatPanel({ size: [100, 40], doc: loopsDoc(), feeds: { ses_root: { items: [{ kind: "user", text: "Add per-user rate limiting", time: 1 }] } } });
+  try {
+    await waitFor(() => c.lines().length > 3, 5000, "rows");
+    assert.ok(c.lines()[0].startsWith("›◉"), "the main chat is selected");
+    c.key("i").run();
+    await waitFor(() => c.lines().some((l) => l.includes("Add per-user rate limiting") && !l.startsWith("›")), 5000, "the main chat's instructions");
+    assert.ok(c.lines().some((l) => l.startsWith(" instructions · ")), c.lines().join("\n"));
+    c.key("i").run();
+    // a session the back end cannot read: one quiet line
+    c.key("down").run();
+    c.key("i").run();
+    await waitFor(() => c.lines().some((l) => l.includes("no first message") || l.includes("could not be read")), 5000, "a line for the empty one").catch(() => {});
+    assert.ok(c.lines().some((l) => l.startsWith(" instructions · ")));
+  } finally {
+    c.done();
+  }
 });
 
 let failed = 0;

@@ -88,6 +88,8 @@ const REST_MIX = 0.5; // an agent at rest: its group colour half way to the mute
 const DEPTH_MIX = [0.72, 0.6, 0.45, 0.3, 0.15, 0]; // 3D: far to near, toward the muted colour
 const NEEDS_MAX = 3;
 export const NAME_MAX = 12;
+export const LABEL_MAX = 28; // an implementer session's planet: "implementer · Limiter core" (WEB_API.md agents[].label)
+const nameOf = (a, max = NAME_MAX) => (typeof a.label === "string" && clean(a.label) ? truncate(clean(a.label), LABEL_MAX) : truncate(clean(a.group === "council" ? seatName(a.name) : a.name) || "?", max));
 const DRAW_MAX_WIDTH = 400; // larger sizes are drawn at this size and padded with blank cells
 const DRAW_MAX_HEIGHT = 200;
 const TWEEN_MS = 700;
@@ -686,7 +688,7 @@ function buildLayout(doc, w, h) {
   const states = agentStates(doc, agents);
   const cx = w; // dots
   const cy = h * 2;
-  const labelOf = (a) => truncate(clean(a.name) || "?", NAME_MAX);
+  const labelOf = (a) => (typeof a.label === "string" && clean(a.label) ? nameOf(a) : truncate(clean(a.name) || "?", NAME_MAX));
   const longest = Math.max(1, ...units.map((u) => displayWidth(labelOf(u.agent))));
   const fitY = Math.max(MIN_RING, h * 2 - 5); // dots: what the canvas's height allows
   const maxR = Math.max(MIN_RING, Math.min(fitY, w - 3));
@@ -1223,7 +1225,7 @@ function spendInstrument(doc, now, previous) {
     want: (n) => Math.min(n, rows.length),
     draw(width, n) {
       const shown = rows.slice(0, n);
-      const names = shown.map((r) => truncate(clean(r.a.group === "council" ? seatName(r.a.name) : r.a.name) || "?", NAME_MAX));
+      const names = shown.map((r) => nameOf(r.a));
       const nameW = Math.max(...names.map(displayWidth));
       const dollars = shown.map((r) => formatDollars(r.cost));
       const dollarW = Math.max(...dollars.map(displayWidth));

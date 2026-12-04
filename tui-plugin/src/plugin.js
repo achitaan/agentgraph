@@ -27,7 +27,7 @@
  * orchestrator's session (the snapshot's root session) as a user message (`client.session.prompt`).
  *
  * AGENTGRAPH_TUI_DEMO=1 in the TUI's environment draws a moving demo document instead of running Python;
- * AGENTGRAPH_TUI_DEMO=paths draws it at rest with sample paths (src/demo.js). The demo never sends a path.
+ * AGENTGRAPH_TUI_DEMO=paths draws it at rest with sample paths, AGENTGRAPH_TUI_DEMO=loops with an implementer loop in every stage (src/demo.js). The demo never sends a path.
  */
 import { render, layout, isAnimated, sideBusy, truncate as truncateText, flowLabel, flowName, flowStatsText, clipLine } from "./render.js";
 import {
@@ -410,7 +410,7 @@ export function createPlugin(host) {
     if (noSend) report("mode", "nosend: r stops before the send (AGENTGRAPH_TUI_NOSEND)");
     if (demo) options.intervalMs = Math.min(options.intervalMs, DEMO_INTERVAL_MS);
     const runner = demo
-      ? createDemoRunner({ fs: host.fs, file: host.demoFile, now: clock, paths: String(host.env.AGENTGRAPH_TUI_DEMO).trim() === "paths", side: String(host.env.AGENTGRAPH_TUI_DEMO).trim() === "side" })
+      ? createDemoRunner({ fs: host.fs, file: host.demoFile, now: clock, paths: String(host.env.AGENTGRAPH_TUI_DEMO).trim() === "paths", side: String(host.env.AGENTGRAPH_TUI_DEMO).trim() === "side", loops: String(host.env.AGENTGRAPH_TUI_DEMO).trim() === "loops" })
       : createSnapshotRunner({
           spawn: host.spawn,
           fs: host.fs,
@@ -550,7 +550,36 @@ export function createPlugin(host) {
         wanted: () => session,
       };
     })();
-
+    // Read the first message of each session of the selected row once (a loop's two sessions; a side chat's through `--side`).
+    // Late answers for another row are dropped; a failure is one line and the key is read again.
+    function instrWant(item) {
+      if (disposed || !item || !item.open) return;
+      const key = item.key;
+      if (instrReading.key === key) return;
+      instrReading.key = key;
+      const token = (instrReading.token += 1);
+      const briefs = Array.isArray(item.briefs) && item.briefs.length ? item.briefs : [{ role: "", id: item.open }];
+      setInstr(Object.assign({}, instr(), { key, items: null, error: null }));
+      Promise.all(briefs.map((b) => chatRunner.chat({ session: b.id, directory: directory(), first: true, side: item.kind === "sidechat" }).catch((error) => ({ error: errorMessage(error) }))))
+        .then((results) => {
+          if (disposed || token !== instrReading.token) return;
+          const bad = results.find((r) => !r || !r.feed);
+          if (bad && results.every((r) => !r || !r.feed)) {
+            instrReading.key = ""; // read again on the next layout
+            setInstr(Object.assign({}, instr(), { key, items: null, error: (bad && bad.error) || "The instructions could not be read." }));
+          } else {
+            const items = [];
+            results.forEach((r, i) => {
+              const first = r && r.feed && Array.isArray(r.feed.items) ? r.feed.items.find((it) => it && it.kind === "user" && typeof it.text === "string") : null;
+              const role = briefs[i].role;
+              const text = first ? first.text : "This session has no first message.";
+              items.push({ kind: "text", time: 0, text: (briefs.length > 1 || role ? `— ${role || "session"} —\n` : "") + text + (first && first.cut === true ? "\n… (cut at 4,000 characters)" : "") });
+            });
+            setInstr(Object.assign({}, instr(), { key, items, error: null }));
+          }
+          requestRender();
+        });
+    }
 
     // One watcher follows one session: its latest document, the spinner frame, its timers. The sidebar and the
     // panel each own one; both go through the same runner, which runs one process per session at a time.
@@ -849,6 +878,11 @@ export function createPlugin(host) {
     const [chatOpen, setChatOpen] = host.createSignal(false);
     const [chatTick, setChatTick] = host.createSignal(0);
     const chatView = { scroll: 0, session: null, total: null, max: 0, rows: 0 };
+    // The instructions of the selected row (`i`): the first message of its session (the brief the main chat wrote), or of both
+    // sessions of a loop (implementer, verifier), read once through `agentgraph chat --first` and shown in the same place as the
+    // chat: `key` is the row it was read for, `items` the feed's items (one text for each session), `error` one line.
+    const [instr, setInstr] = host.createSignal({ on: false, key: "", items: null, error: null });
+    const instrReading = { key: "", token: 0 };
     // Native Windows hosts can retain panel key layers after input returns to
     // the prompt. Until panel-scoped bindings are verified there, never
     // register those layers: even disabled bindings can consume typing.
@@ -886,7 +920,19 @@ export function createPlugin(host) {
       if (mode === "none") return { mode, item };
       const cw = Math.max(1, width - 1);
       const st = chatState();
+      const brief = instr();
       let view;
+      if (brief.on && item.open) {
+        // the instructions, in place of the chat
+        view = brief.key !== item.key ? { state: "loading" } : brief.error ? { state: "error", error: brief.error } : brief.items ? { state: "feed", feed: { items: brief.items } } : { state: "loading" };
+        const lines = chatLines(view, cw);
+        const key = "instructions:" + item.key;
+        if (chatView.session !== key) Object.assign(chatView, { session: key, scroll: 0, total: null });
+        chatView.total = lines.length;
+        const win = chatWindow(lines, rowsAvail, chatView.scroll);
+        Object.assign(chatView, { scroll: win.scroll, max: win.max, rows: win.rows });
+        return { mode, item, win, live: false, instructions: true, name: item.name, width: cw };
+      }
       if (!item.open) view = { state: "none" };
       else if (st.session !== item.open || (!st.feed && !st.error)) view = { state: "loading" };
       else if (!st.feed) view = { state: "error", error: st.error };
@@ -908,7 +954,7 @@ export function createPlugin(host) {
       const keysAt = typeof result.keysLine === "number" ? result.keysLine : null;
       const picked = result.items.find((i) => i.key === result.selected);
       const top = plan.mode === "open" && picked ? [result.lines[picked.line]] : result.lines.filter((_, i) => i !== keysAt);
-      const heading = gutter(chatHeading({ name: plan.name, live: plan.live, scroll: plan.win.scroll }, plan.width));
+      const heading = gutter(chatHeading({ name: plan.name, live: plan.live, scroll: plan.win.scroll, instructions: plan.instructions === true }, plan.width));
       const body = plan.win.lines.map(gutter);
       const keyLine = keysAt !== null ? [result.lines[keysAt]] : [];
       return [...top, heading, ...body, ...keyLine].map((line) => clipLine(line, width));
@@ -924,9 +970,11 @@ export function createPlugin(host) {
       if (item && item.busy && canMessage()) pieces.push(["m", "message"]);
       if (item && item.kind === "sidechat" && canAsk()) pieces.push(["a", "ask"]);
       if (plan && item && item.open) {
-        if (plan.mode === "open") pieces.push(["c", "back"]);
+        if (plan.mode === "open" && !plan.instructions) pieces.push(["c", "back"]);
         else if (plan.mode === "none") pieces.push(["c", "chat"]);
+        if (plan.mode === "open" && plan.instructions) pieces.push(["c", "chat"]);
       }
+      if (item && item.open) pieces.push(["i", plan && plan.instructions ? "back" : "instructions"]);
       if (plan && plan.win && plan.win.max > 0 && !open) pieces.push(["⇞⇟", "scroll"]);
       if (result && Array.isArray(result.flows) && result.flows.length && canRun() && runShown()) pieces.push(["r", "run"]);
       if (pictureFits()) pieces.push(["g", "picture"]);
@@ -953,6 +1001,7 @@ export function createPlugin(host) {
         rows.chatMax = plan && plan.win ? plan.win.max : 0;
         rows.chatRows = plan && plan.win ? plan.win.rows : 0;
         // the chat is read for the selected row while it shows; never on the orbit, hidden or with no rows
+        if (instr().on && !result.scene && plan && plan.item && plan.item.open) instrWant(plan.item);
         if (!result.scene && rows.items.length && plan && plan.item && plan.item.open && (plan.mode === "inline" || plan.mode === "open")) {
           chatFeed.want(plan.item.open, itemLive(plan.item));
         } else {
@@ -1592,8 +1641,18 @@ export function createPlugin(host) {
       const chatIsOpen = () => rows.chat === "open";
       const chatKeyOn = () => onList() && (rows.chat === "open" || (rows.chat === "none" && !!(selectedItem() || {}).open));
       const chatScrollable = () => onList() && (rows.chat === "inline" || rows.chat === "open") && rows.chatMax > 0;
+      const instrKeyOn = () => onList() && !!(selectedItem() || {}).open;
+      const toggleInstructions = () => {
+        chatView.scroll = 0;
+        const now = !instr().on;
+        setInstr(Object.assign({}, instr(), { on: now }));
+        setChatOpen(now); // the instructions take the chat's place, in place of the lower part of the panel
+        setChatTick((t) => t + 1);
+        requestRender();
+      };
       const toggleChat = () => {
         chatView.scroll = 0;
+        if (instr().on) setInstr(Object.assign({}, instr(), { on: false }));
         setChatOpen(!chatOpen());
         setChatTick((t) => t + 1);
         requestRender();
@@ -1639,6 +1698,7 @@ export function createPlugin(host) {
           // the chat: `c` opens it in place of the list's lower part when it does not fit beside it (and closes it, as Escape
           // does); Page Up and Page Down scroll it back and forward whenever it shows
           { id: PANEL_NAME + ".chat", bind: "c", enabled: chatKeyOn, run: () => chatKeyOn() && toggleChat() },
+          { id: PANEL_NAME + ".instructions", bind: "i", enabled: instrKeyOn, run: () => instrKeyOn() && toggleInstructions() },
           { id: PANEL_NAME + ".chat-close", bind: "escape", enabled: () => onList() && chatIsOpen(), run: () => onList() && chatIsOpen() && toggleChat() },
           { id: PANEL_NAME + ".chat-back", bind: "pageup", enabled: chatScrollable, run: () => chatScrollable() && scrollChat(Math.max(1, chatView.rows - 1)) },
           { id: PANEL_NAME + ".chat-forward", bind: "pagedown", enabled: chatScrollable, run: () => chatScrollable() && scrollChat(-Math.max(1, chatView.rows - 1)) },

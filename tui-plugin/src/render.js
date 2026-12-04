@@ -230,8 +230,10 @@ export function seatName(name) {
   return name.startsWith("councillor-") && name.length > "councillor-".length ? name.slice("councillor-".length) : name;
 }
 
+// The agents drawn: a roster implementer with `hidden: true` is not (each running implementer session is an agent of its own,
+// WEB_API.md `implementer_loops`, and the roster's entry stays in the document for the editors).
 function validAgents(doc) {
-  return list(doc.agents).filter((a) => isObject(a) && typeof a.name === "string" && a.name);
+  return list(doc.agents).filter((a) => isObject(a) && typeof a.name === "string" && a.name && a.hidden !== true);
 }
 
 function findHub(doc, agents) {
@@ -570,8 +572,87 @@ function roundsOf(graph, name) {
 }
 
 function displayName(agent) {
+  const label = typeof agent.label === "string" ? clean(agent.label) : "";
+  if (label) return label; // an implementer session's planet: "implementer · Limiter core"
   const name = clean(agent.name) || "?";
   return agent.group === "council" ? seatName(name) : name;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Implementer loops (`implementer_loops`, WEB_API.md): one row each, "implementer · Limiter core  implement → debug → verify  round 2",
+// the stage it is in highlighted; a loop that is done ends "→ main" (the result went to the main chat), a stuck one is in the danger tone.
+export const LOOP_STAGES = Object.freeze(["implement", "debug", "verify"]);
+export const STAGE_ARROW = "→";
+export const IMPL_LOOPS_MAX = 6;
+
+function sessionRef(value) {
+  return isObject(value) && typeof value.id === "string" && value.id ? { id: value.id, busy: value.busy === true, agent: clean(value.agent) } : null;
+}
+
+// The loops of a document, newest first: { planet, name, stage, state, round, verdict, implementer, verifier }.
+export function implLoopsOf(doc) {
+  const out = [];
+  for (const loop of list(doc && doc.implementer_loops)) {
+    if (!isObject(loop) || typeof loop.planet !== "string" || !loop.planet) continue;
+    const implementer = sessionRef(loop.implementer);
+    if (!implementer || ![...LOOP_STAGES, "done", "stuck"].includes(loop.stage)) continue;
+    const label = typeof loop.label === "string" ? clean(loop.label) : "";
+    out.push({
+      planet: loop.planet, name: label || "implementer · " + (clean(loop.name) || "?"), stage: loop.stage, state: typeof loop.state === "string" ? loop.state : "",
+      round: Math.max(1, Math.floor(Number(loop.round) || 1)), verdict: loop.verdict === "PASS" || loop.verdict === "FAIL" ? loop.verdict : null, implementer, verifier: sessionRef(loop.verifier),
+    });
+  }
+  return out;
+}
+
+// The row's selectable item: `open` is the implementer's session, `busy` the one working, `briefs` the sessions whose first message `i` shows.
+function loopItem(loop) {
+  const working = loop.implementer.busy ? loop.implementer.id : loop.verifier && loop.verifier.busy ? loop.verifier.id : null;
+  const briefs = [{ role: "implementer", id: loop.implementer.id }];
+  if (loop.verifier) briefs.push({ role: "verifier", id: loop.verifier.id });
+  return { key: `agent:${loop.planet}`, kind: "loop", agent: loop.planet, name: loop.name, hub: false, open: loop.implementer.id, busy: working, briefs };
+}
+
+// The lit stage: done sits on verify (the last one), stuck on the stage it stopped at.
+function litStage(loop) {
+  if (loop.stage === "done") return "verify";
+  if (loop.stage === "stuck") return loop.verdict === "FAIL" ? "debug" : "verify";
+  return loop.stage;
+}
+
+// The stages and the round as spans, in the longest form that fits `room` columns: words, initials, then the lit stage alone.
+// `make(text, role)` makes a span: role "cur" (the lit stage), "dim" (the others, the arrows), "round", "done", "stuck".
+function loopTail(loop, room, make, force = false) {
+  const lit = litStage(loop);
+  const stuck = loop.stage === "stuck";
+  const round = (loop.stage === "done" ? "done" : (stuck ? "stuck · " : "") + "round " + loop.round) + (loop.verdict && loop.stage !== "done" ? " · " + loop.verdict : "");
+  const forms = [
+    () => LOOP_STAGES.map((stage) => stage),
+    () => LOOP_STAGES.map((stage) => stage[0].toUpperCase()),
+    () => [lit],
+  ];
+  for (const form of forms) {
+    const words = form();
+    const spans = [];
+    words.forEach((word, i) => {
+      if (i) spans.push(make(` ${STAGE_ARROW} `, "dim"));
+      spans.push(make(word, LOOP_STAGES[words.length === 1 ? LOOP_STAGES.indexOf(lit) : i] === lit ? (stuck ? "stuck" : "cur") : "dim"));
+    });
+    if (loop.stage === "done") spans.push(make(` ${STAGE_ARROW} main`, "done"));
+    spans.push(make(`  ${round}`, stuck ? "stuck" : "round"));
+    if (lineWidth(spans) <= room) return spans;
+  }
+  return force ? [make(truncate(round, Math.max(1, room)), stuck ? "stuck" : "round")] : null;
+}
+
+// One loop's lines: one row when it all fits, else the name's row and the stages' row under it (indented).
+// `head` is the row's mark and space; `make(text, role)` as loopTail's, with the roles "name" for the name.
+function loopLines(loop, width, head, make, indent = "  ") {
+  const headW = lineWidth(head);
+  const name = truncate(loop.name, Math.max(4, width - headW));
+  const tail = loopTail(loop, width - headW - displayWidth(loop.name) - 2, make);
+  if (tail) return [[...head, make(loop.name, "name"), make("  ", "dim"), ...tail]];
+  return [[...head, make(name, "name")], [make(indent, "dim"), ...loopTail(loop, width - indent.length, make, true)]];
 }
 
 // What an agent is on: its busy step's goal, else the title of its busy session.
@@ -1285,15 +1366,18 @@ function calmLayout(snapshot, agents, options, width, now) {
   const flagged = new Set(needs.map((n) => n.agent).filter(Boolean));
   const hubBusy = !!hub && hubWorking(snapshot, hub);
   const hubFlagged = !!hub && flagged.has(hub.name);
+  const looped = new Set(implLoopsOf(snapshot).map((l) => l.planet)); // an implementer session is its loop's row, not a working agent
+  const allLoops = implLoopsOf(snapshot);
+  const shownLoops = allLoops.length > IMPL_LOOPS_MAX + 1 ? allLoops.slice(0, IMPL_LOOPS_MAX) : allLoops;
   const working = agents
-    .filter((a) => a !== hub && busyCount(a) > 0 && !flagged.has(a.name))
+    .filter((a) => a !== hub && busyCount(a) > 0 && !flagged.has(a.name) && !looped.has(a.name))
     .map((a, i) => {
       const node = busyNodeOf(graph, a.name);
       const sessions = agentSessions(a);
       return { agent: a, key: `agent:${a.name}`, name: displayName(a), open: sessions.open, busy: sessions.busy, what: whatOf(graph, a, node), since: sinceOf(node, a), order: i };
     })
     .sort((x, y) => (x.since ?? Infinity) - (y.since ?? Infinity) || x.order - y.order);
-  const idle = agents.filter((a) => a !== hub && busyCount(a) <= 0 && !flagged.has(a.name));
+  const idle = agents.filter((a) => a !== hub && busyCount(a) <= 0 && !flagged.has(a.name) && !looped.has(a.name));
   const side = sideChatOf(snapshot);
   const asking = options.asking === true;
   const hubName = displayName(hub || { name: isObject(snapshot.root) && typeof snapshot.root.agent === "string" ? snapshot.root.agent : "" });
@@ -1304,6 +1388,7 @@ function calmLayout(snapshot, agents, options, width, now) {
   const candidates = [];
   if (hub && !hubFlagged) candidates.push(`agent:${hub.name}`);
   for (const item of shownNeeds) candidates.push(item.key);
+  for (const loop of shownLoops) candidates.push(`agent:${loop.planet}`);
   for (const item of shownWorking) candidates.push(item.key);
   if (side) candidates.push("sidechat");
   // no row chosen yet (the panel just opened): the first row that needs you, else the main chat
@@ -1367,6 +1452,17 @@ function calmLayout(snapshot, agents, options, width, now) {
   if (loops.length) label("LOOP RUNS");
   for (const line of loops) rows.push({ line, kind: "misc" });
 
+  if (shownLoops.length) label("IMPLEMENTERS");
+  shownLoops.forEach((loop) => {
+    const stuck = loop.stage === "stuck", live = loop.state === "working";
+    const mark = live ? MARK_DOT : loop.stage === "done" ? "✓" : stuck ? ATTENTION : MARK_IDLE;
+    const markColor = stuck ? CALM.coral : live || loop.stage === "done" ? CALM.peach : CALM.idle;
+    const head = [ssp(mark, stuck ? "danger" : live || loop.stage === "done" ? "accent" : "muted", k(markColor)), ssp(" ", "plain")];
+    const make = (text, role) => role === "cur" || role === "done" ? ssp(text, "accent", k(CALM.peach), role === "cur")
+      : role === "stuck" ? ssp(text, "danger", k(CALM.coral), true) : role === "name" ? ssp(text, "plain", k(CALM.ink), true) : ssp(text, "muted", k(CALM.idle));
+    loopLines(loop, inner, head, make).forEach((line, n) => rows.push(n ? { line, kind: "misc" } : { line, item: loopItem(loop), kind: "work", extra: "" }));
+  });
+  if (allLoops.length > shownLoops.length) rows.push({ line: [ssp(`+${allLoops.length - shownLoops.length} more loops`, "muted", k(CALM.idle))], kind: "more" });
   if (shownWorking.length) label("AT WORK");
   for (const item of shownWorking) {
     const act = doingOf(item.agent, item.since);
@@ -1453,8 +1549,8 @@ function calmLayout(snapshot, agents, options, width, now) {
   const items = [];
   out.forEach((r, i) => {
     if (!r.item) return;
-    const { key, kind, agent, name, hub: isHub, open, busy, live } = r.item;
-    items.push(Object.assign({ key, line: i, kind, agent, name, hub: !!isHub, open: open || null, busy: busy || null }, live === undefined ? {} : { live }));
+    const { key, kind, agent, name, hub: isHub, open, busy, live, briefs } = r.item;
+    items.push(Object.assign({ key, line: i, kind, agent, name, hub: !!isHub, open: open || null, busy: busy || null }, live === undefined ? {} : { live }, briefs ? { briefs } : {}));
   });
   const finalSelected = items.some((i) => i.key === selected) ? selected : items.length ? items[0].key : null;
   const root = rootId || null;
@@ -1505,8 +1601,11 @@ export function layout(snapshot, options = {}) {
   const needs = needsItems(snapshot, agents, hub, options.requests);
   const shownNeeds = needs.length > NEEDS_MAX + 1 ? needs.slice(0, NEEDS_MAX) : needs;
   const flagged = new Set(needs.map((n) => n.agent).filter(Boolean));
+  const implLoops = implLoopsOf(snapshot).slice(0, IMPL_LOOPS_MAX + 1);
+  const looped = new Set(implLoopsOf(snapshot).map((l) => l.planet)); // an implementer session is its loop's row, not a working agent
+  const shownLoops = implLoops.length > IMPL_LOOPS_MAX ? implLoops.slice(0, IMPL_LOOPS_MAX) : implLoops;
   const working = agents
-    .filter((a) => a !== hub && busyCount(a) > 0 && !flagged.has(a.name))
+    .filter((a) => a !== hub && busyCount(a) > 0 && !flagged.has(a.name) && !looped.has(a.name))
     .map((a, i) => {
       const node = busyNodeOf(graph, a.name);
       const sessions = agentSessions(a);
@@ -1516,7 +1615,7 @@ export function layout(snapshot, options = {}) {
       };
     })
     .sort((x, y) => (x.since ?? Infinity) - (y.since ?? Infinity) || x.order - y.order);
-  const idle = agents.filter((a) => a !== hub && busyCount(a) <= 0 && !flagged.has(a.name)).length;
+  const idle = agents.filter((a) => a !== hub && busyCount(a) <= 0 && !flagged.has(a.name) && !looped.has(a.name)).length;
   const shownWorking = working.length > WORKING_MAX + 1 ? working.slice(0, WORKING_MAX) : working;
   const side = sideChatOf(snapshot);
   const asking = options.asking === true;
@@ -1558,6 +1657,13 @@ export function layout(snapshot, options = {}) {
       item: { key: "sidechat", kind: "sidechat", agent: null, name: SIDE_NAME, hub: false, open: side.session, busy: null, live: side.busy || asking },
     });
   }
+  shownLoops.forEach((loop, i) => {
+    const working = loop.state === "working";
+    const head = [sp(working ? spinnerGlyph(frame, i + 1) : loop.stage === "done" ? "✓" : loop.stage === "stuck" ? ATTENTION : MARK_IDLE, loop.stage === "stuck" ? "danger" : working || loop.stage === "done" ? "accent" : "muted"), sp(" ", "plain")];
+    const make = (text, role) => sp(text, role === "cur" || role === "done" ? "accent" : role === "stuck" ? "danger" : role === "name" ? "plain" : "muted");
+    loopLines(loop, inner, head, make).forEach((line, n) => rows.push(n ? { line } : { line, item: loopItem(loop) }));
+  });
+  if (implLoopsOf(snapshot).length > shownLoops.length) rows.push({ line: [sp(`+${implLoopsOf(snapshot).length - shownLoops.length} more loops`, "muted")] });
   shownWorking.forEach((item, i) => {
     rows.push({ line: workingRow(item, inner, frame, i, at), item });
     const doing = options.activity === true ? activityRow(item.doing, inner) : null;
@@ -1591,8 +1697,8 @@ export function layout(snapshot, options = {}) {
   const items = [];
   rows.forEach((r, i) => {
     if (!r.item) return;
-    const { key, kind, agent, name, hub: isHub, open, busy, live } = r.item;
-    items.push(Object.assign({ key, line: i, kind, agent, name, hub: !!isHub, open: open || null, busy: busy || null }, live === undefined ? {} : { live }));
+    const { key, kind, agent, name, hub: isHub, open, busy, live, briefs } = r.item;
+    items.push(Object.assign({ key, line: i, kind, agent, name, hub: !!isHub, open: open || null, busy: busy || null }, live === undefined ? {} : { live }, briefs ? { briefs } : {}));
   });
   const root = isObject(snapshot.root) && typeof snapshot.root.id === "string" && snapshot.root.id ? snapshot.root.id : null;
   return { lines: finish(lines), items, selected, flows, root, keysLine: keysAt };

@@ -206,12 +206,12 @@ export function chatWindow(lines, rawRows, scroll = 0) {
 
 // The rule above the chat: "chat · name" (or "transcript · name" when it cannot be talked to), a rule, and how far
 // back it is scrolled ("↓12": twelve lines below).
-export function chatHeading({ name, live, scroll = 0 }, width) {
-  const title = (live ? "chat" : "transcript") + " · ";
+export function chatHeading({ name, live, scroll = 0, instructions = false }, width) {
+  const title = (instructions ? "instructions" : live ? "chat" : "transcript") + " · ";
   const back = scroll > 0 ? ` ↓${scroll}` : "";
   const room = width - displayWidth(title) - displayWidth(back) - 2;
   const who = room >= 1 ? truncate(word(name) || "?", room) : "";
-  const text = who ? title + who : (live ? "chat" : "transcript");
+  const text = who ? title + who : instructions ? "instructions" : live ? "chat" : "transcript";
   const fill = Math.max(0, width - displayWidth(text) - displayWidth(back));
   const out = [sp(text, "muted")];
   if (fill > 0) out.push(sp(" " + "─".repeat(Math.max(0, fill - 1)), "muted"));

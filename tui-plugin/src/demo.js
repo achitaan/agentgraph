@@ -8,6 +8,7 @@
  * so the document was generated now (the list shows how long each agent has been at its step). Nothing else changes.
  *
  * AGENTGRAPH_TUI_DEMO=side: the moving demo with a side chat, a spend limit, a rate and a preset name. sideDocument().
+ * AGENTGRAPH_TUI_DEMO=loops: the moving demo with implementer loops, one in every stage (a planet for each session, `implementer_loops`). loopsDocument().
  * AGENTGRAPH_TUI_DEMO=paths: the same team at rest (nobody works, no task graph) with sample drawn paths
  * (`structure.flows`, one run 2 h ago), so the list shows its paths row and `r` opens the chooser. pathsDocument().
  */
@@ -129,6 +130,39 @@ export function pathsDocument(base, elapsedMs, nowMs) {
   return doc;
 }
 
+// Sample implementer loops, one in every stage (agentgraph/demo.py has the same six): [session, agent, task, stage, state, round, verdict, busy].
+const LOOP_SAMPLES = [
+  ["ses_k", "impl-openai", "Rate limit docs", "implement", "working", 1, null, true],
+  ["ses_l", "impl-claude", "Redis script tests", "verify", "working", 1, null, false],
+  ["ses_g", "impl-claude", "Middleware integration (escalated)", "debug", "working", 2, "FAIL", true],
+  ["ses_f", "impl-openai", "Middleware integration", "stuck", "stuck", 3, "FAIL", false],
+  ["ses_d", "impl-openai", "Limiter core module", "done", "done", 2, "PASS", false],
+  ["ses_e", "impl-openai", "Config and env wiring", "verify", "waiting", 1, null, false],
+];
+
+// The demo with implementer loops (AGENTGRAPH_TUI_DEMO=loops): the roster's implementers hidden, one planet (agent) for each sample
+// session, and `implementer_loops` as the web snapshot has them (WEB_API.md): every stage once. Nothing is read or called.
+export function loopsDocument(base, elapsedMs, nowMs) {
+  const doc = demoDocument(base, elapsedMs, nowMs);
+  const nowSec = typeof doc.generated === "number" ? doc.generated : Number(nowMs) / 1000;
+  const agents = Array.isArray(doc.agents) ? doc.agents : [];
+  for (const agent of agents) if (isObject(agent) && /^impl-/.test(agent.name)) Object.assign(agent, { hidden: true, busy: 0, sessions: [] });
+  doc.implementer_loops = [];
+  LOOP_SAMPLES.forEach(([id, role, task, stage, state, round, verdict, busy], i) => {
+    const short = task.length > 24 ? task.slice(0, 23).trimEnd() + "…" : task;
+    const label = "implementer · " + short;
+    const planet = role + "#" + id;
+    const ref = (sid, agentName, title, working) => ({ id: sid, agent: agentName, title, busy: working, model: "Demo model", effort: "high", cost: 0.2, updated: nowSec - 30 });
+    const implementer = ref(id, role, task, busy);
+    const verifier = stage === "implement" ? null : ref("ses_v" + id.slice(4), "verifier", "verify: " + task, stage === "verify" && state === "working");
+    agents.push({ name: planet, group: "build", model: "Demo model", effort: "high", pool: null, configured: false, skills: [], about: "", team: "main", parent: "", busy: busy ? 1 : 0,
+      sessions: [{ id, title: task, model: "Demo model", effort: "high", busy, created: nowSec - 600 + i, updated: nowSec - 30, cost: 0.2, tokens_in: 100, tokens_out: 100, context: null }], label, role, loop: id });
+    doc.implementer_loops.push({ id, name: task, label, planet, implementer, verifier, stage, round, verdict, state, updated: nowSec - 30 - i });
+  });
+  if (isObject(doc.totals)) doc.totals.running = Number(doc.totals.running || 0) + LOOP_SAMPLES.filter((l) => l[7]).length;
+  return doc;
+}
+
 // The runner the plugin uses in demo mode: the same interface as createSnapshotRunner, and it never rejects.
 // The moving demo with the web snapshot's `sidechat`, `setup` and `spend` (AGENTGRAPH_TUI_DEMO=side): the side chat's row and
 // moon, the limit, the rate and the split, the preset name. Fixed samples (agentgraph/demo.py); nothing is read or called.
@@ -141,7 +175,7 @@ export function sideDocument(base, elapsedMs, nowMs) {
   return doc;
 }
 
-export function createDemoRunner({ fs, file, now, paths = false, side = false }) {
+export function createDemoRunner({ fs, file, now, paths = false, side = false, loops = false }) {
   const clock = typeof now === "function" ? now : Date.now;
   const start = clock();
   let base = null;
@@ -152,7 +186,7 @@ export function createDemoRunner({ fs, file, now, paths = false, side = false })
       try {
         if (!base) base = JSON.parse(fs.readFileSync(file, "utf8"));
         const at = clock();
-        return (paths ? pathsDocument : side ? sideDocument : demoDocument)(base, at - start, at);
+        return (paths ? pathsDocument : side ? sideDocument : loops ? loopsDocument : demoDocument)(base, at - start, at);
       } catch (error) {
         return errorDocument("The demo document could not be read: " + errorMessage(error));
       }
