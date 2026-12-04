@@ -1,7 +1,7 @@
 {
   "enabled": true,
-  "ask_at": 115000,
-  "hard_at": 160000,
+  "ask_at": 550000,
+  "hard_at": 600000,
   "workers_only": true,
   "skip_agents": [
     "orchestrator",

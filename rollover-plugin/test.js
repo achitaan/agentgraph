@@ -529,7 +529,7 @@ const cases = {
     const h = await harness({}); await h.step(114999); assert.equal(h.calls.synthetic.length, 0); await h.step(115000); assert.equal(h.calls.synthetic.length, 1); h.stop();
     const f = await harness({}); await f.step(116000); await f.step(159999); assert.ok(!f.has("fell_back")); await f.step(160000); assert.ok(f.has("fell_back", /hard_at/)); f.stop();
     const s = JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8"));
-    assert.ok(!("roll_at" in s)); assert.equal(s.ask_at, 115000); assert.equal(s.hard_at, 160000); assert.equal(s.notes_gap, 10000); assert.equal(s.hook_growth, 15000);
+    assert.ok(!("roll_at" in s)); assert.equal(s.ask_at, 550000); assert.equal(s.hard_at, 600000); assert.equal(s.notes_gap, 10000); assert.equal(s.hook_growth, 15000);
   },
   async "N2: crossing hard_at without coverage and then catching up"() {
     const h = await harness({}); await h.step(116000);
@@ -735,7 +735,7 @@ const cases = {
     const src = fs.readFileSync(path.join(__dirname, "index.js"), "utf8"), block = src.slice(src.indexOf("const DEFAULTS = {"), src.indexOf("};", src.indexOf("const DEFAULTS = {")));
     const declared = [...block.matchAll(/^  ([a-z_]+):/gm)].map((x) => x[1]);
     assert.deepEqual([...keys].sort(), [...declared].sort(), "every default is in rollover.json and nothing else is");
-    const h = await harness({}, { rawSettings: file }); await h.step(116000); assert.ok(!h.has("settings_invalid"), JSON.stringify(h.logRows())); assert.equal(h.calls.synthetic.length, 1); h.stop();
+    const h = await harness({}, { rawSettings: file }); await h.step(551000); assert.ok(!h.has("settings_invalid"), JSON.stringify(h.logRows())); assert.equal(h.calls.synthetic.length, 1); h.stop();
   },
   // ---- chat rollover (x1): a root chat of an agent in chat_agents ----
   async "chat: by default a root chat of the orchestrator is left alone: no ask, no compaction, no summary, no file"() {

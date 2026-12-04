@@ -120,7 +120,7 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 | key | default | meaning |
 |---|---|---|
 | `enabled` | `true` | `false` turns it all off |
-| `ask_at`, `hard_at` | 115000, 160000 | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
+| `ask_at`, `hard_at` | 550000, 600000 (code fallback 115000, 160000) | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
 | `families` | `{}` | overrides per model family, e.g. `{"opus": {"ask_at": 140000, "hard_at": 170000}}` (`opus`, `sonnet`, `other`) |
 | `skip_agents` | orchestrator, build, plan, side-chat, council | agent names never touched |
 | `skip_leads` | `true` | also skip the hubs, council leads and team leads that `agentgraph handoff leads` prints (read once at start) |
