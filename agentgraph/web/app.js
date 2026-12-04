@@ -966,7 +966,8 @@
     function loops() { return snapshot?.graph?.loops || []; }
     function workLoops() { return snapshot?.graph?.work_loops || []; }
     // The implementer loops (snapshot.implementer_loops, WEB_API.md): an implementer session with its verifier and where it stands. Each
-    // is drawn on its implementer's own planet: three stage markers (implement, debug, verify) with the current one lit.
+    // is drawn on its implementer's own planet like an ordinary work loop (a ring with an arrowhead): implement, debug and verify are
+    // working, done is closed, stuck is stuck.
     const IMPL_REACH = 34, IMPL_SLOT = 170, IMPL_STAGES = ['implement', 'debug', 'verify'], IMPL_STATES = { working: 'Working', waiting: 'Waiting for the main chat', done: 'Done: the result went to the main chat', stuck: 'Stuck' };
     function implLoops() { return (Array.isArray(snapshot?.implementer_loops) ? snapshot.implementer_loops : []).filter(loop => loop && typeof loop === 'object' && typeof loop.planet === 'string' && loop.planet && IMPL_STAGES.concat('done', 'stuck').includes(loop.stage)); }
     function implLoopOf(name) { return implLoops().find(loop => loop.planet === name) || null; }
@@ -1917,11 +1918,10 @@
       return size;
     }
     // In a panel narrower than 360 px a name or the chip never leaves the canvas (the picture is shrunk to make room for them).
-    // A panel narrower than IMPL_NAME_FROM keeps every name inside the canvas too (an implementer's name is long); an implementer's
-    // name then drops its "implementer · " prefix (its loop markers say it) and its spend (the details have it), and under IMPL_TINY_FROM also its stage and round.
-    const IMPL_NAME_FROM = 520, IMPL_TINY_FROM = 360;
+    // A panel narrower than IMPL_NAME_FROM keeps every name inside the canvas too, implementer names under their own planet
+    // (implName shortens them further under IMPL_SHORT_BELOW).
+    const IMPL_NAME_FROM = 520;
     const implNarrow = () => arrangement === 'compact' && root.clientWidth > 0 && root.clientWidth < IMPL_NAME_FROM;
-    const implTiny = () => arrangement === 'compact' && root.clientWidth > 0 && root.clientWidth < IMPL_TINY_FROM;
     function narrowBounds() {
       if (arrangement !== 'compact' || !(READABLE < READABLE_FULL || (implNarrow() && implLoops().length)) || !(viewport.clientWidth > 0)) return null;
       const k = camera.scale || 1;
