@@ -24,7 +24,7 @@ outside the edited lines. Do not reduce a failing quality bar to get a pass.
 
 Choose review depth by consequence, not line count. A small change to auth,
 money movement, concurrency, data deletion, or a public contract can deserve
-independent review. Treat your own review as a self-check; independent checking is done by the verifier and the reviewer, which the orchestrator dispatches. Name the need in your report
+independent review. Treat your own review as a self-check; independent checking is done by the verifier and the reviewer, which the orchestrator dispatches (in the Agent graph panel the verifier loop starts the verifier on its own after each implementer report). Name the need in your report
 when it is useful; do not ask for cross-model review after every cycle.
 
 Stop when the requested assessment or fix and its required verification are

@@ -612,23 +612,56 @@ export function cycles(g: Graph): Cycle[] {
 /** A rectangle of graph cells, `x1` and `y1` not in it: where a node has to fit whole. */
 export type Area = { x0: number; y0: number; x1: number; y1: number }
 
-const overlaps = (g: Graph, b: Area, skip?: string) =>
-  g.nodes.some(n => {
-    if (n.id === skip) return false
-    const a = footprint(n)
-    return b.x0 < a.x1 + 2 && a.x0 < b.x1 + 2 && b.y0 < a.y1 + 1 && a.y0 < b.y1 + 1
-  })
+/** Whether two footprints are too close: they touch, or they are less than the gap apart (2 columns, 1 row). */
+export const clash = (a: Area, b: Area) => b.x0 < a.x1 + 2 && a.x0 < b.x1 + 2 && b.y0 < a.y1 + 1 && a.y0 < b.y1 + 1
+
+const overlaps = (g: Graph, b: Area, skip?: string) => g.nodes.some(n => n.id !== skip && clash(footprint(n), b))
+
+/**
+ * The nearest shift (dx, dy) to (dx0, dy0), rings outward a cell at a time, that sets all of `moving` down whole: every
+ * member's footprint clear of every other node of `g` by the gap and inside `area` when one is given, and the members
+ * still the same distances from each other. It looks `near` rings out (a ring is a cell down and two across): beside
+ * the place, not anywhere in the area. null when there is no such place: nothing is moved then.
+ */
+export function freeShift(g: Graph, moving: GNode[], dx0: number, dy0: number, area?: Area, near = 12): { dx: number; dy: number } | null {
+  const ids = new Set(moving.map(n => n.id))
+  const others = g.nodes.filter(n => !ids.has(n.id)).map(footprint)
+  const fits = (dx: number, dy: number) =>
+    moving.every(n => {
+      const x = n.x + dx
+      const y = n.y + dy
+      if (x < MIN_X || y < MIN_Y || x > MAX_XY || y > MAX_XY) return false
+      const f = footprint({ ...n, x, y })
+      if (f.x0 < 0 || f.x1 > MAX_XY + 1 || f.y1 > MAX_XY + 1) return false
+      if (area && (f.x0 < area.x0 || f.y0 < area.y0 || f.x1 > area.x1 || f.y1 > area.y1)) return false
+      return !others.some(o => clash(o, f))
+    })
+  const x0 = Math.round(dx0)
+  const y0 = Math.round(dy0)
+  for (let ring = 0; ring <= near; ring++) {
+    for (let dy = -ring; dy <= ring; dy++) {
+      for (let dx = -ring * 2; dx <= ring * 2; dx++) {
+        if (Math.max(Math.abs(dy), Math.ceil(Math.abs(dx) / 2)) !== ring) continue
+        if (fits(x0 + dx, y0 + dy)) return { dx: x0 + dx, dy: y0 + dy }
+      }
+    }
+  }
+  return null
+}
 
 /**
  * The free place nearest (x, y) for a node of `agent`, rings outward a cell at a
  * time; inside `area` when one is given, so a node lands where it is seen whole.
+ * Where there is none it is (x, y) kept inside, even if that is on another node.
  */
 export function freeSpot(g: Graph, x: number, y: number, agent: string, area?: Area, skip?: string): { x: number; y: number } {
   const { l, r } = reach(labelOf({ id: '', agent }))
+  // The sun takes a row more above and below than a planet does (see `footprint`).
+  const up = labelOf({ id: '', agent }) === HUB_NAME ? 1 : 0
   const lx = Math.max(MIN_X, -l, (area?.x0 ?? 0) - l)
-  const ly = Math.max(MIN_Y, area?.y0 ?? MIN_Y)
+  const ly = Math.max(MIN_Y, (area?.y0 ?? MIN_Y) + up)
   const hx = Math.max(lx, Math.min(MAX_XY, area ? area.x1 - r : MAX_XY))
-  const hy = Math.max(ly, Math.min(MAX_XY, area ? area.y1 - NODE_ROWS : MAX_XY))
+  const hy = Math.max(ly, Math.min(MAX_XY, area ? area.y1 - NODE_ROWS - up : MAX_XY))
   const cx = Math.max(lx, Math.min(hx, Math.round(x)))
   const cy = Math.max(ly, Math.min(hy, Math.round(y)))
   for (let ring = 0; ring < 60; ring++) {
@@ -638,7 +671,7 @@ export function freeSpot(g: Graph, x: number, y: number, agent: string, area?: A
         const px = cx + dx
         const py = cy + dy
         if (px < lx || py < ly || px > hx || py > hy) continue
-        if (!overlaps(g, { x0: px + l, x1: px + r, y0: py, y1: py + NODE_ROWS }, skip)) return { x: px, y: py }
+        if (!overlaps(g, { x0: px + l, x1: px + r, y0: py - up, y1: py + NODE_ROWS + up }, skip)) return { x: px, y: py }
       }
     }
   }
@@ -1034,7 +1067,7 @@ type Fig = {
 type State = { m: Machine; v: number }
 
 /** The plugin's version, written by bin/inline-core.py from plugin.json; shown top right, so a picture of the pane says which canvas drew it. */
-const VERSION = '0.7.6'
+const VERSION = '0.7.7'
 
 // agentgraph's own dark scheme.
 const GROUND = '#131111'
@@ -2187,7 +2220,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       const over = nodeAt(m.view, d.x, d.y)?.node
       if (d.k === 'wire') {
         say(d.from === HUB ? HUB_ONLY : !over ? `connect ${name(d.from)} → ?` : over.id === d.from ? `release for a loop on ${name(d.from)}` : `connect ${name(d.from)} → ${name(over.id)}`)
-      } else if (over && over.id !== d.id && !apart(d.id)) say(d.id === HUB ? HUB_ONLY : `connect ${name(d.id)} → ${name(over.id)}`)
+      } else if (over && over.id !== d.id && !apart(d.id) && !groupOf(d.id).includes(over.id)) say(`place ${name(d.id)} beside ${name(over.id)}`)
       else {
         const many = groupOf(d.id).length
         say(many > 1 ? `move ${many} agents` : `move ${name(d.id)}`)
@@ -2453,16 +2486,27 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
             m.trail = []
             m.status = ''
           } else clickNode(d.id, true)
-        } else if (over && over.id !== d.id && !apart(d.id)) {
-          m.trail = []
-          connect(d.id, over.id)
         } else {
+          // A body drag is always a move. Let go over another planet, it is set down beside it, never on it and never wired:
+          // a line is drawn from the port, with Alt, with L, or on the card.
           const ids = groupOf(d.id)
-          const [dx, dy] = inView(ids, ...went(d.sx, d.sy))
-          const to = m.view.nodes.filter(n => ids.includes(n.id)).map(n => ({ id: n.id, x: Math.max(MIN_X, Math.min(MAX_XY, n.x + dx)), y: Math.max(MIN_Y, Math.min(MAX_XY, n.y + dy)) }))
-          if (dx !== 0 || dy !== 0) send({ t: 'move', to })
-          if (ids.length === 1 && m.trail.length === 0) select({ kind: 'node', ids })
-          say(ids.length > 1 ? `moved ${ids.length} agents` : `moved ${name(d.id)}`)
+          let [dx, dy] = inView(ids, ...went(d.sx, d.sy))
+          const self = m.view.nodes.find(n => n.id === d.id)
+          // Beside a planet the whole team is placed: every member clear of every other planet, and all in view.
+          const beside = self && over && over.id !== d.id && !apart(d.id) && !ids.includes(over.id) ? over : undefined
+          const spot = beside ? freeShift(m.view, m.view.nodes.filter(n => ids.includes(n.id)), dx, dy, area()) : undefined
+          if (beside && !spot) {
+            say(`no room beside ${name(beside.id)}`)
+          } else {
+            if (spot) {
+              dx = spot.dx
+              dy = spot.dy
+            }
+            const to = m.view.nodes.filter(n => ids.includes(n.id)).map(n => ({ id: n.id, x: Math.max(MIN_X, Math.min(MAX_XY, n.x + dx)), y: Math.max(MIN_Y, Math.min(MAX_XY, n.y + dy)) }))
+            if (dx !== 0 || dy !== 0) send({ t: 'move', to })
+            if (ids.length === 1 && m.trail.length === 0) select({ kind: 'node', ids })
+            say(ids.length > 1 ? `moved ${ids.length} agents` : `moved ${name(d.id)}`)
+          }
         }
       } else if (d.k === 'moon') {
         if (!d.moved) {
@@ -2491,7 +2535,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
           const old = d.shift ? picked() : []
           const ids = [...new Set([...old, ...got])]
           select(ids.length === 0 ? NO_SEL : { kind: ids.length === 1 ? 'node' : 'nodes', ids })
-          if (ids.filter(i => i !== HUB).length > 1) say(`${ids.length} picked: Make team is below`)
+          if (ids.filter(i => i !== HUB).length > 1) say(`${ids.length} picked: press I for Make council or Make workforce`)
           else m.status = ''
         } else {
           const now = Date.now()
@@ -2530,7 +2574,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
         else fitView()
         m.status = ''
       } else if (isLook() && !isUndo && key !== 'return' && !(plain && lower === 'i')) {
-        // In 3D: the arrows turn and tilt the view, F faces the front; whatever would change the graph is refused.
+        // In 3D: the arrows turn and tilt the view, F faces the front; whatever would change the graph is refused, except undo and redo, which are let through.
         const o = m.orbit
         if (key === 'left' || key === 'right') o.turn += (key === 'left' ? -1 : 1) * KEY_TURN
         else if (key === 'up' || key === 'down') o.elev = clamp(o.elev + (key === 'up' ? 1 : -1) * KEY_TILT, 0, Math.PI / 2)
@@ -3533,8 +3577,8 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       )
   }
 
-  // The line being drawn: dashed from a port to the pointer, or solid from a node dropped onto another;
-  // while a path is drawn, dashed from its newest step to the pointer.
+  // The line being drawn: dashed from a port to the pointer;
+  // while a path is drawn, dashed from its newest step to the pointer. A planet dragged by its body draws none.
   let target: string | undefined
   const wire: Line = { hot: true, strokes: [], head: [] }
   const wireTo = (a: GNode, over: GNode | undefined, p: Pt, dash: boolean) => {
@@ -3556,11 +3600,10 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       if (vector && r.len > rad(a) + 3) sv.wire.push(`<path d="M${f1(r.s.x)} ${f1(r.s.y)}L${f1(p.x)} ${f1(p.y)}" fill="none" stroke="${PICK}" stroke-width="2" stroke-dasharray="5 5" stroke-linecap="round"/>`)
     }
   }
-  if ((d.k === 'wire' || d.k === 'node') && d.moved) {
-    const from = d.k === 'wire' ? d.from : d.id
-    const a = byId.get(from)
+  if (d.k === 'wire' && d.moved) {
+    const a = byId.get(d.from)
     const over = nodeAt(view, d.x, d.y)?.node
-    if (a && from !== HUB && (d.k === 'wire' || (over && over.id !== from))) wireTo(a, over, { x: (d.x - m.ox) * CELL_W * m.z, y: (d.y - m.oy) * CELL_H * m.z }, d.k === 'wire')
+    if (a && d.from !== HUB) wireTo(a, over, { x: (d.x - m.ox) * CELL_W * m.z, y: (d.y - m.oy) * CELL_H * m.z }, true)
   } else if (isDrawing && m.tip) {
     const a = byId.get(trail[trail.length - 1]!)
     const over = nodeAt(view, m.tip.x, m.tip.y)?.node

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -352,8 +353,8 @@ def team_graph() -> dict:
         "nodes": [
             {**node("hub", "claude-code"), "kind": "hub"},
             seat("t1", "explorer", "understand", when="Codebase search"),
-            seat("t2", "impl-openai", "build", pool=3, up="impl-claude", when="Engineer work by default"),
-            seat("t3", "impl-claude", "build", pool=2, up="impl-hard", when="Big work"),
+            seat("t2", "implementer", "build", pool=3, up="oracle", when="Coding work"),
+            seat("t3", "oracle", "decide", pool=2, up="council", when="Hard questions"),
             seat("t4", "verifier", "verify"),
             node("n9", "writer"),
         ],
@@ -372,14 +373,17 @@ def test_the_team_is_written_as_agentgraphs_own_structure_is(fake):
     assert got["ok"] is True and got["flows"] == {}
     folder = fake["folder"]
     # a numbered folder for each group; writer has no place in the team and no flow, so no file
-    assert files(folder) == ["30-build/impl-claude.md", "30-build/impl-openai.md", "40-verify/verifier.md", "50-understand/explorer.md"]
-    text = (folder / "30-build" / "impl-openai.md").read_text()
+    assert files(folder) == ["20-decide/oracle.md", "30-build/implementer.md", "40-verify/verifier.md", "50-understand/explorer.md"]
+    text = (folder / "30-build" / "implementer.md").read_text()
     head, _, about = text.partition("\n\n")
-    assert head == "pool: 3\nescalates_to: impl-claude\nuse_when: Engineer work by default"
-    # the description is the one of the panel's own agent file, which names no other vendor's model
-    assert about.strip() and "gpt" not in about.lower() and "gemini" not in about.lower()
-    # impl-hard is not on the graph, so impl-claude names nobody to hand up to
-    assert (folder / "30-build" / "impl-claude.md").read_text().startswith("pool: 2\nuse_when: Big work\n\n")
+    assert head == "pool: 3\nescalates_to: oracle\nuse_when: Coding work"
+    # the description is the one of the panel's own agent file (agents/implementer.md), read here from its front matter
+    own = (BIN.parent / "agents" / "implementer.md").read_text().split("\n---\n")[0]
+    line = next(x for x in own.splitlines() if x.startswith("description:"))
+    wanted = re.sub(r"\s+", " ", line.partition(":")[2].strip().strip('"')).strip()[:320]
+    assert len(wanted) > 100 and about.strip() == wanted != "The agent implementer."
+    # council is not on the graph, so the oracle names nobody to hand up to
+    assert (folder / "20-decide" / "oracle.md").read_text().startswith("pool: 2\nuse_when: Hard questions\n\n")
     # no settings: the description alone
     assert ":" not in (folder / "40-verify" / "verifier.md").read_text().splitlines()[0][:14]
     assert all(c["panel"] == "1" and c["host"] == "claude" for c in fake["calls"]())
@@ -392,14 +396,14 @@ def test_an_agent_that_changes_group_moves_and_one_that_leaves_the_team_goes_to_
     g["nodes"][1]["group"] = "scout"  # a group agentgraph has no number for
     g["nodes"][2]["pool"] = 5
     ccbuild.sync({**fake["req"], "graph": g})
-    assert files(folder) == ["30-build/impl-claude.md", "30-build/impl-openai.md", "40-verify/verifier.md", "70-scout/explorer.md"]
+    assert files(folder) == ["20-decide/oracle.md", "30-build/implementer.md", "40-verify/verifier.md", "70-scout/explorer.md"]
     assert not (folder / "50-understand").exists()
-    assert (folder / "30-build" / "impl-openai.md").read_text().startswith("pool: 5\n")
+    assert (folder / "30-build" / "implementer.md").read_text().startswith("pool: 5\n")
     for key in ("group", "pool", "up", "when"):
         g["nodes"][2].pop(key, None)
     ccbuild.sync({**fake["req"], "graph": g})
-    assert files(folder) == ["30-build/impl-claude.md", "40-verify/verifier.md", "60-yours/impl-openai.md", "70-scout/explorer.md"]
-    assert "pool" not in (folder / "60-yours" / "impl-openai.md").read_text()
+    assert files(folder) == ["20-decide/oracle.md", "40-verify/verifier.md", "60-yours/implementer.md", "70-scout/explorer.md"]
+    assert "pool" not in (folder / "60-yours" / "implementer.md").read_text()
 
 
 def test_without_the_agentgraph_plugin_the_team_is_still_written(fake, monkeypatch):

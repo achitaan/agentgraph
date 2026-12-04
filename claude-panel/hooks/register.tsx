@@ -430,7 +430,14 @@ async function withSession($: Api, c: ChatRec): Promise<ChatRec> {
   return { ...c, sids: [...(c.sids ?? []), sid].slice(-8), ...(from && from !== sid && !mine.has(from) ? { forkOf: from } : {}) }
 }
 
-const shortType = (type: string) => type.slice(type.lastIndexOf(':') + 1)
+/** The one implementer, and the three this plugin had before it: a saved graph or a running agent of those shows as it. */
+const IMPLEMENTER = 'implementer'
+const OLD_IMPL: ReadonlySet<string> = new Set(['impl-openai', 'impl-claude', 'impl-hard'])
+/** An agent type's last word; the three implementers this plugin had before `implementer` show as it. */
+const shortType = (type: string) => {
+  const name = type.slice(type.lastIndexOf(':') + 1)
+  return OLD_IMPL.has(name) ? IMPLEMENTER : name
+}
 /** This chat's agents as the other chats' panels draw them: the ones on its graph, and which of them work now. */
 async function agentsNow($: Api): Promise<ChatAgent[]> {
   const d = await current($)
@@ -830,7 +837,7 @@ let routing: Promise<string> | undefined
 /** Whether this session is a worker of a loop or block run started from a panel: a worker gets no team. */
 let workerRun: Promise<boolean> | undefined
 let isComposeLogged = false
-/** True once Claude Code's system prompt took the graph's section: only then does the pane say it works by it. */
+/** True once Claude Code's system prompt has taken the graph's section in this session (set when a compose carries it). */
 let isInPrompt = false
 /**
  * A side chat: a fork of this chat the person made, drawn as a moon of the sun. One made in the app is a chat of its
@@ -869,6 +876,24 @@ const SUB_ID = 'sub-'
 let wheel: { n: number; by: number; x: number; y: number } | undefined
 /** The toolbar's newest press for the canvas to act on (zoom, fit, the 3D view): `n` counts the presses. */
 let pressed: { n: number; act: 'zoomIn' | 'zoomOut' | 'fit' | 'orbit' } | undefined
+/** The width of one toolbar block: its words, a column of padding each side and the border. */
+const blockWidth = (text: string) => text.length + 4
+/** How many lines the toolbar's blocks fill when they wrap at the pane's width, a column between them. */
+const toolbarLines = (labels: string[], cols: number | undefined) => {
+  const width = Math.max(1, cols ?? 80)
+  let lines = 1
+  let x = 0
+  for (const t of labels) {
+    const w = blockWidth(t)
+    if (x > 0 && x + 1 + w > width) {
+      lines++
+      x = w
+    } else x += (x > 0 ? 1 : 0) + w
+  }
+  return lines
+}
+/** The rows those lines take: 3 for a block, and a row between lines. */
+const toolbarRows = (lines: number) => 3 * lines + (lines - 1)
 /** The first row of the pane's body the window shows, and where the canvas is in the pane's rows, as last drawn. */
 let paneTop = 0
 let canvasAt = { top: 1, rows: 0 }
@@ -1066,9 +1091,7 @@ const COUNCIL = { id: 'team-council', name: 'council', lead: 'council', members:
 /** The team's other agents, with their seats: none is on a new graph. One joins when the main chat starts it, or the person brings it in. */
 const BENCH: readonly Seat[] = [
   { name: 'oracle-lite', group: 'decide', when: 'Moderately hard design, algorithm or performance questions, asked first; alongside oracle when two angles are worth having' },
-  { name: 'impl-openai', group: 'build', pool: 3, up: 'impl-claude', when: 'Engineer work by default: bounded, well-specified tasks with a clear scope and a check to run; a mechanical optimization' },
-  { name: 'impl-claude', group: 'build', pool: 2, up: 'impl-hard', when: 'Engineer work that is big or cross-module: changes across several files or modules, a lot of code reading, or design choices left open' },
-  { name: 'impl-hard', group: 'build', up: 'oracle', when: 'Subtle correctness, numerics or performance; large refactors; bugs that survived two attempts' },
+  { name: 'implementer', group: 'build', pool: 3, up: 'oracle', when: 'Coding work: any change to code or files with a scope and a check to run; for big, cross-module or subtle work the main chat starts it with model opus' },
   { name: 'designer', group: 'build', when: 'Interface work: app UI, a new landing page, an audit of an existing interface' },
   { name: 'verifier', group: 'verify', when: 'One implementer pass inside a work/check loop, every round: reruns its evaluation and audits the change' },
   { name: 'reviewer', group: 'verify', when: 'The final gate, once after substantial or risky work: multi-file changes, core logic, security, data migrations' },
@@ -1080,8 +1103,6 @@ const JOIN_ID = 's-'
 const JOIN_SPOTS: readonly (readonly [number, number])[] = [[23, -1], [-23, -1], [23, 4], [-23, 4], [34, -5], [-34, -5], [34, 9], [-34, 9]]
 /** Agents that are the session itself, so never planets: the main chat is the orchestrator. */
 const NOT_PLANETS = new Set(['orchestrator'])
-/** The graph a new session starts from: the one changed last, in any session. */
-const LAST = 'last'
 
 /** The groups of a team, in the order work passes through them; a graph's own come after. */
 const GROUPS = ['understand', 'decide', 'council', 'build', 'verify'] as const
@@ -1179,12 +1200,6 @@ function inOrbits(g: Graph): Graph {
   return at
 }
 
-/** A graph without the planets that joined in another session: what a new session starts from. */
-function withoutJoined(g: Graph): Graph {
-  const ids = g.nodes.filter(n => n.id.startsWith(JOIN_ID)).map(n => n.id)
-  return ids.length ? applyOp(g, { t: 'del', nodes: ids, edges: [] }) : g
-}
-
 /** The graph a session with none starts with: the team round the sun, no lines. */
 async function teamGraph($: Api): Promise<Graph> {
   let g = emptyGraph('Team')
@@ -1192,15 +1207,94 @@ async function teamGraph($: Api): Promise<Graph> {
   return g
 }
 
+/** What the three old implementers' seats said when a graph was saved, so the merged one can take the new seat's line. */
+const OLD_WHEN: ReadonlySet<string> = new Set([
+  'Engineer work by default: bounded, well-specified tasks with a clear scope and a check to run; a mechanical optimization',
+  'Engineer work that is big or cross-module: changes across several files or modules, a lot of code reading, or design choices left open',
+  'Subtle correctness, numerics or performance; large refactors; bugs that survived two attempts',
+])
+
+/**
+ * A saved graph as it was read, with impl-openai, impl-claude and impl-hard made the one `implementer`: the first of them
+ * (or an `implementer` already there) keeps its planet, the others go, and their lines, loops, paths and team seats move
+ * to it. A line the merge turns into a loop on itself, or a second line between the same two planets, is dropped. In a path,
+ * consecutive steps that land on one planet after the merge collapse into one step (a planet repeated in a row included),
+ * a planet that comes back later in the path is kept, and a path left with fewer than two planets is dropped. Applied
+ * before the graph is cleaned, so no line or team seat is lost to the clean-up; a graph with none of them is returned as it is.
+ */
+export function migrateImplementers(raw: unknown): unknown {
+  const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+  if (!isObj(raw) || !Array.isArray(raw.nodes)) return raw
+  const isOld = (n: unknown): n is Record<string, unknown> => isObj(n) && typeof n.agent === 'string' && OLD_IMPL.has(n.agent)
+  if (!raw.nodes.some(isOld)) return raw
+  const seat = BENCH.find(b => b.name === IMPLEMENTER)
+  const keeper = raw.nodes.find(n => isObj(n) && (n.agent === IMPLEMENTER || isOld(n))) as Record<string, unknown>
+  const keeperId = keeper.id
+  // Every old node's id, and the keeper's, becomes the keeper's.
+  const to = new Map<unknown, unknown>()
+  for (const n of raw.nodes) if (isObj(n) && (n.agent === IMPLEMENTER || isOld(n))) to.set(n.id, keeperId)
+  const at = (id: unknown) => (to.has(id) ? to.get(id) : id)
+  const nodes: unknown[] = []
+  for (const n of raw.nodes) {
+    if (!isObj(n)) nodes.push(n)
+    else if (n === keeper) {
+      const k: Record<string, unknown> = { ...n, agent: IMPLEMENTER }
+      if (typeof k.up === 'string' && (OLD_IMPL.has(k.up) || k.up === IMPLEMENTER)) k.up = seat?.up
+      if (typeof k.when === 'string' && OLD_WHEN.has(k.when)) k.when = seat?.when
+      nodes.push(k)
+    } else if (!to.has(n.id)) nodes.push(typeof n.up === 'string' && OLD_IMPL.has(n.up) ? { ...n, up: IMPLEMENTER } : n)
+  }
+  // Lines: each end moved, none from a planet to itself (unless it was one already), one for each pair of planets.
+  const edgeAt = new Map<unknown, unknown>()
+  const edges: unknown[] = []
+  for (const e of Array.isArray(raw.edges) ? raw.edges : []) {
+    if (!isObj(e)) {
+      edges.push(e)
+      continue
+    }
+    const moved = { ...e, from: at(e.from), to: at(e.to) }
+    if (moved.from === moved.to && e.from !== e.to) continue
+    const same = edges.find(d => isObj(d) && d.from === moved.from && d.to === moved.to)
+    if (same && isObj(same)) edgeAt.set(e.id, same.id)
+    else {
+      edges.push(moved)
+      edgeAt.set(e.id, e.id)
+    }
+  }
+  // A loop is kept by the lines of its cycle: those lines moved with it, and it goes when one of them did.
+  const loops: Record<string, unknown> = {}
+  if (isObj(raw.loops))
+    for (const [k, v] of Object.entries(raw.loops)) {
+      const ids = k.split('+').map(id => (edgeAt.has(id) ? edgeAt.get(id) : undefined))
+      if (ids.some(id => typeof id !== 'string')) continue
+      const key = cycleKey([...new Set(ids as string[])])
+      if (!(key in loops)) loops[key] = isObj(v) && typeof v.worker === 'string' ? { ...v, worker: at(v.worker) } : v
+    }
+  const teams = (Array.isArray(raw.teams) ? raw.teams : []).map(t => {
+    if (!isObj(t)) return t
+    const lead = at(t.lead)
+    const members = (Array.isArray(t.members) ? t.members : []).map(at).filter((m, i, all) => m !== lead && all.indexOf(m) === i)
+    return { ...t, lead, members }
+  })
+  // A path moves with its planets: consecutive steps that land on one planet after the merge collapse into one step (a planet
+  // repeated in a row included, which cleanGraph would drop the path for); a planet that comes back later is kept; the path
+  // stays only while two or more planets are left.
+  const paths = (Array.isArray(raw.paths) ? raw.paths : []).flatMap(p => {
+    if (!isObj(p) || !Array.isArray(p.nodes)) return [p]
+    const steps = (p.nodes as unknown[]).filter((id, i, all) => i === 0 || at(id) !== at(all[i - 1])).map(at)
+    return steps.length >= 2 ? [{ ...p, nodes: steps }] : []
+  })
+  return { ...raw, nodes, edges, loops, teams, paths }
+}
+
 function docOf($: Api, slug: string): Promise<Doc> {
   const p = paths!
   const file = graphFile(p, slug)
   let d = docs.get(file)
   if (!d) {
-    const from = (path: string) => $.fs.read(path).then(t => cleanGraph(JSON.parse(String(t)) as unknown, slug))
+    const from = (path: string) => $.fs.read(path).then(t => cleanGraph(migrateImplementers(JSON.parse(String(t)) as unknown), slug))
     d = from(file)
-      // A session with no graph of its own starts from the one changed last, else from the team.
-      .catch(() => from(graphFile(p, LAST)).then(withoutJoined))
+      // A session with no graph of its own starts from the team.
       .catch(() => teamGraph($))
       .catch(() => emptyGraph('Team'))
       .then(graph => ({ slug, graph: inOrbits(graph), undo: [], redo: [], flows: {}, notes: [] }))
@@ -1211,11 +1305,9 @@ function docOf($: Api, slug: string): Promise<Doc> {
 
 function save($: Api, d: Doc) {
   const file = graphFile(paths!, d.slug)
-  const last = graphFile(paths!, LAST)
   const text = JSON.stringify(d.graph, null, 1)
   writes = writes
     .then(() => $.fs.write(file, text))
-    .then(() => $.fs.write(last, text))
     .catch(() => undefined)
   return writes
 }
@@ -1498,7 +1590,7 @@ async function addAgents($: Api, which: 'add-mine' | 'import') {
   if (ops.length === 0) return bump($, { sheet: 'none', note: which === 'import' ? 'The starting team is on the canvas already. Bring in adds one of the others.' : `No agent files to add: none in ${p.config}/agents${p.cwd ? ' or this project' : ''}.` })
   commit(d, { t: 'batch', ops })
   changed($, d)
-  await bump($, { sheet: 'none', note: `Added ${plural(ops.filter(op => op.t === 'add').length, 'agent')}. Drag one onto another to connect them.` })
+  await bump($, { sheet: 'none', note: `Added ${plural(ops.filter(op => op.t === 'add').length, 'agent')}. Drag from the right of one planet to another to connect them.` })
 }
 
 /** Puts one agent of the team's bench on the canvas beside the sun, with its seat's settings. */
@@ -1602,7 +1694,7 @@ async function mapSystem($: Api): Promise<{ added: number; linked: number }> {
   commit(d, { t: 'batch', ops })
   changed($, d)
   const said = [added && `${plural(added, 'agent')} from your files`, linked && `${plural(linked, 'line')} to ${HUB_NAME}`].filter(Boolean).join(' and ')
-  await bump($, { sel: NO_SEL, sheet: 'none', note: `Mapped your setup: ${said}. Drag between agents to connect them, or back for a loop; undo takes it all back.` })
+  await bump($, { sel: NO_SEL, sheet: 'none', note: `Mapped your setup: ${said}. Drag from the right of a planet to another to connect them, or back for a loop; undo takes it all back.` })
   return { added, linked }
 }
 
@@ -2105,7 +2197,7 @@ async function canvasProps($: Api, d: Doc) {
   const main = lv.by.main
   if (hubId && main) doing[hubId] = main
   const agents = await $.agent.list().catch(() => [])
-  const idOfType = (type: string) => byName.get(type) ?? byName.get(type.slice(type.lastIndexOf(':') + 1))
+  const idOfType = (type: string) => byName.get(type) ?? byName.get(shortType(type))
   // Side chats, forks of this chat the person made, circle the sun as moons: moving while they work, still for a while after.
   const nowAt = Number(await $.clock.now().catch(() => 0)) || 0
   pruneChecks(nowAt)
@@ -2446,10 +2538,65 @@ const firstField = (sel: Pick) =>
 
 const tilde = (p: Paths, file: string) => (p.home && file.startsWith(`${p.home}/`) ? `~${file.slice(p.home.length)}` : file)
 
-/** The pieces every sheet is made of: its title with the ✕ that closes it, a muted section head, a row, a toggle. */
+// ---------------------------------------------------------------- the blocks
+
 /**
- * The element table with each labelled field's label drawn above it, small, as the app's own forms have it. A label
- * drawn beside a field squeezes the field and pushes a narrow card sideways.
+ * Scratch's code blocks in agentgraph's own colours: a block is a filled Box with a round border one shade darker and white
+ * words; a slot is Scratch's white input oval. `work` is an agent, `terminal` the model and settings, `files` the text fields,
+ * `tasks` a team or a check, `messaging` a hand-off, `loop` a loop, `danger` escalate and remove, `search` receiving and runs,
+ * `tools` the view controls, `each` a for-each lane.
+ */
+type Tone = { fill: string; edge: string }
+const TONE = {
+  work: { fill: '#ac563d', edge: '#8a4330' },
+  terminal: { fill: '#66709a', edge: '#4f587d' },
+  files: { fill: '#8c6f43', edge: '#6e5734' },
+  tasks: { fill: '#7d8450', edge: '#636a3d' },
+  messaging: { fill: '#a4687f', edge: '#84506a' },
+  loop: { fill: '#857487', edge: '#6a5b6c' },
+  danger: { fill: '#b64f42', edge: '#933c31' },
+  search: { fill: '#5f7d93', edge: '#4a6375' },
+  tools: { fill: '#8b7d74', edge: '#6f635c' },
+  each: { fill: '#4f7f86', edge: '#3d666c' },
+} as const satisfies Record<string, Tone>
+/** A block's sentence starts with a capital; the words after a slot stay as they are. */
+const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1)
+const WHITE = '#ffffff'
+/** Scratch's white input oval, and the ink inside it. */
+const SLOT = '#fffdf9'
+const SLOT_EDGE = '#d6ccc2'
+const INK = '#38322f'
+
+/** A fill 16% darker, for the block under the pointer: the white words on it keep their contrast (a lighter fill would lose it). */
+const darken = (hex: string) => {
+  const n = parseInt(hex.slice(1), 16)
+  const down = (shift: number) => Math.round(((n >> shift) & 255) * 0.84).toString(16).padStart(2, '0')
+  return `#${down(16)}${down(8)}${down(0)}`
+}
+
+/** The sheet's own kind of thing, as a colour: its tag and, where it has one, its blocks. */
+const toneOfKind = (kind: string): Tone =>
+  (
+    ({
+      Agent: TONE.work,
+      'Add agents': TONE.work,
+      Runs: TONE.search,
+      Loop: TONE.loop,
+      Team: TONE.tasks,
+      Council: TONE.tasks,
+      Workforce: TONE.tasks,
+      Agents: TONE.tasks,
+      'Hand-off': TONE.messaging,
+      Path: TONE.messaging,
+      'Side chat': TONE.terminal,
+      Chat: TONE.terminal,
+      Subagent: TONE.terminal,
+    }) as Record<string, Tone>
+  )[kind] ?? TONE.tools
+
+/**
+ * The element table with each labelled field's label drawn above it, small, as the app's own forms have it, and the field
+ * in a slot, Scratch's white oval. A label drawn beside a field squeezes the field and pushes a narrow card sideways.
  */
 export function withFields(el: El): El {
   const { Box, Text, Input, Select } = el
@@ -2458,7 +2605,9 @@ export function withFields(el: El): El {
       <Text key={`${key}-label`} size="caption" dimColor>
         {label}
       </Text>
-      {field}
+      <Box key={`${key}-slot`} backgroundColor={SLOT} borderStyle="round" borderColor={SLOT_EDGE} paddingX={1}>
+        {field}
+      </Box>
     </Box>
   )
   const input = (props: Parameters<El['Input']>[0]) => {
@@ -2472,6 +2621,12 @@ export function withFields(el: El): El {
   return { ...el, Input: input as unknown as El['Input'], Select: select as unknown as El['Select'] }
 }
 
+/**
+ * The pieces every sheet is made of, drawn as Scratch blocks: the title with the Close block, a muted section head, a row,
+ * a toggle; and the blocks themselves: `block` (a stack block, or a hat), `slot` (a white oval holding a field or a value),
+ * `cblock` (a C-shaped block with a mouth), `blockButton` (a pressable block), `reporter` (a small pressable pill).
+ * Every Button has its own key, and holds only strings and Text.
+ */
 function kit($: Api, el: El) {
   const { Box, Text, Button } = el
   // Sentence case, as the app labels its own lists ("Running", "Finished").
@@ -2480,19 +2635,205 @@ function kit($: Api, el: El) {
       {t}
     </Text>
   )
+  /** A block's words: white, semibold. */
+  const words = (t: string, key: string) => (
+    <Text key={key} color={WHITE} weight="semibold">
+      {t}
+    </Text>
+  )
+  /** Ink inside a slot; `mono` for a model id, a number, a path. */
+  const ink = (t: string, key: string, mono = false) => (
+    <Text key={key} color={INK} wrap="truncate-end" {...(mono ? { mono: true } : {})}>
+      {t}
+    </Text>
+  )
+  /** Scratch's white input oval round a field or a value; `line` puts it on a line of its own inside its block. */
+  const slot = (child: RenderChildren, key: string, line = false) => (
+    <Box key={`${key}-slot`} backgroundColor={SLOT} borderStyle="round" borderColor={SLOT_EDGE} paddingX={1} flexShrink={1} {...(line ? { width: '100%' } : {})}>
+      {child}
+    </Box>
+  )
+  /**
+   * A stack block: filled, a round border one shade darker, hugging its words, wrapping so a long slot drops under them.
+   * A hat has a rounded cap above it, as Scratch's "when" blocks do. `live` lightens it under the pointer.
+   */
+  const block = (tone: Tone, o: { key: string; hat?: boolean; live?: boolean }, ...kids: RenderChildren[]) => {
+    const body = (
+      <Box
+        key={o.key}
+        alignSelf="flex-start"
+        flexDirection="row"
+        flexWrap="wrap"
+        alignItems="center"
+        columnGap={1}
+        paddingX={1}
+        backgroundColor={tone.fill}
+        borderStyle="round"
+        borderColor={tone.edge}
+        {...(o.live ? { hover: { backgroundColor: darken(tone.fill) } } : {})}
+      >
+        {kids}
+      </Box>
+    )
+    if (!o.hat) return body
+    return (
+      <Box key={`${o.key}-hat`} flexDirection="column" alignSelf="flex-start">
+        <Box key={`${o.key}-cap`} marginLeft={1} width={12} height={1} backgroundColor={tone.fill} />
+        {body}
+      </Box>
+    )
+  }
+  /** A pressable block: one Button of white words in a filled round Box. */
+  const blockButton = (tone: Tone, text: string, onPress: () => unknown, key: string, said = text) => (
+    <Box key={`${key}-block`} alignSelf="flex-start" paddingX={1} backgroundColor={tone.fill} borderStyle="round" borderColor={tone.edge} hover={{ backgroundColor: darken(tone.fill) }}>
+      <Button key={key} label={said} plain onPress={onPress}>
+        <Text color={WHITE} weight="semibold">
+          {text}
+        </Text>
+      </Button>
+    </Box>
+  )
+  /** A pressable word or two inside a block: a Button of white words, no box of its own. */
+  const press = (text: string, onPress: () => unknown, key: string) => (
+    <Button key={key} label={text} plain onPress={onPress}>
+      <Text color={WHITE} weight="semibold">
+        {text}
+      </Text>
+    </Button>
+  )
+  /** A pressable value in a slot: a Button of ink. */
+  const slotPress = (text: string, onPress: () => unknown, key: string, mono = false) => (
+    <Button key={key} label={text} plain onPress={onPress}>
+      <Text color={INK} {...(mono ? { mono: true } : {})}>
+        {text}
+      </Text>
+    </Button>
+  )
+  /** A small pressable pill, Scratch's reporter: a filled Box with no border, one row. */
+  const reporter = (tone: Tone, text: string, onPress: () => unknown, key: string) => (
+    <Box key={`${key}-pill`} alignSelf="flex-start" paddingX={1} backgroundColor={tone.fill} hover={{ backgroundColor: darken(tone.fill) }}>
+      <Button key={key} label={text} plain onPress={onPress}>
+        <Text color={WHITE} weight="semibold">
+          {text}
+        </Text>
+      </Button>
+    </Box>
+  )
+  /**
+   * A C-shaped block: a filled top bar (its head words, pressable where they are a Button), a row of a filled left arm and
+   * the unfilled stack in its mouth, and a thin filled bottom bar.
+   */
+  const cblock = (tone: Tone, key: string, head: RenderChildren[], ...body: RenderChildren[]) => (
+    <Box key={key} flexDirection="column" alignSelf="flex-start">
+      <Box
+        key={`${key}-top`}
+        flexDirection="row"
+        flexWrap="wrap"
+        alignItems="center"
+        columnGap={1}
+        paddingX={1}
+        backgroundColor={tone.fill}
+        borderStyle="round"
+        borderColor={tone.edge}
+        hover={{ backgroundColor: darken(tone.fill) }}
+      >
+        {head}
+      </Box>
+      <Box key={`${key}-mouth`} flexDirection="row">
+        <Box key={`${key}-arm`} width={2} backgroundColor={tone.fill} />
+        <Box key={`${key}-inner`} flexDirection="column" alignItems="flex-start">
+          {body}
+        </Box>
+      </Box>
+      <Box key={`${key}-foot`} height={1} backgroundColor={tone.fill} />
+    </Box>
+  )
+  /**
+   * A C-shaped block with several mouths, as Scratch's if / else has: the top bar, then for each mouth an optional filled bar
+   * with its words, a filled arm and the unfilled stack it holds, and a thin filled bottom bar.
+   */
+  const cmulti = (tone: Tone, key: string, head: RenderChildren[], mouths: { key: string; label?: string; kids: RenderChildren[] }[]) => (
+    <Box key={key} flexDirection="column" alignSelf="flex-start">
+      <Box
+        key={`${key}-top`}
+        flexDirection="row"
+        flexWrap="wrap"
+        alignItems="center"
+        columnGap={1}
+        paddingX={1}
+        backgroundColor={tone.fill}
+        borderStyle="round"
+        borderColor={tone.edge}
+        hover={{ backgroundColor: darken(tone.fill) }}
+      >
+        {head}
+      </Box>
+      {mouths.map(m => (
+        <Box key={`${key}-m-${m.key}`} flexDirection="column" alignSelf="flex-start">
+          {m.label && (
+            <Box key={`${key}-bar-${m.key}`} paddingX={1} backgroundColor={tone.fill}>
+              {words(m.label, `${key}-barw-${m.key}`)}
+            </Box>
+          )}
+          <Box key={`${key}-mouth-${m.key}`} flexDirection="row">
+            <Box key={`${key}-arm-${m.key}`} width={2} backgroundColor={tone.fill} />
+            <Box key={`${key}-inner-${m.key}`} flexDirection="column" alignItems="flex-start">
+              {m.kids}
+            </Box>
+          </Box>
+        </Box>
+      ))}
+      <Box key={`${key}-foot`} height={1} backgroundColor={tone.fill} />
+    </Box>
+  )
+  /** A small coloured tag: what kind of thing this is. */
+  const tag = (text: string, tone: Tone, key: string) => (
+    <Box key={key} paddingX={1} backgroundColor={tone.fill}>
+      <Text color={WHITE} size="caption" weight="semibold">
+        {text}
+      </Text>
+    </Box>
+  )
   return {
-    /** The card's top: what it is (small), its name (bold, wrapped) when given, and the close button. */
-    head: (kind: string, title?: string) => (
+    words,
+    ink,
+    slot,
+    block,
+    blockButton,
+    press,
+    slotPress,
+    reporter,
+    cblock,
+    cmulti,
+    tag,
+    /**
+     * The card's top: its name (bold, wrapped) when given, a small coloured tag for what it is, a dim mono line saying where
+     * it is from, and the Close block. `big` draws the name large, as the agent card does.
+     */
+    head: (kind: string, title?: string, o: { tone?: Tone; sub?: string; big?: boolean } = {}) => (
       <Box key="head" justifyContent="space-between" alignItems="flex-start" gap={1}>
         <Box key="head-text" flexDirection="column" flexShrink={1}>
-          {label(kind)}
-          {title !== undefined && title !== '' && (
-            <Text key="head-title" bold wrap="wrap">
-              {title}
+          <Box key="head-line" gap={1} alignItems="center" flexWrap="wrap">
+            {title !== undefined && title !== '' && (
+              <Text key="head-title" bold wrap="wrap" {...(o.big ? { size: 'heading' as const } : {})}>
+                {title}
+              </Text>
+            )}
+            {tag(kind, o.tone ?? toneOfKind(kind), 'head-tag')}
+          </Box>
+          {o.sub !== undefined && o.sub !== '' && (
+            <Text key="head-sub" dimColor mono wrap="truncate-middle">
+              {o.sub}
             </Text>
           )}
         </Box>
-        <Button key="close" label="Close" plain dimColor role="dismiss" onPress={() => bump($, { sheet: 'none' })} />
+        <Box key="close-block" alignSelf="flex-start" paddingX={1} backgroundColor={TONE.tools.fill} borderStyle="round" borderColor={TONE.tools.edge} hover={{ backgroundColor: darken(TONE.tools.fill) }}>
+          <Button key="close" label="Close" plain role="dismiss" onPress={() => bump($, { sheet: 'none' })}>
+            <Text color={WHITE} weight="semibold">
+              Close
+            </Text>
+          </Button>
+        </Box>
       </Box>
     ),
     section: (t: string, ...kids: RenderChildren[]) => (
@@ -2506,7 +2847,19 @@ function kit($: Api, el: El) {
         {kids}
       </Box>
     ),
-    toggle: (key: string, on: boolean, text: string, flip: () => unknown) => <Button key={key} label={`${on ? '☑' : '☐'} ${text}`} plain onPress={flip} />,
+    /** A checkbox drawn as a block: filled with the check colour when on, a white slot when off. */
+    toggle: (key: string, on: boolean, text: string, flip: () => unknown) => {
+      const said = `${on ? '☑' : '☐'} ${text}`
+      return (
+        <Box key={`${key}-block`} alignSelf="flex-start" paddingX={1} backgroundColor={on ? TONE.tasks.fill : SLOT} borderStyle="round" borderColor={on ? TONE.tasks.edge : SLOT_EDGE}>
+          <Button key={key} label={said} plain onPress={flip}>
+            <Text color={on ? WHITE : INK} weight="semibold">
+              {said}
+            </Text>
+          </Button>
+        </Box>
+      )
+    },
     hint: (t: string) => (
       <Text dimColor wrap="wrap">
         {t}
@@ -2516,7 +2869,7 @@ function kit($: Api, el: El) {
 }
 
 function addSheet($: Api, el: El, d: Doc, p: Paths, mine: string[]): RenderNode {
-  const { Box, Button, Select } = el
+  const { Box, Select } = el
   const k = kit($, el)
   const onCanvas = d.graph.nodes.filter(n => !isHub(n))
   const copies = [
@@ -2525,22 +2878,36 @@ function addSheet($: Api, el: El, d: Doc, p: Paths, mine: string[]): RenderNode 
   ].sort((a, b) => a.label.localeCompare(b.label))
   // The team's agents that are not on the canvas: the main chat brings one in when it starts it, or you do here.
   const bench = BENCH.filter(seat => !onCanvas.some(n => n.agent === seat.name))
+  // A palette of blocks, as Scratch's: press one to add it; the two choices sit in slots.
   return (
     <Box flexDirection="column" gap={1}>
       {k.head('Add agents')}
-      {k.row(
-        <Button key="add-blank" label="Blank agent" variant="secondary" onPress={() => addBlank($)} />,
-        <Button key="add-verifier" label="Verifier" variant="secondary" onPress={() => addVerifier($)} />,
-        copies.length > 0 && <Select key="add-copy" value="" options={[{ value: '', label: 'Copy of…' }, ...copies]} onSelect={v => (v ? addCopy($, v) : undefined)} />,
-      )}
-      {bench.length > 0 && (
-        <Select key="bring-in" value="" options={[{ value: '', label: 'Bring in…' }, ...bench.map(seat => ({ value: seat.name, label: `${seat.name} · ${seat.group}` }))]} onSelect={v => (v ? bringIn($, v) : undefined)} />
-      )}
-      {k.row(
-        <Button key="add-all" label="Your whole setup" variant="primary" onPress={() => void mapSystem($)} />,
-        <Button key="add-mine" label="Your agents" variant="secondary" onPress={() => addAgents($, 'add-mine')} />,
-        <Button key="import" label="The default team" variant="secondary" onPress={() => addAgents($, 'import')} />,
-      )}
+      <Box key="palette" flexDirection="column" alignItems="flex-start">
+        {k.blockButton(TONE.work, 'Blank agent', () => addBlank($), 'add-blank')}
+        {k.blockButton(TONE.tasks, 'Verifier', () => addVerifier($), 'add-verifier')}
+        {copies.length > 0 &&
+          k.block(
+            TONE.work,
+            { key: 'copy-block' },
+            k.words('Add', 'copy-add'),
+            k.slot(<Select key="add-copy" value="" options={[{ value: '', label: 'Copy of…' }, ...copies]} onSelect={v => (v ? addCopy($, v) : undefined)} />, 'add-copy'),
+          )}
+        {bench.length > 0 &&
+          k.block(
+            TONE.work,
+            { key: 'bring-block' },
+            k.words('Add', 'bring-add'),
+            k.slot(
+              <Select key="bring-in" value="" options={[{ value: '', label: 'Bring in…' }, ...bench.map(seat => ({ value: seat.name, label: `${seat.name} · ${seat.group}` }))]} onSelect={v => (v ? bringIn($, v) : undefined)} />,
+              'bring-in',
+            ),
+          )}
+      </Box>
+      <Box key="setups" flexDirection="column" alignItems="flex-start">
+        {k.blockButton(TONE.terminal, 'Your whole setup', () => void mapSystem($), 'add-all')}
+        {k.blockButton(TONE.terminal, 'Your agents', () => addAgents($, 'add-mine'), 'add-mine')}
+        {k.blockButton(TONE.tasks, 'The default team', () => addAgents($, 'import'), 'import')}
+      </Box>
     </Box>
   )
 }
@@ -2593,29 +2960,42 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
   const k = kit($, el)
   const p = await where($)
   const g = d.graph
-  const peers = (dir: 'in' | 'out') => {
-    const es = g.edges.filter(e => (dir === 'in' ? e.to === n.id : e.from === n.id))
-    if (es.length === 0) return <Text dimColor>None</Text>
-    return es.map(e => {
-      const peer = dir === 'in' ? e.from : e.to
-      const text = `${peer === n.id ? 'itself' : who(d, peer)}${e.text ? ` · ${clip(e.text, 48)}` : ''}`
-      return <Button key={`${dir}-${e.id}`} label={text} plain onPress={() => pickNode($, peer)} />
-    })
-  }
+  /** The agents on the other end of this one's lines in, each a pill: pressing it picks that agent. */
+  const receivers = () =>
+    g.edges
+      .filter(e => e.to === n.id)
+      .map(e => {
+        const text = `${e.from === n.id ? 'itself' : who(d, e.from)}${e.text ? ` · ${clip(e.text, 48)}` : ''}`
+        return k.reporter(TONE.search, text, () => pickNode($, e.from), `in-${e.id}`)
+      })
   const teamWord = (t: Team) => (t.kind === 'council' ? 'Council' : 'Workforce')
   const teamLabel = (t: Team) => (t.name.toLowerCase() === teamWord(t).toLowerCase() ? teamWord(t) : `${teamWord(t)} ${t.name}`)
-  const openTeam = (t: Team) => <Button key={`open-team-${t.id}`} label={teamLabel(t)} variant="secondary" onPress={() => bump($, { sel: { kind: 'team', ids: [t.id] } })} />
+  const openTeam = (t: Team) => k.blockButton(TONE.tasks, teamLabel(t), () => bump($, { sel: { kind: 'team', ids: [t.id] } }), `open-team-${t.id}`)
+  /** "receives from", then a pill for each line in. */
+  const receives = () => (
+    <Box key="receives" gap={1} alignItems="center" flexWrap="wrap">
+      <Text key="receives-words" dimColor weight="semibold">
+        Receives from
+      </Text>
+      {receivers()}
+    </Box>
+  )
   if (isHub(n)) {
     const managed = g.teams.filter(t => t.lead === HUB)
     return (
       <Box flexDirection="column" gap={1}>
-        {k.head('Agent')}
-        <Box flexDirection="column">
-          <Text bold>{HUB_NAME}</Text>
-          {k.hint('This session. A path can end here, when an agent reports back; none starts here.')}
-        </Box>
-        {managed.length > 0 && k.section('Manages', k.row(...managed.map(openTeam)))}
-        {g.edges.some(e => e.to === n.id) && k.section('Receives from', peers('in'))}
+        {k.head('Agent', HUB_NAME, { big: true, tone: TONE.work })}
+        {k.block(TONE.work, { key: 'hat', hat: true }, k.words('When you send work', 'hat-words'))}
+        {k.hint('This session. A path can end here, when an agent reports back; none starts here.')}
+        {managed.length > 0 && (
+          <Box key="manages" gap={1} alignItems="center" flexWrap="wrap">
+            <Text key="manages-words" dimColor weight="semibold">
+              Manages
+            </Text>
+            {managed.map(openTeam)}
+          </Box>
+        )}
+        {g.edges.some(e => e.to === n.id) && receives()}
       </Box>
     )
   }
@@ -2624,9 +3004,13 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
   const team = g.teams.find(t => t.lead === n.id || t.members.includes(n.id))
   const set = (key: string) => (v: string) => void (f[key] = v)
   const from = n.kind === 'draft' ? 'draft, not saved yet' : n.kind === 'mine' ? tilde(p, `${p.config}/agents/${n.agent}.md`) : n.kind === 'project' ? `.claude/agents/${n.agent}.md, read-only` : "the team's agent, read-only"
+  const kindWord = n.kind === 'draft' ? 'Draft' : n.kind === 'mine' ? 'Your agent' : n.kind === 'project' ? 'Project agent' : 'Team agent'
+  const kindTone = n.kind === 'draft' ? TONE.tools : n.kind === 'mine' ? TONE.work : n.kind === 'project' ? TONE.files : TONE.tasks
   const runsOf = list.filter(r => r.slug === d.slug && r.costs[n.agent] !== undefined)
   const spent = runsOf.reduce((a, r) => a + (r.costs[n.agent] ?? 0), 0)
-  const inLoop = new Set(cycles(g).filter(c => c.nodes.includes(n.id)).map(c => c.key))
+  const mine = cycles(g).filter(c => c.nodes.includes(n.id))
+  const inLoop = new Set(mine.map(c => c.key))
+  const hasSelfLoop = g.edges.some(e => e.from === n.id && e.to === n.id)
   const others = g.nodes.filter(o => !isHub(o) && o.id !== n.id)
   const handTo = g.nodes.filter(o => o.id !== n.id && !g.edges.some(e => e.from === n.id && e.to === o.id))
   // What the file says beyond the line on when to use it, cut short: the sheet is for the agent's place, not its whole text.
@@ -2635,65 +3019,133 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
   const ups = [...new Set([...others.map(o => o.agent), ...(n.up ? [n.up] : [])])]
   const past = history(el, d, list, r => r.costs[n.agent] !== undefined || inLoop.has(r.key))
   const hasPast = list.some(r => r.slug === d.slug && (r.costs[n.agent] !== undefined || inLoop.has(r.key)))
+  // A loop this agent is in, as a C-block: repeat until the checker passes, up to N rounds; its mouth says who works and who checks.
+  const loopBlock = (c: Cycle) => {
+    const cfg = loopOf(d, c.key)
+    const worker = who(d, c.worker)
+    const judges = c.nodes.filter(id => id !== c.worker).map(id => who(d, id))
+    const isWork = c.nodes.length === 1
+    const hasCheck = cfg.check.trim() !== ''
+    const checker = isWork ? (hasCheck ? clip(cfg.check, 28) : 'its check') : judges.join(' and ')
+    const own = isWork && c.nodes[0] === n.id
+    // The agent's own loop opens through makeLoop, which opens the sheet and says what the loop does, as the block that made it did.
+    const open = () => (own ? makeLoop($, n.id) : bump($, { sel: { kind: 'loop', ids: [c.key] }, sheet: 'details' }))
+    return k.cblock(
+      TONE.loop,
+      `loop-${c.key}`,
+      [
+        <Button key={own ? 'loop-self' : `loop-open-${c.key}`} label={own ? 'Open its work loop' : `Open the loop with ${judges.join(' and ')}`} plain onPress={open}>
+          <Text color={WHITE} weight="semibold">{`Repeat until ${checker} ${judges.length > 1 ? 'pass' : 'passes'}, up to ${plural(cfg.attempts, 'round')}`}</Text>
+        </Button>,
+      ],
+      k.block(TONE.work, { key: `loop-work-${c.key}` }, k.words(cap(`${worker} does the work`), `loop-work-words-${c.key}`)),
+      k.block(TONE.tasks, { key: `loop-check-${c.key}` }, k.words(isWork ? (hasCheck ? `Checked by ${checker}` : 'A check still to set') : cap(`${checker} ${judges.length > 1 ? 'check' : 'checks'} it`), `loop-check-words-${c.key}`)),
+    )
+  }
   return (
     <Box flexDirection="column" gap={1}>
-      {k.head('Agent')}
-      <Box flexDirection="column">
-        <Box key="agent-line" gap={1} alignItems="center" flexWrap="wrap">
-          <Text bold>{n.agent}</Text>
-          <Text dimColor wrap="truncate-middle">
-            {[isReadOnly ? n.model : '', from].filter(Boolean).join(' · ')}
-          </Text>
-        </Box>
-        {n.warn === true && <Text color={WARN}>⚠ its description names another vendor's model; here it runs on Claude</Text>}
-        {isReadOnly && said !== '' && (
-          <Text dimColor wrap="wrap">
-            {clip(said, 140)}
-          </Text>
+      {k.head(kindWord, n.agent, { big: true, tone: kindTone, sub: [isReadOnly ? n.model : '', from].filter(Boolean).join(' · ') })}
+      {n.warn === true && <Text color={WARN}>⚠ its description names another vendor's model; here it runs on Claude</Text>}
+      {n.id.startsWith(JOIN_ID) && <Text dimColor>Joined when the main chat started it. New chats start without it.</Text>}
+      {/* The script: a hat for who it answers to, then its settings, stacked with no gap, as Scratch stacks blocks. */}
+      <Box key="script" flexDirection="column" alignItems="flex-start">
+        {k.block(
+          TONE.work,
+          { key: 'hat', hat: true },
+          k.words(`When ${HUB_NAME} sends work to`, 'hat-words'),
+          k.slot(isReadOnly ? k.ink(n.agent, 'name-ink') : <Input key="name" value={f.name} placeholder="planner" onInput={set('name')} onSubmit={set('name')} />, 'name'),
         )}
-        {n.id.startsWith(JOIN_ID) && <Text dimColor>Joined when the main chat started it. New chats start without it.</Text>}
+        {k.block(
+          TONE.terminal,
+          { key: 'model-block' },
+          k.words('Use model', 'model-words'),
+          k.slot(isReadOnly ? k.ink(n.model, 'model-ink', true) : <Select key="model" value={f.model} options={MODELS.map(m => ({ value: m, label: m }))} onSelect={v => void ((f.model = v), bump($))} />, 'model'),
+        )}
+        {k.block(
+          TONE.files,
+          { key: 'when-block' },
+          k.words('Pick it when', 'when-words'),
+          k.slot(
+            <Input key={`when-${n.id}`} rows={2} value={n.when ?? ''} placeholder="The work Claude Code sends this agent" onSubmit={v => edit($, { t: 'node', id: n.id, when: v.trim().slice(0, WHEN_MAX) })} />,
+            `when-${n.id}`,
+          ),
+        )}
+        {!isReadOnly &&
+          k.block(
+            TONE.files,
+            { key: 'description-block' },
+            k.words('Describe it as', 'description-words'),
+            k.slot(<Input key="description" rows={2} value={f.description} placeholder="What it does, when to use it" onInput={set('description')} onSubmit={set('description')} />, 'description'),
+          )}
+        {isReadOnly && said !== '' && k.block(TONE.files, { key: 'description-block' }, k.words('Describe it as', 'description-words'), k.slot(k.ink(clip(said, 140), 'description-ink'), 'description'))}
+        {!isReadOnly &&
+          k.block(
+            TONE.files,
+            { key: 'prompt-block' },
+            k.words('Follow these instructions', 'prompt-words'),
+            k.slot(<Input key="prompt" rows={4} value={f.prompt} placeholder="How it works" onInput={set('prompt')} onSubmit={set('prompt')} />, 'prompt', true),
+          )}
+        {k.block(
+          TONE.tasks,
+          { key: 'group-block' },
+          k.words('In team', 'group-words'),
+          k.slot(<Select key="group" value={n.group ?? ''} options={[{ value: '', label: 'None' }, ...groupsOf(g, n.group).map(v => ({ value: v, label: v }))]} onSelect={v => edit($, { t: 'node', id: n.id, group: v })} />, 'group'),
+        )}
+        {k.block(
+          TONE.tasks,
+          { key: 'pool-block' },
+          k.words('Run', 'pool-words'),
+          k.slot(
+            <Select key="pool" value={String(n.pool ?? 1)} options={Array.from({ length: POOL_MAX }, (_, i) => ({ value: String(i + 1), label: i === 0 ? 'One' : `Up to ${i + 1}` }))} onSelect={v => edit($, { t: 'node', id: n.id, pool: Number(v) > 1 ? Number(v) : 0 })} />,
+            'pool',
+          ),
+          k.words('at once', 'pool-once'),
+        )}
+        {k.block(
+          TONE.danger,
+          { key: 'up-block' },
+          k.words('If stuck, hand to', 'up-words'),
+          k.slot(<Select key="up" value={n.up ?? ''} options={[{ value: '', label: 'Nobody' }, ...ups.map(o => ({ value: o, label: o }))]} onSelect={v => edit($, { t: 'node', id: n.id, up: v })} />, 'up'),
+        )}
+        {mine.map(loopBlock)}
+        {!hasSelfLoop && k.blockButton(TONE.loop, 'Repeat until checked', () => makeLoop($, n.id), 'loop-self')}
+        {others.length > 0 &&
+          k.block(
+            TONE.loop,
+            { key: 'loop-with-block' },
+            k.words('Review loop with', 'loop-with-words'),
+            k.slot(<Select key="loop-with" value="" options={[{ value: '', label: 'Pick an agent…' }, ...others.map(o => ({ value: o.id, label: o.agent }))]} onSelect={v => (v ? makeLoop($, n.id, v) : undefined)} />, 'loop-with'),
+          )}
       </Box>
-      {!isReadOnly && (
-        <Box flexDirection="column" gap={1}>
-          <Input key="name" label="Name" value={f.name} placeholder="planner" onInput={set('name')} onSubmit={set('name')} />
-          {k.section('Model', <Select key="model" value={f.model} options={MODELS.map(m => ({ value: m, label: m }))} onSelect={v => void ((f.model = v), bump($))} />)}
-          <Input key="description" label="Description" rows={2} value={f.description} placeholder="What it does, when to use it" onInput={set('description')} onSubmit={set('description')} />
-          <Input key="prompt" label="Prompt" rows={4} value={f.prompt} placeholder="How it works" onInput={set('prompt')} onSubmit={set('prompt')} />
-        </Box>
-      )}
-      {k.section(
-        'Role',
-        <Input key={`when-${n.id}`} label="Use when" rows={2} value={n.when ?? ''} placeholder="The work Claude Code sends this agent" onSubmit={v => edit($, { t: 'node', id: n.id, when: v.trim().slice(0, WHEN_MAX) })} />,
-        <Box key="team-row" gap={1} flexWrap="wrap" alignItems="flex-start">
-          <Select key="group" label="Group" value={n.group ?? ''} options={[{ value: '', label: 'None' }, ...groupsOf(g, n.group).map(v => ({ value: v, label: v }))]} onSelect={v => edit($, { t: 'node', id: n.id, group: v })} />
-          <Select key="pool" label="Runs at once" value={String(n.pool ?? 1)} options={Array.from({ length: POOL_MAX }, (_, i) => ({ value: String(i + 1), label: i === 0 ? 'One' : `Up to ${i + 1}` }))} onSelect={v => edit($, { t: 'node', id: n.id, pool: Number(v) > 1 ? Number(v) : 0 })} />
-          <Select key="up" label="If stuck, hand to" value={n.up ?? ''} options={[{ value: '', label: 'Nobody' }, ...ups.map(o => ({ value: o, label: o }))]} onSelect={v => edit($, { t: 'node', id: n.id, up: v })} />
-        </Box>,
-      )}
-      {k.section(
-        'Loops and hand-offs',
-        <Box key="build-row" flexDirection="column" gap={1}>
-          <Box key="loop-self-row">
-            <Button key="loop-self" label={g.edges.some(e => e.from === n.id && e.to === n.id) ? 'Open its work loop' : 'Add a work loop on itself'} variant="secondary" onPress={() => makeLoop($, n.id)} />
-          </Box>
-          {others.length > 0 && (
-            <Select key="loop-with" label="Review loop with" value="" options={[{ value: '', label: 'Pick an agent…' }, ...others.map(o => ({ value: o.id, label: o.agent }))]} onSelect={v => (v ? makeLoop($, n.id, v) : undefined)} />
+      {/* Hand-offs: a block for each line out, then one that adds a line. */}
+      <Box key="hand-offs" flexDirection="column" alignItems="flex-start">
+        {g.edges
+          .filter(e => e.from === n.id)
+          .map(e => {
+            const text = `${e.to === n.id ? 'itself' : who(d, e.to)}${e.text ? ` · ${clip(e.text, 48)}` : ''}`
+            const go = () => pickNode($, e.to)
+            return k.block(TONE.messaging, { key: `hand-${e.id}`, live: true }, k.press('Hand result to', go, `hand-words-${e.id}`), k.slot(k.slotPress(text, go, `out-${e.id}`), `out-${e.id}`))
+          })}
+        {handTo.length > 0 &&
+          k.block(
+            TONE.messaging,
+            { key: 'hand-to-block' },
+            k.words('Hand result to', 'hand-to-words'),
+            k.slot(
+              <Select key="hand-to" value="" options={[{ value: '', label: 'Pick an agent…' }, ...handTo.map(o => ({ value: o.id, label: isHub(o) ? HUB_NAME : o.agent }))]} onSelect={v => (v ? edit($, { t: 'connect', edge: { id: newEdgeId(g), from: n.id, to: v, text: '' } }) : undefined)} />,
+              'hand-to',
+            ),
           )}
-          {handTo.length > 0 && (
-            <Select key="hand-to" label="Hand off to" value="" options={[{ value: '', label: 'Pick an agent…' }, ...handTo.map(o => ({ value: o.id, label: isHub(o) ? HUB_NAME : o.agent }))]} onSelect={v => (v ? edit($, { t: 'connect', edge: { id: newEdgeId(g), from: n.id, to: v, text: '' } }) : undefined)} />
-          )}
-        </Box>,
-      )}
+      </Box>
+      {g.edges.some(e => e.to === n.id) && receives()}
       {k.row(
-        !isReadOnly && <Button key="save" label="Save" variant="primary" onPress={() => saveAgent($, n.id)} />,
+        !isReadOnly && k.blockButton(TONE.work, 'Save', () => saveAgent($, n.id), 'save'),
         team && openTeam(team),
-        isReadOnly && <Button key="own-copy" label="Make my own copy" variant="secondary" onPress={() => addCopy($, `node:${n.id}`)} />,
-        <Button key="remove" label="Remove" variant="secondary" onPress={() => edit($, { t: 'del', nodes: [n.id], edges: [] }, { sel: NO_SEL, sheet: 'none' })} />,
-        n.kind === 'mine' && <Button key="retire" label="Delete file" variant="secondary" onPress={() => removeFile($, n.id)} />,
+        isReadOnly && k.blockButton(TONE.tools, 'Make my own copy', () => addCopy($, `node:${n.id}`), 'own-copy'),
+        k.blockButton(TONE.danger, 'Remove', () => edit($, { t: 'del', nodes: [n.id], edges: [] }, { sel: NO_SEL, sheet: 'none' }), 'remove'),
+        n.kind === 'mine' && k.blockButton(TONE.danger, 'Delete file', () => removeFile($, n.id), 'retire'),
       )}
-      {g.edges.some(e => e.to === n.id) && k.section('Receives from', peers('in'))}
-      {g.edges.some(e => e.from === n.id) && k.section('Hands to', peers('out'))}
-      {runsOf.length > 0 && k.section('Spent', <Text>{`${money(spent)} in ${plural(runsOf.length, 'run')}`}</Text>)}
+      {runsOf.length > 0 && k.section('Spent', <Text mono>{`${money(spent)} in ${plural(runsOf.length, 'run')}`}</Text>)}
       {hasPast && k.section('History', past)}
     </Box>
   )
@@ -2713,8 +3165,8 @@ function edgeDetails($: Api, el: El, d: Doc, id: string): RenderNode {
       <Text bold>{`${e.from === e.to ? `${a} ↻` : `${a} → ${b}`}${c ? ` · loop ${c.n}` : ''}`}</Text>
       <Input key="edge-text" label="Hand-off" rows={2} value={e.text} placeholder={`What ${a} tells ${b}`} onSubmit={v => edit($, { t: 'edge', id: e.id, text: v.slice(0, 2000) })} />
       {k.row(
-        e.from !== e.to && e.to !== HUB && <Button key="reverse" label="Reverse" variant="secondary" onPress={() => edit($, { t: 'edge', id: e.id, reverse: true })} />,
-        <Button key="delete-edge" label="Delete" variant="secondary" onPress={() => edit($, { t: 'del', nodes: [], edges: [e.id] }, { sel: NO_SEL, sheet: 'none' })} />,
+        e.from !== e.to && e.to !== HUB && k.blockButton(TONE.messaging, 'Reverse', () => edit($, { t: 'edge', id: e.id, reverse: true }), 'reverse'),
+        k.blockButton(TONE.danger, 'Delete', () => edit($, { t: 'del', nodes: [], edges: [e.id] }, { sel: NO_SEL, sheet: 'none' }), 'delete-edge'),
       )}
     </Box>
   )
@@ -2765,8 +3217,8 @@ function pathDetails($: Api, el: El, d: Doc, id: string): RenderNode {
         </Text>
       ))}
       {k.row(
-        loop && <Button key="run-path" label="Run" variant="primary" onPress={() => runPath($, p.id)} />,
-        <Button key="delete-path" label="Delete" variant="secondary" onPress={() => edit($, { t: 'unpath', id: p.id }, { sel: NO_SEL, sheet: 'none' })} />,
+        loop && k.blockButton(TONE.work, 'Run', () => runPath($, p.id), 'run-path'),
+        k.blockButton(TONE.danger, 'Delete', () => edit($, { t: 'unpath', id: p.id }, { sel: NO_SEL, sheet: 'none' }), 'delete-path'),
       )}
       {blocksSection($, el, d, d.flows[`path:${p.id}`], p.nodes.filter(n => n !== HUB).map(n => nodeOf(d, n)?.agent ?? n), 'path', p.id)}
     </Box>
@@ -2784,6 +3236,8 @@ const BK_FRESH_MS = 15000
 const BK_KINDS = ['agent', 'judge', 'check', 'branch', 'parallel', 'for_each', 'escalate', 'call'] as const
 type BkKind = (typeof BK_KINDS)[number]
 const BK_WORDS: Record<BkKind, string> = { agent: 'Agent', judge: 'Judge', check: 'Check', branch: 'If / else', parallel: 'At once', for_each: 'For each', escalate: 'Escalate', call: 'Call a flow' }
+/** Each kind of block in agentgraph's colours: an agent works, a judge messages, a check is a task, a branch reads files. */
+const BK_TONE: Record<BkKind, Tone> = { agent: TONE.work, judge: TONE.messaging, check: TONE.tasks, branch: TONE.files, parallel: TONE.search, for_each: TONE.each, escalate: TONE.danger, call: TONE.terminal }
 const BK_MARK: Record<BkKind, string> = { agent: '◆', judge: '⚖', check: '✓', branch: '⑂', parallel: '⇉', for_each: '∀', escalate: '⇡', call: '↪' }
 /** What each block in the palette starts as; an agent or judge starts on the flow's first agent. */
 function bkTemplate(kind: BkKind, agent: string): Bk {
@@ -2981,7 +3435,6 @@ const BK_SAYS: Record<BkKind, string> = {
   escalate: 'stronger steps on later attempts',
   call: 'another flow, run as one step',
 }
-const isBkKind = (v: string): v is BkKind => (BK_KINDS as readonly string[]).includes(v)
 
 /** The blocks sections opened, by graph and the loop or path they are on: shut, each is one line saying what it holds. */
 const bkShown = new Set<string>()
@@ -3003,7 +3456,7 @@ function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: 
           <Box flexDirection="column" gap={1} paddingLeft={2}>
             {k.hint(`Blocks build ${what} from steps. This ${who} is not in agentgraph yet: save its agents, then it syncs.`)}
             <Box>
-              <Button key="bk-sync" label="Sync now" variant="secondary" onPress={async () => (await sync($, d.slug), bump($))} />
+              {k.blockButton(TONE.files, 'Sync now', async () => (await sync($, d.slug), bump($)), 'bk-sync')}
             </Box>
           </Box>
         )}
@@ -3074,54 +3527,69 @@ function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: 
       else if (Array.isArray(x.body)) x.body.push(block)
       f.open = Array.isArray(seq) ? `${into.join('.')}.${seq.length - 1}` : `body.${Array.isArray(x.body) ? x.body.length - 1 : 0}`
     })
-  // One step: a line that opens it (its kind, then what it does), its fields and moves when open, and the steps it holds.
+  // One field of a block: its words, then the field in a white slot.
+  const line = (key: string, text: string, child: RenderChildren) => (
+    <Box key={`${key}-line`} gap={1} alignItems="center" flexWrap="wrap">
+      {k.words(cap(text), `${key}-w`)}
+      {k.slot(child, key)}
+    </Box>
+  )
+  // A tall field: its words, then the slot across the block.
+  const tall = (key: string, text: string, child: RenderChildren) => (
+    <Box key={`${key}-line`} flexDirection="column" alignSelf="flex-start" width="100%">
+      {k.words(cap(text), `${key}-w`)}
+      {k.slot(child, key, true)}
+    </Box>
+  )
+  // One step, drawn as a Scratch block in its kind's colour. The line that opens it (its kind, then what it does) is its head;
+  // open, its fields sit in white slots under the head with its moves. An agent, a judge, a check and a call are stack blocks;
+  // a branch, lanes at once, a for-each and an escalate are C-blocks whose mouths hold the steps they hold.
   const row = (b: Bk, at: BkAt, depth: number): RenderChildren => {
     const kind = bkKind(b)
     const addr = at.join('.')
+    const tone = BK_TONE[kind]
     const ofBlock: RenderChildren[] = []
     if (kind === 'agent' || kind === 'judge') {
       ofBlock.push(
-        <Select key={`bk-agent-${addr}`} label="Agent" value={bkText(b.agent)} options={[...(allAgents.includes(bkText(b.agent)) ? [] : [{ value: bkText(b.agent), label: bkText(b.agent) || 'Pick an agent…' }]), ...allAgents.map(a => ({ value: a, label: a }))]} onSelect={v => set(at, 'agent', v)} />,
-        <Input key={`bk-task-${addr}`} label="Task" rows={2} value={bkText(b.task)} placeholder="What this turn does; {goal} is the run's goal" onInput={v => void set(at, 'task', v, false)} onSubmit={v => set(at, 'task', v)} />,
+        line(`bk-agent-${addr}`, 'agent', <Select key={`bk-agent-${addr}`} value={bkText(b.agent)} options={[...(allAgents.includes(bkText(b.agent)) ? [] : [{ value: bkText(b.agent), label: bkText(b.agent) || 'Pick an agent…' }]), ...allAgents.map(a => ({ value: a, label: a }))]} onSelect={v => set(at, 'agent', v)} />),
+        tall(`bk-task-${addr}`, 'task', <Input key={`bk-task-${addr}`} rows={2} value={bkText(b.task)} placeholder="What this turn does; {goal} is the run's goal" onInput={v => void set(at, 'task', v, false)} onSubmit={v => set(at, 'task', v)} />),
         k.toggle(`bk-fresh-${addr}`, b.session === 'fresh', 'In a fresh session', () => set(at, 'session', b.session === 'fresh' ? undefined : 'fresh')),
         k.toggle(`bk-verdict-${addr}`, b.verdict === true, 'Judges: its verdict passes or fails the step', () => set(at, 'verdict', b.verdict === true ? undefined : true)),
       )
     } else if (kind === 'check') {
-      ofBlock.push(<Input key={`bk-command-${addr}`} label="Command" value={bkText(b.command)} placeholder="npm test" onInput={v => void set(at, 'command', v, false)} onSubmit={v => set(at, 'command', v)} />)
+      ofBlock.push(line(`bk-command-${addr}`, 'command', <Input key={`bk-command-${addr}`} value={bkText(b.command)} placeholder="npm test" onInput={v => void set(at, 'command', v, false)} onSubmit={v => set(at, 'command', v)} />))
     } else if (kind === 'call') {
       ofBlock.push(
-        <Select key={`bk-flow-${addr}`} label="Flow" value={bkText(b.flow)} options={[{ value: '', label: 'Pick a flow…' }, ...flowIds.map(id => ({ value: id, label: flowLabel(id) }))]} onSelect={v => set(at, 'flow', v)} />,
-        <Input key={`bk-goal-${addr}`} label="Goal" value={bkText(b.goal)} placeholder="Its goal (default: this run's)" onInput={v => void set(at, 'goal', v, false)} onSubmit={v => set(at, 'goal', v)} />,
+        line(`bk-flow-${addr}`, 'flow', <Select key={`bk-flow-${addr}`} value={bkText(b.flow)} options={[{ value: '', label: 'Pick a flow…' }, ...flowIds.map(id => ({ value: id, label: flowLabel(id) }))]} onSelect={v => set(at, 'flow', v)} />),
+        line(`bk-goal-${addr}`, 'goal', <Input key={`bk-goal-${addr}`} value={bkText(b.goal)} placeholder="Its goal (default: this run's)" onInput={v => void set(at, 'goal', v, false)} onSubmit={v => set(at, 'goal', v)} />),
       )
     } else if (kind === 'branch') {
       const cond = isBk(b.if) ? b.if : {}
       ofBlock.push(
-        <Select key={`bk-if-${addr}`} label="When" value={cond.last === 'pass' ? 'pass' : 'fail'} options={[{ value: 'fail', label: 'the step before failed' }, { value: 'pass', label: 'the step before passed' }]} onSelect={v => set(at, 'if', { last: v })} />,
+        line(`bk-if-${addr}`, 'when', <Select key={`bk-if-${addr}`} value={cond.last === 'pass' ? 'pass' : 'fail'} options={[{ value: 'fail', label: 'the step before failed' }, { value: 'pass', label: 'the step before passed' }]} onSelect={v => set(at, 'if', { last: v })} />),
       )
     } else if (kind === 'parallel') {
       const lanes = Array.isArray(b.lanes) ? b.lanes : []
       ofBlock.push(
-        <Select key={`bk-join-${addr}`} label="Passes when" value={b.join === 'any' ? 'any' : 'all'} options={[{ value: 'all', label: 'every lane passes' }, { value: 'any', label: 'any lane passes' }]} onSelect={v => set(at, 'join', v)} />,
+        line(`bk-join-${addr}`, 'passes when', <Select key={`bk-join-${addr}`} value={b.join === 'any' ? 'any' : 'all'} options={[{ value: 'all', label: 'every lane passes' }, { value: 'any', label: 'any lane passes' }]} onSelect={v => set(at, 'join', v)} />),
         <Box key={`bk-par-${addr}`} gap={1} alignItems="center">
-          <Text dimColor>{plural(lanes.length, 'lane')}</Text>
-          {lanes.length < 8 && <Button key={`bk-lane-${addr}`} label="+ Lane" plain onPress={() => set(at, 'lanes', [...lanes, []])} />}
-          {lanes.length > 2 && <Button key={`bk-unlane-${addr}`} label="− Lane" plain onPress={() => set(at, 'lanes', lanes.slice(0, -1))} />}
+          {k.words(plural(lanes.length, 'lane'), `bk-par-${addr}-w`)}
+          {lanes.length < 8 && k.press('+ Lane', () => set(at, 'lanes', [...lanes, []]), `bk-lane-${addr}`)}
+          {lanes.length > 2 && k.press('− Lane', () => set(at, 'lanes', lanes.slice(0, -1)), `bk-unlane-${addr}`)}
         </Box>,
       )
     } else if (kind === 'for_each') {
       const items = Array.isArray(b.items) ? b.items.map(bkText) : []
       ofBlock.push(
-        <Input key={`bk-items-${addr}`} label="Items" value={items.join(', ')} placeholder="api, web, docs" onInput={v => void set(at, 'items', v.split(',').map(x => x.trim()).filter(Boolean), false)} onSubmit={v => set(at, 'items', v.split(',').map(x => x.trim()).filter(Boolean))} />,
-        <Input key={`bk-as-${addr}`} label="Each is called" value={bkText(b.as) || 'item'} placeholder="item" onInput={v => void set(at, 'as', v.trim(), false)} onSubmit={v => set(at, 'as', v.trim())} />,
+        line(`bk-items-${addr}`, 'items', <Input key={`bk-items-${addr}`} value={items.join(', ')} placeholder="api, web, docs" onInput={v => void set(at, 'items', v.split(',').map(x => x.trim()).filter(Boolean), false)} onSubmit={v => set(at, 'items', v.split(',').map(x => x.trim()).filter(Boolean))} />),
+        line(`bk-as-${addr}`, 'each is called', <Input key={`bk-as-${addr}`} value={bkText(b.as) || 'item'} placeholder="item" onInput={v => void set(at, 'as', v.trim(), false)} onSubmit={v => set(at, 'as', v.trim())} />),
         k.toggle(`bk-each-par-${addr}`, b.parallel === true, 'Run the items at the same time', () => set(at, 'parallel', b.parallel === true ? undefined : true)),
       )
     } else if (kind === 'escalate') {
       const ladder = Array.isArray(b.ladder) ? b.ladder.filter(isBk) : []
       const last = Number(ladder[ladder.length - 1]?.after ?? 0) || 0
       ofBlock.push(
-        <Box key={`bk-rungs-${addr}`}>
-          <Button key={`bk-rung-${addr}`} label="+ Rung" plain onPress={() => set(at, 'ladder', [...ladder, { after: last + 2, body: [] }])} />
-        </Box>,
+        <Box key={`bk-rungs-${addr}`}>{k.press('+ Rung', () => set(at, 'ladder', [...ladder, { after: last + 2, body: [] }]), `bk-rung-${addr}`)}</Box>,
       )
     }
     ofBlock.push(k.toggle(`bk-keep-${addr}`, b.keep_going === true, 'Keep going when it fails', () => set(at, 'keep_going', b.keep_going === true ? undefined : true)))
@@ -3129,37 +3597,40 @@ function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: 
     const seq = doc ? bkGet(doc, at.slice(0, -1)) : undefined
     const i = at[at.length - 1] as number
     const count = Array.isArray(seq) ? seq.length : 0
-    return (
-      <Box key={`bk-row-${addr}`} flexDirection="column">
-        <Box gap={1} alignItems="center">
-          <Button key={`bk-open-${addr}`} label={`${isOpen ? '▾' : '▸'} ${BK_MARK[kind]} ${BK_WORDS[kind]}`} plain onPress={() => ((f.open = isOpen ? '' : addr), bump($))} />
-          <Text dimColor wrap="truncate-end">
-            {bkWhat(b)}
-          </Text>
-        </Box>
-        {isOpen && (
-          <Box flexDirection="column" gap={1} paddingLeft={2} marginBottom={1}>
-            {ofBlock}
-            <Box key={`bk-moves-${addr}`} gap={2}>
-              {i > 0 && <Button key={`bk-up-${addr}`} label="↑ Up" plain dimColor onPress={() => move(at, -1)} />}
-              {i < count - 1 && <Button key={`bk-down-${addr}`} label="↓ Down" plain dimColor onPress={() => move(at, 1)} />}
-              <Button key={`bk-del-${addr}`} label="Remove" plain dimColor onPress={() => drop(at)} />
-            </Box>
+    const head: RenderChildren[] = [
+      k.press(`${isOpen ? '▾' : '▸'} ${BK_MARK[kind]} ${BK_WORDS[kind]}`, () => ((f.open = isOpen ? '' : addr), bump($)), `bk-open-${addr}`),
+      k.slot(k.ink(bkWhat(b), `bk-what-${addr}`), `bk-what-${addr}`),
+    ]
+    if (isOpen)
+      head.push(
+        <Box key={`bk-fields-${addr}`} flexDirection="column" alignSelf="flex-start" width="100%" marginBottom={1}>
+          {ofBlock}
+          <Box key={`bk-moves-${addr}`} gap={2}>
+            {i > 0 && k.press('↑ Up', () => move(at, -1), `bk-up-${addr}`)}
+            {i < count - 1 && k.press('↓ Down', () => move(at, 1), `bk-down-${addr}`)}
+            {k.press('Remove', () => drop(at), `bk-del-${addr}`)}
           </Box>
-        )}
-        {depth < 4 &&
-          bkMouths(b, at).map(([label, inner]) => {
-            const held = doc ? bkGet(doc, inner) : undefined
-            const kids = Array.isArray(held) ? held.filter(isBk) : []
-            return (
-              <Box key={`bk-mouth-${inner.join('.')}`} flexDirection="column" paddingLeft={2}>
-                <Text dimColor>{`${label}${kids.length ? '' : ' · empty'}`}</Text>
-                <Box flexDirection="column" paddingLeft={2}>
-                  {kids.slice(0, 40).map((kb, j) => row(kb, [...inner, j], depth + 1))}
-                </Box>
-              </Box>
-            )
-          })}
+        </Box>,
+      )
+    const mouths = depth < 4 ? bkMouths(b, at) : []
+    return (
+      <Box key={`bk-row-${addr}`} flexDirection="column" alignItems="flex-start">
+        {mouths.length === 0
+          ? k.block(tone, { key: `bk-block-${addr}`, live: !isOpen }, ...head)
+          : k.cmulti(
+              tone,
+              `bk-c-${addr}`,
+              head,
+              mouths.map(([label, inner]) => {
+                const held = doc ? bkGet(doc, inner) : undefined
+                const kids = Array.isArray(held) ? held.filter(isBk) : []
+                return {
+                  key: inner.join('.'),
+                  ...(kind === 'for_each' ? {} : { label: cap(label) }),
+                  kids: kids.length ? kids.slice(0, 40).map((kb, j) => row(kb, [...inner, j], depth + 1)) : [<Text key={`bk-empty-${inner.join('.')}`} dimColor>Nothing here yet</Text>],
+                }
+              }),
+            )}
       </Box>
     )
   }
@@ -3167,6 +3638,12 @@ function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: 
   const check = doc && isBk(doc.check) ? bkText(doc.check.command) : ''
   const until = repeat.until === 'check' ? 'check' : 'body'
   const body = doc && Array.isArray(doc.body) ? doc.body.filter(isBk) : []
+  const steps = (
+    <Box key="bk-tree" flexDirection="column" alignItems="flex-start">
+      {body.length === 0 && <Text dimColor wrap="wrap">None yet: add one below, or start from the drawing.</Text>}
+      {body.slice(0, 60).map((b, i) => row(b, ['body', i], 1))}
+    </Box>
+  )
   const isRaw = f.raw === '1'
   const setCheck = (v: string, draw = true) => bkChange($, fid, x => void (v.trim() ? (x.check = { ...(isBk(x.check) ? x.check : {}), command: v }) : delete x.check), draw)
   return (
@@ -3178,22 +3655,22 @@ function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: 
         {entry?.problem && <Text color={WARN} wrap="wrap">{`The saved blocks cannot be used: ${entry.problem}`}</Text>}
         {!entry && <Text dimColor>Reading the blocks…</Text>}
         {doc &&
-          who === 'loop' &&
-          k.section(
-            'Repeat',
-            <Box key="bk-repeat" flexDirection="column" gap={1}>
-              <Input key="bk-attempts" label="Attempts" value={bkText(repeat.attempts) || '5'} placeholder="5" onSubmit={v => bkChange($, fid, x => void (x.repeat = { ...(isBk(x.repeat) ? x.repeat : {}), attempts: Math.max(1, Math.min(50, Math.round(Number(v)) || 5)) }))} />
-              <Select key="bk-until" label="Until" value={until} options={[{ value: 'body', label: 'the steps pass' }, { value: 'check', label: 'a check passes' }]} onSelect={v => bkChange($, fid, x => void (x.repeat = { ...(isBk(x.repeat) ? x.repeat : {}), until: v }))} />
-              {until === 'check' && <Input key="bk-check" label="Check" value={check} placeholder="npm test" onInput={v => void setCheck(v, false)} onSubmit={v => setCheck(v)} />}
-            </Box>,
-          )}
-        {doc &&
           k.section(
             'Steps',
-            <Box key="bk-tree" flexDirection="column">
-              {body.length === 0 && <Text dimColor wrap="wrap">None yet: add one below, or start from the drawing.</Text>}
-              {body.slice(0, 60).map((b, i) => row(b, ['body', i], 1))}
-            </Box>,
+            who === 'loop'
+              ? k.cblock(
+                  TONE.loop,
+                  'bk-repeat',
+                  [
+                    k.words('Repeat up to', 'bk-rep-a'),
+                    k.slot(<Input key="bk-attempts" value={bkText(repeat.attempts) || '5'} placeholder="5" onSubmit={v => bkChange($, fid, x => void (x.repeat = { ...(isBk(x.repeat) ? x.repeat : {}), attempts: Math.max(1, Math.min(50, Math.round(Number(v)) || 5)) }))} />, 'bk-attempts'),
+                    k.words('times, until', 'bk-rep-b'),
+                    k.slot(<Select key="bk-until" value={until} options={[{ value: 'body', label: 'the steps pass' }, { value: 'check', label: 'a check passes' }]} onSelect={v => bkChange($, fid, x => void (x.repeat = { ...(isBk(x.repeat) ? x.repeat : {}), until: v }))} />, 'bk-until'),
+                    ...(until === 'check' ? [k.slot(<Input key="bk-check" value={check} placeholder="npm test" onInput={v => void setCheck(v, false)} onSubmit={v => setCheck(v)} />, 'bk-check')] : []),
+                  ],
+                  steps,
+                )
+              : steps,
           )}
         {!doc && entry && !why && k.hint('No steps yet: add one below, or start from the drawing.')}
         {!why &&
@@ -3201,26 +3678,28 @@ function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: 
             'Add a step',
             <Box key="bk-palette" flexDirection="column" gap={1}>
               {targets.length > 1 && <Select key="bk-target" label="Into" value={target} options={targets} onSelect={v => ((f.target = v), bump($))} />}
-              <Select key="bk-add" value="" options={[{ value: '', label: 'Choose a block…' }, ...BK_KINDS.map(kind => ({ value: kind, label: `${BK_MARK[kind]} ${BK_WORDS[kind]} · ${BK_SAYS[kind]}` }))]} onSelect={v => (isBkKind(v) ? add(v) : undefined)} />
+              <Box key="bk-blocks" flexDirection="row" flexWrap="wrap" columnGap={1}>
+                {BK_KINDS.map(kind => k.blockButton(BK_TONE[kind], `${BK_MARK[kind]} ${BK_WORDS[kind]}`, () => add(kind), `bk-add-${kind}`, `${BK_WORDS[kind]} · ${BK_SAYS[kind]}`))}
+              </Box>
             </Box>,
           )}
         <Box key="bk-actions" flexDirection="column">
           {k.row(
-            <Button
-              key="bk-save"
-              label="Save blocks"
-              variant={isEdited ? 'primary' : 'secondary'}
-              onPress={() => {
+            k.blockButton(
+              TONE.files,
+              'Save blocks',
+              () => {
                 const got = bkParse(bkDraftText(fid))
                 if (!got.doc) return say($, got.why || 'There are no blocks to save.')
                 return bkWrite($, d.slug, fid, { op: 'blocks-save', blocks: got.doc }, 'Blocks saved.')
-              }}
-            />,
-            <Button key="bk-init" label={entry?.blocks ? 'Replace with the drawing' : 'Start from the drawing'} variant="secondary" onPress={() => bkWrite($, d.slug, fid, { op: 'blocks-init', ...(check ? { check } : {}) }, `Blocks drawn from ${agents.join(' → ')}. Add a check to repeat until it passes.`)} />,
+              },
+              'bk-save',
+            ),
+            k.blockButton(TONE.loop, entry?.blocks ? 'Replace with the drawing' : 'Start from the drawing', () => bkWrite($, d.slug, fid, { op: 'blocks-init', ...(check ? { check } : {}) }, `Blocks drawn from ${agents.join(' → ')}. Add a check to repeat until it passes.`), 'bk-init'),
           )}
           {k.row(
-            isEdited && <Button key="bk-discard" label="Discard edits" plain onPress={() => (delete f.json, bump($))} />,
-            entry?.blocks && <Button key="bk-remove" label="Remove blocks" plain dimColor onPress={() => bkWrite($, d.slug, fid, { op: 'blocks-remove' }, 'Blocks removed.')} />,
+            isEdited && k.blockButton(TONE.tools, 'Discard edits', () => (delete f.json, bump($)), 'bk-discard'),
+            entry?.blocks && k.blockButton(TONE.danger, 'Remove blocks', () => bkWrite($, d.slug, fid, { op: 'blocks-remove' }, 'Blocks removed.'), 'bk-remove'),
             k.toggle('bk-raw', isRaw || why !== '', 'Edit as JSON', () => ((f.raw = isRaw ? '' : '1'), bump($))),
           )}
           {isEdited && k.hint('Not saved yet: a run uses the saved blocks.')}
@@ -3233,7 +3712,7 @@ function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: 
             <Box key="bk-run" flexDirection="column" gap={1}>
               <Input key="bk-goal" label="Goal" value={f.goal ?? ''} placeholder={entry.blocks.goal ? `saved: ${clip(bkText(entry.blocks.goal), 40)}` : 'What this run is for'} onInput={v => void (f.goal = v)} onSubmit={v => ((f.goal = v), bkStart($, d.slug, fid))} />
               <Box>
-                <Button key="bk-start" label="Run blocks" variant="primary" onPress={() => bkStart($, d.slug, fid)} />
+                {k.blockButton(TONE.work, 'Run blocks', () => bkStart($, d.slug, fid), 'bk-start')}
               </Box>
             </Box>,
           )}
@@ -3259,8 +3738,8 @@ function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: 
                           else await bump($)
                         }}
                       />
-                      {live && <Button key={`bk-cancel-${r.run}`} label="Cancel" plain onPress={async () => { const p = await where($); const got = await builder($, { op: 'blocks-cancel', structure: structureOf(p, d.slug), run: r.run }); await say($, got.error !== undefined ? `Not cancelled: ${got.error}` : 'Cancel requested.'); await bkLoad($, d.slug, fid, true) }} />}
-                      {live && <Button key={`bk-refresh-${r.run}`} label="Refresh" plain onPress={() => bkLoad($, d.slug, fid, true)} />}
+                      {live && k.blockButton(TONE.danger, 'Cancel', async () => { const p = await where($); const got = await builder($, { op: 'blocks-cancel', structure: structureOf(p, d.slug), run: r.run }); await say($, got.error !== undefined ? `Not cancelled: ${got.error}` : 'Cancel requested.'); await bkLoad($, d.slug, fid, true) }, `bk-cancel-${r.run}`)}
+                      {live && k.blockButton(TONE.tools, 'Refresh', () => bkLoad($, d.slug, fid, true), `bk-refresh-${r.run}`)}
                     </Box>
                     {isOpen && detail?.error !== undefined && <Text color={WARN}>{bkText(detail.error)}</Text>}
                     {isOpen &&
@@ -3356,9 +3835,9 @@ async function loopDetails($: Api, el: El, d: Doc, key: string, list: RunRow[]):
           </Text>
         )}
         {k.row(
-          !isBlocked && <Button key="run" label="Run" variant="primary" onPress={() => runLoop($, key)} />,
-          <Button key="save-loop" label="Save" variant="secondary" onPress={() => saveLoop($, key)} />,
-          !isBlocked && <Button key="try" label="Try without saving" plain onPress={() => runLoop($, key, true)} />,
+          !isBlocked && k.blockButton(TONE.work, 'Run', () => runLoop($, key), 'run'),
+          k.blockButton(TONE.files, 'Save', () => saveLoop($, key), 'save-loop'),
+          !isBlocked && k.blockButton(TONE.work, 'Try without saving', () => runLoop($, key, true), 'try'),
         )}
         {!isBlocked && <Text dimColor>with Claude Code · at most {money(cfg.maxCost)}</Text>}
       </Box>
@@ -3401,16 +3880,15 @@ async function loopDetails($: Api, el: El, d: Doc, key: string, list: RunRow[]):
             </Box>
             {key in d.graph.loops && (
               <Box>
-                <Button
-                  key="remove-loop"
-                  label="Reset to defaults"
-                  plain
-                  dimColor
-                  onPress={() => {
+                {k.blockButton(
+                  TONE.tools,
+                  'Reset to defaults',
+                  () => {
                     fields.delete(`loop:${key}`)
                     return edit($, { t: 'loop', key, cfg: null }, { note: `Loop ${c.n} is back to the defaults.` })
-                  }}
-                />
+                  },
+                  'remove-loop',
+                )}
               </Box>
             )}
           </Box>
@@ -3457,9 +3935,9 @@ function teamDetails($: Api, el: El, d: Doc, id: string): RenderNode {
         ) : (
           <Box gap={1} flexWrap="wrap" alignItems="center">
             {t.members.map(m => (
-              <Box alignItems="center">
+              <Box key={`member-${m}`} alignItems="center" gap={1}>
                 <Text>{who(d, m)}</Text>
-                <Button key={`unmember-${m}`} label="Remove" plain dimColor onPress={() => put({ ...t, members: t.members.filter(x => x !== m) })} />
+                {k.blockButton(TONE.danger, 'Remove', () => put({ ...t, members: t.members.filter(x => x !== m) }), `unmember-${m}`)}
               </Box>
             ))}
           </Box>
@@ -3468,7 +3946,7 @@ function teamDetails($: Api, el: El, d: Doc, id: string): RenderNode {
           <Select key="add-member" value="" options={[{ value: '', label: 'Add member…' }, ...others.map(n => ({ value: n.id, label: n.agent }))]} onSelect={v => (v ? put({ ...t, members: [...t.members, v] }) : undefined)} />
         ),
       )}
-      <Button key="delete-team" label="Delete" variant="secondary" onPress={() => edit($, { t: 'unteam', id: t.id }, { sel: NO_SEL, sheet: 'none' })} />
+      {k.blockButton(TONE.danger, 'Delete', () => edit($, { t: 'unteam', id: t.id }, { sel: NO_SEL, sheet: 'none' }), 'delete-team')}
     </Box>
   )
 }
@@ -3495,9 +3973,9 @@ function nodesDetails($: Api, el: El, d: Doc, sel: Pick): RenderNode {
         {ids.map(id => who(d, id)).join(', ')}
       </Text>
       {k.row(
-        ids.length > 1 && <Button key="make-council" label="Make council" variant="primary" onPress={() => makeTeam('council')} />,
-        ids.length > 1 && <Button key="make-team" label="Make workforce" variant="secondary" onPress={() => makeTeam('workforce')} />,
-        ids.length > 0 && <Button key="remove-many" label="Remove" variant="secondary" onPress={() => edit($, { t: 'del', nodes: ids, edges: [] }, { sel: NO_SEL, sheet: 'none' })} />,
+        ids.length > 1 && k.blockButton(TONE.search, 'Make council', () => makeTeam('council'), 'make-council'),
+        ids.length > 1 && k.blockButton(TONE.tasks, 'Make workforce', () => makeTeam('workforce'), 'make-team'),
+        ids.length > 0 && k.blockButton(TONE.danger, 'Remove', () => edit($, { t: 'del', nodes: ids, edges: [] }, { sel: NO_SEL, sheet: 'none' }), 'remove-many'),
       )}
       {ids.length > 1 && k.hint('A council asks them all the same question and combines the answers. A workforce splits one piece of work between them.')}
     </Box>
@@ -3689,11 +4167,11 @@ function sideDetails($: Api, el: El, id: string): RenderNode {
       {stateLines(el, side.chat || side.busy ? state : { ...state, text: 'Finished' }, side.chat ? 'A side chat you made from this chat.' : 'A copy of this chat, working in the background.')}
       {k.row(
         side.chat ? (
-          <Button key="open-chat" label="Open chat" variant="primary" onPress={() => openChat($, app, side.label, false)} />
+          k.blockButton(TONE.messaging, 'Open chat', () => openChat($, app, side.label, false), 'open-chat')
         ) : (
-          <Button key="show-work" label="Show its work" variant="primary" onPress={() => viewAgent($, side.id)} />
+          k.blockButton(TONE.messaging, 'Show its work', () => viewAgent($, side.id), 'show-work')
         ),
-        !side.chat && <Button key="back-main" label="Back to this chat" variant="secondary" onPress={() => viewAgent($)} />,
+        !side.chat && k.blockButton(TONE.tools, 'Back to this chat', () => viewAgent($), 'back-main'),
       )}
       {side.brief !== '' &&
         k.section(
@@ -3729,8 +4207,8 @@ function helperDetails($: Api, el: El, id: string): RenderNode {
       {k.head('Subagent', oneLine(hp.label, 80))}
       {stateLines(el, hp.busy ? chatState('working', '') : { text: 'Finished', color: '#8a7f78', more: '' }, tie)}
       {k.row(
-        <Button key={`open-${id}`} label="Show its work" variant="primary" onPress={() => viewAgent($, hp.id)} />,
-        <Button key="back-main" label="Back to this chat" variant="secondary" onPress={() => viewAgent($)} />,
+        k.blockButton(TONE.messaging, 'Show its work', () => viewAgent($, hp.id), `open-${id}`),
+        k.blockButton(TONE.tools, 'Back to this chat', () => viewAgent($), 'back-main'),
       )}
       {hp.brief !== '' &&
         k.section(
@@ -3773,8 +4251,8 @@ function chatDetails($: Api, el: El, id: string): RenderNode {
       {stateLines(el, chatState(c.word, doing), `${tie}.`)}
       {app !== '' &&
         k.row(
-          <Button key="open-chat" label="Open chat" variant="primary" onPress={() => openChat($, app, c.title, false)} />,
-          isMine && <Button key="open-beside" label="Open beside this one" variant="secondary" onPress={() => openChat($, app, c.title, true)} />,
+          k.blockButton(TONE.messaging, 'Open chat', () => openChat($, app, c.title, false), 'open-chat'),
+          isMine && k.blockButton(TONE.messaging, 'Open beside this one', () => openChat($, app, c.title, true), 'open-beside'),
         )}
       {first !== '' &&
         k.section(
@@ -3841,13 +4319,13 @@ function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
             )}
             {isWaiting && <Input key={`note-${r.id}`} value={f.note ?? ''} placeholder="A note for the worker, sent back with the work" onInput={v => void (f.note = v)} onSubmit={v => void (f.note = v)} />}
             {k.row(
-              isWaiting && <Button key={`approve-${r.id}`} label="Approve" variant="primary" onPress={() => actOnRun($, r, 'approve')} />,
-              isWaiting && <Button key={`send-back-${r.id}`} label="Send back" variant="secondary" onPress={() => actOnRun($, r, 'send-back')} />,
-              canPause && <Button key={`pause-${r.id}`} label="Pause" variant="secondary" onPress={() => actOnRun($, r, 'pause')} />,
-              canResume && !r.needsChoice && <Button key={`resume-${r.id}`} label="Resume" variant="secondary" onPress={() => actOnRun($, r, 'resume')} />,
-              canResume && r.needsChoice && <Button key={`redo-${r.id}`} label="Resume: do the step again" variant="secondary" onPress={() => actOnRun($, r, 'redo')} />,
-              canResume && r.needsChoice && <Button key={`accept-${r.id}`} label="Resume: keep the step" variant="secondary" onPress={() => actOnRun($, r, 'accept')} />,
-              (ACTIVE.has(r.status) || r.status === 'interrupted') && <Button key={`stop-${r.id}`} label="Stop" variant="secondary" onPress={() => actOnRun($, r, 'stop')} />,
+              isWaiting && k.blockButton(TONE.work, 'Approve', () => actOnRun($, r, 'approve'), `approve-${r.id}`),
+              isWaiting && k.blockButton(TONE.messaging, 'Send back', () => actOnRun($, r, 'send-back'), `send-back-${r.id}`),
+              canPause && k.blockButton(TONE.tools, 'Pause', () => actOnRun($, r, 'pause'), `pause-${r.id}`),
+              canResume && !r.needsChoice && k.blockButton(TONE.work, 'Resume', () => actOnRun($, r, 'resume'), `resume-${r.id}`),
+              canResume && r.needsChoice && k.blockButton(TONE.work, 'Resume: do the step again', () => actOnRun($, r, 'redo'), `redo-${r.id}`),
+              canResume && r.needsChoice && k.blockButton(TONE.tasks, 'Resume: keep the step', () => actOnRun($, r, 'accept'), `accept-${r.id}`),
+              (ACTIVE.has(r.status) || r.status === 'interrupted') && k.blockButton(TONE.danger, 'Stop', () => actOnRun($, r, 'stop'), `stop-${r.id}`),
             )}
           </Box>
         )
@@ -4053,6 +4531,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt'): Pr
   if (drawn.length) out.push('', '## Drawn between them', '', 'Run these as drawn when the work fits or the person asks for one. You drive them: the agents do not call each other.', ...drawn)
   const checker = has('verifier') ? 'verifier' : ''
   const gate = has('reviewer') ? 'reviewer' : ''
+  const autoCheck = mode.verifierRounds > 0
   out.push(
     '',
     '## How to run work through the team',
@@ -4062,7 +4541,8 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt'): Pr
     '- Dispatch what is larger than that, what an agent here is better at, and searches or research that would fill your context. Choose the cheapest agent whose use fits. When unsure how big a piece is, start with the agent for bounded work and move up only when it fails its check.',
     '- Run independent pieces at the same time: several Agent calls in one message, each with its own write scope, no two writing the same files. An agent marked "up to N at once" can run as that many copies. Do not split one piece of work to use more agents.',
     '- Brief each agent so it can work alone, as it has none of this conversation: the goal, the scope and what is out of scope, the paths and facts it needs, what done looks like, and a check it can run itself.',
-    `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${checker ? ` When a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass, and send its findings back to the same worker (SendMessage) until it passes.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once: give it the goal and the changed files, not your conclusions.` : ''}`,
+    `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${autoCheck ? ` Coding work sent to ${mode.defaultImplementer ? 'implementer, or as a plain Agent call that asks for a change to code or files (which runs as implementer),' : 'implementer'} is checked by the panel's verifier on its own (it starts the verifier after each report, up to ${mode.verifierRounds} round${mode.verifierRounds === 1 ? '' : 's'}, a FAIL going back to the implementer), and its report comes back with the verdict under it: do not start \`verifier\` for that work yourself, and read the verdict before you accept the report. A plain Agent call for research or a question is no coding work: it is not checked.` : ''}${checker ? ` ${autoCheck ? 'For any other worker, when' : 'When'} a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass, and send its findings back to the same worker (SendMessage) until it passes.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once: give it the goal and the changed files, not your conclusions.` : ''}`,
+    ...(has('implementer') || mode.defaultImplementer ? ['- Coding work goes to `implementer`. For big, cross-module or subtle work (a hard bug, numerics, performance, a large refactor) pass model "opus" on the Agent call; for the rest leave the model unset.'] : []),
     '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong. Otherwise hand the work up to the agent named for it above, with the failure evidence.',
     '- Finish with one full check that you run yourself, and tell the person what was verified and what was not.',
     ...(as === 'tool' && modeSentence(mode) ? [`- ${modeSentence(mode)}`] : []),
@@ -4274,13 +4754,18 @@ const open = ($: Api, focus: boolean) => $.ui.open({ id: PANE, title: TITLE, col
 
 const PLUGIN_NAME = 'agentgraph-panel'
 /** What a plain Agent call (general-purpose) is started as. */
-const IMPL_DEFAULT = `${PLUGIN_NAME}:impl-openai`
-const IMPL_TYPES = new Set([`${PLUGIN_NAME}:impl-openai`, `${PLUGIN_NAME}:impl-claude`, `${PLUGIN_NAME}:impl-hard`])
+const IMPL_DEFAULT = `${PLUGIN_NAME}:${IMPLEMENTER}`
+const IMPL_TYPES = new Set([IMPL_DEFAULT])
 const VERIFIER_TYPE = `${PLUGIN_NAME}:verifier`
 const ROUNDS_DEFAULT = 3
 const ROUNDS_MAX = 10
 /** How long the loop waits for one agent's answer before it gives up on it. */
 const WAIT_MS = 30 * 60_000
+/**
+ * How long one call of the wait tool holds. A hook's own time is bounded to 10 s, and awaiting a promise or a timer counts as
+ * its own time, so the tool holds well under that and the loop calls it again, slice after slice, until the agent answers.
+ */
+const WAIT_SLICE_MS = 7000
 const TASK_CHARS = 8000
 const REPORT_CHARS = 6000
 const FINDINGS_CHARS = 4000
@@ -4308,7 +4793,7 @@ let mode: Mode = modeOf(undefined)
 /** The line under the toolbar while nothing else is said: how this panel changes the subagents Claude starts, in plain words. */
 const modeLine = (m: Mode) =>
   [
-    m.defaultImplementer ? 'New subagents work as implementers' : 'New subagents run as Claude starts them',
+    m.defaultImplementer ? 'Coding subagents work as the implementer' : 'New subagents run as Claude starts them',
     m.verifierRounds > 0 ? `a verifier checks their work, up to ${plural(m.verifierRounds, 'time')}` : 'no verifier check',
   ].join(' · ')
 
@@ -4318,10 +4803,75 @@ const tokens = (v: number) => (v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1000
 /** The sentence Claude is told, in the graph tool's description and its show text; '' with both off. */
 function modeSentence(m: Mode): string {
   const parts = [
-    ...(m.defaultImplementer ? ['a plain Agent call (general-purpose) runs as agentgraph-panel:impl-openai, the default implementer, which has no web tools'] : []),
-    ...(m.verifierRounds > 0 ? [`the report of impl-openai, impl-claude or impl-hard is held while a verifier checks it, up to ${m.verifierRounds} round${m.verifierRounds === 1 ? '' : 's'}, a FAIL going back to a new pass of the same implementer, so you need not start a verifier for those yourself`] : []),
+    ...(m.defaultImplementer ? ['a plain Agent call (general-purpose) that asks for a change to code or files runs as agentgraph-panel:implementer, which has no web tools; one for research or a question stays as it is'] : []),
+    ...(m.verifierRounds > 0 ? [`the report of implementer is held while the panel's verifier loop checks it on its own, up to ${m.verifierRounds} round${m.verifierRounds === 1 ? '' : 's'}, a FAIL going back to a new pass of the same implementer, and it reaches you with the verdict under it`] : []),
   ]
-  return parts.length ? `In this panel ${parts.join('; ')}.` : ''
+  if (parts.length === 0) return ''
+  const send = `send coding work ${m.defaultImplementer ? 'as a plain Agent call or ' : ''}to implementer (pass model "opus" for big, cross-module or subtle work) and brief it with the check it must run${m.verifierRounds > 0 ? ', do not start a verifier for it yourself, and read the verdict under its report before you accept it' : ''}`
+  return `In this panel ${parts.join('; ')}; ${send}.`
+}
+
+/** A brief that says the whole task changes nothing: read-only, no code, no edits. A denial of one verb (`do not edit the tests`, `fix nothing`) is read in its own clause instead. */
+const READ_ONLY =
+  /\b(?:read[- ]only|research only|investigate only|(?:plan|draft|doc|docs|design|analysis|options|summary|report|list) only|no code\b|no (?:code )?(?:changes|edits)|(?:just|only) (?:find|search|look|read|explain|report|answer|summari[sz]e|review|list|tell))\b/
+/** Verbs that ask for a change on their own; ANY ask for one with any object after them in the clause; the rest only with a file or a part of a program. */
+const ALWAYS = /^(?:implement|refactor|migrate|rewrite|fix|patch|optimi[sz]e|speed up|tune|bump|wire up|hook up|turn (?:on|off)|enable|disable)$/
+const ANY = /^(?:add|rename|update|edit|change|modify|remove|delete|improve)$/
+const VERBS = new RegExp(
+  `\\b(${ALWAYS.source.slice(4, -2)}|${ANY.source.slice(4, -2)}|insert|append|write|create|build|generate|drop|move|replace|adjust|tweak|set|configure|convert|extract|port|upgrade|downgrade|comment out|clean up|simplify|reformat|document|stop|hook|make)\\b`,
+  'g',
+)
+/** Something that is code or a file: a file name or path, or a word for a part of a program. */
+const THING =
+  /(?:^|[\s`'"(])[\w@./-]*\.(?:py|tsx?|jsx?|mjs|cjs|json|ya?ml|toml|md|rs|go|java|kt|swift|cc?|cpp|hpp?|rb|php|sh|css|scss|html|sql|txt|cfg|ini|lock|xml)\b|[\w.-]+\/[\w./-]*|\b(?:code|tests?|functions?|class(?:es)?|modules?|scripts?|components?|endpoints?|handlers?|methods?|features?|migrations?|configs?|hooks?|commands?|flags?|options?|fields?|columns?|tables?|apis?|comments?|docstrings?|imports?|dependenc(?:y|ies)|versions?|timeouts?|caches?|loggers?|quer(?:y|ies)|loops?|parsers?|routers?|variables?|constants?|settings?|defaults?|schemas?|routes?|readme|files?|folders?|director(?:y|ies)|packages?|lint|types?|interfaces?|dockerfile|makefile|pipeline|workflow|spec|snapshots?|call sites?)\b/
+/** What `make` asks for: a result in the code (`make the tests pass`, `make it faster`). */
+const MAKE_RESULT = /\b(?:pass(?:es)?|green|compil(?:e|es)|faster|quicker|slower|smaller|bigger|cleaner|shorter|simpler|safer|stricter|readable|robust|idempotent|async|deterministic|blue|red|green|black|white|gr[ae]y|yellow|orange|purple|pink|bold|larger|wider|taller|visible|hidden|disabled|optional|required|configurable)\b/
+/** Before a verb: it is a noun, a participle or a question about it (`the fix`, `is set`, `how to fix`), not an ask. */
+const NOT_AN_ASK = /(?:\b(?:is|are|was|were|be|been|being|has|have|had|the|a|an|this|that|these|those|my|your|our|its|their|any|one|quick|small|minimal|simple|proposed|possible|bug|hot|same|if|did|does|which|who)|\b(?:how|what|where|when|why|whether)(?:\s+to)?)\s+$/
+/** Before a verb, within a few words: the verb is denied (`do not fix`, `without touching`, `you may not write`). */
+const DENIED_BEFORE = /\b(?:do not|don'?t|dont|never|no|not|without|nothing|may not|must not|cannot|can'?t|won'?t|shouldn'?t|should not)\b(?:\s+[\w'-]+){0,3}\s*$/
+/** After a verb: it has nothing to act on (`fix nothing`, `implement none`). */
+const NOTHING_AFTER = /^\s*(?:nothing|none|no\b)/
+
+/** A sentence that is only a denial over all files or code (`do not change any files.`): the whole task is read-only, like READ_ONLY. One that names a part (`edit nothing in src`) is not. */
+const WHOLE_DENIAL = /^\s*(?:you\s+)?(?:do not|don'?t|dont|never|may not|must not|cannot|can'?t|should not|shouldn'?t|will not|won'?t) (?:change|edit|modify|touch|write|alter|create|update) any (?:files?|code)\s*[.!]?\s*$/
+/** After a verb: a person is the whole object (`update me`, `update the team on it`), so nothing is changed; `update the user's avatar` is not. */
+const PERSON = /^\s*(?:me|us|you|them|him|her|everyone|the (?:user|team))(?=\s*(?:$|[.,;:!)]|(?:and|to|on|about|if|when|so|that|with|for|in)\b))/
+
+/** The start of a question that is a polite ask (`can you fix it?`), not a question about the code. */
+const POLITE = /^\s*(?:please\b|(?:can|could|would|will) you\b)/
+
+/**
+ * Whether a plain Agent call's brief is coding work: it asks for a change to code or files. When unclear it is not: a
+ * wrongly plain call only loses a verifier run, a wrongly coded one starts a verifier on research.
+ * 1. A brief that says the whole task is read-only (`read-only`, `no code`, `no edits`, or a sentence that only says `do not
+ *    change any files`) is not coding, whatever else it says.
+ * 2. Otherwise the brief is cut into sentences (at `.`, `!`, `?`, `;` and new lines) and clauses (at `,`). A sentence that
+ *    ends in `?` is a question and asks for nothing (unless it opens with `can you`, `please`...). A brief is coding when
+ *    one clause has a change-asking verb that is no noun or participle (`the fix`, `is set`, `how to fix`), is not denied (`do not fix`,
+ *    `fix nothing`) and asks for something: a verb like fix, implement, refactor, optimize or bump needs no more; add,
+ *    rename, update, edit, change, remove, delete and improve need an object after them in the clause (a person, `update me`, is none); stop needs
+ *    `from <verb>ing`; one like set, convert, write, document or make needs a file or a part of a program in its clause
+ *    (or a result for make). A denial (`do not edit the tests`, `edit nothing in src`) only cancels its own verb, so
+ *    another clause (`but add a test file`) still makes the brief coding. `don't hesitate to` is no denial.
+ * Research, a question or a search has no such clause, so it stays a plain helper with no verifier.
+ */
+export function isCodingBrief(description: string | undefined, prompt: string | undefined): boolean {
+  const text = `${description ?? ''}\n${prompt ?? ''}`.toLowerCase().replace(/\b(?:do not|don'?t|dont) (?:hesitate|forget) to\b/g, 'please')
+  if (READ_ONLY.test(text)) return false
+  const sentences = text.split(/[;\n]+|(?<=[.!?])\s+/)
+  if (sentences.some(x => WHOLE_DENIAL.test(x))) return false
+  for (const sentence of sentences) {
+    if (/\?\s*$/.test(sentence) && !POLITE.test(sentence)) continue
+    for (const clause of sentence.split(/,\s+/)) for (const m of clause.matchAll(VERBS)) {
+      const before = clause.slice(0, m.index)
+      const after = clause.slice(m.index + m[0].length)
+      if (NOT_AN_ASK.test(before) || DENIED_BEFORE.test(before) || NOTHING_AFTER.test(after)) continue
+      const verb = m[1]!
+      if (ALWAYS.test(verb) || (ANY.test(verb) && /\w/.test(after) && !PERSON.test(after)) || (verb === 'stop' ? /\bfrom \w+ing\b/.test(after) : verb === 'make' ? MAKE_RESULT.test(after) || (/\bwork(?:s)?\b/.test(after) && THING.test(after)) : verb === 'hook' ? /\b(?:into|onto)\b/.test(after) : THING.test(after))) return true
+    }
+  }
+  return false
 }
 
 /** Whether the model's own Agent tool started a plain general-purpose agent: not a fork, a workflow's, a resume, a teammate, or another plugin's spawn. */
@@ -4336,7 +4886,7 @@ function keep<K, V>(m: Map<K, V>, k: K, v: V, max: number) {
 }
 
 /** What each implementer was asked, by agent id: the verifier is shown it. */
-const tasks = new Map<string, { prompt: string; call: string }>()
+const tasks = new Map<string, { prompt: string; call: string; model?: string }>()
 /** Agents this plugin started for a loop (a verifier, a new pass): their reports are not looped on again. */
 const mine = new Set<string>()
 /** What a loop waits on, by agent id: the `turn.complete` hook resolves it. */
@@ -4422,54 +4972,88 @@ export function heardTurn(id: string, e: { answer: string; reason: string; isAbo
   else keep(answers, id, r, LOOP_KEPT)
 }
 
-/** The answer of the agent `id`, or why there is none: never waits past `ms`, and never hangs. */
-export function waitFor($: Api, id: string, ms: number): Promise<Answered> {
+/** What a slice of the wait answers when the agent has not: the loop calls the tool again. */
+type Pending = { ok: false; pending: true }
+const PENDING: Pending = { ok: false, pending: true }
+
+/** The answer of the agent `id`, or `onTimeout()` at `ms`: it waits no longer than `ms` (a hook's own time is bounded, so `ms` is a slice). */
+function hear<T>($: Api, id: string, ms: number, onTimeout: () => T): Promise<Answered | T> {
   const early = answers.get(id)
   if (early) {
     answers.delete(id)
     return Promise.resolve(early)
   }
-  return new Promise<Answered>(resolve => {
+  return new Promise<Answered | T>(resolve => {
     let timer: { cancel: () => void } | undefined
-    const done = (r: Answered) => {
-      timer?.cancel()
+    // A waiter that ends with no answer leaves no entry: a later answer is kept in `answers` for the next slice.
+    const done = (r: Answered | T) => {
       if (waiters.get(id) === done) waiters.delete(id)
       resolve(r)
+      try {
+        timer?.cancel()
+      } catch {
+        // The wait is answered already; a timer that will not cancel changes nothing.
+      }
     }
-    waiters.set(id, done)
+    waiters.set(id, done as (r: Answered) => void)
     try {
-      timer = $.clock.after(ms, () => done({ ok: false, why: `no answer within ${Math.max(1, Math.round(ms / 60_000))} minutes` }))
+      timer = $.clock.after(ms, () => done(onTimeout()))
     } catch (err) {
       done({ ok: false, why: `no timer to wait with: ${err instanceof Error ? err.message : String(err)}` })
     }
   })
 }
 
+/** One slice of a wait: the answer, or `PENDING` after `ms` (a slice, well under a hook's own 10 s) with no waiter left behind. */
+export function waitSlice($: Api, id: string, ms: number = WAIT_SLICE_MS): Promise<Answered | Pending> {
+  return hear($, id, Math.min(ms, WAIT_SLICE_MS), () => PENDING)
+}
+
 const WAIT_TOOL = 'verifier_wait'
 const WAIT_TOOL_FULL = 'mcp__agentgraph-panel__verifier_wait'
 const WAIT_TOOL_MATCH = /^mcp__agentgraph-panel__verifier_wait$/
-const WAIT_TOOL_DESCRIPTION = 'Internal to the agentgraph-panel verifier loop: holds until a subagent that loop started has answered. It takes no part in your work; do not call it.'
+const WAIT_TOOL_DESCRIPTION = 'Internal to the agentgraph-panel verifier loop: holds a few seconds for a subagent that loop started to answer, and says if it has not yet. It takes no part in your work; do not call it.'
 const WAIT_TOOL_SCHEMA = { type: 'object', properties: { agent_id: { type: 'string' }, timeout_ms: { type: 'integer' } }, required: ['agent_id'] }
 
 /**
- * The answer of an agent the loop started. A hook's own time is bounded (10 s), and waiting in it would use that up, so the
- * wait is the body of this plugin's own tool, which no bound holds, called with `$.tool.call`: a `$` call in flight costs
- * the calling hook nothing. Where that call is refused or fails, the wait is made in the hook as it stands, for as long as
- * the hook is let run.
+ * The answer of an agent the loop started, in slices. A hook's own time is bounded (10 s) and awaiting a promise or a timer
+ * in it counts, so the wait is the body of this plugin's own tool, which holds one slice (`WAIT_SLICE_MS`) and answers
+ * `pending` if the agent has not; this calls it again and again with `$.tool.call`, a `$` call in flight costing the calling
+ * hook nothing, until the agent answers, the tool fails or is refused, or `ms` have passed. There is no fallback wait in the
+ * hook: it is bound by the same 10 s, so a refused tool is a failure with its reason.
  */
-async function waitHeld($: Api, id: string, ms: number): Promise<Answered> {
-  try {
-    const got = (await $.tool.call({ tool: WAIT_TOOL_FULL, agent_id: id, timeout_ms: ms } as never)) as { deny?: string; result?: unknown }
-    if (got.deny === undefined && typeof got.result === 'string') {
-      const r = JSON.parse(got.result) as Partial<Answered>
-      if (r.ok === true && typeof r.answer === 'string') return { ok: true, answer: r.answer }
-      if (r.ok === false && typeof r.why === 'string') return { ok: false, why: r.why }
+export async function waitHeld($: Api, id: string, ms: number, slice: number = WAIT_SLICE_MS): Promise<Answered> {
+  const clock = async () => {
+    try {
+      const n = Number(await $.clock.now())
+      return Number.isFinite(n) ? n : undefined
+    } catch {
+      return undefined
     }
-    void log($, [`verifier loop: the wait tool gave no usable answer (${got.deny ?? 'unreadable'}); waiting in the hook`]).catch(() => undefined)
-  } catch (err) {
-    void log($, [`verifier loop: the wait tool failed (${err instanceof Error ? err.message : String(err)}); waiting in the hook`]).catch(() => undefined)
   }
-  return waitFor($, id, ms)
+  const start = await clock()
+  for (let n = 1; ; n++) {
+    let got: { deny?: string; result?: unknown }
+    try {
+      got = (await $.tool.call({ tool: WAIT_TOOL_FULL, agent_id: id, timeout_ms: slice } as never)) as { deny?: string; result?: unknown }
+    } catch (err) {
+      return { ok: false, why: `the wait tool failed: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    if (got.deny !== undefined) return { ok: false, why: `the wait tool was refused: ${got.deny}` }
+    let r: (Partial<Answered> & { pending?: boolean }) | undefined
+    try {
+      r = typeof got.result === 'string' ? (JSON.parse(got.result) as typeof r) : undefined
+    } catch {
+      r = undefined
+    }
+    if (r?.ok === true && typeof r.answer === 'string') return { ok: true, answer: r.answer }
+    if (r?.ok === false && typeof r.why === 'string') return { ok: false, why: r.why }
+    if (!(r?.ok === false && r.pending === true)) return { ok: false, why: 'the wait tool gave no usable answer' }
+    // A slice that ended with no answer: the clock, or at least the slices waited so far, says whether the time is up.
+    const now = await clock()
+    const waited = Math.max(start !== undefined && now !== undefined ? now - start : 0, n * slice)
+    if (waited >= ms) return { ok: false, why: `no answer within ${Math.max(1, Math.round(ms / 60_000))} minutes` }
+  }
 }
 
 /**
@@ -4491,7 +5075,7 @@ function drawAgent($: Api, type: string, id: string | undefined, label: string, 
 }
 
 /** Starts an agent for the loop and waits for its answer. */
-async function spawnAndWait($: Api, input: { subagentType: string; description: string; prompt: string }, onId?: (id: string) => void): Promise<Answered> {
+async function spawnAndWait($: Api, input: { subagentType: string; description: string; prompt: string; model?: string }, onId?: (id: string) => void): Promise<Answered> {
   try {
     const got = await $.agent.spawn(input)
     if (got.deny !== undefined) return { ok: false, why: `${shortType(input.subagentType)} was refused: ${got.deny}` }
@@ -4515,29 +5099,70 @@ async function spawnAndWait($: Api, input: { subagentType: string; description: 
 
 const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)} [cut]` : text)
 
-/** The verdict on the first non-empty line: `PASS` or `FAIL`, in bold, after a label or not; anything else is unclear. */
-export function verdictOf(answer: string): 'PASS' | 'FAIL' | undefined {
-  const first = answer.split('\n').find(l => l.trim() !== '') ?? ''
+/** A verdict word joined straight to another by `|`, `/`, a comma or `or`: a list of choices, as in a copied template. */
+const CHOICES = /\b(?:PASS|FAIL|UNVERIFIABLE)\b[\s`*_\])]*(?:\|+|\/|,|\bor\b|\(\s*or\b)[\s`*_[(]*(?:or\s+)?\b(?:PASS|FAIL|UNVERIFIABLE)\b/i
+/** A verdict word that ends its line on such a separator: a template that goes on in the next line. */
+const CHOICES_TRAIL = /\b(?:PASS|FAIL|UNVERIFIABLE)\b[\s`*_\])]*(?:\|+|\/|,|\bor\b)\s*$/i
+const isTemplate = (l: string) => CHOICES.test(l) || CHOICES_TRAIL.test(l)
+
+/** A bare verdict word that spoils a PASS: uppercase only, so prose like "the tests fail now and pass later" is no such word. */
+const BAD = /\b(?:FAIL|UNVERIFIABLE)\b/
+/** An inflected failure word in any case ("3 failed", "fails", "2 failures", "1 failing"), except as a count of none ("0 failed", "no failures"). */
+const BAD_INFLECTED = /(?<!\b(?:0|no) )\b(?:failed|fails|failures?|failing)\b/i
+const VERDICT_LINE = /^[\s>*_`#\-[(]*verdict\b[\s:=*_`-]*(PASS|FAIL|UNVERIFIABLE)(?![\w-])/i
+
+/**
+ * The verdict: `PASS`, `FAIL` or `UNVERIFIABLE`.
+ * 1. The first non-empty line decides when it starts with one (in bold, after a `Verdict:`-style label or not) and does
+ *    not list the verdict words as choices (a copied template). A template first line that starts with FAIL or
+ *    UNVERIFIABLE is unclear; one that starts with PASS goes on to 2.
+ * 2. Otherwise the first `Verdict:` line that is no template decides, so a `<verdict>` block on its own is read.
+ * A FAIL or UNVERIFIABLE stands. A PASS, from 1 or 2, counts only when no line of the answer says FAIL or UNVERIFIABLE
+ * in uppercase, or failed, fails, failure, failures or failing in any case (but not directly after "0 " or "no ", as in "0 failed"
+ * or "no failures"), and no template line names fail or unverifiable in any case; a PASS with such a line is unclear, so
+ * the loop stops and the answer is never a PASS. A lowercase bare "fail" is no such word. Anything else is unclear.
+ */
+export function verdictOf(answer: string): 'PASS' | 'FAIL' | 'UNVERIFIABLE' | undefined {
+  const lines = answer.split('\n')
+  const first = lines.find(l => l.trim() !== '') ?? ''
+  const clean = () => !lines.some(l => (isTemplate(l) ? /fail|unverifiable/i.test(l) : BAD.test(l) || BAD_INFLECTED.test(l)))
   const line = first
     .replace(/^[\s>*_`#\-[(]+/, '')
     .replace(/^(?:final\s+)?(?:verdict|result|status|outcome)\b[\s:=*_`-]*/i, '')
-  const m = /^(PASS|FAIL)(?![\w-])/.exec(line)
-  return m ? (m[1] as 'PASS' | 'FAIL') : undefined
+  const m = /^(PASS|FAIL|UNVERIFIABLE)(?![\w-])/.exec(line)
+  if (m) {
+    if (!isTemplate(first)) return m[1] === 'PASS' ? (clean() ? 'PASS' : undefined) : (m[1] as 'FAIL' | 'UNVERIFIABLE')
+    if (m[1] !== 'PASS') return undefined
+  }
+  for (const l of lines) {
+    if (isTemplate(l)) continue
+    const f = VERDICT_LINE.exec(l)
+    if (!f) continue
+    const v = f[1]!.toUpperCase() as 'PASS' | 'FAIL' | 'UNVERIFIABLE'
+    return v === 'PASS' && !clean() ? undefined : v
+  }
+  return undefined
 }
 
-const verifierPrompt = (type: string, task: string, report: string, k: number) =>
+/** The implementer's report with why the verifier loop threw: a failed loop is never silent. */
+export const loopFailed = (report: string, why: string) => `${report}\n\n---\nagentgraph-panel verifier loop could not run: ${why}.\n`
+
+/** A report whose `Status:` line says BLOCKED, in a bullet or in bold (`- **Status:** BLOCKED`); `Status: PASS | BLOCKED` is no such line. */
+const BLOCKED_REPORT = /^[\s>*_-]*status\b[\s:*_]*BLOCKED\b/im
+
+const verifierPrompt = (type: string, task: string, report: string, k: number, rounds: number) =>
   [
-    `You check pass ${k} of ${shortType(type)} in a work/check loop (round ${k}). You did not write the work and you do not fix it.`,
+    `You check pass ${k} of ${shortType(type)} in a work/check loop (round ${k} of ${rounds}). You did not write the work and you do not fix it.`,
     '',
     "## The implementer's task",
-    task === '' ? "(not recorded: judge by the implementer's report, and say so)" : cut(task, TASK_CHARS),
+    task === '' ? "(not recorded: rerun the checks the implementer's report names; if none can be run, answer UNVERIFIABLE)" : cut(task, TASK_CHARS),
     '',
     '## What the implementer reported',
     cut(report, REPORT_CHARS),
     '',
     '## What to do',
     'Rerun the checks the task names, audit the changed files against the task\'s scope, and read the change against its criteria. Edit nothing.',
-    'The first line of your answer is exactly PASS or FAIL. Then the evidence: what you ran and what it printed, and for a FAIL each thing that is missing or out of scope.',
+    'The first line of your answer is exactly PASS, FAIL or UNVERIFIABLE (UNVERIFIABLE only when you cannot run the check, with the reason). Then the `<verdict>` block your agent file describes: the evidence, what you ran and what it printed, and for a FAIL each thing that is missing or out of scope, each one something the implementer can act on without asking. A PASS answer must not use the words FAIL, FAILED or UNVERIFIABLE on any line, because the panel reads such a line as an unclear verdict and stops.',
   ].join('\n')
 
 const retryPrompt = (task: string, k: number, findings: string, report: string) =>
@@ -4568,7 +5193,7 @@ function said($: Api, call: string | undefined, text: string) {
 
 /** What the loop needs of its world: start an agent and have its answer, and say how far it is. */
 export type LoopDeps = {
-  run: (input: { subagentType: string; description: string; prompt: string }) => Promise<Answered>
+  run: (input: { subagentType: string; description: string; prompt: string; model?: string }) => Promise<Answered>
   say: (text: string) => void
   /** What the check is at, for the canvas: each round's verifier, a pass sent back, the end. */
   mark?: (m: { phase: CheckPhase; round: number; max: number }) => void
@@ -4579,7 +5204,7 @@ export type LoopDeps = {
  * same implementer, until PASS, the rounds are used, or something cannot run. The text it answers always holds the
  * implementer's latest report.
  */
-export async function runVerifierLoop(deps: LoopDeps, type: string, task: string, first: string, rounds: number): Promise<string> {
+export async function runVerifierLoop(deps: LoopDeps, type: string, task: string, first: string, rounds: number, model?: string): Promise<string> {
   const who = shortType(type)
   let report = first
   let findings = ''
@@ -4600,7 +5225,7 @@ export async function runVerifierLoop(deps: LoopDeps, type: string, task: string
     round = k
     mark('verify')
     deps.say(`verifier round ${k}: checking ${who}`)
-    const v = await deps.run({ subagentType: VERIFIER_TYPE, description: `verify ${who} pass ${k}`, prompt: verifierPrompt(type, task, report, k) })
+    const v = await deps.run({ subagentType: VERIFIER_TYPE, description: `verify ${who} pass ${k}`, prompt: verifierPrompt(type, task, report, k, rounds) })
     if (!v.ok) return stop(`round ${k}: ${v.why}`)
     const verdict = verdictOf(v.answer)
     if (verdict === 'PASS') {
@@ -4609,7 +5234,8 @@ export async function runVerifierLoop(deps: LoopDeps, type: string, task: string
       return `${report}\n\n---\nagentgraph-panel verifier loop: PASS after ${k} round(s).\n${cut(v.answer.trim(), FOOTER_CHARS)}\n`
     }
     findings = v.answer
-    if (verdict !== 'FAIL') return stop(`round ${k}: the verifier's first line was neither PASS nor FAIL`)
+    if (verdict === 'UNVERIFIABLE') return stop(`round ${k}: the verifier could not run the check (UNVERIFIABLE)`)
+    if (verdict !== 'FAIL') return stop(`round ${k}: no PASS, FAIL or UNVERIFIABLE verdict was found in the verifier's answer`)
     if (k >= rounds) {
       mark('fail')
       deps.say(`verifier round ${k}: FAIL, no rounds left`)
@@ -4617,7 +5243,7 @@ export async function runVerifierLoop(deps: LoopDeps, type: string, task: string
     }
     mark('fix')
     deps.say(`verifier round ${k}: FAIL, sending back to ${who}`)
-    const r = await deps.run({ subagentType: type, description: `${who} pass ${k + 1}`, prompt: retryPrompt(task, k, findings, report) })
+    const r = await deps.run({ subagentType: type, description: `${who} pass ${k + 1}`, prompt: retryPrompt(task, k, findings, report), ...(model ? { model } : {}) })
     if (!r.ok) return stop(`${who} pass ${k + 1}: ${r.why}`)
     report = r.answer
   }
@@ -4744,25 +5370,25 @@ export const register: Register = (on, options) => {
   // itself is a subagent: an agent of the team joins the planets, and anything else (a copy of itself, a built-in
   // type) is a helper by the sun while it works.
   on('agent.spawn', async ($, e, next) => {
-    // A plain Agent call (general-purpose) from the model starts as the default implementer, a verifier checking its work;
+    // A plain Agent call (general-purpose) from the model that asks for a change to code or files starts as the implementer, a verifier checking its work;
     // if the engine refuses that or it throws, the spawn goes ahead as it was asked.
     let a: SpawnIn = e
     let got: Awaited<ReturnType<typeof next>> | undefined
-    if (mode.defaultImplementer && isPlainAgentCall(e, next.origin?.plugin)) {
+    if (mode.defaultImplementer && isPlainAgentCall(e, next.origin?.plugin) && isCodingBrief(e.description, e.prompt)) {
       const swapped = { ...e, subagentType: IMPL_DEFAULT }
-      said($, e.tool_use_id, `agentgraph-panel: started as impl-openai, the default implementer;${mode.verifierRounds > 0 ? ' a verifier checks its work.' : ' no verifier (verifierRounds is 0).'} Off: set defaultImplementer to false in this plugin's options (/config).`)
+      said($, e.tool_use_id, `agentgraph-panel: started as implementer, the default for coding work;${mode.verifierRounds > 0 ? ' a verifier checks its work.' : ' no verifier (verifierRounds is 0).'} Off: set defaultImplementer to false in this plugin's options (/config).`)
       try {
         const r = await next(swapped)
         if (r.deny === undefined) {
           got = r
           a = swapped
-        } else said($, e.tool_use_id, `agentgraph-panel: impl-openai was refused (${r.deny}); started as general-purpose, as asked.`)
+        } else said($, e.tool_use_id, `agentgraph-panel: implementer was refused (${r.deny}); started as general-purpose, as asked.`)
       } catch (err) {
-        said($, e.tool_use_id, `agentgraph-panel: impl-openai failed (${err instanceof Error ? err.message : String(err)}); started as general-purpose, as asked.`)
+        said($, e.tool_use_id, `agentgraph-panel: implementer failed (${err instanceof Error ? err.message : String(err)}); started as general-purpose, as asked.`)
       }
     }
     got ??= await next(e)
-    if (got.agentId && IMPL_TYPES.has(a.subagentType)) keep(tasks, got.agentId, { prompt: a.prompt, call: a.tool_use_id }, LOOP_KEPT)
+    if (got.agentId && IMPL_TYPES.has(a.subagentType)) keep(tasks, got.agentId, { prompt: a.prompt, call: a.tool_use_id, ...(typeof a.model === 'string' && a.model !== '' ? { model: a.model } : {}) }, LOOP_KEPT)
     try {
       const isFork = a.fork === true || a.subagentType === 'fork'
       const at = Number(await $.clock.now().catch(() => 0)) || 0
@@ -4791,6 +5417,11 @@ export const register: Register = (on, options) => {
     if (!IMPL_TYPES.has(e.subagentType) || e.status !== 'completed' || mode.verifierRounds < 1 || mine.has(e.agentId)) return next(e)
     const base = await next(e)
     if (base.consumed !== undefined) return base
+    // An implementer that stopped on purpose is not sent a verifier: BLOCKED has nothing to check yet.
+    if (typeof e.text === 'string' && BLOCKED_REPORT.test(e.text)) {
+      tasks.delete(e.agentId)
+      return { ...base, text: `${e.text}\n\n---\nagentgraph-panel verifier loop: not run, the implementer reported BLOCKED.\n` }
+    }
     try {
       const task = tasks.get(e.agentId)
       const key = e.agentId
@@ -4800,10 +5431,11 @@ export const register: Register = (on, options) => {
         say: text => said($, task?.call, text),
         mark: m => void markCheck($, key, m),
       }
-      return { text: await runVerifierLoop(deps, e.subagentType, task?.prompt ?? '', e.text, mode.verifierRounds) }
+      return { text: await runVerifierLoop(deps, e.subagentType, task?.prompt ?? '', e.text, mode.verifierRounds, task?.model) }
     } catch (err) {
-      void log($, [`verifier loop failed: ${err instanceof Error ? err.message : String(err)}`]).catch(() => undefined)
-      return base
+      const why = err instanceof Error ? err.message : String(err)
+      void log($, [`verifier loop failed: ${why}`]).catch(() => undefined)
+      return { ...base, text: loopFailed(typeof e.text === 'string' ? e.text : '', why) }
     } finally {
       tasks.delete(e.agentId)
     }
@@ -4838,12 +5470,13 @@ export const register: Register = (on, options) => {
     }
   }).catch(() => ({ deny: 'The graph tool failed; the panel log has why.' }))
 
-  // The body of the verifier loop's wait: it answers once the agent the loop started has, or at the time given.
+  // One slice of the verifier loop's wait: it answers once the agent the loop started has, or `pending` after a slice at most
+  // (this hook's own time is bounded to 10 s), and the loop calls it again.
   on('tool.run', { tool: WAIT_TOOL_MATCH }, async ($, e) => {
     const { agent_id: id, timeout_ms: ms } = e as unknown as { agent_id?: unknown; timeout_ms?: unknown }
     if (typeof id !== 'string' || !mine.has(id) || waiters.has(id)) return { result: JSON.stringify({ ok: false, why: 'nothing of the verifier loop waits on that agent' }) }
-    const wait = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? Math.min(ms, 2 * WAIT_MS) : WAIT_MS
-    return { result: JSON.stringify(await waitFor($, id, wait)) }
+    const slice = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? Math.min(ms, WAIT_SLICE_MS) : WAIT_SLICE_MS
+    return { result: JSON.stringify(await waitSlice($, id, slice)) }
   }).catch(() => ({ result: JSON.stringify({ ok: false, why: 'the wait failed' }) }))
 
   on('command.run', { command: 'agentgraph' }, async $ => {
@@ -4853,10 +5486,11 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'AbovePrompt' }, ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
-    const { Box, Button } = $.ui.resolve(e)
+    const el = $.ui.resolve(e) as unknown as El
+    const { Box } = el
     return (
       <Box gap={1} alignItems="center">
-        <Button key="open-graph" label="Agent graph" variant="secondary" onPress={async () => void (await open($, true))} />
+        {kit($, el).blockButton(TONE.tools, 'Agent graph', async () => void (await open($, true)), 'open-graph')}
       </Box>
     )
   })
@@ -4912,14 +5546,24 @@ export const register: Register = (on, options) => {
     const el = withFields($.ui.resolve(e) as unknown as El)
     const { Box, Text, Button, Client } = el
     const isMono = await takesMono($)
+    const blocks = kit($, el)
     // On the desktop the canvas draws its scene as one SVG, shown under it here; the terminal draws it in cells.
     vectorOn = e.surface === 'desktop' && isMono
     const Svg = vectorOn ? ($.ui.resolve(e) as unknown as Elements['desktop']).Svg : undefined
     const sc = vectorOn && scene && scene.nonce === lastNonce && scene.svg !== '' ? scene : undefined
     const p = await where($)
     const body = e.props.scroll?.bodyRows ?? 30
-    // The canvas first: all but the graph row, the toolbar and a line under it; half, with a sheet open under it.
-    fullRows = Math.max(12, body - 3)
+    // The canvas first: all but the graph row, the toolbar and the line under it; half, with a sheet open under it.
+    // The toolbar's blocks are 3 rows each (a border above and below), so it takes more where the pane is too narrow for one line.
+    const toolbar = [
+      ...(vectorOn ? ['Zoom out', 'Zoom in'] : []),
+      'Fit',
+      ...(isMono ? ['3D view'] : []),
+      'Add agent',
+      'Runs',
+    ]
+    const toolLines = toolbarLines(toolbar, e.props.bodyColumns)
+    fullRows = Math.max(12, body - 2 - toolbarRows(toolLines))
     const rows = u.sheet === 'none' ? fullRows : Math.max(10, Math.round(body * 0.5))
     paneTop = e.props.scroll?.offset ?? 0
     canvasAt = { top: 1, rows: u.fault === '' ? rows : 0 }
@@ -4972,17 +5616,17 @@ export const register: Register = (on, options) => {
         ) : (
           <Box gap={1} alignItems="center" height={rows}>
             {retryTimer ? <Text dimColor>The canvas was slow to start. Starting it again…</Text> : <Text color={WARN}>The canvas stopped ({u.fault}).</Text>}
-            <Button key="restart" label={retryTimer ? 'Start it now' : 'Start it again'} variant="secondary" onPress={() => restart($)} />
+            {blocks.blockButton(TONE.work, retryTimer ? 'Start it now' : 'Start it again', () => restart($), 'restart')}
           </Box>
         )}
         {u.fault === '' && (
-          <Box key="tools" gap={2} alignItems="center" flexWrap="wrap">
-            {vectorOn && <Button key="zoom-out" label="Zoom out" plain dimColor onPress={() => press('zoomOut')} />}
-            {vectorOn && <Button key="zoom-in" label="Zoom in" plain dimColor onPress={() => press('zoomIn')} />}
-            <Button key="fit" label="Fit" plain dimColor onPress={() => press('fit')} />
-            {drawn?.fine !== false && <Button key="view-3d" label="3D view" plain dimColor onPress={() => press('orbit')} />}
-            <Button key="add-agent" label="Add agent" plain onPress={() => toSheet($, 'add', true)} />
-            <Button key="show-runs" label="Runs" plain onPress={() => toSheet($, 'runs', true)} />
+          <Box key="tools" gap={1} alignItems="center" flexWrap="wrap">
+            {vectorOn && blocks.blockButton(TONE.tools, 'Zoom out', () => press('zoomOut'), 'zoom-out')}
+            {vectorOn && blocks.blockButton(TONE.tools, 'Zoom in', () => press('zoomIn'), 'zoom-in')}
+            {blocks.blockButton(TONE.tools, 'Fit', () => press('fit'), 'fit')}
+            {drawn?.fine !== false && blocks.blockButton(TONE.tools, '3D view', () => press('orbit'), 'view-3d')}
+            {blocks.blockButton(TONE.work, 'Add agent', () => toSheet($, 'add', true), 'add-agent')}
+            {blocks.blockButton(TONE.search, 'Runs', () => toSheet($, 'runs', true), 'show-runs')}
           </Box>
         )}
         {u.isSyncFailed && (

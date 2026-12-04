@@ -2,10 +2,10 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Mounted as Drawing } from 'claude-code/testing'
 
 import * as core from './graph'
-import { applyOp, cleanGraph, cycleKey, cycles, discBoxes, emptyGraph, footprint, freeSpot, invertOp, MODELS, PLANET_R, radiusOf, SUN_R } from './graph'
+import { applyOp, clash, cleanGraph, cycleKey, cycles, DEFAULT_LOOP, discBoxes, emptyGraph, footprint, freeShift, freeSpot, invertOp, MODELS, PLANET_R, radiusOf, SUN_R } from './graph'
 import type { Graph, Op } from './graph'
 import * as canvasModule from './canvas'
-import { chatLayer, checkLines, cleanChat, heardTurn, promptOf, runVerifierLoop, sameChat, verdictOf, waitFor } from './register'
+import { chatLayer, checkLines, cleanChat, heardTurn, isCodingBrief, loopFailed, migrateImplementers, promptOf, runVerifierLoop, sameChat, verdictOf, waitHeld, waitSlice } from './register'
 import type { Check } from './register'
 import type { ChatRec } from './register'
 import { CANVAS } from './canvas-key'
@@ -88,9 +88,7 @@ const SEATS: [string, string][] = [
 /** The bench: the team's other agents, with files in the same folder but no planet on a new graph. */
 const BENCH: [string, string][] = [
   ['oracle-lite', 'sonnet'],
-  ['impl-openai', 'sonnet'],
-  ['impl-claude', 'opus'],
-  ['impl-hard', 'opus'],
+  ['implementer', 'sonnet'],
   ['designer', 'sonnet'],
   ['verifier', 'haiku'],
   ['reviewer', 'opus'],
@@ -437,20 +435,52 @@ test('3. drag from a port: the line follows, the target lights up, and release c
   await ui.unmount()
 })
 
-test('4. a planet dropped on another connects them, and does not move', async ($, on) => {
+test('4. a planet dragged by its body and let go over another is set down beside it: a move, never a line', async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await pane($, w)
   await ui.pointer({ type: 'down', x: 6, y: 3, button: 'left', in: CANVAS })
   await ui.pointer({ type: 'move', x: 20, y: 5, button: 'left', in: CANVAS })
   expect((await picture(ui)).status()).toBe('move planner')
   await ui.pointer({ type: 'move', x: 30, y: 4, button: 'left', in: CANVAS })
-  expect((await picture(ui)).status()).toBe('connect planner → coder')
+  // Over coder it says where it will go, and draws no line to it.
+  expect((await picture(ui)).status()).toBe('place planner beside coder')
+  expect((await picture(ui)).ch(28, 4)).not.toBe('→')
   await ui.pointer({ type: 'up', x: 30, y: 4, button: 'left', in: CANVAS })
   await w.clock.settle()
   const g = w.saved()
-  expect(edgesOf(g)).toEqual(['n1>n2'])
-  expect(g.nodes.find(n => n.id === 'n1')).toMatchObject({ x: 6, y: 3 })
-  expect((await picture(ui)).line(5).slice(3, 10)).toBe('planner')
+  expect(edgesOf(g)).toEqual([])
+  // It moved, near where it was let go, and not onto the planet under it.
+  const planner = g.nodes.find(n => n.id === 'n1')!
+  const coder = g.nodes.find(n => n.id === 'n2')!
+  expect([planner.x, planner.y]).not.toEqual([6, 3])
+  // Clear of it by the gap (2 columns, 1 row), not only not touching it.
+  expect(clash(footprint(planner), footprint(coder))).toBe(false)
+  expect(Math.abs(planner.x - 30)).toBeLessThan(25)
+  expect((await picture(ui)).status()).toBe('moved planner')
+  await ui.unmount()
+})
+
+test('4b. a line is still drawn from the port, with Alt, and by dropping a line on a planet; never by a body drag, from either planet', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await pane($, w)
+  // From the port: the line follows, and release connects.
+  await drag(ui, [8, 4], [20, 4], [30, 4])
+  await w.clock.settle()
+  expect(edgesOf(w.saved())).toEqual(['n1>n2'])
+  // Alt on the body draws a line as the port does.
+  await ui.pointer({ type: 'down', x: 30, y: 3, alt: true, button: 'left', in: CANVAS })
+  await ui.pointer({ type: 'move', x: 20, y: 4, alt: true, button: 'left', in: CANVAS })
+  expect((await picture(ui)).status()).toBe('connect coder → ?')
+  await ui.pointer({ type: 'move', x: 6, y: 3, alt: true, button: 'left', in: CANVAS })
+  expect((await picture(ui)).status()).toBe('connect coder → planner')
+  await ui.pointer({ type: 'up', x: 6, y: 3, alt: true, button: 'left', in: CANVAS })
+  await w.clock.settle()
+  expect(edgesOf(w.saved())).toEqual(['n1>n2', 'n2>n1'])
+  // A body drag of coder over planner, back and forth, adds no line and no loop.
+  await drag(ui, [31, 3], [20, 8], [6, 3])
+  await w.clock.settle()
+  expect(edgesOf(w.saved())).toEqual(['n1>n2', 'n2>n1'])
+  expect(w.saved().nodes.find(n => n.id === 'n2')!.x).not.toBe(30)
   await ui.unmount()
 })
 
@@ -618,20 +648,24 @@ test('17. blocks: a loop body built from the palette, its fields edited, saved t
   expect(await ui.find({ type: 'Button', key: 'bk-init' })).toBeUndefined()
   await ui.press({ key: 'bk-show' })
   await w.clock.settle()
-  if (await ui.find({ type: 'Button', key: 'bk-sync' })) {
-    await ui.press({ key: 'bk-sync' })
-    await w.clock.settle()
-  }
+  await blockIs(ui, 'bk-sync', 'Sync now', TONES.files)
+  await ui.press({ key: 'bk-sync' })
+  await w.clock.settle()
   expect(w.asked.some(r => r.op === 'blocks-read' && r.flow === 'flow-1')).toBe(true)
   expect((await ui.find({ type: 'Button', key: 'bk-init' }))?.props.label).toBe('Start from the drawing')
-  // One menu adds a step, each kind with what it does; there is no JSON field until asked for.
-  const menu = await ui.find({ type: 'Select', key: 'bk-add' })
-  expect((menu?.props.options as { value: string }[]).map(o => o.value)).toEqual(['', 'agent', 'judge', 'check', 'branch', 'parallel', 'for_each', 'escalate', 'call'])
-  expect((menu?.props.options as { label: string }[])[3]!.label).toBe('✓ Check · a command that must pass')
+  await blockIs(ui, 'bk-init', 'Start from the drawing', TONES.loop)
+  await blockIs(ui, 'bk-save', 'Save blocks', TONES.files)
+  // A palette row of blocks adds a step, each kind in its colour with what it does; there is no JSON field until asked for.
+  expect(await ui.find({ type: 'Select', key: 'bk-add' })).toBeUndefined()
+  const kinds = ['agent', 'judge', 'check', 'branch', 'parallel', 'for_each', 'escalate', 'call']
+  for (const kind of kinds) expect(await ui.find({ type: 'Button', key: `bk-add-${kind}` }), kind).toBeDefined()
+  // The palette's order is the kinds' order (a stack block, then the C-blocks), each pressable block under its own key.
+  expect(keysUnder(await boxOf(ui, 'bk-blocks')).filter(key => /^bk-add-[a-z_]+$/.test(key))).toEqual(kinds.map(kind => `bk-add-${kind}`))
+  expect((await ui.find({ type: 'Button', key: 'bk-add-check' }))?.props.label).toBe('Check · a command that must pass')
   expect(await ui.find({ type: 'Input', key: 'bk-json-flow-1' })).toBeUndefined()
 
-  // The menu adds a check to the body; its row opens with its command field.
-  await ui.select({ key: 'bk-add', value: 'check' })
+  // The palette adds a check to the body; its row opens with its command field.
+  await ui.press({ key: 'bk-add-check' })
   await w.clock.settle()
   expect((await ui.find({ type: 'Button', key: 'bk-open-body.0' }))?.props.label).toBe('▾ ✓ Check')
   // Saving it with no command is refused with agentgraph's reason, and nothing is saved.
@@ -641,10 +675,10 @@ test('17. blocks: a loop body built from the palette, its fields edited, saved t
   expect(await ui.find({ type: 'Text', text: /command must be a command/ })).toBeDefined()
   await ui.input({ key: 'bk-command-body.0', text: 'npm test' })
   // An If / else after it, and an agent into its then: the palette's target is that sequence.
-  await ui.select({ key: 'bk-add', value: 'branch' })
+  await ui.press({ key: 'bk-add-branch' })
   await w.clock.settle()
   await ui.select({ key: 'bk-target', value: '["body",1,"then"]' })
-  await ui.select({ key: 'bk-add', value: 'agent' })
+  await ui.press({ key: 'bk-add-agent' })
   await w.clock.settle()
   await ui.select({ key: 'bk-agent-body.1.then.0', value: 'coder' })
   // Its moves show while a step is open: the first has no Up.
@@ -671,18 +705,185 @@ test('17. blocks: a loop body built from the palette, its fields edited, saved t
   // Edit as JSON shows the whole draft.
   await ui.press({ key: 'bk-raw' })
   expect(String((await ui.find({ type: 'Input', key: 'bk-json-flow-1' }))?.props.value)).toContain('"agent": "coder"')
+  // An edit that is not saved offers Discard edits, a block, and pressing it drops the edit.
+  expect(await ui.find({ type: 'Button', key: 'bk-discard' })).toBeUndefined()
+  await ui.input({ key: 'bk-json-flow-1', text: '{', kind: 'submit' })
+  await blockIs(ui, 'bk-discard', 'Discard edits', TONES.tools)
+  await ui.press({ key: 'bk-discard' })
+  expect(await ui.find({ type: 'Button', key: 'bk-discard' })).toBeUndefined()
 
   // Run blocks with a goal: started on its flow, and its run listed, opened step by step.
   expect(w.asked.some(r => r.op === 'blocks-start')).toBe(false)
   await ui.input({ key: 'bk-goal', text: 'Ship it.', kind: 'change' })
+  await blockIs(ui, 'bk-start', 'Run blocks', TONES.work)
   await ui.press({ key: 'bk-start' })
   await w.clock.settle()
   expect(w.asked.find(r => r.op === 'blocks-start')).toMatchObject({ flow: 'flow-1', goal: 'Ship it.', cwd: PROJECT })
   expect(await ui.find({ type: 'Button', key: 'bk-open-run-b1' })).toBeDefined()
-  expect(await ui.find({ type: 'Button', key: 'bk-cancel-b1' })).toBeDefined()
+  await blockIs(ui, 'bk-cancel-b1', 'Cancel', TONES.danger)
+  await blockIs(ui, 'bk-refresh-b1', 'Refresh', TONES.tools)
+  await blockIs(ui, 'bk-remove', 'Remove blocks', TONES.danger)
   await ui.press({ key: 'bk-remove' })
   await w.clock.settle()
   expect(w.blocks.has('flow-1')).toBe(false)
+  await ui.unmount()
+})
+
+/** The Box or Button with this key in the pane, and the text under an element. */
+const boxOf = async (ui: Awaited<ReturnType<typeof pane>>, key: string) => ui.find({ type: 'Box', key })
+/** agentgraph's block colours (fill, border), as the palette has them. */
+const TONES = { work: ['#ac563d', '#8a4330'], files: ['#8c6f43', '#6e5734'], loop: ['#857487', '#6a5b6c'], messaging: ['#a4687f', '#84506a'], tools: ['#8b7d74', '#6f635c'], danger: ['#b64f42', '#933c31'] } as const
+/** Asserts a pressable block: its Box, with the words, in this tone, round-bordered, around a plain Button of the key. */
+const blockIs = async (ui: Awaited<ReturnType<typeof pane>>, key: string, words: string, tone: readonly [string, string]) => {
+  const box = await boxOf(ui, `${key}-block`)
+  expect(box, `no block ${key}`).toBeDefined()
+  expect(box!.props).toMatchObject({ backgroundColor: tone[0], borderColor: tone[1], borderStyle: 'round' })
+  expect(textOf(box)).toBe(words)
+  expect((await ui.find({ type: 'Button', key }))?.props).toMatchObject({ plain: true })
+}
+const kidsIn = (n: object): unknown[] => {
+  const o = n as { props?: { children?: unknown }; children?: unknown }
+  const kids = Array.isArray(o.children) ? o.children : Array.isArray(o.props?.children) ? o.props!.children : o.props?.children !== undefined ? [o.props.children] : []
+  return (kids as unknown[]).flat(9)
+}
+const keysUnder = (n: unknown, out: string[] = []): string[] => {
+  if (n === null || typeof n !== 'object') return out
+  const key = (n as { props?: { key?: unknown } }).props?.key
+  if (key !== undefined) out.push(String(key))
+  for (const c of kidsIn(n)) keysUnder(c, out)
+  return out
+}
+const textOf = (n: unknown): string => (typeof n === 'string' ? n : typeof n === 'number' ? String(n) : n !== null && typeof n === 'object' ? kidsIn(n).map(textOf).join('') : '')
+
+test('17b. blocks are drawn as Scratch blocks in agentgraph kind colours: repeat, for each, if / else are C-blocks holding their steps, and the palette adds the same JSON as before', async ($, on) => {
+  const w = world(on, twoAgents([{ id: 'e1', from: 'n1', to: 'n2' }, { id: 'e2', from: 'n2', to: 'n1' }]))
+  const ui = await pane($, w)
+  const badge = (await picture(ui)).line(4).indexOf('↻ 1')
+  await click(ui, badge + 1, 4)
+  await w.clock.settle()
+  await askDetails(ui, w)
+  await ui.press({ key: 'bk-show' })
+  await w.clock.settle()
+  if (await ui.find({ type: 'Button', key: 'bk-sync' })) {
+    await ui.press({ key: 'bk-sync' })
+    await w.clock.settle()
+  }
+  // The palette: one block button per kind, each in its kind's colour.
+  const fillOf = async (key: string) => (await boxOf(ui, key))?.props.backgroundColor
+  const tones: Record<string, string> = { agent: '#ac563d', judge: '#a4687f', check: '#7d8450', branch: '#8c6f43', parallel: '#5f7d93', for_each: '#4f7f86', escalate: '#b64f42', call: '#66709a' }
+  for (const [kind, fill] of Object.entries(tones)) expect(await fillOf(`bk-add-${kind}-block`), kind).toBe(fill)
+  await blockIs(ui, 'bk-add-agent', '◆ Agent', TONES.work)
+  await blockIs(ui, 'bk-add-escalate', '⇡ Escalate', TONES.danger)
+  // The repeat is a loop-coloured C-block with its words and fields in slots; with no steps it holds a note.
+  await ui.press({ key: 'bk-init' })
+  await w.clock.settle()
+  expect(await fillOf('bk-repeat-top')).toBe('#857487')
+  expect((await boxOf(ui, 'bk-repeat-top'))?.props.borderColor).toBe('#6a5b6c')
+  for (const key of ['bk-attempts', 'bk-until']) expect(await boxOf(ui, `${key}-slot`), key).toBeDefined()
+  // Its steps sit in its mouth: the drawing's worker (an agent) and judge.
+  const repeatKeys = keysUnder(await boxOf(ui, 'bk-repeat-inner'))
+  expect(repeatKeys).toEqual(expect.arrayContaining(['bk-row-body.0', 'bk-row-body.1', 'bk-block-body.0', 'bk-block-body.1']))
+  expect(await fillOf('bk-block-body.0')).toBe('#ac563d')
+  expect(await fillOf('bk-block-body.1')).toBe('#a4687f')
+  // A for each, then an agent into it: a C-block holding the agent in its mouth.
+  await ui.press({ key: 'bk-add-for_each' })
+  await w.clock.settle()
+  await ui.select({ key: 'bk-target', value: '["body",2,"body"]' })
+  await ui.press({ key: 'bk-add-agent' })
+  await w.clock.settle()
+  expect(await fillOf('bk-c-body.2-top')).toBe('#4f7f86')
+  expect(await fillOf('bk-c-body.2-arm-body.2.body')).toBe('#4f7f86')
+  expect(await fillOf('bk-c-body.2-foot')).toBe('#4f7f86')
+  expect(keysUnder(await boxOf(ui, 'bk-c-body.2-inner-body.2.body'))).toContain('bk-block-body.2.body.0')
+  expect(await fillOf('bk-block-body.2.body.0')).toBe('#ac563d')
+  // An if / else on the main steps: two mouths, each with its bar; its then holds an escalate, a C-block of rungs in danger red.
+  await ui.select({ key: 'bk-target', value: '["body"]' })
+  await ui.press({ key: 'bk-add-branch' })
+  await w.clock.settle()
+  expect(await fillOf('bk-c-body.3-top')).toBe('#8c6f43')
+  expect(textOf(await boxOf(ui, 'bk-c-body.3-bar-body.3.then'))).toBe('Then')
+  expect(textOf(await boxOf(ui, 'bk-c-body.3-bar-body.3.else'))).toBe('Else')
+  await ui.select({ key: 'bk-target', value: '["body",3,"then"]' })
+  await ui.press({ key: 'bk-add-escalate' })
+  await w.clock.settle()
+  expect(await fillOf('bk-c-body.3.then.0-top')).toBe('#b64f42')
+  expect(keysUnder(await boxOf(ui, 'bk-c-body.3-inner-body.3.then'))).toContain('bk-row-body.3.then.0')
+  // The same JSON as the menu used to add.
+  await ui.press({ key: 'bk-save' })
+  await w.clock.settle()
+  const saved = w.blocks.get('flow-1')!.body as Req[]
+  expect(saved.slice(2)).toEqual([
+    { kind: 'for_each', items: ['first'], as: 'item', body: [{ kind: 'agent', agent: 'planner', task: 'Work toward the goal: {goal}' }] },
+    { kind: 'branch', if: { last: 'fail' }, then: [{ kind: 'escalate', ladder: [{ after: 0, body: [] }, { after: 2, body: [] }] }], else: [] },
+  ])
+  await ui.unmount()
+})
+
+test('17c. blocks, differential: the same edits made by pressing the editor and by a plain model of them on a JSON document save the same blocks', async ($, on) => {
+  const w = world(on, twoAgents([{ id: 'e1', from: 'n1', to: 'n2' }, { id: 'e2', from: 'n2', to: 'n1' }]))
+  const ui = await pane($, w)
+  const badge = (await picture(ui)).line(4).indexOf('↻ 1')
+  await click(ui, badge + 1, 4)
+  await w.clock.settle()
+  await askDetails(ui, w)
+  await ui.press({ key: 'bk-show' })
+  await w.clock.settle()
+  if (await ui.find({ type: 'Button', key: 'bk-sync' })) {
+    await ui.press({ key: 'bk-sync' })
+    await w.clock.settle()
+  }
+  // The model: a document and the edits, written out plainly, with no editor in them.
+  type Doc = { repeat: { attempts: number; until: string }; body: Record<string, unknown>[] }
+  const doc: Doc = { repeat: { attempts: 5, until: 'body' }, body: [] }
+  const seqAt = (path: (string | number)[]) => path.reduce<unknown>((v, k) => (v as Record<string | number, unknown>)[k], doc) as Record<string, unknown>[]
+  const templates: Record<string, () => Record<string, unknown>> = {
+    agent: () => ({ kind: 'agent', agent: 'planner', task: 'Work toward the goal: {goal}' }),
+    judge: () => ({ kind: 'agent', agent: 'planner', task: 'Judge the work against the goal from the files themselves.', verdict: true, session: 'fresh' }),
+    check: () => ({ kind: 'check', command: '' }),
+    branch: () => ({ kind: 'branch', if: { last: 'fail' }, then: [], else: [] }),
+    parallel: () => ({ kind: 'parallel', join: 'all', lanes: [[], []] }),
+    for_each: () => ({ kind: 'for_each', items: ['first'], as: 'item', body: [] }),
+  }
+  const addTo = async (kind: string, into: (string | number)[]) => {
+    // The choice of where it goes is drawn once a step has a mouth to hold steps.
+    if (await ui.find({ type: 'Select', key: 'bk-target' })) await ui.select({ key: 'bk-target', value: JSON.stringify(into) })
+    await ui.press({ key: `bk-add-${kind}` })
+    await w.clock.settle()
+    seqAt(into).push(templates[kind]!())
+  }
+  const saved = async () => {
+    await ui.press({ key: 'bk-save' })
+    await w.clock.settle()
+    const sent = [...w.asked].reverse().find(r => r.op === 'blocks-save')!.blocks as Doc
+    return { repeat: sent.repeat, body: sent.body }
+  }
+  // First stretch: a check with its command, a judge, lanes at once, an if / else with an agent in its then; a step up, a step down.
+  await addTo('check', ['body'])
+  await ui.input({ key: 'bk-command-body.0', text: 'npm test' })
+  seqAt(['body'])[0]!.command = 'npm test'
+  await addTo('judge', ['body'])
+  await addTo('parallel', ['body'])
+  await addTo('branch', ['body'])
+  await addTo('agent', ['body', 3, 'then'])
+  await ui.press({ key: 'bk-open-body.1' })
+  await ui.press({ key: 'bk-up-body.1' })
+  await w.clock.settle()
+  doc.body.splice(0, 2, doc.body[1]!, doc.body[0]!)
+  await ui.press({ key: 'bk-down-body.0' })
+  await w.clock.settle()
+  doc.body.splice(0, 2, doc.body[1]!, doc.body[0]!)
+  expect(await saved()).toEqual(doc)
+  // Second stretch: the lanes step is removed, a for each is added with an agent in it, and that agent is another one.
+  await ui.press({ key: 'bk-open-body.2' })
+  await ui.press({ key: 'bk-del-body.2' })
+  await w.clock.settle()
+  doc.body.splice(2, 1)
+  await addTo('for_each', ['body'])
+  await addTo('agent', ['body', 3, 'body'])
+  await ui.select({ key: 'bk-agent-body.3.body.0', value: 'coder' })
+  await w.clock.settle()
+  seqAt(['body', 3, 'body'])[0]!.agent = 'coder'
+  expect(await saved()).toEqual(doc)
   await ui.unmount()
 })
 
@@ -963,6 +1164,7 @@ test('16. the "Agent graph" button above the prompt opens the pane with focus; s
     props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 3, bodyColumns: 80, scroll: { offset: 0, bodyRows: 3 }, view: {} },
   })
   expect((await band.find({ type: 'Button', key: 'open-graph' }))?.props.label).toBe('Agent graph')
+  await blockIs(band as unknown as Mounted, 'open-graph', 'Agent graph', TONES.tools)
   await band.press({ key: 'open-graph' })
   expect(w.opened.at(-1)).toEqual({ id: 'agentgraph', title: 'Agent graph', columns: 120, focus: true })
   await band.unmount()
@@ -973,16 +1175,22 @@ test('16. the "Agent graph" button above the prompt opens the pane with focus; s
 test('the sun: a path may end at it, none starts at it, and it stays when picked and deleted', async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await pane($, w)
-  // A drag from the sun onto an agent: no line, and the sun stays put.
+  // A drag from the sun onto an agent: no line, and the sun is set down beside it.
   await ui.pointer({ type: 'down', x: 38, y: 10, button: 'left', in: CANVAS })
   await ui.pointer({ type: 'move', x: 20, y: 6, button: 'left', in: CANVAS })
   await ui.pointer({ type: 'move', x: 6, y: 3, button: 'left', in: CANVAS })
-  expect((await picture(ui)).status()).toBe('the hub can only end a path')
+  expect((await picture(ui)).status()).toBe('place Claude Code beside planner')
   await ui.pointer({ type: 'up', x: 6, y: 3, button: 'left', in: CANVAS })
   await w.clock.settle()
+  // A body drag is only ever a move: the sun is set down beside planner, with no line, and undo puts it back.
   expect(w.saved().edges).toEqual([])
+  expect(w.saved().nodes.find(n => n.id === 'hub')).not.toMatchObject({ x: 38, y: 10 })
+  // The sun's own footprint (a row more above and below) is clear of planner's by the gap.
+  const [hub, planner] = [w.saved().nodes.find(n => n.id === 'hub')!, w.saved().nodes.find(n => n.id === 'n1')!]
+  expect(clash(footprint(hub), footprint(planner))).toBe(false)
+  await ui.key({ key: 'u', in: CANVAS })
+  await w.clock.settle()
   expect(w.saved().nodes.find(n => n.id === 'hub')).toMatchObject({ x: 38, y: 10 })
-  expect((await picture(ui)).status()).toBe('the hub can only end a path')
   // Nor with Alt, which draws a line from anywhere on a planet.
   await ui.pointer({ type: 'down', x: 38, y: 10, alt: true, button: 'left', in: CANVAS })
   await ui.pointer({ type: 'move', x: 30, y: 4, button: 'left', in: CANVAS })
@@ -1439,7 +1647,7 @@ test("the team: a session with no graph starts as agentgraph's team round the su
   expect((await ui.find({ type: 'Button', key: 'graph' }))?.props.label).toBe('Team')
   expect(await ui.find({ type: 'Text', text: '7 agents' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /this session's team|graph tool|works by it/ })).toBeUndefined()
-  // Drawing reads only. The first change saves it as this session's graph, and as the one a new session starts from.
+  // Drawing reads only. The first change saves it as this session's graph, and nowhere else.
   expect(w.files.has(`${GRAPHS}/test.json`)).toBe(false)
   const graph = async (args: Record<string, unknown>) => {
     const got = await $.tool.call({ tool: GRAPH_TOOL, ...args } as never)
@@ -1449,7 +1657,7 @@ test("the team: a session with no graph starts as agentgraph's team round the su
   const set = await graph({ action: 'set', agent: 'oracle', pool: 2, up: 'researcher', when: 'A wrong plan is costly.' })
   expect(String(set.result)).toContain("Set oracle's place in the team")
   expect(seatOf(w.saved(), 'oracle')).toMatchObject({ group: 'decide', pool: 2, up: 'researcher', when: 'A wrong plan is costly.' })
-  expect(w.saved('last')).toEqual(w.saved())
+  expect(w.files.has(`${GRAPHS}/last.json`)).toBe(false)
   expect(await graph({ action: 'set', agent: 'oracle', pool: 12 })).toMatchObject({ isError: true, text: expect.stringContaining('whole number from 1 to 9') })
   expect(await graph({ action: 'set', agent: 'oracle', up: 'nobody' })).toMatchObject({ isError: true, text: expect.stringContaining('nobody is not one') })
   expect(await graph({ action: 'set', agent: 'oracle' })).toMatchObject({ isError: true, text: expect.stringContaining('at least one of') })
@@ -1474,6 +1682,31 @@ test("the team: a session with no graph starts as agentgraph's team round the su
   await w.clock.settle()
   expect(seatOf(w.saved(), 'councillor-opus').pool).toBeUndefined()
   expect(seatOf(w.saved(), 'councillor-opus').up).toBeUndefined()
+  await ui.unmount()
+})
+
+test('orchestration: with verifierRounds 0 the policy tells Claude to have the verifier check each pass, and not of an automatic check', { options: { verifierRounds: 0 } }, async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  await bringInOf(ui, w, 'verifier')
+  const got = await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['desktop'], tools: ['Read', 'Edit', 'Bash', 'Agent'], outputStyle: null, traits: [], } as never)
+  const text = got.sections.find(x => x.id === TEAM_SECTION)!.text
+  expect(text).toContain('- A returned pass is a claim. Read the evidence or rerun the check before you accept it. When a change spans several files or takes more than one quick command to check, have `verifier` check each pass, and send its findings back to the same worker (SendMessage) until it passes.')
+  expect(text).not.toContain('is checked by the panel')
+  expect(text).not.toContain('do not start `verifier`')
+  await ui.unmount()
+})
+
+test('orchestration: the graph tool says the panel checks implementer work on its own, and what to do about it', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  await bringInOf(ui, w, 'verifier')
+  const shown = String(((await $.tool.call({ tool: GRAPH_TOOL, action: 'show' } as never)) as { result?: unknown }).result)
+  // The policy bullet and the mode sentence agree: the loop checks, Claude starts no verifier for that work and reads the verdict.
+  expect(shown).toContain("is checked by the panel's verifier on its own")
+  expect(shown).toContain('In this panel a plain Agent call (general-purpose) that asks for a change to code or files runs as agentgraph-panel:implementer, which has no web tools; one for research or a question stays as it is; the report of implementer is held while the panel\'s verifier loop checks it on its own, up to 3 rounds, a FAIL going back to a new pass of the same implementer, and it reaches you with the verdict under it; send coding work as a plain Agent call or to implementer (pass model "opus" for big, cross-module or subtle work) and brief it with the check it must run, do not start a verifier for it yourself, and read the verdict under its report before you accept it.')
+  expect(shown).toContain('For any other worker, when a change spans several files')
+  expect(shown).not.toContain('so you need not start a verifier')
   await ui.unmount()
 })
 
@@ -1503,6 +1736,10 @@ test('orchestration: the team and how to run work through it are a section of th
     expect(text).toMatch(rule)
   // With no verifier or reviewer on the canvas, the policy names none to call.
   expect(text).not.toContain('have `verifier` check each pass')
+  // Coding work sent to an implementer, or as a plain Agent call, is checked by the panel's loop on its own: Claude starts no verifier for it.
+  expect(text).toContain("Coding work sent to implementer, or as a plain Agent call that asks for a change to code or files (which runs as implementer), is checked by the panel's verifier on its own (it starts the verifier after each report, up to 3 rounds, a FAIL going back to the implementer), and its report comes back with the verdict under it: do not start `verifier` for that work yourself, and read the verdict before you accept the report. A plain Agent call for research or a question is no coding work: it is not checked.")
+  // One implementer, and what to do for hard work.
+  expect(text).toContain('Coding work goes to `implementer`. For big, cross-module or subtle work (a hard bug, numerics, performance, a large refactor) pass model "opus" on the Agent call; for the rest leave the model unset.')
   expect(text).not.toContain('ask `reviewer` once')
   // The council is drawn, so it is in the section; no hand-off or loop is.
   expect(text).toContain('## Drawn between them')
@@ -1529,6 +1766,9 @@ test('orchestration: the team and how to run work through it are a section of th
   expect(first).toMatch(/`agentgraph-panel:oracle`.*Stuck twice: hand up to researcher\./)
   expect(first).toMatch(/\nVerify\n- `agentgraph-panel:verifier`, haiku\. Use for: One implementer pass/)
   expect(first).toContain('have `verifier` check each pass')
+  // The verifier is on the canvas, yet the check by Claude is for the other workers only: the loop checks the implementers.
+  expect(first).toContain("is checked by the panel's verifier on its own")
+  expect(first).toContain('For any other worker, when a change spans several files or takes more than one quick command to check, have `verifier` check each pass')
   expect(first).toContain('ask `reviewer` once')
   await graph({ action: 'set', agent: 'oracle', pool: 1, up: '' })
   await graph({ action: 'connect', from: 'explorer', to: 'oracle', text: 'the map of the code' })
@@ -1569,29 +1809,29 @@ test('bring in: one agent of the bench sits beside the sun with its seat setting
   const ui = await pane($, w)
   await ui.post({ nonce: 'ask0', ops: [{ seq: 1, op: { t: 'cmd', cmd: 'add' } }] }, { in: CANVAS })
   await w.clock.settle()
-  // The sheet offers the seven of the bench, each with its group; none of the team on the canvas.
+  // The sheet offers the five of the bench, each with its group; none of the team on the canvas.
   const offered = ((await ui.find({ type: 'Select', key: 'bring-in' }))?.props.options as { value: string; label: string }[]).map(o => [o.value, o.label])
-  expect(offered).toEqual([['', 'Bring in…'], ['oracle-lite', 'oracle-lite · decide'], ['impl-openai', 'impl-openai · build'], ['impl-claude', 'impl-claude · build'], ['impl-hard', 'impl-hard · build'], ['designer', 'designer · build'], ['verifier', 'verifier · verify'], ['reviewer', 'reviewer · verify']])
-  await ui.select({ key: 'bring-in', value: 'impl-claude' })
+  expect(offered).toEqual([['', 'Bring in…'], ['oracle-lite', 'oracle-lite · decide'], ['implementer', 'implementer · build'], ['designer', 'designer · build'], ['verifier', 'verifier · verify'], ['reviewer', 'reviewer · verify']])
+  await ui.select({ key: 'bring-in', value: 'implementer' })
   await w.clock.settle()
   const sunAt = w.saved().nodes.find(n => n.kind === 'hub')!
-  expect(seatOf(w.saved(), 'impl-claude')).toMatchObject({ x: sunAt.x + 23, y: sunAt.y - 1, kind: 'preset', model: 'opus', group: 'build', pool: 2, up: 'impl-hard' })
-  expect(seatOf(w.saved(), 'impl-claude').when).toMatch(/^Engineer work that is big or cross-module/)
+  expect(seatOf(w.saved(), 'implementer')).toMatchObject({ x: sunAt.x + 23, y: sunAt.y - 1, kind: 'preset', model: 'sonnet', group: 'build', pool: 3, up: 'oracle' })
+  expect(seatOf(w.saved(), 'implementer').when).toMatch(/^Coding work: any change to code or files/)
   // The sheet closes, the agent is no longer offered, and the next one goes to the next spot, left of the sun.
-  await bringInOf(ui, w, 'impl-hard')
-  expect(seatOf(w.saved(), 'impl-hard')).toMatchObject({ x: sunAt.x - 23, y: sunAt.y - 1, group: 'build', up: 'oracle' })
-  expect(seatOf(w.saved(), 'impl-hard').pool).toBeUndefined()
+  await bringInOf(ui, w, 'designer')
+  expect(seatOf(w.saved(), 'designer')).toMatchObject({ x: sunAt.x - 23, y: sunAt.y - 1, group: 'build' })
+  expect(seatOf(w.saved(), 'designer').pool).toBeUndefined()
   await ui.post({ nonce: 'ask00', ops: [{ seq: 1, op: { t: 'cmd', cmd: 'add' } }] }, { in: CANVAS })
   await w.clock.settle()
-  expect(((await ui.find({ type: 'Select', key: 'bring-in' }))?.props.options as { value: string }[]).map(o => o.value)).toEqual(['', 'oracle-lite', 'impl-openai', 'designer', 'verifier', 'reviewer'])
+  expect(((await ui.find({ type: 'Select', key: 'bring-in' }))?.props.options as { value: string }[]).map(o => o.value)).toEqual(['', 'oracle-lite', 'verifier', 'reviewer'])
   // Each was one undo step.
   await ui.key({ key: 'u', in: CANVAS })
   await w.clock.settle()
-  expect(w.saved().nodes.some(n => n.agent === 'impl-hard')).toBe(false)
-  expect(w.saved().nodes.some(n => n.agent === 'impl-claude')).toBe(true)
+  expect(w.saved().nodes.some(n => n.agent === 'designer')).toBe(false)
+  expect(w.saved().nodes.some(n => n.agent === 'implementer')).toBe(true)
   await ui.key({ key: 'u', in: CANVAS })
   await w.clock.settle()
-  expect(w.saved().nodes.some(n => n.agent === 'impl-claude')).toBe(false)
+  expect(w.saved().nodes.some(n => n.agent === 'implementer')).toBe(false)
   await ui.unmount()
 })
 
@@ -1631,17 +1871,15 @@ test('your whole setup: the bench agents come with their seat settings, and the 
   const got = await callGraph($, w, { action: 'map' })
   expect(got.isError).toBeUndefined()
   const g = w.saved()
-  expect(seatOf(g, 'impl-claude')).toMatchObject({ kind: 'preset', model: 'opus', group: 'build', pool: 2, up: 'impl-hard' })
-  expect(seatOf(g, 'impl-openai')).toMatchObject({ group: 'build', pool: 3, up: 'impl-claude' })
-  expect(seatOf(g, 'impl-hard')).toMatchObject({ group: 'build', up: 'oracle' })
+  expect(seatOf(g, 'implementer')).toMatchObject({ kind: 'preset', model: 'sonnet', group: 'build', pool: 3, up: 'oracle' })
   expect(seatOf(g, 'verifier')).toMatchObject({ group: 'verify' })
   expect(seatOf(g, 'verifier').when).toMatch(/every round/)
   // The team's seats keep their places by the sun; the bench is round them.
   const sunAt = g.nodes.find(n => n.kind === 'hub')!
   expect(agentsOf(g).filter(n => n.id.startsWith('t-')).map(n => [n.agent, n.x - sunAt.x, n.y - sunAt.y, n.group])).toEqual(PLACES)
   expect(g.teams.map(t => [t.id, t.kind])).toEqual([['team-council', 'council']])
-  // 7 seats and 7 of the bench, each with a line to the sun; planner and coder too.
-  expect(String(got.result)).toContain('Mapped the setup: 14 agents added')
+  // 7 seats and 5 of the bench, each with a line to the sun; planner and coder too.
+  expect(String(got.result)).toContain('Mapped the setup: 12 agents added')
   expect(new Set(g.nodes.map(n => `${n.x},${n.y}`)).size).toBe(g.nodes.length)
   await ui.unmount()
 })
@@ -1660,13 +1898,13 @@ test('an agent the main chat starts that has a file but is no planet joins besid
   // A change of the person's own first, so there is an undo step to tell from the join.
   await callGraph($, w, { action: 'set', agent: 'oracle', pool: 2 })
   const sunAt = (await canvasProps(ui)).graph.nodes.find(n => n.kind === 'hub')!
-  await spawn('agentgraph-panel:impl-claude')
-  const joined = (await canvasProps(ui)).graph.nodes.find(n => n.id === 's-impl-claude')
-  expect(joined).toMatchObject({ agent: 'impl-claude', kind: 'preset', model: 'opus', x: sunAt.x + 23, y: sunAt.y - 1, group: 'build', pool: 2, up: 'impl-hard' })
-  expect(w.saved().nodes.some(n => n.id === 's-impl-claude')).toBe(true)
+  await spawn('agentgraph-panel:implementer')
+  const joined = (await canvasProps(ui)).graph.nodes.find(n => n.id === 's-implementer')
+  expect(joined).toMatchObject({ agent: 'implementer', kind: 'preset', model: 'sonnet', x: sunAt.x + 23, y: sunAt.y - 1, group: 'build', pool: 3, up: 'oracle' })
+  expect(w.saved().nodes.some(n => n.id === 's-implementer')).toBe(true)
   // The type's last word names it, with or without the plugin's prefix; a second start of it adds nothing; the next one goes to the next spot.
-  await spawn('impl-claude')
-  expect((await canvasProps(ui)).graph.nodes.filter(n => n.agent === 'impl-claude')).toHaveLength(1)
+  await spawn('implementer')
+  expect((await canvasProps(ui)).graph.nodes.filter(n => n.agent === 'implementer')).toHaveLength(1)
   await spawn('agentgraph-panel:verifier')
   expect((await canvasProps(ui)).graph.nodes.find(n => n.id === 's-verifier')).toMatchObject({ x: sunAt.x - 23, y: sunAt.y - 1, group: 'verify' })
   // No agent file (a built-in type), the orchestrator (which has one, and is the session itself) and a fork the Agent
@@ -1688,29 +1926,140 @@ test('an agent the main chat starts that has a file but is no planet joins besid
   await ui.key({ key: 'u', in: CANVAS })
   await w.clock.settle()
   expect(seatOf(w.saved(), 'oracle').pool).toBeUndefined()
-  expect(w.saved().nodes.some(n => n.id === 's-impl-claude')).toBe(true)
+  expect(w.saved().nodes.some(n => n.id === 's-implementer')).toBe(true)
   await ui.unmount()
 })
 
-test('a new session starts from the graph changed last without the planets that joined in another session; that session keeps them', async ($, on) => {
+test('a new session starts from the team, never from another session\'s graph or a last.json an older version left; that session keeps its planets', async ($, on) => {
   const files = teamFiles()
-  const g: Graph = { ...emptyGraph('Earlier'), nodes: [sun(150, 24), node('n1', 'planner', 100, 5), node('s-impl-claude', 'impl-claude', 173, 23, 'preset')] as Graph['nodes'] }
+  const g: Graph = { ...emptyGraph('Earlier'), nodes: [sun(150, 24), node('n1', 'planner', 100, 5), node('s-implementer', 'implementer', 173, 23, 'preset')] as Graph['nodes'] }
   files.set(`${GRAPHS}/last.json`, JSON.stringify(g))
   files.set(`${GRAPHS}/earlier-chat.json`, JSON.stringify(g))
   const w = world(on, files, false, false, 'fresh-chat')
   const ui = await pane($, w)
-  expect(agentsOf((await canvasProps(ui)).graph).map(n => n.agent)).toEqual(['planner'])
+  expect(agentsOf((await canvasProps(ui)).graph).map(n => n.agent).sort()).toEqual(SEATS.map(([name]) => name).sort())
+  // Nothing of it is written until this session changes its graph, and then only to its own file.
+  expect(w.files.has(`${GRAPHS}/fresh-chat.json`)).toBe(false)
+  await callGraph($, w, { action: 'set', agent: 'oracle', pool: 2 })
+  expect(seatOf(w.saved('fresh-chat'), 'oracle')).toMatchObject({ pool: 2 })
+  expect(w.files.get(`${GRAPHS}/last.json`)).toBe(JSON.stringify(g))
+  expect(w.files.get(`${GRAPHS}/earlier-chat.json`)).toBe(JSON.stringify(g))
+  await ui.unmount()
+})
+
+/** A saved graph from before there was one implementer: three of them, with lines, a team, a path and a loop between them. */
+const oldGraph = () => ({
+  ...emptyGraph('Old'),
+  nodes: [
+    sun(150, 24),
+    node('n1', 'planner', 40, 5),
+    node('n2', 'coder', 90, 5),
+    { ...node('n3', 'impl-openai', 40, 20, 'preset'), group: 'build', pool: 3, up: 'impl-claude', when: 'Engineer work by default: bounded, well-specified tasks with a clear scope and a check to run; a mechanical optimization' },
+    { ...node('n4', 'impl-claude', 90, 20, 'preset'), group: 'build', pool: 2, up: 'impl-hard' },
+    { ...node('n5', 'impl-hard', 140, 20, 'preset'), group: 'build', up: 'oracle' },
+  ],
+  edges: [
+    { id: 'e1', from: 'n1', to: 'n3', text: 'work' },
+    { id: 'e2', from: 'n1', to: 'n4', text: 'bigger work' },
+    { id: 'e3', from: 'n3', to: 'n4', text: 'goes up' },
+    { id: 'e4', from: 'n5', to: 'n2', text: 'done' },
+    { id: 'e5', from: 'n2', to: 'n1', text: '' },
+    { id: 'e6', from: 'n3', to: 'n1', text: 'report' },
+    { id: 'e7', from: 'n4', to: 'n1', text: 'report too' },
+  ],
+  loops: { 'e1+e6': { ...DEFAULT_LOOP, check: 'npm test', worker: 'n3' }, 'e2+e7': { ...DEFAULT_LOOP, check: 'duplicate' }, 'e1+e3': { ...DEFAULT_LOOP, check: 'gone' } },
+  teams: [{ id: 'tm1', name: 'build', lead: 'n1', members: ['n3', 'n4', 'n5', 'n2'], text: '' }],
+  paths: [{ id: 'p1', name: 'work', text: '', nodes: ['n1', 'n4'], command: '' }, { id: 'p2', name: 'back', text: '', nodes: ['n5', 'n2', 'n1'], command: '' }],
+})
+
+test('migration: a saved graph with impl-openai, impl-claude and impl-hard loads with one implementer: the first keeps its planet, the others\' lines, loops, paths and team seats move to it', async ($, on) => {
+  const files = teamFiles(twoAgents())
+  files.set(`${GRAPHS}/test.json`, JSON.stringify(oldGraph()))
+  const w = world(on, files)
+  const ui = await pane($, w)
+  const g = (await canvasProps(ui)).graph
+  expect(agentsOf(g).map(n => [n.id, n.agent])).toEqual([['n1', 'planner'], ['n2', 'coder'], ['n3', 'implementer']])
+  // The seat is the new one: the old escalation to impl-claude is gone, and an old seat line is replaced.
+  expect(g.nodes.find(n => n.id === 'n3')).toMatchObject({ kind: 'preset', group: 'build', pool: 3, up: 'oracle' })
+  expect(g.nodes.find(n => n.id === 'n3')!.when).toMatch(/^Coding work: any change/)
+  // Lines: a second line between the same two planets and a line from the planet to itself are dropped; the others moved.
+  expect(g.edges.map(e => [e.id, e.from, e.to])).toEqual([['e1', 'n1', 'n3'], ['e4', 'n3', 'n2'], ['e5', 'n2', 'n1'], ['e6', 'n3', 'n1']])
+  // A loop stays by the lines it holds (one on the same two planets is the same loop; one that lost a line is gone).
+  expect(Object.keys(g.loops)).toEqual(['e1+e6'])
+  expect(g.loops['e1+e6']).toMatchObject({ worker: 'n3' })
+  expect(g.teams.map(t => [t.lead, t.members])).toEqual([['n1', ['n3', 'n2']]])
+  expect(g.paths.map(p => [p.id, p.nodes])).toEqual([['p1', ['n1', 'n3']], ['p2', ['n3', 'n2', 'n1']]])
+  await ui.unmount()
+})
+
+test('migration: a graph with none of the old implementers is returned as it is; a lone old one is renamed with its lines; an implementer already there keeps its planet', () => {
+  const plain = { ...emptyGraph('Plain'), nodes: [sun(150, 24), node('n1', 'planner', 40, 5)] }
+  expect(migrateImplementers(plain)).toBe(plain)
+  expect(migrateImplementers(undefined)).toBeUndefined()
+  expect(migrateImplementers({ nodes: 'x' })).toEqual({ nodes: 'x' })
+  // A loop's own settings go with it (the canvas is never handed its check, so this is read on the migrated data).
+  expect(((migrateImplementers(oldGraph()) as Graph).loops['e1+e6'] as { check: string }).check).toBe('npm test')
+  const lone = migrateImplementers({ ...emptyGraph('Lone'), nodes: [sun(150, 24), node('n1', 'impl-hard', 40, 5), node('n2', 'planner', 90, 5)], edges: [{ id: 'e1', from: 'n2', to: 'n1', text: '' }] }) as Graph
+  expect(lone.nodes.map(n => [n.id, n.agent])).toEqual([['hub', 'claude-code'], ['n1', 'implementer'], ['n2', 'planner']])
+  expect(lone.edges).toHaveLength(1)
+  const both = migrateImplementers({ ...emptyGraph('Both'), nodes: [sun(150, 24), node('n1', 'implementer', 40, 5), node('n2', 'impl-openai', 90, 5)], edges: [{ id: 'e1', from: 'n2', to: 'n1', text: '' }, { id: 'e2', from: 'n1', to: 'hub', text: '' }] }) as Graph
+  expect(both.nodes.map(n => [n.id, n.agent])).toEqual([['hub', 'claude-code'], ['n1', 'implementer']])
+  expect(both.edges.map(e => e.id)).toEqual(['e2'])
+  // The one the others' `up` named is the implementer now.
+  const up = migrateImplementers({ ...emptyGraph('Up'), nodes: [sun(150, 24), { ...node('n1', 'helper', 40, 5), up: 'impl-claude' }, node('n2', 'impl-claude', 90, 5)] }) as Graph
+  expect((up.nodes[1] as { up?: string }).up).toBe('implementer')
+})
+
+test('migration: a path through two old implementers collapses to one step on the implementer and survives', () => {
+  const g = cleanGraph(migrateImplementers({
+    ...emptyGraph('Path'),
+    nodes: [sun(150, 24), node('n1', 'impl-openai', 40, 5), node('n2', 'impl-claude', 90, 5), node('v', 'verifier', 140, 5)],
+    edges: [{ id: 'e1', from: 'n1', to: 'n2', text: '' }, { id: 'e2', from: 'n2', to: 'v', text: '' }],
+    paths: [{ id: 'p1', name: 'Build', text: '', nodes: ['n1', 'n2', 'v'], command: '' }],
+  }))
+  expect(g.paths.map(p => [p.id, p.nodes])).toEqual([['p1', ['n1', 'v']]])
+})
+
+test('migration: a path that repeats one old implementer collapses the repeat too', () => {
+  const g = cleanGraph(migrateImplementers({
+    ...emptyGraph('Repeat'),
+    nodes: [sun(150, 24), node('n1', 'impl-openai', 40, 5), node('n2', 'impl-claude', 90, 5), node('v', 'verifier', 140, 5)],
+    edges: [{ id: 'e1', from: 'n1', to: 'n2', text: '' }, { id: 'e2', from: 'n2', to: 'v', text: '' }],
+    paths: [{ id: 'p1', name: 'Build', text: '', nodes: ['n2', 'n1', 'n1', 'v'], command: '' }],
+  }))
+  expect(g.paths.map(p => [p.id, p.nodes])).toEqual([['p1', ['n1', 'v']]])
+})
+
+test('migration: a planet that comes back later in a path is kept, only consecutive steps collapse', () => {
+  const g = cleanGraph(migrateImplementers({
+    ...emptyGraph('Return'),
+    nodes: [sun(150, 24), node('n1', 'impl-openai', 40, 5), node('n2', 'impl-claude', 90, 5), node('v', 'verifier', 140, 5)],
+    edges: [{ id: 'e1', from: 'n1', to: 'v', text: '' }, { id: 'e2', from: 'v', to: 'n2', text: '' }],
+    paths: [{ id: 'p1', name: 'Build', text: '', nodes: ['n1', 'v', 'n2'], command: '' }],
+  }))
+  expect(g.paths.map(p => [p.id, p.nodes])).toEqual([['p1', ['n1', 'v', 'n1']]])
+})
+
+test('migration: a subagent of an old implementer type lights the implementer planet, and is no helper of its own', async ($, on) => {
+  const files = teamFiles(twoAgents())
+  files.set(`${GRAPHS}/test.json`, JSON.stringify({ ...oldGraph(), loops: {}, teams: [], paths: [] }))
+  const w = world(on, files)
+  w.loops.push({ id: 'sub-1', type: 'agentgraph-panel:impl-claude', status: 'running', description: 'Work', label: 'impl-claude', startTime: w.clock.now() })
+  const ui = await pane($, w)
+  const props = await canvasProps(ui)
+  expect(props.running).toContain('n3')
+  expect(props.graph.nodes.some(n => n.id.startsWith('sub-'))).toBe(false)
   await ui.unmount()
 })
 
 test('the session a planet joined in still draws it when it starts again from its own graph file', async ($, on) => {
   const files = teamFiles()
-  const g: Graph = { ...emptyGraph('Earlier'), nodes: [sun(150, 24), node('n1', 'planner', 100, 5), node('s-impl-claude', 'impl-claude', 173, 23, 'preset')] as Graph['nodes'] }
+  const g: Graph = { ...emptyGraph('Earlier'), nodes: [sun(150, 24), node('n1', 'planner', 100, 5), node('s-implementer', 'implementer', 173, 23, 'preset')] as Graph['nodes'] }
   files.set(`${GRAPHS}/last.json`, JSON.stringify(g))
   files.set(`${GRAPHS}/earlier-chat.json`, JSON.stringify(g))
   const w = world(on, files, false, false, 'earlier-chat')
   const ui = await pane($, w)
-  expect(agentsOf((await canvasProps(ui)).graph).map(n => n.agent)).toEqual(['planner', 'impl-claude'])
+  expect(agentsOf((await canvasProps(ui)).graph).map(n => n.agent)).toEqual(['planner', 'implementer'])
   await ui.unmount()
 })
 
@@ -1885,7 +2234,10 @@ test("a started chat whose record an older panel wrote, with only the app's note
 })
 
 test("the chat's record carries its agents, at most 12, and which of them work now", async ($, on) => {
-  const w = world(on, teamFiles(), false, false, 'parent-1')
+  const files = teamFiles()
+  files.set(`${CONFIG}/agents/extra-a.md`, agentFile('extra-a', 'Extra.', 'sonnet'))
+  files.set(`${CONFIG}/agents/extra-b.md`, agentFile('extra-b', 'Extra.', 'sonnet'))
+  const w = world(on, files, false, false, 'parent-1')
   on('prompt.submit', (_$, e) => ({ text: String((e as { text?: unknown }).text ?? '') }) as never)
   const ui = await pane($, w)
   w.loops.push({ id: 'sub-1', type: 'agentgraph-panel:oracle', status: 'running', description: 'Think', label: 'oracle', startTime: w.clock.now() })
@@ -1901,7 +2253,7 @@ test("the chat's record carries its agents, at most 12, and which of them work n
   await $.prompt.submit({ text: 'And again.', asUser: true } as never)
   await w.clock.settle()
   expect(agentsIn()).toEqual([...SEATS.map(([name]) => ({ name, busy: false })), { name: 'helper', busy: true }])
-  // 14 more on the canvas: the record keeps the first 12.
+  // The whole setup on the canvas, 12 of the team and 2 of the person's own: the record keeps the first 12.
   await callGraph($, w, { action: 'map' })
   expect(w.saved('parent-1').nodes.filter(n => n.kind !== 'hub').length).toBe(14)
   await $.prompt.submit({ text: 'Once more.', asUser: true } as never)
@@ -2094,24 +2446,23 @@ test("the graph tool's description does not claim a section of the system prompt
   await ui.unmount()
 })
 
-test('one graph per session: a new session starts from the graph changed last, and what it changes is its own', async ($, on) => {
-  const files = twoAgents()
-  // An earlier session left its graph, the last one to change.
+test('one graph per session: a new session starts from the team, and what it changes is its own', async ($, on) => {
+  const files = teamFiles(twoAgents())
+  // An earlier session left its graph, and an older version a last.json: neither is read.
   const earlier = files.get(`${GRAPHS}/test.json`)!
   files.delete(`${GRAPHS}/test.json`)
   files.set(`${GRAPHS}/earlier.json`, earlier)
   files.set(`${GRAPHS}/last.json`, earlier)
   const w = world(on, files, false, false, 'New Chat/42')
   const ui = await pane($, w)
-  expect(agentsOf((await canvasProps(ui)).graph).map(n => n.agent)).toEqual(['planner', 'coder'])
+  expect(agentsOf((await canvasProps(ui)).graph).map(n => n.agent).sort()).toEqual(SEATS.map(([name]) => name).sort())
   // No list of graphs to pick from: the graph in the pane is the session's.
   expect(await ui.find({ type: 'Select', key: 'graph' })).toBeUndefined()
   expect(w.files.has(`${GRAPHS}/new-chat-42.json`)).toBe(false)
-  await drag(ui, [30, 3], [26, 8])
-  await w.clock.settle()
-  // Saved under this session's id; the earlier session's graph is as it was.
-  expect(w.saved('new-chat-42').nodes.find(n => n.id === 'n2')).toMatchObject({ x: 26, y: 8 })
-  expect(w.saved('last')).toEqual(w.saved('new-chat-42'))
+  await callGraph($, w, { action: 'set', agent: 'oracle', pool: 2 })
+  // Saved under this session's id; the earlier session's graph and the old last.json are as they were.
+  expect(seatOf(w.saved('new-chat-42'), 'oracle')).toMatchObject({ pool: 2 })
+  expect(w.files.get(`${GRAPHS}/last.json`)).toBe(earlier)
   expect(w.files.get(`${GRAPHS}/earlier.json`)).toBe(earlier)
   // The team's structure folder is the session's too.
   await w.clock.advance(1500)
@@ -2158,6 +2509,8 @@ test('side chats: a fork a command of the person starts circles the sun as a moo
   // A fork a command started has no chat of its own to open: its card shows its work, and goes back to this chat.
   expect(await ui.find({ key: 'open-chat' })).toBeUndefined()
   expect((await ui.find({ key: 'show-work' }))?.props.label).toBe('Show its work')
+  await blockIs(ui, 'show-work', 'Show its work', TONES.messaging)
+  await blockIs(ui, 'back-main', 'Back to this chat', TONES.tools)
   await ui.press({ key: 'show-work' })
   await w.clock.settle()
   expect(viewed).toEqual([{ agentId: 'fork-1' }])
@@ -2239,6 +2592,7 @@ test('helpers: what the main chat starts with the Agent tool that is no agent of
   expect(await ui.find({ type: 'Text', text: 'Draw the started chats as small suns.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'A copy of this chat, doing one part in the background.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^On the graph while it works and a short while after/ })).toBeDefined()
+  await blockIs(ui, 'open-sub-h-1', 'Show its work', TONES.messaging)
   await ui.press({ key: 'open-sub-h-1' })
   await w.clock.settle()
   expect(viewed).toEqual([{ agentId: 'h-1' }])
@@ -2369,7 +2723,8 @@ test('side chats made in the app: a chat forked from this one is a moon of its s
   expect(await ui.find({ type: 'Text', text: 'A side chat you made from this chat.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'What does the retry flag do?' })).toBeDefined()
   expect(await ui.findAll({ type: 'Link' })).toHaveLength(0)
-  expect((await ui.find({ key: 'open-chat' }))?.props).toMatchObject({ label: 'Open chat', variant: 'primary' })
+  expect((await ui.find({ key: 'open-chat' }))?.props).toMatchObject({ label: 'Open chat', plain: true })
+  await blockIs(ui, 'open-chat', 'Open chat', TONES.messaging)
   // The old asks to Claude are gone.
   expect(await ui.find({ key: 'ask-side-cbb000001' })).toBeUndefined()
   expect(await ui.find({ key: 'ask-side-cbb000002' })).toBeUndefined()
@@ -2486,8 +2841,9 @@ test('the card of a chat this one started: Open chat opens it, and Open beside t
   await r.w.clock.settle()
   expect(await ui.find({ type: 'Text', text: 'Chat' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'Started chat' })).toBeDefined()
-  expect((await ui.find({ key: 'open-chat' }))?.props).toMatchObject({ label: 'Open chat', variant: 'primary' })
-  expect((await ui.find({ key: 'open-beside' }))?.props).toMatchObject({ label: 'Open beside this one', variant: 'secondary' })
+  await blockIs(ui, 'open-chat', 'Open chat', TONES.messaging)
+  await blockIs(ui, 'open-beside', 'Open beside this one', TONES.messaging)
+  expect((await ui.find({ key: 'open-beside' }))?.props).toMatchObject({ label: 'Open beside this one' })
   await ui.press({ key: 'open-beside' })
   await r.w.clock.settle()
   expect(r.calls).toHaveLength(1)
@@ -2744,6 +3100,44 @@ test('graph ops: each undoes exactly, a loop config goes with its line, and free
   expect(applyOp(withSun, { t: 'del', nodes: ['hub'], edges: [] }).nodes.some(n => n.id === 'hub')).toBe(true)
   expect(applyOp(withSun, { t: 'connect', edge: { id: 'x', from: 'hub', to: 'a', text: '' } }).edges).toEqual([])
   expect(applyOp(withSun, { t: 'connect', edge: { id: 'y', from: 'a', to: 'hub', text: '' } }).edges).toHaveLength(1)
+})
+
+test('freeShift: a team is set down whole, every member clear of every other node by the gap and inside the area; with no such place it is null, and the sun has its real footprint', () => {
+  const at = (id: string, agent: string, x: number, y: number) => node(id, agent, x, y) as Graph['nodes'][number]
+  const lead = at('l', 'planner', 30, 10)
+  const mine = [lead, at('a', 'coder', 14, 10), at('b', 'reviewer', 14, 17)]
+  const other = at('o', 'builder', 40, 18)
+  const g: Graph = { ...emptyGraph('G'), nodes: [...mine, other] }
+  const area = { x0: 0, y0: 0, x1: 80, y1: 30 }
+  const shift = freeShift(g, mine, 12, 8, area)
+  expect(shift).not.toBeNull()
+  for (const n of mine) {
+    const moved = { ...n, x: n.x + shift!.dx, y: n.y + shift!.dy }
+    const f = footprint(moved)
+    expect(clash(f, footprint(other))).toBe(false)
+    expect(f.x0 >= area.x0 && f.y0 >= area.y0 && f.x1 <= area.x1 && f.y1 <= area.y1).toBe(true)
+  }
+  // The members went by one step, so the team's shape is the same.
+  // A start already free is the shift that is asked for.
+  expect(freeShift({ ...g, nodes: mine }, mine, 5, 2, area)).toEqual({ dx: 5, dy: 2 })
+  // An area that is exactly the team's own, with a planet in the way of any other place: null.
+  const tight = { x0: 7, y0: 10, x1: 38, y1: 22 }
+  expect(freeShift({ ...g, nodes: [...mine, at('p', 'blocker', 20, 10)] }, mine, 0, 0, tight)).toBeNull()
+  // A team wider than the area never fits.
+  expect(freeShift({ ...g, nodes: mine }, mine, 0, 0, { x0: 0, y0: 0, x1: 20, y1: 30 })).toBeNull()
+  // The sun's footprint reaches a row further above and below than a planet's: one dropped near the top keeps its gap and stays inside.
+  const sun1: Graph['nodes'][number] = { id: 'hub', agent: 'claude-code', x: 30, y: 12, model: 'inherit', kind: 'hub' } as never
+  const top = at('t', 'builder', 28, 1)
+  const gs: Graph = { ...emptyGraph('S'), nodes: [top, sun1] }
+  const up = freeShift(gs, [sun1], 0, -11, area)!
+  const landed = { ...sun1, x: sun1.x + up.dx, y: sun1.y + up.dy }
+  expect(footprint(landed).y1 - footprint(landed).y0).toBe(7)
+  expect(footprint(landed).y0).toBeGreaterThanOrEqual(0)
+  expect(clash(footprint(landed), footprint(top))).toBe(false)
+  // freeSpot puts the sun's name at the same distance: a spot for it is clear of the planet by the sun's real footprint.
+  const spot = freeSpot(gs, 30, 3, 'Claude Code', area, 'hub')
+  expect(clash(footprint({ ...sun1, ...spot }), footprint(top))).toBe(false)
+  expect(footprint({ ...sun1, ...spot }).y0).toBeGreaterThanOrEqual(area.y0)
 })
 
 // ---------------------------------------------------------------- dropped places
@@ -3019,7 +3413,7 @@ test('chatLayer links chats that exchanged messages, the earlier one above, and 
 
 // ---------------------------------------------------------------- the default implementer and the verifier loop
 
-const IMPL = 'agentgraph-panel:impl-openai'
+const IMPL = 'agentgraph-panel:implementer'
 const VERIFIER = 'agentgraph-panel:verifier'
 
 /**
@@ -3060,14 +3454,14 @@ function spawnRig(on: On, refuse: (type: string) => string | undefined = () => u
   return { w, started, notices, spawn, report }
 }
 
-test('default implementer: a plain Agent call is started as impl-openai, with a notice under the call; no other kind of spawn is', async ($, on) => {
+test('default implementer: a plain Agent call that asks for a change is started as implementer, with a notice under the call; no other kind of spawn is', async ($, on) => {
   const r = spawnRig(on)
   await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
   await r.spawn($, 'general-purpose')
   expect(r.started[0]!.input).toMatchObject({ subagentType: IMPL, prompt: 'Add the flag.\nScope: src/a.ts', description: 'Add the flag', tool_use_id: 'toolu_1' })
   expect(r.notices).toHaveLength(1)
   expect(r.notices[0]).toMatchObject({ tool_use_id: 'toolu_1' })
-  expect(r.notices[0]!.text).toMatch(/started as impl-openai, the default implementer; a verifier checks its work\. Off: /)
+  expect(r.notices[0]!.text).toMatch(/started as implementer, the default for coding work; a verifier checks its work\. Off: /)
   // A built-in type, a fork, a workflow's agent, a resume, a teammate and an agent no tool call started stay as asked.
   await r.spawn($, 'Explore')
   await r.spawn($, 'general-purpose', { fork: true })
@@ -3077,6 +3471,96 @@ test('default implementer: a plain Agent call is started as impl-openai, with a 
   await r.spawn($, 'general-purpose', { tool_use_id: '' })
   expect(r.started.slice(1).map(s => s.type)).toEqual(['Explore', 'general-purpose', 'general-purpose', 'general-purpose', 'general-purpose', 'general-purpose'])
   expect(r.notices).toHaveLength(1)
+})
+
+test('default implementer: only coding spawns are swapped; research, a question and a read-only brief stay plain general-purpose with no notice and no loop', async ($, on) => {
+  const r = spawnRig(on)
+  await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
+  await r.spawn($, 'general-purpose', { description: 'Research caching', prompt: 'Find out how other teams cache API responses and summarize what you find.' })
+  await r.spawn($, 'general-purpose', { description: 'Where is X', prompt: 'Read-only: find where parseConfig is defined and report the file and line.' })
+  await r.spawn($, 'general-purpose', { description: 'Fix the bug', prompt: 'Fix the off-by-one in src/page.ts; do not edit the tests.' })
+  expect(r.started.map(s => s.type)).toEqual(['general-purpose', 'general-purpose', IMPL])
+  expect(r.notices).toHaveLength(1)
+  // Only the coding one is looped on: a report of the plain helpers is untouched.
+  expect((await r.report($, { agentId: 'ag-1', subagentType: 'general-purpose', text: 'Found it.' })).text).toBe('Found it.')
+  expect(r.started).toHaveLength(3)
+})
+
+test('isCodingBrief: briefs that ask for a change are coding, research and read-only ones are not', () => {
+  const coding: [string, string][] = [
+    ['Fix the login bug', 'Users cannot log in when the email has a plus sign. Fix it in src/auth.ts.'],
+    ['Add a flag', 'Add a --dry-run flag to the CLI and cover it with a test.'],
+    ['Refactor parser', 'Refactor the parser module so each rule is its own function.'],
+    ['Rename helper', 'Rename getUser to loadUser across src/ and update the call sites.'],
+    ['Implement retry', 'Implement retry with backoff in the http client.'],
+    ['Write tests', 'Write tests for the date helpers in utils/date.ts.'],
+    ['Remove dead code', 'Delete the unused exports in lib/index.ts.'],
+    ['Make CI green', 'Make the failing tests in tests/api pass.'],
+    ['Migrate config', 'Migrate the settings loader from JSON to TOML.'],
+    ['Update readme', 'Update the README.md install section for the new flag.'],
+    ['Edit the handler', 'Change the handler in server.ts to return 404 for unknown ids.'],
+    ['Create a script', 'Create a script that seeds the dev database.'],
+    ['Fix and keep tests', 'Fix the bug; do not edit the tests.'],
+    ['Investigate then fix', 'Find where the crash comes from, then fix it and rerun the suite.'],
+    ['Add retry', 'Add retry to the http client.'],
+    ['Rename', 'Rename foo to bar across src.'],
+    ['Clean the cache', 'Delete old logs from the cache.'],
+    ['', 'Optimize the loop in parser.py so it runs faster'],
+    ['', 'Make the parser faster'],
+    ['', 'Set the timeout to 30 in config.yaml'],
+    ['', 'Turn off the cache by default'],
+    ['', 'Bump the version in package.json'],
+    ['', 'Convert the tests to pytest'],
+    ['', 'Wire up the new endpoint to the router'],
+    ['', 'Hook the logger into the request path'],
+    ['', 'Add a comment in the header of foo.py'],
+    ['', 'Rename variable x to count in utils.py'],
+    ['', 'Tune the database query for speed'],
+    ['', 'Improve the error messages in cli.py'],
+    ['', 'Make the button blue'],
+    ['', 'Document the public API in docs/api.md'],
+    ['', 'Stop the parser from failing on empty input.'],
+    ['', 'Please don\'t hesitate to fix X'],
+    ['', 'Edit nothing in src, but add a test file.'],
+    ['', 'Update the changelog and let me know.'],
+    ['', "Update the user's avatar logic."],
+    ['', "Update the team's onboarding doc to add the new step."],
+  ]
+  const plain: [string, string][] = [
+    ['Where is X defined', 'Read-only: find where parseConfig is defined and report the file and line.'],
+    ['Research caching', 'Find out how other teams cache API responses and summarize what you find.'],
+    ['Explain the flow', 'Explain how a request moves through the router. Do not change any files.'],
+    ['Question', 'What does the retry option in the client config default to?'],
+    ['Compare libraries', 'Compare zod and valibot for our use and list the tradeoffs.'],
+    ['Review the diff', 'Review the changes on this branch and tell me what looks risky. No edits.'],
+    ['Search', 'Search the repo for every call to fetchUser and list them with file and line.'],
+    ['Look up docs', 'Look up what the docs say about rate limits for the search endpoint.'],
+    ['Summarize', 'Summarize the open issues in the tracker. Only report, nothing else.'],
+    ['Read logs', 'Read the build log and say which step failed first.'],
+    ['Find and edit nothing', 'Find where X is defined. Edit nothing.'],
+    ['Find, no edits', 'Find where X is defined; do not edit files.'],
+    ['Debug', 'Debug why the server crashes on start.'],
+    ['', 'Implement nothing yet; draft the design doc only'],
+    ['', 'Do not implement; list the options'],
+    ['', 'Fix nothing, explain the crash'],
+    ['', 'The fix from yesterday was merged; summarize its effect'],
+    ['', 'Review the PR for a bug; do not fix it'],
+    ['', 'Give me a fix for this bug, do not apply it'],
+    ['', 'Write a design doc for the cache, no code'],
+    ['', 'Check whether the config is valid, don\'t fix anything'],
+    ['', 'Make a plan for migrating to Postgres; do not implement yet'],
+    ['', 'Run the tests and tell me the result, you may not write any files'],
+    ['', 'Should we fix the flaky test? Give me your opinion.'],
+    ['', 'What is the timeout set to in config.yaml?'],
+    ['', 'Do not change any files. Look into why tests fail and update me.'],
+    ['', "Don't edit any code. Find out why the build is slow and update us."],
+    ['', 'Update me on the progress.'],
+    ['', 'Look into why the build is slow and update the team.'],
+    ['', ''],
+  ]
+  for (const [d, p] of coding) expect([d, p, isCodingBrief(d, p)]).toEqual([d, p, true])
+  for (const [d, p] of plain) expect([d, p, isCodingBrief(d, p)]).toEqual([d, p, false])
+  expect(isCodingBrief(undefined, undefined)).toBe(false)
 })
 
 test('default implementer: a spawn another plugin makes is left as asked', { plugins: [{ name: 'lab', register: on => { on('tool.call', { tool: /^mcp__lab__spawn$/ }, async $ => { await $.agent.spawn({ prompt: 'Lab work.', description: 'lab', subagentType: 'general-purpose' }); return { result: 'ok' } }) } }] }, async ($, on) => {
@@ -3097,19 +3581,19 @@ test('default implementer: switched off, a plain Agent call stays general-purpos
   expect(r.notices).toEqual([])
   expect(await ui.find({ type: 'Text', text: 'New subagents run as Claude starts them · no verifier check' })).toBeDefined()
   const tool = r.w.tools.find(t => t.name === 'graph') as { description?: string }
-  expect(tool.description).not.toContain('impl-openai, the default implementer')
+  expect(tool.description).not.toContain('the default implementer')
   await ui.unmount()
 })
 
 test('default implementer: on, the pane has one plain line, and the graph tool says so in its description and in show, never in the system prompt', async ($, on) => {
   const r = spawnRig(on)
   const ui = await pane($, r.w)
-  expect(await ui.find({ type: 'Text', text: 'New subagents work as implementers · a verifier checks their work, up to 3 times' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Coding subagents work as the implementer · a verifier checks their work, up to 3 times' })).toBeDefined()
   const tool = r.w.tools.find(t => t.name === 'graph') as { description?: string }
-  expect(tool.description).toContain('a plain Agent call (general-purpose) runs as agentgraph-panel:impl-openai, the default implementer')
-  expect(tool.description).toContain('held while a verifier checks it, up to 3 rounds')
+  expect(tool.description).toContain('a plain Agent call (general-purpose) that asks for a change to code or files runs as agentgraph-panel:implementer')
+  expect(tool.description).toContain("held while the panel's verifier loop checks it on its own, up to 3 rounds")
   const shown = String(((await $.tool.call({ tool: GRAPH_TOOL, action: 'show' } as never)) as { result?: unknown }).result)
-  expect(shown).toContain('a plain Agent call (general-purpose) runs as agentgraph-panel:impl-openai')
+  expect(shown).toContain('a plain Agent call (general-purpose) that asks for a change to code or files runs as agentgraph-panel:implementer')
   const prompt = (await teamSection($))?.text ?? ''
   expect(prompt).not.toContain('general-purpose')
   expect(prompt).not.toContain('verifier loop')
@@ -3122,7 +3606,7 @@ test('default implementer: refused by the engine, the spawn goes ahead as it was
   const got = await r.spawn($, 'general-purpose')
   expect(got.agentId).toBeDefined()
   expect(r.started.map(s => s.type)).toEqual(['general-purpose'])
-  expect(r.notices.at(-1)!.text).toMatch(/impl-openai was refused \(no such agent\); started as general-purpose, as asked/)
+  expect(r.notices.at(-1)!.text).toMatch(/implementer was refused \(no such agent\); started as general-purpose, as asked/)
 })
 
 test('default implementer: thrown by what is beneath, the spawn is asked again as it was', async ($, on) => {
@@ -3135,7 +3619,7 @@ test('default implementer: thrown by what is beneath, the spawn is asked again a
   })
   on('ui.notice', () => ({ value: undefined }) as never)
   await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
-  const got = await $.agent.spawn({ tool_use_id: 'toolu_1', prompt: 'Go.', description: 'go', subagentType: 'general-purpose', provider: 'anthropic', parentModel: 'claude-opus-5-5', background: false } as never)
+  const got = await $.agent.spawn({ tool_use_id: 'toolu_1', prompt: 'Fix the bug in src/a.ts.', description: 'go', subagentType: 'general-purpose', provider: 'anthropic', parentModel: 'claude-opus-5-5', background: false } as never)
   await w.clock.settle()
   expect((got as { agentId?: string }).agentId).toBe('ag-1')
   expect(seen).toEqual([IMPL, 'general-purpose'])
@@ -3162,16 +3646,17 @@ test('verifier loop: an implementer report that passes: one verifier, the report
   const out = await runVerifierLoop(s.deps, IMPL, TASK, 'I added the flag. Tests: 12 passed.', 3)
   expect(s.asked).toHaveLength(1)
   expect(s.asked[0]!.subagentType).toBe(VERIFIER)
-  expect(s.asked[0]!.description).toBe('verify impl-openai pass 1')
+  expect(s.asked[0]!.description).toBe('verify implementer pass 1')
   // The verifier is given the task as the implementer was, its report and the round, and the instruction.
   const prompt = s.asked[0]!.prompt
   expect(prompt).toContain('Add the flag.\nScope: src/a.ts')
   expect(prompt).toContain('I added the flag. Tests: 12 passed.')
   expect(prompt).toContain('round 1')
   expect(prompt).toMatch(/Rerun the checks the task names, audit the changed files against the task's scope/)
-  expect(prompt).toContain('first line of your answer is exactly PASS or FAIL')
+  expect(prompt).toContain('first line of your answer is exactly PASS, FAIL or UNVERIFIABLE')
+  expect(prompt).toContain('`<verdict>` block')
   expect(out).toBe('I added the flag. Tests: 12 passed.\n\n---\nagentgraph-panel verifier loop: PASS after 1 round(s).\nPASS\nI reran npm test: 12 passed.\n')
-  expect(s.said).toEqual(['verifier round 1: checking impl-openai', 'verifier round 1: PASS'])
+  expect(s.said).toEqual(['verifier round 1: checking implementer', 'verifier round 1: PASS'])
 })
 
 test('verifier loop: the footer holds about 1500 characters of the verifier\'s answer', async () => {
@@ -3186,7 +3671,7 @@ test('verifier loop: FAIL then PASS: the second pass of the implementer is given
   const out = await runVerifierLoop(s.deps, IMPL, TASK, 'Pass one report.', 3)
   expect(s.asked.map(a => a.subagentType)).toEqual([VERIFIER, IMPL, VERIFIER])
   const second = s.asked[1]!
-  expect(second.description).toBe('impl-openai pass 2')
+  expect(second.description).toBe('implementer pass 2')
   expect(second.prompt).toContain('Add the flag.\nScope: src/a.ts')
   expect(second.prompt).toContain('The verifier failed the last pass (round 1). Its findings:\nFAIL\nsrc/b.ts changed, out of scope.')
   expect(second.prompt).toContain('The last pass reported:\nPass one report.')
@@ -3197,7 +3682,7 @@ test('verifier loop: FAIL then PASS: the second pass of the implementer is given
   expect(s.asked[2]!.prompt).toContain('Pass two: reverted src/b.ts.')
   expect(s.asked[2]!.prompt).toContain('round 2')
   expect(out).toBe('Pass two: reverted src/b.ts.\n\n---\nagentgraph-panel verifier loop: PASS after 2 round(s).\nPASS\nScope kept.\n')
-  expect(s.said).toContain('verifier round 1: FAIL, sending back to impl-openai')
+  expect(s.said).toContain('verifier round 1: FAIL, sending back to implementer')
 })
 
 test('verifier loop: FAIL every round stops at 3 rounds with a FAIL footer, and the latest pass report', async () => {
@@ -3211,14 +3696,65 @@ test('verifier loop: an unclear verdict stops the loop at once, with no other ro
   const s = scripted(['I looked at it and it seems fine, mostly.', 'never asked'])
   const out = await runVerifierLoop(s.deps, IMPL, TASK, 'My report.', 3)
   expect(s.asked).toHaveLength(1)
-  expect(out).toMatch(/^My report\.\n\n---\nagentgraph-panel verifier loop could not run: round 1: the verifier's first line was neither PASS nor FAIL\.\nThe last findings:\nI looked at it/)
+  expect(out).toMatch(/^My report\.\n\n---\nagentgraph-panel verifier loop could not run: round 1: no PASS, FAIL or UNVERIFIABLE verdict was found in the verifier's answer\.\nThe last findings:\nI looked at it/)
+})
+
+test('verifier loop: an UNVERIFIABLE verdict stops the loop at once: it is not a pass, with one verifier call and the findings kept', async () => {
+  const s = scripted(['UNVERIFIABLE\nThe test runner is missing.', 'never asked'])
+  const out = await runVerifierLoop(s.deps, IMPL, TASK, 'My report.', 3)
+  expect(s.asked).toHaveLength(1)
+  expect(out).toBe('My report.\n\n---\nagentgraph-panel verifier loop could not run: round 1: the verifier could not run the check (UNVERIFIABLE).\nThe last findings:\nUNVERIFIABLE\nThe test runner is missing.\n')
+  const block = scripted(['<verdict>\n- Verdict: UNVERIFIABLE\n- Round: 1\n</verdict>', 'never asked'])
+  const out2 = await runVerifierLoop(block.deps, IMPL, TASK, 'My report.', 3)
+  expect(block.asked).toHaveLength(1)
+  expect(out2).toContain('round 1: the verifier could not run the check (UNVERIFIABLE).')
+  expect(block.said).toContain('verifier loop could not run: round 1: the verifier could not run the check (UNVERIFIABLE)')
+})
+
+test('verifier loop: a verifier that answers with its <verdict> block is read: a FAIL goes back, a PASS ends it', async () => {
+  const s = scripted(['<verdict>\n- Verdict: FAIL\n- Round: 1\n- Findings: 1. src/b.ts changed.\n</verdict>', 'Pass two report.', '<verdict>\n- Verdict: PASS\n- Round: 2\n</verdict>'])
+  const out = await runVerifierLoop(s.deps, IMPL, TASK, 'Pass one report.', 3)
+  expect(s.asked.map(a => a.subagentType)).toEqual([VERIFIER, IMPL, VERIFIER])
+  expect(s.asked[1]!.prompt).toContain('- Findings: 1. src/b.ts changed.')
+  expect(out).toContain('verifier loop: PASS after 2 round(s).')
+})
+
+test('verifier loop: the verifier is told the round and the total, and what to do when no task was recorded', async () => {
+  const s = scripted(['FAIL\nbad', 'Pass two.', 'PASS\nok'])
+  await runVerifierLoop(s.deps, IMPL, TASK, 'Pass one.', 3)
+  expect(s.asked[0]!.prompt).toContain('round 1 of 3')
+  expect(s.asked[2]!.prompt).toContain('You check pass 2 of implementer in a work/check loop (round 2 of 3)')
+  // No task recorded: it reruns what the report names, or answers UNVERIFIABLE; it does not judge from the report alone.
+  const none = scripted(['PASS\nok'])
+  await runVerifierLoop(none.deps, IMPL, '', 'I ran npm test.', 2)
+  expect(none.asked[0]!.prompt).toContain("(not recorded: rerun the checks the implementer's report names; if none can be run, answer UNVERIFIABLE)")
+  expect(none.asked[0]!.prompt).not.toContain('judge by the implementer')
+  expect(none.asked[0]!.prompt).toContain('round 1 of 2')
+})
+
+test('verifier loop: the retry pass of the implementer keeps the model the first call asked for, and the verifier is given none', async () => {
+  const input: { subagentType: string; model?: string }[] = []
+  const answers = ['FAIL\nbad', 'I fixed it.', 'PASS\nok']
+  const deps = {
+    run: async (i: { subagentType: string; description: string; prompt: string; model?: string }) => {
+      input.push(i)
+      return { ok: true as const, answer: answers.shift()! }
+    },
+    say: () => undefined,
+  }
+  await runVerifierLoop(deps, IMPL, TASK, 'My report.', 3, 'opus')
+  expect(input.map(i => [i.subagentType, i.model])).toEqual([[VERIFIER, undefined], [IMPL, 'opus'], [VERIFIER, undefined]])
+  const none: { model?: string }[] = []
+  const again = ['FAIL\nbad', 'Fixed.', 'PASS\nok']
+  await runVerifierLoop({ ...deps, run: async i => { none.push(i); return { ok: true as const, answer: again.shift()! } } }, IMPL, TASK, 'My report.', 3)
+  expect(none.every(i => !('model' in i))).toBe(true)
 })
 
 test('verifier loop: a verifier that fails, a pass that fails: the latest report and why, with the last findings', async () => {
   const none = scripted([{ ok: false, why: 'no answer within 30 minutes' }])
   expect(await runVerifierLoop(none.deps, IMPL, TASK, 'My report.', 3)).toBe('My report.\n\n---\nagentgraph-panel verifier loop could not run: round 1: no answer within 30 minutes.\n')
-  const pass = scripted(['FAIL\nbad', { ok: false, why: 'impl-openai was refused: no more agents' }])
-  expect(await runVerifierLoop(pass.deps, IMPL, TASK, 'My report.', 3)).toBe('My report.\n\n---\nagentgraph-panel verifier loop could not run: impl-openai pass 2: impl-openai was refused: no more agents.\nThe last findings:\nFAIL\nbad\n')
+  const pass = scripted(['FAIL\nbad', { ok: false, why: 'implementer was refused: no more agents' }])
+  expect(await runVerifierLoop(pass.deps, IMPL, TASK, 'My report.', 3)).toBe('My report.\n\n---\nagentgraph-panel verifier loop could not run: implementer pass 2: implementer was refused: no more agents.\nThe last findings:\nFAIL\nbad\n')
 })
 
 test('verifier loop: one round: a FAIL ends it after one round, with no second pass', async () => {
@@ -3242,29 +3778,214 @@ test('verifier loop: the verdict is read from the first non-empty line, in bold 
   expect(verdictOf('')).toBeUndefined()
 })
 
-test('verifier loop: a wait is answered by the agent\'s turn, or at its time, and is kept for one that asks late', async () => {
+test('verifier loop: verdictOf reads UNVERIFIABLE and a Verdict line of a <verdict> block, and the first line wins', async () => {
+  expect(verdictOf('UNVERIFIABLE\nno runner')).toBe('UNVERIFIABLE')
+  expect(verdictOf('**Verdict:** UNVERIFIABLE')).toBe('UNVERIFIABLE')
+  expect(verdictOf('<verdict>\n- Verdict: FAIL\n- Round: 1\n</verdict>')).toBe('FAIL')
+  expect(verdictOf('<verdict>\n- Verdict: PASS\n- Round: 1\n</verdict>')).toBe('PASS')
+  expect(verdictOf('<verdict>\n- Verdict: UNVERIFIABLE\n</verdict>')).toBe('UNVERIFIABLE')
+  expect(verdictOf('<verdict>\n* **Verdict:** fail\n</verdict>')).toBe('FAIL')
+  expect(verdictOf('Notes first.\n- verdict: PASS')).toBe('PASS')
+  // The first line decides when it carries a verdict, whatever a later line says.
+  expect(verdictOf('FAIL\nVerdict: PASS')).toBe('FAIL')
+  expect(verdictOf('UNVERIFIABLE\n- Verdict: PASS')).toBe('UNVERIFIABLE')
+  // A word after the label, or a label with no verdict, is not one.
+  expect(verdictOf('<verdict>\n- Verdict: PASSED\n</verdict>')).toBeUndefined()
+  expect(verdictOf('<verdict>\n- Round: 1\n</verdict>')).toBeUndefined()
+  // A line that lists the verdict words is a copied template, not a verdict: the real line below it is read, or none.
+  expect(verdictOf('- Verdict: PASS | FAIL | UNVERIFIABLE\nVerdict: FAIL')).toBe('FAIL')
+  expect(verdictOf('- Verdict: PASS | FAIL | UNVERIFIABLE')).toBeUndefined()
+  expect(verdictOf('**Verdict:** PASS | FAIL | UNVERIFIABLE')).toBeUndefined()
+  expect(verdictOf('Verdict: PASS/FAIL')).toBeUndefined()
+  expect(verdictOf('Verdict: PASS or FAIL')).toBeUndefined()
+  expect(verdictOf('PASS, FAIL or UNVERIFIABLE')).toBeUndefined()
+  expect(verdictOf('PASS | FAIL')).toBeUndefined()
+  expect(verdictOf('<verdict>\n- Verdict: PASS | FAIL | UNVERIFIABLE\n- Verdict: FAIL\n</verdict>')).toBe('FAIL')
+  // One verdict word said twice is still a verdict.
+  expect(verdictOf('FAIL: the tests fail\nmore')).toBe('FAIL')
+  // Prose that names two verdicts is not a template: the first line decides, and a later line never turns it into a PASS.
+  expect(verdictOf('FAIL: PASS on the old build\nVerdict: PASS')).toBe('FAIL')
+  expect(verdictOf('FAIL: PASS on lint, FAIL on tests\n<verdict>\n- Verdict: PASS\n</verdict>')).toBe('FAIL')
+  expect(verdictOf('FAIL, not PASS\nVerdict: PASS')).toBe('FAIL')
+  expect(verdictOf('Verdict: FAIL \u2014 PASS on lint\nVerdict: PASS')).toBe('FAIL')
+  expect(verdictOf('FAIL unverifiable\n- Verdict: PASS')).toBe('FAIL')
+  expect(verdictOf('UNVERIFIABLE: PASS on lint cannot run\n- Verdict: PASS')).toBe('UNVERIFIABLE')
+  expect(verdictOf('FAIL: PASS on lint')).toBe('FAIL')
+  expect(verdictOf('FAIL (PASS on lint)')).toBe('FAIL')
+  expect(verdictOf('PASS: nothing would fail')).toBe('PASS')
+  expect(verdictOf('Verdict: PASS, nothing would fail')).toBe('PASS')
+  // A PASS on the first line does not stand when a later line says FAIL: the whole answer is read.
+  expect(verdictOf('PASS: nothing would fail\nVerdict: FAIL')).toBeUndefined()
+  // A template that starts with FAIL or UNVERIFIABLE, or that spreads over lines, stops the loop and is never a PASS.
+  expect(verdictOf('FAIL, PASS on lint\nVerdict: PASS')).toBeUndefined()
+  expect(verdictOf('FAIL [PASS | UNVERIFIABLE]\n- Verdict: PASS')).toBeUndefined()
+  expect(verdictOf('Verdict: FAIL, PASS on lint\nVerdict: PASS')).toBeUndefined()
+  expect(verdictOf('UNVERIFIABLE / PASS\nVerdict: PASS')).toBeUndefined()
+  expect(verdictOf('Verdict: PASS |\nFAIL |\nUNVERIFIABLE')).toBeUndefined()
+  expect(verdictOf('Verdict: PASS |\nFAIL |\nUNVERIFIABLE\nVerdict: FAIL')).toBe('FAIL')
+  // A fallback PASS needs a clean answer: an uppercase FAIL or UNVERIFIABLE anywhere makes it unclear, never a PASS.
+  expect(verdictOf('Summary: FAIL on lint\n<verdict>\n- Verdict: PASS\n</verdict>')).toBeUndefined()
+  expect(verdictOf('Notes first.\nFAIL: the tests fail\nVerdict: PASS')).toBeUndefined()
+  expect(verdictOf('Notes first.\nUNVERIFIABLE: no runner\n- Verdict: PASS')).toBeUndefined()
+  expect(verdictOf('Notes: the result was FAIL,\nFAIL: the tests fail\nVerdict: PASS')).toBeUndefined()
+  expect(verdictOf('Notes:\nFAIL |\nFAIL: the tests fail\nVerdict: PASS')).toBeUndefined()
+  expect(verdictOf('- Verdict: PASS | FAIL | UNVERIFIABLE\nVerdict: PASS')).toBeUndefined()
+  expect(verdictOf('<verdict>\n- Verdict: PASS\n- Findings: none, FAIL was fixed\n</verdict>')).toBeUndefined()
+  expect(verdictOf('Notes first.\n- verdict: PASS')).toBe('PASS')
+  expect(verdictOf('Notes: the tests fail now and pass later.\nVerdict: PASS')).toBe('PASS')
+  // A FAIL or UNVERIFIABLE Verdict line stands, whatever else the answer says.
+  expect(verdictOf('Notes: PASS on lint.\n- Verdict: FAIL')).toBe('FAIL')
+  expect(verdictOf('Notes first.\nFAIL: the tests fail\nVerdict: FAIL')).toBe('FAIL')
+  // Any PASS, from the first line or a Verdict line, needs the whole answer free of FAIL, FAILED, FAILS, FAILURE and UNVERIFIABLE.
+  expect(verdictOf('PASS\n<verdict>\n- Verdict: FAIL\n</verdict>')).toBeUndefined()
+  expect(verdictOf('PASS and FAIL on lint')).toBeUndefined()
+  expect(verdictOf('PASS\nFindings:\n1. FAIL: src/x.ts out of scope')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: pytest -> 3 FAILED')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: pytest -> 2 FAILURES')).toBeUndefined()
+  expect(verdictOf('PASS\n- Verdict: UNVERIFIABLE')).toBeUndefined()
+  // Inflected failure words count in any case, so a PASS with failing counts is never a PASS ...
+  expect(verdictOf('PASS\nEvaluation: pytest -> 3 failed, 5 passed')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: pytest -> 2 failures')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: the build fails on lint')).toBeUndefined()
+  expect(verdictOf('Notes first.\nEvaluation: 3 failed, 5 passed\nVerdict: PASS')).toBeUndefined()
+  // ... except as a count of none.
+  expect(verdictOf('PASS\nEvaluation: pytest -> 0 failed, 12 passed')).toBe('PASS')
+  expect(verdictOf('PASS\nEvaluation: pytest -> no failures')).toBe('PASS')
+  expect(verdictOf('PASS\nEvaluation: pytest -> 12 passed, 0 FAILED')).toBe('PASS')
+  // A bare lowercase fail stays clean, with or without a lead-in on the line.
+  expect(verdictOf('the tests fail now and pass later\nVerdict: PASS')).toBe('PASS')
+  // "failing" counts like the other inflected words, except as a count of none.
+  expect(verdictOf('PASS\nEvaluation: pytest -> 0 passing, 1 failing')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: pytest -> 12 passing, 0 failing')).toBe('PASS')
+  // A template line that names fail or unverifiable, in any case, stops a PASS that another line decided.
+  expect(verdictOf('- Verdict: PASS, fail on scope\nVerdict: PASS')).toBeUndefined()
+  expect(verdictOf('PASS\n<verdict>\n- Verdict: PASS | FAIL | UNVERIFIABLE\n</verdict>')).toBeUndefined()
+  // A clean PASS, in a block, with lowercase fail counts, still passes.
+  expect(verdictOf('PASS\n<verdict>\n- Verdict: PASS\n- Round: 2 of 3\n- Evaluation: npm test -> 239 pass, 0 fail\n- Findings: none\n</verdict>')).toBe('PASS')
+})
+
+test('verifier loop: an answer that is only a copied verdict template stops the loop with the no-verdict reason, never a PASS', async () => {
+  const s = scripted(['<verdict>\n- Verdict: PASS | FAIL | UNVERIFIABLE\n- Round: 1\n</verdict>', 'never asked'])
+  const out = await runVerifierLoop(s.deps, IMPL, TASK, 'My report.', 3)
+  expect(s.asked).toHaveLength(1)
+  expect(out).not.toContain('verifier loop: PASS')
+  expect(out).toMatch(/^My report\.\n\n---\nagentgraph-panel verifier loop could not run: round 1: no PASS, FAIL or UNVERIFIABLE verdict was found in the verifier's answer\.\nThe last findings:\n<verdict>/)
+})
+
+test('verifier loop: a wait slice is answered by the agent\'s turn, or ends pending at its time, and an answer is kept for one that asks late', async () => {
   let fired: (() => void) | undefined
   let cancelled = 0
   const $ = { clock: { after: (_: number, fn: () => void) => ((fired = fn), { cancel: () => void (cancelled += 1) }) } } as never
   const turn = (answer: string, reason = 'answer') => ({ answer, reason, isAborted: reason === 'aborted' })
-  const a = waitFor($, 'ag-1', 1000)
+  const a = waitSlice($, 'ag-1', 1000)
   heardTurn('ag-1', turn('the answer'))
   expect(await a).toEqual({ ok: true, answer: 'the answer' })
   expect(cancelled).toBe(1)
   // An answer that came before anything waited for it.
   heardTurn('ag-2', turn('early'))
-  expect(await waitFor($, 'ag-2', 1000)).toEqual({ ok: true, answer: 'early' })
+  expect(await waitSlice($, 'ag-2', 1000)).toEqual({ ok: true, answer: 'early' })
   // An aborted turn is no answer.
-  const b = waitFor($, 'ag-3', 1000)
+  const b = waitSlice($, 'ag-3', 1000)
   heardTurn('ag-3', turn('', 'aborted'))
   expect(await b).toEqual({ ok: false, why: 'its turn ended with aborted' })
-  // Nothing answers: the time ends the wait.
-  const c = waitFor($, 'ag-4', 30 * 60_000)
+  // Nothing answers: the slice ends pending.
+  const c = waitSlice($, 'ag-4')
   fired!()
-  expect(await c).toEqual({ ok: false, why: 'no answer within 30 minutes' })
+  expect(await c).toEqual({ ok: false, pending: true })
   // A clock that throws ends it at once.
   const broken = { clock: { after: () => { throw new Error('no clock') } } } as never
-  expect(await waitFor(broken, 'ag-5', 1000)).toEqual({ ok: false, why: 'no timer to wait with: no clock' })
+  expect(await waitSlice(broken, 'ag-5', 1000)).toEqual({ ok: false, why: 'no timer to wait with: no clock' })
+})
+
+// The wait, in slices: a hook's own time is bounded to 10 s, so the wait tool holds one slice and the loop calls it again.
+const turnOf = (answer: string, reason = 'answer') => ({ answer, reason, isAborted: reason === 'aborted' })
+const pendingJson = JSON.stringify({ ok: false, pending: true })
+
+/** A `$` whose clock is moved by hand and whose wait tool answers from a script, one call at a time; `calls` is what it was asked. */
+function sliceWorld(script: (call: number) => { deny?: string; result?: string } | Error, tick = 0) {
+  const calls: Record<string, unknown>[] = []
+  let now = 1_000_000
+  const $ = {
+    clock: { now: () => now, after: () => ({ cancel: () => undefined }) },
+    tool: {
+      call: async (input: Record<string, unknown>) => {
+        calls.push(input)
+        now += tick
+        const got = script(calls.length)
+        if (got instanceof Error) throw got
+        return got
+      },
+    },
+  } as never
+  return { $, calls }
+}
+
+test('verifier loop: a wait slice holds at most a slice, leaves no waiter, and an answer that comes between slices is kept for the next one', async () => {
+  let fired: (() => void) | undefined
+  let slice = -1
+  const cancelled: number[] = []
+  const $ = { clock: { after: (ms: number, fn: () => void) => ((slice = ms), (fired = fn), { cancel: () => void cancelled.push(ms) }) } } as never
+  // No answer within the slice: pending, and the slice is never longer than the hook's own time allows.
+  const a = waitSlice($, 'sl-1', 10 * 60_000)
+  expect(slice).toBe(7000)
+  fired!()
+  expect(await a).toEqual({ ok: false, pending: true })
+  // The answer comes with no waiter: it is kept, and the next slice returns it at once.
+  heardTurn('sl-1', turnOf('late but kept'))
+  expect(await waitSlice($, 'sl-1')).toEqual({ ok: true, answer: 'late but kept' })
+  // An answer inside a slice ends it, with the timer cancelled.
+  const b = waitSlice($, 'sl-2')
+  heardTurn('sl-2', turnOf('in time'))
+  expect(await b).toEqual({ ok: true, answer: 'in time' })
+  expect(cancelled).toContain(7000)
+})
+
+test('verifier loop: a timer that will not cancel does not hang the wait', async () => {
+  const $ = { clock: { after: () => ({ cancel: () => { throw new Error('cannot cancel') } }) } } as never
+  const a = waitSlice($, 'cx-1')
+  heardTurn('cx-1', turnOf('answered'))
+  expect(await a).toEqual({ ok: true, answer: 'answered' })
+  // Nor does one that is cancelled after the slice fired.
+  let fired: (() => void) | undefined
+  const late = { clock: { after: (_: number, fn: () => void) => ((fired = fn), { cancel: () => { throw new Error('already fired') } }) } } as never
+  const b = waitSlice(late, 'cx-2')
+  fired!()
+  expect(await b).toEqual({ ok: false, pending: true })
+})
+
+test('verifier loop: the wait calls the tool again slice after slice: an answer in the 3rd slice is returned', async () => {
+  const s = sliceWorld(n => ({ result: n < 3 ? pendingJson : JSON.stringify({ ok: true, answer: 'PASS\nok' }) }), 7000)
+  expect(await waitHeld(s.$, 'ag-1', 30 * 60_000)).toEqual({ ok: true, answer: 'PASS\nok' })
+  expect(s.calls).toHaveLength(3)
+  // Each call asks for one slice, never for the whole wait.
+  expect(s.calls.every(c => c.tool === 'mcp__agentgraph-panel__verifier_wait' && c.agent_id === 'ag-1' && c.timeout_ms === 7000)).toBe(true)
+})
+
+test('verifier loop: the wait ends at its overall time with the no-answer reason, by the clock or, with none, by the slices waited', async () => {
+  const slow = sliceWorld(() => ({ result: pendingJson }), 10 * 60_000)
+  expect(await waitHeld(slow.$, 'ag-1', 30 * 60_000, 10 * 60_000)).toEqual({ ok: false, why: 'no answer within 30 minutes' })
+  expect(slow.calls).toHaveLength(3)
+  // The clock jumps: the time is up after one slice.
+  const jump = sliceWorld(() => ({ result: pendingJson }), 40 * 60_000)
+  expect(await waitHeld(jump.$, 'ag-1', 30 * 60_000)).toEqual({ ok: false, why: 'no answer within 30 minutes' })
+  expect(jump.calls).toHaveLength(1)
+  // No clock to read: the slices waited are counted (3 slices of 10 minutes).
+  const calls: unknown[] = []
+  const none = { clock: { now: () => { throw new Error('no clock') } }, tool: { call: async (i: unknown) => (calls.push(i), { result: pendingJson }) } } as never
+  expect(await waitHeld(none, 'ag-1', 30 * 60_000, 10 * 60_000)).toEqual({ ok: false, why: 'no answer within 30 minutes' })
+  expect(calls).toHaveLength(3)
+})
+
+test('verifier loop: a wait tool that is refused, fails or answers badly ends the wait at once with its reason, never a wait in the hook', async () => {
+  const refused = sliceWorld(() => ({ deny: 'not allowed here' }))
+  expect(await waitHeld(refused.$, 'ag-1', 30 * 60_000)).toEqual({ ok: false, why: 'the wait tool was refused: not allowed here' })
+  expect(refused.calls).toHaveLength(1)
+  const thrown = sliceWorld(() => new Error('boom'))
+  expect(await waitHeld(thrown.$, 'ag-1', 30 * 60_000)).toEqual({ ok: false, why: 'the wait tool failed: boom' })
+  expect((await waitHeld(sliceWorld(() => ({ result: 'not json' })).$, 'ag-1', 30 * 60_000))).toEqual({ ok: false, why: 'the wait tool gave no usable answer' })
+  expect((await waitHeld(sliceWorld(() => ({})).$, 'ag-1', 30 * 60_000))).toEqual({ ok: false, why: 'the wait tool gave no usable answer' })
+  // A real failure of the agent is given as it is.
+  expect(await waitHeld(sliceWorld(() => ({ result: JSON.stringify({ ok: false, why: 'its turn ended with aborted' }) })).$, 'ag-1', 30 * 60_000)).toEqual({ ok: false, why: 'its turn ended with aborted' })
 })
 
 test('verifier loop: an implementer report with no verifier to start: the report as it was, and why', async ($, on) => {
@@ -3283,8 +4004,44 @@ test('verifier loop: a verifier the engine starts with no agent id to wait on: t
   const out = await r.report($, { agentId, subagentType: IMPL, text: 'My report.' })
   // The kit starts what a plugin starts with no id: the loop says so and gives the report back whole.
   expect(out.text).toBe('My report.\n\n---\nagentgraph-panel verifier loop could not run: round 1: verifier started with no agent id to wait on.\n')
-  expect(r.notices.map(n => n.text)).toContain('verifier round 1: checking impl-openai')
+  expect(r.notices.map(n => n.text)).toContain('verifier round 1: checking implementer')
   expect(r.notices.map(n => n.tool_use_id)).toEqual(['toolu_1', 'toolu_1', 'toolu_1'])
+})
+
+test('verifier loop: a BLOCKED report starts no verifier and carries the not-run footer', async ($, on) => {
+  const r = spawnRig(on)
+  await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
+  for (const status of ['- Status: BLOCKED', '**Status:** BLOCKED', '- **Status**: BLOCKED', 'Status: blocked']) {
+    const { agentId } = await r.spawn($, 'general-purpose')
+    const text = `Needed a change outside scope.\n<loop>\n${status}\n- Attempts: 1\n</loop>`
+    const out = await r.report($, { agentId, subagentType: IMPL, text })
+    expect(out.text).toBe(`${text}\n\n---\nagentgraph-panel verifier loop: not run, the implementer reported BLOCKED.\n`)
+  }
+  // Only the four implementers were started: no verifier, no new pass.
+  expect(r.started.map(s => s.type)).toEqual([IMPL, IMPL, IMPL, IMPL])
+  // The report's own template line (`PASS | BLOCKED`) is no BLOCKED report: the loop runs.
+  const { agentId } = await r.spawn($, 'general-purpose')
+  const out = await r.report($, { agentId, subagentType: IMPL, text: 'Done.\n- Status: PASS | BLOCKED' })
+  expect(out.text).not.toContain('reported BLOCKED')
+  expect(out.text).toContain('agentgraph-panel verifier loop could not run')
+})
+
+test('verifier loop: a spawn that throws leaves the stop() footer, with the round, on the report (the catch path footer is the loopFailed check)', async ($, on) => {
+  // The loop itself throwing (the report hook's catch): the report and why, never silence.
+  expect(loopFailed('My report.', 'Cannot read properties of undefined')).toBe('My report.\n\n---\nagentgraph-panel verifier loop could not run: Cannot read properties of undefined.\n')
+  // A spawn that throws, through the hooks: told in the footer of the report, with the round.
+  const w = world(on, teamFiles())
+  on('agent.spawn', (_, e) => {
+    if (String((e as unknown as Req).subagentType) === VERIFIER) throw new Error('boom')
+    return { model: 'claude-sonnet-5-5', agentId: 'ag-9' } as never
+  })
+  on('agent.report', (_, e) => ({ text: e.text }) as never)
+  on('ui.notice', () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
+  const got = await $.agent.report({ parentAgentId: undefined, provider: 'anthropic', status: 'completed', text: 'My report.', agentId: 'ag-9', subagentType: IMPL } as never)
+  await w.clock.settle()
+  // (The kit beneath turns a throwing spawn hook into a spawn with no agent id; either way the report carries the footer.)
+  expect((got as { text?: string }).text).toMatch(/^My report\.\n\n---\nagentgraph-panel verifier loop could not run: round 1: .+\.\n$/)
 })
 
 test('verifier loop: a report that is not an implementer\'s, or did not complete, is untouched', async ($, on) => {
@@ -3319,9 +4076,9 @@ test('verifier loop: the wait tool answers only for an agent the loop started', 
 /** An implementer at (6,3), a verifier at (30,3) and the sun, with the lines given. */
 function checkFiles(edges: { id: string; from: string; to: string }[] = []): Map<string, string> {
   const files = machine()
-  files.set(`${CONFIG}/agents/impl-openai.md`, agentFile('impl-openai', 'Implements.', 'sonnet'))
+  files.set(`${CONFIG}/agents/implementer.md`, agentFile('implementer', 'Implements.', 'sonnet'))
   files.set(`${CONFIG}/agents/verifier.md`, agentFile('verifier', 'Checks.', 'haiku'))
-  const g = { ...emptyGraph('Test'), nodes: [node('n1', 'impl-openai', 6, 3), node('n2', 'verifier', 30, 3), sun(38, 10)], edges: edges.map(e => ({ ...e, text: '' })) }
+  const g = { ...emptyGraph('Test'), nodes: [node('n1', 'implementer', 6, 3), node('n2', 'verifier', 30, 3), sun(38, 10)], edges: edges.map(e => ({ ...e, text: '' })) }
   files.set(`${GRAPHS}/test.json`, JSON.stringify(g))
   return files
 }
@@ -3459,7 +4216,7 @@ test('check loop on the canvas: its lines and its loop are read-only: no delete,
   await post([{ t: 'cmd', cmd: 'details' }], { kind: 'loop', ids: [key] })
   expect(await ui.find({ type: 'Button', key: 'run' })).toBeUndefined()
   expect(await ui.find({ type: 'Input', key: 'goal' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /^verifier → impl-openai$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^verifier → implementer$/ })).toBeUndefined()
   r.release()
   await done
   await ui.unmount()
@@ -3486,7 +4243,7 @@ test('check loop on the canvas: Delete on a picked check line says why and sends
 
 // The lines of a check, from the records alone: every phase, a twin, a helper, what is missing.
 const rec = (p: Partial<Check>): Check => ({ n: 1, implId: 'a-1', implType: IMPL, round: 1, max: 3, phase: 'verify', at: 0, ...p })
-const pair = () => ({ ...emptyGraph('T'), nodes: [node('n1', 'impl-openai', 6, 3), node('n2', 'verifier', 30, 3), node('sub-a-2', 'impl-openai-2', 6, 8), node('sub-v-2', 'verifier-2', 30, 8)] }) as Graph
+const pair = () => ({ ...emptyGraph('T'), nodes: [node('n1', 'implementer', 6, 3), node('n2', 'verifier', 30, 3), node('sub-a-2', 'implementer-2', 6, 8), node('sub-v-2', 'verifier-2', 30, 8)] }) as Graph
 const planets = (id: string | undefined, type: string) => (id === 'a-2' ? 'sub-a-2' : id === 'v-2' ? 'sub-v-2' : type === VERIFIER ? 'n2' : 'n1')
 
 test('check lines: each phase is a word and one lit line', () => {
@@ -3531,3 +4288,40 @@ test('check lines: nothing is drawn to a node that is not there, to itself, or t
   expect(twice.edges.map(e => e.id)).toEqual(['chk-2-c', 'chk-2-f'])
   expect(twice.active).toEqual(['chk-2-f'])
 })
+
+// [columns, surface, the engine draws in pixels, the toolbar's lines]. The zoom blocks need the desktop on a fine engine; 3D view needs a fine engine.
+const FIT_CASES: [number, Surface, boolean, number][] = [
+  [44, 'desktop', true, 2],
+  [80, 'desktop', true, 1],
+  [44, 'desktop', false, 1],
+  [80, 'desktop', false, 1],
+  [44, 'terminal', true, 1],
+  [30, 'terminal', true, 2],
+  [24, 'desktop', false, 2],
+]
+for (const [cols, surface, fine, lines] of FIT_CASES) {
+  test(`19. the canvas leaves room for the whole toolbar at ${cols} columns on the ${surface}${fine ? ', on a fine engine' : ''}: the graph row, the canvas, ${lines} line${lines > 1 ? 's' : ''} of blocks and the mode line fit the body`, async ($, on) => {
+    const BODY = 26
+    const w = world(on, twoAgents(), false, fine)
+    const ui = await finePane($, w, cols, ROWS, surface)
+    if (ui === undefined) return
+    const tools = (await boxOf(ui, 'tools'))!
+    // Each block is its words, a column of padding each side and the border; they wrap at the pane's width with a column between.
+    const widths = kidsIn(tools).filter(k => k !== false && k !== undefined && k !== null).map(k => textOf(k).length + 4)
+    expect(widths.length).toBe(fine && surface === 'desktop' ? 6 : fine ? 4 : 3)
+    let got = 1
+    let x = 0
+    for (const wd of widths) {
+      if (x > 0 && x + 1 + wd > cols) {
+        got++
+        x = wd
+      } else x += (x > 0 ? 1 : 0) + wd
+    }
+    expect(got).toBe(lines)
+    const height = ((await ui.find({ type: 'Client', key: CANVAS }))!.props as { height: number }).height
+    // The graph row, the canvas, the toolbar (3 rows a line and a row between lines) and the mode line.
+    const used = 1 + height + (3 * lines + (lines - 1)) + 1
+    expect(used).toBe(BODY)
+    await ui.unmount()
+  })
+}

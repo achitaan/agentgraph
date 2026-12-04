@@ -49,16 +49,17 @@ respond to new evidence. Repeated identical failures call for diagnosis, not
 another blind retry. Run the agreed check and read its real output: a reported
 pass (a worker's or a verifier's) is a claim until the evidence is read, and a
 check is never weakened to get a pass. Once acceptance and required checks pass,
-review the final diff as your own self-check; independent checking is done by the verifier and the reviewer, which the orchestrator dispatches, so name that need in your report. Then stop unless new evidence reveals remaining work.
+review the final diff as your own self-check; independent checking is done by the verifier and the reviewer, which the orchestrator dispatches (in the Agent graph panel the verifier loop starts the verifier on its own after each implementer report), so name that need in your report. Then stop unless new evidence reveals remaining work.
 
 Trace cross-module changes with the available code map or source search. A graph
 is a navigation aid; inspect current definitions and callers before editing.
 Read a review, database, frontend, or science specialist only when the change
 needs that expertise. Do not preload the whole toolkit.
 
-In this OpenCode setup the orchestrator delegates by default; the task graph,
-loop-item, verifier and reviewer rules are in `AGENTS.md` and the orchestrator
-prompt, not here. A worker that reads this skill does not start agents: it
+In the Agent graph panel the main chat is the orchestrator and delegates by
+default; the loop-item rules are in the agent files, the routing rules in the
+panel's graph tool (`show`), and the verifier loop runs on its own after each
+implementer report; none of it is here. A worker that reads this skill does not start agents: it
 reports the need to the orchestrator under `Discovered` in its loop report.
 Either way, specify ownership, inputs, acceptance, and dependencies, and keep one
 continuation owner; this skill does not change models or bypass host trust and

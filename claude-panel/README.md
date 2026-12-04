@@ -6,9 +6,9 @@ line back to make a loop. Then you can run that loop with Claude Code.
 It is a scratch space for trying out a new way of working, and a place to build your own agent team. It draws in
 Claude Code's own panel. There is no browser and no server, and it never runs OpenCode.
 
-Each chat has one graph of its own. A new one starts with a small team round the sun: three advisers (explorer,
-researcher, oracle) and a council. The agents that do the work join when the main chat starts one, or when you bring
-one in.
+Each chat has one graph of its own. A new chat starts with the team: explorer, researcher and oracle above the sun, and
+a council below it. It never starts from another chat's graph. The agents that do the work join when the main chat
+starts one, or when you bring one in.
 
 ## Install
 
@@ -17,7 +17,7 @@ claude plugin marketplace add achitaan/agentgraph
 claude plugin install agentgraph-panel@agentgraph
 ```
 
-The panel opens when a session starts. To open it again, press **◉ Agent graph** above the message box, or type
+The panel opens when a session starts. To open it again, press **Agent graph** above the message box, or type
 `/agentgraph`.
 
 It needs Python 3 on `PATH` (standard library only). It needs the `agentgraph` plugin to sync and run loops. Without that
@@ -25,19 +25,49 @@ plugin you can still draw, save graphs and write agent files.
 
 ## The panel
 
-- **Graph row** (one quiet row at the top): the graph's name, how many agents it has, and how Claude reads it.
-- **Canvas**: nearly the whole height. The agents as planets, the sun, and the lines and paths you drew. Its own
-  corner buttons turn on **3D**, ask for the **Add** sheet, fit the graph in the view (**⌖**), and ask for the **Runs**
-  sheet. Each says what it does when the pointer is on it.
-- **A sheet** opens under the canvas only when it is asked for, and **✕** closes it:
-  - **Add** (the canvas's **◌**): a blank agent, a verifier, a copy of an agent on the canvas or of one of your agent
+- **Graph row** (one quiet row at the top): the graph's name (press it for the graph's details), how many agents it has,
+  and, on the right, the tokens used and the plugin's version.
+- **Canvas**: nearly the whole height. The agents as planets, the sun, and the lines and paths you drew. The
+  blocks under the canvas (each a word on a block: **Zoom out**, **Zoom in**, **Fit**, **3D view**, **Add agent**, **Runs**) zoom,
+  fit the graph in the view, turn on **3D**, ask for the **Add** sheet and ask for the **Runs** sheet.
+- **A sheet** opens under the canvas only when it is asked for, and its **Close** block closes it. Every button that does something is a block, and a block takes the colour of the kind of thing it does or makes:
+  - work colour: agents and running: **Blank agent**, an agent's **Save**, **Run**, **Try without saving**, **Run blocks**, **Approve**,
+    **Resume**, **Resume: do the step again**, **Add agent**, **Start it again** (**Start it now** while a retry waits);
+  - tasks colour: verifiers, teams and keeping a step: **Verifier**, **The default team**, **Make workforce**, **Resume: keep the step**, a team's name;
+  - terminal colour: bringing in agents from your files: **Your whole setup**, **Your agents**;
+  - loop colour: loops: **Repeat until checked**, **Start from the drawing**, **Replace with the drawing**;
+  - messaging colour: chats and what passes between agents: **Reverse**, **Open chat**, **Open beside this one**, **Show its work**, **Send back**;
+  - search colour: **Make council**, **Runs**;
+  - files colour: saving and syncing a loop or its blocks: a loop's **Save**, **Save blocks**, **Sync now**;
+  - tools colour: housekeeping: **Make my own copy**, **Discard edits**, **Refresh**, **Reset to defaults**, **Pause**, **Back to this chat**,
+    **Agent graph**, **Close**, **Zoom out**, **Zoom in**, **Fit**, **3D view**;
+  - danger colour: a block that only deletes, removes, cancels or stops: **Delete**, **Delete file**, **Remove**, **Remove blocks**, **Cancel**, **Stop**.
+
+  A tick box is a block too: the tasks colour when it is on, a white slot when it is off.
+  The palette of blocks to add has one block for each kind of step, in that kind's colour. A word inside a block takes that
+  block's colour, whatever it does: the **Remove** on a step inside a block takes its step block's colour, which is the danger
+  colour only for an Escalate step. A block darkens under the pointer where pressing it does something: every button block,
+  a pill, the bar of a C-block, a **Hand result to** block and a step block that is shut. It does not where it only holds
+  fields (a hat, a step that is open), and a tick box shows on or off by its fill instead. A few buttons stay plain text, because each only opens something or folds something
+  and does nothing else: the graph's name above the sheet (opens the graph's own details), a path in the graph's details,
+  a side chat in the list of side chats, a run in the list of block runs, and the **Blocks** and **Settings** lines, which fold a
+  part of the sheet open or shut. A pressable word that sits inside a block (a value in a slot, the head of a C-block) is part
+  of that block. The sheets:
+  - **Add** (the canvas's **Add agent** block): a blank agent, a verifier, a copy of an agent on the canvas or of one of your agent
     files, **Bring in…** (one of the team's other agents), **Your whole setup**, **Your agents** (yours and the
-    project's), and **The team** (the starting team, if you removed some of it).
-  - **Details** (asked for on the canvas, or opened by a new draft): the settings of what is picked. For an agent:
-    one line with its name, model and where it comes from, its ROLE (when to use it, its group, how many run at once,
-    who takes over when it is stuck), and its loops and hand-offs. RECEIVES FROM, HANDS TO, SPENT and HISTORY show
-    only when there is something in them. Picking nothing closes it.
-  - **Runs** (the canvas's **≡**): each run's status, "N of M attempts", time and cost, and what it allows: Pause,
+    project's), and **The default team** (the starting team, if you removed some of it).
+  - **Details** (asked for on the canvas, or opened by a new draft): the settings of what is picked, drawn as a script
+    of Scratch blocks. For an agent: its name, kind and where it comes from at the top, then a hat block, **When Claude
+    Code sends work to** its name, with the blocks stacked under it: **Use model**, **Pick it when**, **Describe it
+    as**, **Follow these instructions**, **In team**, **Run** a number **at once**, and **If stuck, hand to**. Each
+    loop it is in is a C-block, **Repeat until** a checker **passes, up to** some rounds, with who does the work and
+    who checks inside its mouth; **Repeat until checked** and **Review loop with** make new ones. Each line out is a
+    **Hand result to** block (press it to pick the agent it hands to), and one more **Hand result to** block adds a
+    line. **Receives from** shows a pill for each line in. Then **Save**, a block named for the team the agent is in (it opens that team), **Remove** and the rest,
+    then **Spent** and **History**. **Receives from**, **Spent** and **History** show only when there is something in
+    them. Picking something and then picking nothing closes the details of that pick. The graph's own details, opened from
+    its name above the sheet, stay open until **Close**.
+  - **Runs** (the canvas's **Runs** block): each run's status, "N of M attempts", time and cost, and what it allows: Pause,
     Resume, Approve, Send back (with a note), Stop. A run that waits says who is asking and what.
 - A sync that fails is one muted line under the canvas. A sync that works says nothing.
 - When the app is slow to start the canvas (it can be, just after a reload), the panel says "The canvas was slow to
@@ -55,20 +85,21 @@ and glows.
 | To do this | Do this |
 | --- | --- |
 | Add an agent | Double-click empty canvas, press **N**, or use the **Add** sheet. |
-| Connect A to B | Drag A onto B. You can also drag from just right of A's planet, or Alt-drag from A. |
-| Make a loop | Connect A to B, then drag B back onto A. |
-| Loop on one agent | Drag from just right of the planet and release on the same planet, or pick it and press **L**. |
-| Move an agent | Drag it onto empty canvas. |
+| Connect A to B | Drag from just right of A's planet (its port) onto B, or Alt-drag from A onto B. Or open A's card and use its **Hand result to** block. |
+| Make a loop | Connect A to B, then connect B back to A (drag from just right of B onto A). Or use **Review loop with** on A's card. |
+| Loop on one agent | Drag from just right of the planet and release on the same planet, pick it and press **L**, or press **Repeat until checked** on its card. |
+| Move an agent | Drag the planet itself. It is always a move: let go over another planet and it is set down beside it, never on it, and no line is made. A team goes whole, each member clear of every other planet and in view; if there is no room beside that planet, nothing moves and the status says "no room beside" it. |
+| Draw a path | Pick an agent and press **C**, then click planets to add steps. **Enter** saves a path of two or more steps (so does a click on the last step again, or on the sun, which ends it). **Backspace** drops the last step first. **C** again puts the path away. |
 | Pick | Click a planet, a line or a loop badge. Shift-click adds or removes a planet. |
 | Pick many | Drag a box on empty canvas. Then **Make council** and **Make workforce** are in the details. |
-| Pan | Shift-drag, or right- or middle-drag. With nothing picked, the arrow keys pan. |
-| Zoom | The mouse wheel or trackpad over the canvas zooms about the pointer (over the canvas it zooms instead of scrolling the pane). The **+** and **−** buttons at the bottom right, or the **+** and **-** keys, zoom about the middle. It goes from 35% to 250%. **0**, **F** or **⌖** fits the graph again. |
+| Pan | Shift-drag or right-drag on empty canvas, or middle-drag anywhere. With nothing picked, the arrow keys pan. |
+| Zoom | The mouse wheel or trackpad over the canvas zooms about the pointer (over the canvas it zooms instead of scrolling the pane). The **Zoom in** and **Zoom out** blocks, or the **+** and **-** keys, zoom about the middle. It goes from 35% to 250%. **0**, **F** or the **Fit** block fits the graph again. |
 | Nudge | With agents picked, the arrow keys move them one cell. |
 | Delete | **Delete** or **Backspace** removes what is picked. The sun stays. |
 | Undo, redo | **u** or **z** undoes. **Z** (Shift-z) redoes. Arrow-key moves of the same agents less than 0.6 s apart are one step. |
 | Edit | **Enter** opens the details and moves focus to their first field. |
 | Cancel a drag | Press any key while dragging. |
-| 3D | Press **D**, or the first corner button. **D** again goes back to 2D. |
+| 3D | Press **D**, or the **3D view** block. **D** again goes back to 2D. |
 
 While you drag a line, a dashed wire follows the pointer and the planet under it gets a halo. The status line at the
 bottom says what will happen when you let go.
@@ -81,7 +112,7 @@ its place. Click the marker to pan to it.
 
 ## 3D
 
-**D**, or the first corner button, turns the graph into the agentgraph view's 3D orbit view. The sun moves to the middle.
+**D**, or the **3D view** block, turns the graph into the agentgraph view's 3D orbit view. The sun moves to the middle.
 Each team the main chat manages, or else each path, gets its own tilted ring round the sun, and its agents sit on that
 ring in the direction they had in 2D. The agents in no team or path share one more ring. The members of a team that an
 agent manages have no ring: they go round their manager like moons, on a small tilted circle that goes with it round
@@ -89,10 +120,12 @@ the sun. The view turns slowly by itself, over stars that drift with it. Nearer 
 and over the farther ones.
 
 - Drag to turn it round and tilt it. It stays where you leave it for 3 seconds, then turns on.
-- The arrow keys turn and tilt it a step. **F**, or **⌖**, faces it to the front again.
+- The arrow keys turn and tilt it a step. **F** faces it to the front again.
 - Click a planet, or its name, to pick it. **I**, a right-click, or a press held still opens its details.
-- 3D is for looking. Adding, connecting, moving and deleting are refused there, and the status line says "3D is for
-  looking: press D to change things in 2D." Press **D** to go back. The agents are where they were.
+- 3D is for looking. On the canvas, adding and deleting are refused there, and the status line says "3D is for
+  looking: press D to change things in 2D." A drag on a planet or port turns the view, so nothing moves or connects.
+  The **Add agent** block still opens its sheet. Undo and redo still work there, and they can add, delete or move
+  agents. Press **D** to go back.
 
 Nothing about 3D is saved: going there and back changes no file.
 
@@ -117,16 +150,16 @@ in both.
 ## Agents
 
 An agent's details hold its name, model (opus, sonnet, haiku, fable or inherit), description and prompt. **Save**
-writes the agent file. A new agent is a draft until you save it. RECEIVES FROM and HANDS TO list its lines; press one to
-pick the agent at its other end. SPENT adds up what the agent cost in this graph's runs.
+writes the agent file. A new agent is a draft until you save it. Its **Hand result to** blocks and **Receives from** pills list its lines; press one to
+pick the agent at its other end. **Spent** adds up what the agent cost in this graph's runs.
 
 - **Blank agent** is `agent-1`, `agent-2`, ... on sonnet.
 - **Verifier** is `verifier-2`, ... on haiku, with a prompt that checks work against a goal and reports pass or fail. Its
   file denies Edit, Write and NotebookEdit.
 - **Copy of** an agent starts from that agent's file (its other settings kept) under the name `<agent>-2`, ...
 - **Your agents** puts your own agents and the project's agents on the canvas.
-- **The team** puts the starting team back at its places. **Bring in…** adds one of the team's other agents
-  (oracle-lite, impl-openai, impl-claude, impl-hard, designer, verifier, reviewer) beside the sun, with its role.
+- **The default team** puts the starting team back at its places. **Bring in…** adds one of the team's other agents
+  (oracle-lite, implementer, designer, verifier, reviewer) beside the sun, with its role.
   An agent whose description names a model from another vendor gets a ⚠ tag. Here it runs on Claude.
 - Agents from the project or the team are read-only here. **Make my own copy** makes a draft you can change.
 - **Remove** takes an agent off the canvas. **Delete file** moves your agent's file aside. Undo brings it back.
@@ -153,7 +186,7 @@ planet and each one more is a planet beside it ("planner 2", "planner 3"), lit w
 after it finishes. The small systems of linked chats count them the same way.
 
 A team groups agents under a manager. Pick several agents and press **Make council** or **Make workforce**. An agent
-in a team has the team's button in its details, which opens the team's sheet. There you set its name, its kind, its
+in a team has a block named for the team in its details, which opens the team's sheet. There you set its name, its kind, its
 manager, what it is for, and its members.
 
 - A **council** gets one question. Every member answers it at the same time, each alone, and the manager combines the
@@ -186,9 +219,10 @@ show the graph, and it reads it then.
   It is a moon of the sun and moves while it works. Click a moon to see what it was asked, what it is doing, and the
   list of this chat's other side chats. Drag a moon round the sun and it rests where you let go; a busy one goes on
   round from there.
-- The panel cannot open another chat of the app by itself. **Ask Claude to open it** writes the request in the prompt
-  box. Send it, and Claude opens that chat or answers with its link. If the prompt box takes no text, the panel says
-  the name the chat has in the sidebar.
+- A chat's details have **Open chat**, which opens that chat in the app (the panel hands the chat's app link to the
+  system, as a click on its row in the sidebar does), and, for a chat this one started, **Open beside this one**, which
+  shows it in a split beside this chat when the app allows it. If neither works, the panel says the name the chat has
+  in the sidebar.
 - In a side chat's own panel, the chat it was made of sits above the sun on a line marked "side chat".
 - A **chat the main chat started** is a small star of its own, with a line back to this chat's sun and its own agents
   circling it. While it works its flames burn and flicker; when it waits, they are still embers. Click it to see what
@@ -246,9 +280,13 @@ The panel never writes to the `agentgraph` plugin's own folder or to OpenCode's 
    passes**. **Allow actions that would ask** is off by default: then an action that would ask for permission is
    refused. The default is 3 attempts and at most $2.00. **Reset to defaults** sets them back.
 
-   **Blocks**, closed too, builds each attempt from steps. Pick a step from **Add a step** (an agent, a check, a branch,
-   a judge and the rest, each with what it does), open a step to change it or move it up or down, and **✕ Remove** it.
-   **Edit as JSON** shows the steps as JSON for the rare change the form has no field for.
+   **Blocks**, closed too, builds each attempt from steps drawn as Scratch blocks in agentgraph's colours: an agent is
+   work red, a judge messaging pink, a check task green, a branch file brown, lanes at once search blue, a for-each
+   teal, an escalate danger red, a call terminal blue. The loop's **Repeat up to** block, **For each**, **At once**, **If /
+   else** and **Escalate** are C-blocks: the steps they hold sit inside their mouths. Press a block in the palette row
+   under **Add a step** (it says what it does when the pointer is on it) to add it, into **the main steps** or into the
+   mouth chosen in **Into**. Open a step to change its fields, which sit in white slots, or to move it **Up** or
+   **Down**, or **Remove** it. **Edit as JSON** shows the steps as JSON for the rare change the form has no field for.
 2. Press **Run**, which saves the settings first, or **Try without saving**, which runs once with what the sheet shows
    and leaves the saved loop as it was.
 3. The panel syncs the graph to its structure folder through `bin/ccbuild.py`. Then it calls
@@ -268,20 +306,45 @@ check, or when there is no goal.
 
 Two things the panel does on its own, each with a switch in the plugin's options (`/config`):
 
-- **Default implementer** (`defaultImplementer`, on). A plain Agent call, the `general-purpose` type, is started as
-  `agentgraph-panel:impl-openai` instead. A fork, a workflow's agent, a resume, a teammate and another plugin's spawn
+- **Default implementer** (`defaultImplementer`, on). A plain Agent call, the `general-purpose` type, whose brief asks
+  for a change to code or files is started as `agentgraph-panel:implementer` instead. Only coding spawns: a brief that
+  says it is read-only, or that is research, a question or a search, stays a plain `general-purpose` helper with no
+  verifier. The brief is read sentence by sentence and clause by clause.
+  It counts as coding when a clause asks to implement, fix, refactor, migrate, optimize, bump or tune something; to add,
+  rename, update, edit, change, remove, delete or improve anything (not "update me" or "update the team", where the object is a person; "update the user's avatar" is a change); to stop something from failing; or to write, create,
+  set, convert, document or make something with a file or a part of a program (a file name or path, a function, a test,
+  a flag, a config) in the same clause, or to make something faster, blue and the like. A clause that only names a
+  thing (a noun or participle before the verb), or denies the change ("do not edit the tests", "edit nothing in src"),
+  does not count, and another clause ("but add a test file") still can; "don't hesitate to fix" is no denial. A sentence
+  that ends in a question mark is a question and asks for nothing, unless it opens with "can you" or "please". A brief that
+  says the whole task is read-only ("read-only", "research only", "no code", "no edits", or a sentence that only says "do not change any files") is plain, whatever its other
+  clauses say. When it is unclear the call stays
+  plain: that costs one verifier run, where a research brief wrongly sent to the implementer would start a verifier on it. A fork, a workflow's agent, a resume, a teammate and another plugin's spawn
   are left as they were asked, and an Agent call for any other type is too. If the engine refuses the swap, the spawn
   goes ahead as `general-purpose`. A notice under the Agent call says what happened, and the pane's mode line shows the
-  state. Set `defaultImplementer` to false to turn it off. **A swapped call loses the web tools:** `impl-openai`
-  disallows WebFetch, WebSearch and Agent, so research that a `general-purpose` call would do on the web needs the
-  explorer or another agent.
-- **Verifier loop** (`verifierRounds`, 3; 0 turns it off). When `impl-openai`, `impl-claude` or `impl-hard` finishes,
-  its report is held while `agentgraph-panel:verifier` checks it. The verifier is given the task, the report and the
-  round, reruns the checks and answers with PASS or FAIL on its first line. A FAIL starts a new pass of the same
-  implementer, with the verifier's findings and its last report, until PASS or the rounds are used. The report you get
-  carries the verdict under it ("verifier loop: PASS after 2 round(s)", "FAIL after 3 round(s)", or why the loop could not
-  run). Each wait is cut at 30 minutes, and a verifier that answers with neither PASS nor FAIL stops the loop. Agents
-  the loop starts are not looped on again.
+  state. Set `defaultImplementer` to false to turn it off. There is one implementer: it runs on sonnet, and for big,
+  cross-module or subtle work Claude passes model `opus` on the Agent call (the verifier loop's retry passes keep that
+  model). **A swapped call loses the web tools:** `implementer` disallows WebFetch, WebSearch and Agent, so research
+  that a `general-purpose` call would do on the web needs the explorer or another agent. A graph saved with the older
+  `impl-openai`, `impl-claude` or `impl-hard` loads with them as `implementer` (one planet, their lines kept); the three
+  old agent files are gone and the one implementer took their place.
+- **Verifier rounds** (`verifierRounds`, 3; 0 turns the verifier loop off). When `implementer` finishes, its report is held while `agentgraph-panel:verifier` checks it. The verifier is given the task, the report and the
+  round, reruns the checks and answers with PASS, FAIL or UNVERIFIABLE on its first line, then its `<verdict>` block.
+  The verdict is read from that first line; when the first line has none, a `Verdict:` line anywhere (the block's) is
+  read. A PASS counts only when no line of the answer says FAIL or UNVERIFIABLE in capitals, or failed, fails, failing, failure or
+  failures in any case (except as "0 failed", "0 failing" or "no failures"); anything else is unclear, and the loop stops. A FAIL
+  starts a new pass of the same implementer, with the verifier's findings and its last report, until PASS or the rounds are used. UNVERIFIABLE (the verifier could not run the check) is not a pass and stops the
+  loop, as does an answer with no PASS, FAIL or UNVERIFIABLE verdict. A report whose `Status:` line says BLOCKED is
+  not checked: it comes back with "verifier loop: not run, the implementer reported BLOCKED". The report you get
+  carries the verdict under it ("verifier loop: PASS after 2 round(s)", "FAIL after 3 round(s)"), or why the loop could
+  not run. Each wait is cut at 30 minutes. Agents the loop starts are not looped on again.
+
+What Claude is told, in the team section of its prompt and in the graph tool's text: coding work goes to a plain Agent
+call that asks for a change (with the default implementer on) or to `implementer`, briefed with the check it must run; the panel's verifier
+loop checks that work on its own, so Claude does not start `verifier` for it, and it reads the verdict under the report
+before accepting. Only for any other worker, and only when `verifier` is on the canvas, is Claude told to have the
+verifier check each pass itself and send the findings back. With `verifierRounds` at 0 the loop is off, and Claude is
+told only the second part.
 
 While a check runs it shows on the canvas as a loop between the implementer and its verifier ("verify 1/3", "fix 1/3",
 then "passed" or "failed", kept about 20 seconds). It uses the lines between the two if the graph has them, and
@@ -290,9 +353,8 @@ the loop starts is a planet of its own, or a twin beside its type's planet when 
 loop's agents are never grouped.
 
 **Skills.** The panel carries nine skills from OpenCode's agentgraph team in `skills/`, and each agent file names the
-ones it uses: `impl-openai` has `engineering-delivery`, `code-assurance` and `supabase-postgres-best-practices`;
-`impl-claude` has `engineering-delivery`, `code-assurance` and `codebase-map`; `impl-hard` has `code-assurance`,
-`research-software-engineering`, `performance-speedup`, `ml-experiment-standards` and `sympy`; `verifier` has
+ones it uses: `implementer` has `engineering-delivery`, `code-assurance`, `supabase-postgres-best-practices`,
+`codebase-map`, `research-software-engineering`, `performance-speedup`, `ml-experiment-standards` and `sympy`; `verifier` has
 `code-assurance` and `playwright-cli`; `explorer` has `codebase-map`; `reviewer` has `code-assurance`,
 `research-software-engineering` and `ml-experiment-standards`. They load with the Skill tool, as
 `agentgraph-panel:<name>`.
@@ -312,6 +374,5 @@ Tests: `claude plugin test .` and `python3 -m pytest tests`.
 - Renaming one of your agents writes the new file. Undo puts the old name back on the planet but leaves the new file.
 - Agents from the project or the team cannot be edited here.
 - In a crowded graph the lines cross and are hard to read. Move the agents apart.
-- A pane cannot hold a link to another chat of the app, so a side chat is opened by asking Claude.
 - After the plugin reloads, a fork a command started that is still working shows as a helper, not as a moon.
 - In the planets view of a very small pane, names can lie over each other.

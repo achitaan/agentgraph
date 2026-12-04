@@ -8,7 +8,7 @@ One JSON request on standard input, one JSON answer on standard output: `{"ok": 
 
 Each graph has its own agentgraph structure folder, `<config>/agentgraph-panel/graphs/<slug>/structure`, named in the
 request. It holds the graph's team as agentgraph's own structure folder does: a numbered folder for each group
-(`30-build/impl-openai.md`), each file its settings lines (`pool:`, `escalates_to:`, `use_when:`), a blank line and
+(`30-build/implementer.md`), each file its settings lines (`pool:`, `escalates_to:`, `use_when:`), a blank line and
 the description. Nothing is written to agentgraph's own folders. Flows, loops and teams go through the agentgraph
 plugin's `agentgraph` command, when that plugin is installed; the folder is written either way. Each path drawn in the panel
 is a flow with its name and instruction; a path that is a /command has its command file in Claude Code's own

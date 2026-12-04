@@ -3,7 +3,7 @@ import type { Mounted as Drawing } from 'claude-code/testing'
 
 import Canvas from './canvas'
 import { CANVAS } from './canvas-key'
-import { emptyGraph, footprint } from './graph'
+import { clash, emptyGraph, footprint } from './graph'
 import type { Graph } from './graph'
 
 /** The test runner's own, for the sizes the tests measure. */
@@ -899,7 +899,7 @@ function canvasOn(props: Record<string, unknown>, cols = COLS, rows = ROWS) {
     draw,
     posted,
     scene,
-    pointer: (type: string, p: { x: number; y: number }, more: { shift?: true; button?: undefined } = {}) => pointer({ type, ...at(p), ...more }),
+    pointer: (type: string, p: { x: number; y: number }, more: { shift?: true; alt?: true; button?: undefined } = {}) => pointer({ type, ...at(p), ...more }),
     /** The pane is made another size: what the next draw is given. */
     resize: (c: number, r: number) => {
       surface.columns = c
@@ -2375,4 +2375,186 @@ test('the check loop: its lines and loop are drawn with their word and lit by ph
   expect(sent).not.toContain('"t":"connect"')
   expect(sent).not.toContain('"t":"edge"')
   expect(sent).not.toContain('"t":"loop"')
+})
+
+// ---- a body drag is always a move; a line is drawn from the port, with Alt, or by the card
+
+/** The ops the canvas last posted, by kind. */
+const kindsSent = (c: ReturnType<typeof canvasOn>) => ((c.posted.filter(p => p.ops).at(-1)?.ops ?? []) as MoveOp[]).map(o => o.op.t)
+
+test('a planet dragged by its body and let go over another is a move set down beside it: no line, no loop, nothing on top of the other', async () => {
+  const c = canvasOn({ ...DRAG_BASE, graph: wandering() }, WIDE, TALL)
+  const scene = await c.scene()
+  const from = bodyIn(scene, 'explorer')
+  const over = bodyIn(scene, 'builder')
+  c.pointer('down', { x: from.x, y: from.y + 0.25 })
+  c.pointer('move', { x: from.x + 10, y: from.y + 1 })
+  c.pointer('move', over)
+  // Over it, the status says where it will go, and no line is drawn to the other planet.
+  const drawn = JSON.stringify(c.draw())
+  expect(drawn).toContain('place explorer beside builder')
+  expect(drawn).not.toContain('connect explorer')
+  expect(await c.scene()).not.toContain('stroke-dasharray="5 5"')
+  c.pointer('up', over)
+  expect(kindsSent(c)).toEqual(['move'])
+  const to = movesIn(c)[0]!.to!
+  expect(to.length).toBe(1)
+  expect(to[0]!.id).toBe('n1')
+  // It is beside builder (near it), and clear of builder's footprint by the gap (2 columns, 1 row), not only not touching it.
+  const moved = { ...wandering().nodes.find(n => n.id === 'n1')!, x: to[0]!.x, y: to[0]!.y }
+  const there = wandering().nodes.find(n => n.id === 'n2')!
+  expect(clash(footprint(moved), footprint(there))).toBe(false)
+  expect(Math.abs(to[0]!.x - there.x)).toBeLessThan(30)
+  expect(JSON.stringify(c.draw())).toContain('moved explorer')
+})
+
+test('over another planet, a body drag that carries a team moves the whole team by the same step, and still adds no line', async () => {
+  const c = crewOn()
+  const svg = await c.scene()
+  const from = bodyIn(svg, 'subcommander')
+  const over = bodyIn(svg, 'smith')
+  c.pointer('down', { x: from.x, y: from.y + 0.25 })
+  c.pointer('move', { x: from.x + 3, y: from.y + 1 })
+  c.pointer('move', over)
+  c.pointer('up', over)
+  expect(kindsSent(c)).toEqual(['move'])
+  const to = movesOf(c.posted)[0]!
+  // subcommander manages archer and smith: all three go, none of them wired.
+  expect(to.map(n => n.id).sort()).toEqual(['n3', 'n4', 'n5'])
+  const step = (id: string) => `${to.find(n => n.id === id)!.x - homes.get(id)!.x},${to.find(n => n.id === id)!.y - homes.get(id)!.y}`
+  expect(new Set(to.map(n => step(n.id))).size).toBe(1)
+})
+
+test('a line is still drawn from the port, and by Alt on the body, and a loop from the port back onto its own planet', async () => {
+  const props = { ...DRAG_BASE, graph: wandering() }
+  // From the port, just right of the planet: the dashed line follows, and release connects.
+  const c = canvasOn(props, WIDE, TALL)
+  const scene = await c.scene()
+  const from = bodyIn(scene, 'explorer')
+  const over = bodyIn(scene, 'builder')
+  c.pointer('down', { x: from.x + 2.6, y: from.y })
+  c.pointer('move', { x: from.x + 10, y: from.y + 1 })
+  expect(JSON.stringify(c.draw())).toContain('connect explorer → ?')
+  c.pointer('move', over)
+  expect(JSON.stringify(c.draw())).toContain('connect explorer → builder')
+  c.pointer('up', over)
+  expect(kindsSent(c)).toEqual(['connect'])
+  expect(opsSent(c)).toContain('"from":"n1","to":"n2"')
+  // Alt on the body draws a line as the port does.
+  const d = canvasOn(props, WIDE, TALL)
+  const s2 = await d.scene()
+  const a = bodyIn(s2, 'explorer')
+  const b = bodyIn(s2, 'builder')
+  d.pointer('down', { x: a.x, y: a.y + 0.25 }, { alt: true as const })
+  d.pointer('move', { x: a.x + 10, y: a.y + 1 }, { alt: true as const })
+  d.pointer('move', b, { alt: true as const })
+  d.pointer('up', b, { alt: true as const })
+  expect(kindsSent(d)).toEqual(['connect'])
+  // A loop on one agent: from the port, released on the same planet.
+  const e = canvasOn(props, WIDE, TALL)
+  const s3 = await e.scene()
+  const p = bodyIn(s3, 'explorer')
+  e.pointer('down', { x: p.x + 2.6, y: p.y })
+  e.pointer('move', { x: p.x + 8, y: p.y + 2 })
+  e.pointer('move', { x: p.x, y: p.y + 0.25 })
+  e.pointer('up', { x: p.x, y: p.y + 0.25 })
+  expect(kindsSent(e)).toEqual(['connect'])
+  expect(opsSent(e)).toContain('"from":"n1","to":"n1"')
+})
+
+// ---- a body drop beside a planet places the whole team, clear of every other planet and in view
+
+const team = (id: string, lead: string, members: string[]) => ({ id, name: id, lead, members, text: '' })
+/** The area the canvas last posted as in view. */
+const viewOf = (c: ReturnType<typeof canvasOn>) => (c.posted.filter(p => (p as { view?: unknown }).view).at(-1) as unknown as { view: { x0: number; y0: number; x1: number; y1: number } }).view
+/** Every planet of `graph` moved by what the canvas last sent (a move names the planets it moves). */
+const afterMove = (c: ReturnType<typeof canvasOn>, graph: Graph) => {
+  const to = new Map((movesIn(c)[0]?.to ?? []).map(n => [n.id, n]))
+  return graph.nodes.map(n => ({ ...n, x: to.get(n.id)?.x ?? n.x, y: to.get(n.id)?.y ?? n.y }))
+}
+/** Drags `name` by its body onto `onto` and lets go. */
+const dropOn = async (c: ReturnType<typeof canvasOn>, name: string, onto: string) => {
+  const scene = await c.scene()
+  const from = bodyIn(scene, name)
+  const over = bodyIn(scene, onto)
+  c.pointer('down', { x: from.x, y: from.y + 0.25 })
+  c.pointer('move', { x: from.x + 3, y: from.y + 1 })
+  c.pointer('move', over)
+  c.pointer('up', over)
+}
+const clearOf = (all: Graph['nodes'], ids: string[], view: { x0: number; y0: number; x1: number; y1: number }) => {
+  const mine = all.filter(n => ids.includes(n.id))
+  const rest = all.filter(n => !ids.includes(n.id))
+  for (const n of mine) {
+    const f = footprint(n)
+    expect([n.id, f.x0 >= view.x0, f.y0 >= view.y0, f.x1 <= view.x1, f.y1 <= view.y1]).toEqual([n.id, true, true, true, true])
+    for (const o of rest) expect([n.id, o.id, clash(footprint(n), footprint(o))]).toEqual([n.id, o.id, false])
+  }
+}
+
+/** planner manages coder and reviewer on its left; builder is below and to its right; the sun far off. */
+const leadership = (): Graph =>
+  ({
+    ...emptyGraph('Test'),
+    nodes: [node('n1', 'planner', 30, 10), node('n2', 'coder', 14, 10), node('n3', 'reviewer', 14, 17), node('n4', 'builder', 40, 18), sun(62, 4)],
+    teams: [team('t1', 'n1', ['n2', 'n3'])],
+  }) as unknown as Graph
+
+test('a team dropped beside a planet is set down whole: every member clear of every other planet by the gap, the same shape as before', async () => {
+  const g = leadership()
+  const c = canvasOn({ ...DRAG_BASE, graph: g }, WIDE, TALL)
+  await dropOn(c, 'planner', 'builder')
+  expect(kindsSent(c)).toEqual(['move'])
+  const moved = afterMove(c, g)
+  expect(movesIn(c)[0]!.to!.map(n => n.id).sort()).toEqual(['n1', 'n2', 'n3'])
+  clearOf(moved, ['n1', 'n2', 'n3'], viewOf(c))
+  // The team keeps its shape: each member went by the same step.
+  const step = (id: string) => [moved.find(n => n.id === id)!.x - g.nodes.find(n => n.id === id)!.x, moved.find(n => n.id === id)!.y - g.nodes.find(n => n.id === id)!.y].join(',')
+  expect(new Set(['n1', 'n2', 'n3'].map(step)).size).toBe(1)
+  // And it is beside builder, not far off.
+  expect(Math.abs(moved.find(n => n.id === 'n1')!.x - 40)).toBeLessThan(40)
+})
+
+test('a team dropped near the edge stays whole and in view', async () => {
+  // The same team at the right of the view, over a planet by the edge.
+  const g = {
+    ...emptyGraph('Test'),
+    nodes: [node('n1', 'planner', 62, 10), node('n2', 'coder', 48, 10), node('n3', 'reviewer', 48, 17), node('n4', 'builder', 70, 20), sun(20, 4)],
+    teams: [team('t1', 'n1', ['n2', 'n3'])],
+  } as unknown as Graph
+  const c = canvasOn({ ...DRAG_BASE, graph: g }, WIDE, TALL)
+  await dropOn(c, 'planner', 'builder')
+  expect(kindsSent(c)).toEqual(['move'])
+  const to = movesIn(c)[0]!.to!
+  expect(to.map(n => n.id).sort()).toEqual(['n1', 'n2', 'n3'])
+  const moved = afterMove(c, g)
+  clearOf(moved, ['n1', 'n2', 'n3'], viewOf(c))
+  // No member was clamped on its own: they all went by one step.
+  const step = (id: string) => `${moved.find(n => n.id === id)!.x - g.nodes.find(n => n.id === id)!.x},${moved.find(n => n.id === id)!.y - g.nodes.find(n => n.id === id)!.y}`
+  expect(new Set(['n1', 'n2', 'n3'].map(step)).size).toBe(1)
+})
+
+test('a sun dropped beside a planet near the top keeps its extra row above and below, and the gap', async () => {
+  const g = { ...emptyGraph('Test'), nodes: [node('n1', 'builder', 44, 2), sun(14, 14)] } as unknown as Graph
+  const c = canvasOn({ ...DRAG_BASE, graph: g }, WIDE, TALL)
+  await dropOn(c, 'Claude Code', 'builder')
+  expect(kindsSent(c)).toEqual(['move'])
+  const moved = afterMove(c, g)
+  const hub = moved.find(n => n.id === 'hub')!
+  const f = footprint(hub)
+  // The sun's footprint is a row taller each way than a planet's.
+  expect(f.y1 - f.y0).toBe(7)
+  clearOf(moved, ['hub'], viewOf(c))
+})
+
+test('with no room beside the planet, nothing moves and the status says so', async () => {
+  // A lattice of planets fills the view, 9 columns and 6 rows apart: no footprint plus its gap fits between them, and the one place left is far from the planet it is dropped on.
+  const nodes = [] as Graph['nodes']
+  for (let j = 0; j < 5; j++) for (let i = 0; i < 8; i++) if (j < 4 || i < 7) nodes.push(node(`n${j * 8 + i + 1}`, `a${j * 8 + i + 1}`, 4 + i * 9, 1 + j * 6) as Graph['nodes'][number])
+  const g = { ...emptyGraph('Test'), nodes: [...nodes, sun(67, 25)] } as unknown as Graph
+  const c = canvasOn({ ...DRAG_BASE, graph: g }, WIDE, TALL)
+  await dropOn(c, 'a1', 'a12')
+  expect(kindsSent(c)).toEqual([])
+  expect(movesIn(c)).toEqual([])
+  expect(JSON.stringify(c.draw())).toContain('no room beside a12')
 })

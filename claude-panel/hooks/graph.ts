@@ -606,23 +606,56 @@ export function cycles(g: Graph): Cycle[] {
 /** A rectangle of graph cells, `x1` and `y1` not in it: where a node has to fit whole. */
 export type Area = { x0: number; y0: number; x1: number; y1: number }
 
-const overlaps = (g: Graph, b: Area, skip?: string) =>
-  g.nodes.some(n => {
-    if (n.id === skip) return false
-    const a = footprint(n)
-    return b.x0 < a.x1 + 2 && a.x0 < b.x1 + 2 && b.y0 < a.y1 + 1 && a.y0 < b.y1 + 1
-  })
+/** Whether two footprints are too close: they touch, or they are less than the gap apart (2 columns, 1 row). */
+export const clash = (a: Area, b: Area) => b.x0 < a.x1 + 2 && a.x0 < b.x1 + 2 && b.y0 < a.y1 + 1 && a.y0 < b.y1 + 1
+
+const overlaps = (g: Graph, b: Area, skip?: string) => g.nodes.some(n => n.id !== skip && clash(footprint(n), b))
+
+/**
+ * The nearest shift (dx, dy) to (dx0, dy0), rings outward a cell at a time, that sets all of `moving` down whole: every
+ * member's footprint clear of every other node of `g` by the gap and inside `area` when one is given, and the members
+ * still the same distances from each other. It looks `near` rings out (a ring is a cell down and two across): beside
+ * the place, not anywhere in the area. null when there is no such place: nothing is moved then.
+ */
+export function freeShift(g: Graph, moving: GNode[], dx0: number, dy0: number, area?: Area, near = 12): { dx: number; dy: number } | null {
+  const ids = new Set(moving.map(n => n.id))
+  const others = g.nodes.filter(n => !ids.has(n.id)).map(footprint)
+  const fits = (dx: number, dy: number) =>
+    moving.every(n => {
+      const x = n.x + dx
+      const y = n.y + dy
+      if (x < MIN_X || y < MIN_Y || x > MAX_XY || y > MAX_XY) return false
+      const f = footprint({ ...n, x, y })
+      if (f.x0 < 0 || f.x1 > MAX_XY + 1 || f.y1 > MAX_XY + 1) return false
+      if (area && (f.x0 < area.x0 || f.y0 < area.y0 || f.x1 > area.x1 || f.y1 > area.y1)) return false
+      return !others.some(o => clash(o, f))
+    })
+  const x0 = Math.round(dx0)
+  const y0 = Math.round(dy0)
+  for (let ring = 0; ring <= near; ring++) {
+    for (let dy = -ring; dy <= ring; dy++) {
+      for (let dx = -ring * 2; dx <= ring * 2; dx++) {
+        if (Math.max(Math.abs(dy), Math.ceil(Math.abs(dx) / 2)) !== ring) continue
+        if (fits(x0 + dx, y0 + dy)) return { dx: x0 + dx, dy: y0 + dy }
+      }
+    }
+  }
+  return null
+}
 
 /**
  * The free place nearest (x, y) for a node of `agent`, rings outward a cell at a
  * time; inside `area` when one is given, so a node lands where it is seen whole.
+ * Where there is none it is (x, y) kept inside, even if that is on another node.
  */
 export function freeSpot(g: Graph, x: number, y: number, agent: string, area?: Area, skip?: string): { x: number; y: number } {
   const { l, r } = reach(labelOf({ id: '', agent }))
+  // The sun takes a row more above and below than a planet does (see `footprint`).
+  const up = labelOf({ id: '', agent }) === HUB_NAME ? 1 : 0
   const lx = Math.max(MIN_X, -l, (area?.x0 ?? 0) - l)
-  const ly = Math.max(MIN_Y, area?.y0 ?? MIN_Y)
+  const ly = Math.max(MIN_Y, (area?.y0 ?? MIN_Y) + up)
   const hx = Math.max(lx, Math.min(MAX_XY, area ? area.x1 - r : MAX_XY))
-  const hy = Math.max(ly, Math.min(MAX_XY, area ? area.y1 - NODE_ROWS : MAX_XY))
+  const hy = Math.max(ly, Math.min(MAX_XY, area ? area.y1 - NODE_ROWS - up : MAX_XY))
   const cx = Math.max(lx, Math.min(hx, Math.round(x)))
   const cy = Math.max(ly, Math.min(hy, Math.round(y)))
   for (let ring = 0; ring < 60; ring++) {
@@ -632,7 +665,7 @@ export function freeSpot(g: Graph, x: number, y: number, agent: string, area?: A
         const px = cx + dx
         const py = cy + dy
         if (px < lx || py < ly || px > hx || py > hy) continue
-        if (!overlaps(g, { x0: px + l, x1: px + r, y0: py, y1: py + NODE_ROWS }, skip)) return { x: px, y: py }
+        if (!overlaps(g, { x0: px + l, x1: px + r, y0: py - up, y1: py + NODE_ROWS + up }, skip)) return { x: px, y: py }
       }
     }
   }
