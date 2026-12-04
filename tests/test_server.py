@@ -107,7 +107,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers.get_content_type(), "application/json")
         doc = json.loads(body)
-        self.assertEqual((doc["version"], doc["source"], len(doc["agents"])), (1, "demo", 14))
+        self.assertEqual((doc["version"], doc["source"], len(doc["agents"])), (1, "demo", 21))
         self.assertEqual(doc["graph"]["task"], "add-rate-limit")
         status, _, body = self.request("GET", "/api/snapshot?demo=1&task=unknown%20task")
         self.assertEqual(status, 200)

@@ -21,7 +21,7 @@ class SnapshotDocumentTests(unittest.TestCase):
         for snapshot, source in ((demo_snapshot(1000), "demo"), (Snapshot(1000), "live")):
             with self.subTest(source=source):
                 doc = snapshot_json.snapshot_document(snapshot, source)
-                self.assertKeys(doc, "version generated source warnings team totals root structure groups agents escalation graph graphs")
+                self.assertKeys(doc, "version generated source warnings team totals root structure groups agents implementer_loops escalation graph graphs")
                 self.assertEqual(doc["team"], "main")
                 self.assertEqual((doc["version"], doc["generated"], doc["source"], doc["warnings"]),
                                  (1, 1000, source, []))
@@ -41,9 +41,11 @@ class SnapshotDocumentTests(unittest.TestCase):
                     continue
                 self.assertKeys(doc["root"], session_keys + " agent directory wear")
                 self.assertIsNone(doc["root"]["wear"])
-                self.assertEqual(len(doc["agents"]), 14)
+                self.assertEqual(len(doc["agents"]), 21)  # 15 of the roster and one planet for each demo implementer session
+                self.assertEqual(len([a for a in doc["agents"] if a.get("role")]), 6)
                 for agent in doc["agents"]:
-                    self.assertKeys(agent, "name group model effort pool configured skills about busy sessions team parent")
+                    extra = " label role loop" if agent.get("role") else " hidden" if agent.get("hidden") else ""
+                    self.assertKeys(agent, "name group model effort pool configured skills about busy sessions team parent" + extra)
                     self.assertEqual(agent["team"], "main")
                     self.assertEqual(agent["parent"], "council" if agent["name"].startswith("councillor-") else "")
                     for session in agent["sessions"]:
@@ -296,7 +298,8 @@ class SnapshotDocumentTests(unittest.TestCase):
         snap.graphs[0].nodes[0].tiers = ["hard-fixer", "explorer"]  # graph-only names are not agents
         doc = snapshot_json.snapshot_document(snap, "demo")
         agents = {agent["name"]: agent for agent in doc["agents"]}
-        self.assertEqual(set(agents) - {agent.name for agent in snap.roster}, {"o2-reviewer"})
+        planets = {name for name, agent in agents.items() if agent.get("role")}  # one planet for each implementer session
+        self.assertEqual(set(agents) - {agent.name for agent in snap.roster} - planets, {"o2-reviewer"})
         leftover = agents["o2-reviewer"]
         self.assertEqual((leftover["group"], leftover["team"], leftover["parent"], leftover["configured"],
                           leftover["busy"], leftover["pool"]), ("build", "main", "", False, 1, None))
@@ -307,7 +310,7 @@ class SnapshotDocumentTests(unittest.TestCase):
         self.assertEqual(doc["totals"]["cost"], sum(s.cost for s in [snap.root, *snap.sessions]))
         # Once its session finishes the leftover disappears.
         snap.sessions[-3].busy = False
-        names = [agent["name"] for agent in snapshot_json.snapshot_document(snap, "demo")["agents"]]
+        names = [agent["name"] for agent in snapshot_json.snapshot_document(snap, "demo")["agents"] if not agent.get("role")]
         self.assertEqual(names, [name for group in contract.GROUPS
                                  for name in (a.name for a in snap.roster if contract.group_of(a.name) == group)])
 
@@ -534,8 +537,10 @@ class SnapshotDocumentTests(unittest.TestCase):
         agents = {a["name"]: a for a in doc["agents"]}
         # The busy root and session-only agents are listed; idle-only (finished
         # sessions only) and graph-only are not.
+        # (`impl-openai#fix` is the planet of the implementer session `fix`; the roster's impl-openai is hidden.)
         self.assertEqual(list(agents), ["orchestrator", "explorer", "impl-claude", "impl-openai",
-                                        "session-only", "reviewer"])
+                                        "session-only", "impl-openai#fix", "reviewer"])
+        self.assertEqual([name for name, a in agents.items() if a.get("hidden")], ["impl-claude", "impl-openai"])
         self.assertEqual([name for group in doc["groups"] for name in group["agents"]], list(agents))
         self.assertEqual(doc["totals"], {"sessions": 5, "running": 3, "cost": 12.5,
                                          "tokens_in": 50, "tokens_out": 100})

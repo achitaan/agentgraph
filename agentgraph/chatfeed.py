@@ -21,6 +21,11 @@ main chat alone): the "what is it doing now" detail of a busy agent reads a few 
 in SQL, and shows one short masked line of them (a command's first line, a URL's host and path, a file's path). Never the `content` of a write or edit, a prompt, or a
 tool's output.
 
+Two more reads, each of the same few paths: `read_first` (`--first`, `/api/chat?first=1`) is a session's FIRST `user`
+message only (the brief it was given: `text`, cut in SQL to 4000 characters, then cleaned and masked), for the
+details' "Instructions"; `loop_reads` is, for a verifier session, how many `user` messages it has and the last 400
+characters of its newest assistant text (read only to find `VERDICT: PASS|FAIL`, never returned: implloops.verdict_of).
+
 A message sent with delivery "steer" lands as a `user` message once the session takes it up; until then it
 sits in `session_inbox` (type `user`) with an `enqueued_seq` above the session's newest message, and is shown
 as a `user` item with `pending: true`.
@@ -55,6 +60,8 @@ TOTAL_CAP = 24000         # characters in the whole feed
 NOTE_CAP = 160            # the "what is it doing now" line
 ITEM_ROWS = 2000          # a bound on rows read for one feed
 TOOL_NAME_CAP = 64
+FIRST_CAP = 4000          # characters of a session's first message (the brief it was given)
+VERDICT_TAIL = 400        # characters from the end of a verifier's last reply, read only to find PASS or FAIL
 TIMEOUT = 1.0
 OLDER = "... (older chat left out)"
 
@@ -309,6 +316,95 @@ def read_chat(session_id, *, limit=DEFAULT_LIMIT, db_path=DB_PATH, timeout: floa
     feed["truncated"] = feed["truncated"] or any(item.get("cut") for item in kept)
     feed["items"] = kept[::-1]
     return feed
+
+
+
+# --- a session's first message, and a verifier's passes -------------------------------
+
+_FIRST = ("SELECT time_created, substr(json_extract(data, '$.text'), 1, ?2) FROM session_message "
+          "WHERE session_id = ?1 AND type = 'user' ORDER BY seq ASC LIMIT 1")
+_USER_COUNT = "SELECT COUNT(*), MAX(seq) FROM session_message WHERE session_id = ? AND type = 'user'"
+
+
+@lru_cache(maxsize=None)
+def _verdict_sql(parts: bool) -> str:
+    """The text item (its last VERDICT_TAIL characters, nothing else) that ends the newest assistant message that
+    has one, with the message's seq."""
+    has = "EXISTS (SELECT 1 FROM json_each(data, '$.content') c WHERE json_extract(c.value, '$.type') = 'text')"
+    if parts:
+        has += (" OR EXISTS (SELECT 1 FROM session_part p WHERE p.message_id = session_message.id AND json_valid(p.data) "
+                "AND json_extract(p.data, '$.type') = 'text')")
+    newest = ("(SELECT id, session_id, seq, time_created, data FROM session_message WHERE session_id = ?1 "
+              f"AND type = 'assistant' AND ({has}) ORDER BY seq DESC LIMIT 1) m")
+    return ("SELECT i.seq, substr(json_extract(i.item, '$.text'), -?2) FROM " + _items(newest, parts) + " "
+            "WHERE json_extract(i.item, '$.type') = 'text' ORDER BY i.ord DESC LIMIT 1")
+
+
+def read_first(session_id, *, db_path=DB_PATH, timeout: float = TIMEOUT, cap: int = FIRST_CAP) -> dict:
+    """A session's FIRST message, the brief it was given, as a one-item feed (same shape as `read_chat`, plus
+    `first: true`): {session, agent, busy, items: [{kind: "user", time, text, cut}], truncated, more, warning}. The text is
+    cleaned and masked like the chat's and cut to `cap` characters (default 4000; `cut` says it was longer). Only that
+    message's `text` is selected, cut in SQL. Never raises: a bad id or an unreadable database gives no item and a `warning`."""
+    feed = {**_empty(session_id), "first": True}
+    if not valid_session(session_id):
+        return {**feed, "session": None, "warning": "chat: not a session id"}
+    path = Path(db_path)
+    if not path.exists():
+        return {**feed, "warning": f"chat: database not found: {path.name}"}
+    try:
+        conn = _connection(path, timeout)
+    except Exception as exc:  # noqa: BLE001
+        return {**feed, "warning": f"chat: cannot open the database: {clean(str(exc))[:120]}"}
+    try:
+        row = conn.execute(_SESSION, (session_id,)).fetchone()
+        first = conn.execute(_FIRST, (session_id, cap + 1)).fetchone()
+    except Exception as exc:  # noqa: BLE001
+        return {**feed, "warning": f"chat: cannot read the database: {clean(str(exc))[:120]}"}
+    finally:
+        conn.close()
+    if row is not None:
+        feed["agent"] = _word(row[0]) if row[0] else None
+        feed["busy"] = bool(row[1] is not None and (row[2] is None or row[1] > row[2]))
+    else:
+        feed["warning"] = "chat: session not found"
+    if first is not None:
+        body = clean(first[1]).strip()
+        cut = isinstance(first[1], str) and len(first[1]) > cap
+        if body:
+            if len(body) > cap:
+                body, cut = body[:cap], True
+            feed["items"] = [{"kind": "user", "time": _seconds(first[0]), "text": body, "cut": cut}]
+            feed["truncated"] = cut
+    return feed
+
+
+def loop_reads(session_ids, *, db_path=DB_PATH, timeout: float = TIMEOUT) -> dict[str, dict]:
+    """For each verifier session id: {"passes": how many messages were sent to it (one for each pass, the first
+    being its brief), "verdict": "PASS" | "FAIL" | None}. The verdict is the one in the end of the newest assistant
+    message that has text, only when that message came after the last user message; only the last VERDICT_TAIL
+    characters of that text are read and only the word leaves this function. {} for a database that cannot be read."""
+    from .implloops import verdict_of
+    ids = [item for item in dict.fromkeys(session_ids) if valid_session(item)][:60]
+    path = Path(db_path)
+    if not ids or not path.exists():
+        return {}
+    try:
+        conn = _connection(path, timeout)
+    except Exception:  # noqa: BLE001
+        return {}
+    found: dict[str, dict] = {}
+    try:
+        sql = _verdict_sql(has_session_part(conn))
+        for sid in ids:
+            count, last_user = conn.execute(_USER_COUNT, (sid,)).fetchone()
+            reply = conn.execute(sql, (sid, VERDICT_TAIL)).fetchone()
+            verdict = verdict_of(reply[1]) if reply is not None and (last_user is None or reply[0] > last_user) else None
+            found[sid] = {"passes": int(count or 0), "verdict": verdict}
+    except Exception:  # noqa: BLE001
+        return {}
+    finally:
+        conn.close()
+    return found
 
 
 def activities(session_ids, *, db_path=DB_PATH, timeout: float = TIMEOUT) -> dict[str, dict]:
@@ -638,10 +734,15 @@ def activity_of(item: dict) -> dict | None:
     return None
 
 
-def demo_feed(session_id, now: float | None = None) -> dict | None:
-    """The built-in example chat of a demo session (agentgraph/demo.py), or None for another id."""
+def demo_feed(session_id, now: float | None = None, first: bool = False) -> dict | None:
+    """The built-in example chat of a demo session (agentgraph/demo.py), or None for another id. With `first`, only
+    its first message (what `read_first` gives)."""
     from .demo import demo_chat
-    return demo_chat(session_id, now)
+    feed = demo_chat(session_id, now)
+    if feed is not None and first:
+        user = next((item for item in feed["items"] if item.get("kind") == "user"), None)
+        feed = {**feed, "items": [user] if user else [], "first": True}
+    return feed
 
 
 # --- text ----------------------------------------------------------------------------
@@ -716,18 +817,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--demo", action="store_true", help="the built-in example chat (ses_root, ses_g, ses_a ...)")
     parser.add_argument("--side", action="store_true", help="the side chat's own session: each question cut before its "
                         "brief, no reasoning (as GET /api/chat shows it)")
+    parser.add_argument("--first", action="store_true", help="only the session's FIRST message (the brief it was given), "
+                        f"at most {FIRST_CAP} characters")
     parser.add_argument("--db", type=Path, default=DB_PATH, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not valid_session(args.session):
         print("agentgraph chat: --session must look like ses_ followed by letters and digits", file=sys.stderr)
         return 2
     if args.demo:
-        feed = demo_feed(args.session)
+        feed = demo_feed(args.session, first=args.first)
         if feed is None:
             print("agentgraph chat: no such demo session", file=sys.stderr)
             return 1
     else:
-        feed = read_chat(args.session, limit=args.limit, db_path=args.db)
+        feed = read_first(args.session, db_path=args.db) if args.first else read_chat(args.session, limit=args.limit, db_path=args.db)
     if args.side:
         from .sidechat import side_feed  # sidechat imports this module
         feed = side_feed(feed)

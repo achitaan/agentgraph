@@ -17,9 +17,9 @@ from urllib.parse import parse_qs, unquote
 
 from . import (agentfiles, blocksapi, chatfeed, flowcommands, flowrun, improve, loopapi, mcpview, osfs, outputs, roster, setups, sidechat,
                skillfiles, skillset, spend, structure, teams)
-from .demo import demo_activity, demo_flows, demo_loops, demo_run, demo_setup, demo_sidechat, demo_snapshot, demo_spend
-from .snapshot_json import (ledger_home, learning_document, live_activity, load_structure, skills_document,
-                            snapshot_document)
+from .demo import demo_activity, demo_flows, demo_loop_reads, demo_loops, demo_run, demo_setup, demo_sidechat, demo_snapshot, demo_spend
+from .snapshot_json import (ledger_home, learning_document, live_activity, live_loop_reads, load_structure,
+                            skills_document, snapshot_document)
 from .sources import DB_PATH, ORCHESTRATION_GRAPH_DIR, build_snapshot, find_graph_dir
 
 _HOST = "127.0.0.1"
@@ -770,13 +770,15 @@ def make_server(
                 if use_demo:
                     now = time.time()
                     snapshot, activity = demo_snapshot(now), demo_activity(now)
+                    reads = demo_loop_reads(now)
                 else:
                     snapshot = self._live_snapshot()
                     activity = live_activity(snapshot, sessions_db)
+                    reads = live_loop_reads(snapshot, sessions_db)
                 document = snapshot_document(snapshot, "demo" if use_demo else "live", task,
                                              session=None if use_demo else session,
                                              structure=None if use_demo else load_structure(structure_dir),
-                                             activity=activity)
+                                             activity=activity, loop_reads=reads)
                 if use_demo:
                     document["structure"]["flows"] = demo_flows()  # two loops on one agent each, so the Loop section can be looked at
                     document["setup"] = demo_setup()
@@ -810,10 +812,17 @@ def make_server(
                 self._reply(200, "application/json", body)
 
         def _chat(self, query: str):
-            """GET /api/chat?session=ID[&limit=N][&demo=1]: the chat of one session of the tree the snapshot
-            shows (its root and the sessions listed under its agents); any other id is 404, without detail."""
+            """GET /api/chat?session=ID[&limit=N][&first=1][&demo=1]: the chat of one session of the tree the snapshot
+            shows (its root and the sessions listed under its agents); any other id is 404, without detail. `first=1`
+            gives only the session's first message (the brief it was given, at most 4000 characters), for the
+            "Instructions" of the details."""
             params = parse_qs(query, keep_blank_values=True)
             ids, limits = params.get("session", []), params.get("limit", [])
+            firsts = params.get("first", [])
+            if len(firsts) > 1 or (firsts and firsts[0] != "1"):
+                self._refuse(400, "first takes 1")
+                return
+            first = bool(firsts)
             if len(ids) != 1 or not chatfeed.valid_session(ids[0]) or len(limits) > 1 or (
                     limits and not (limits[0].isdigit() and 1 <= int(limits[0]) <= chatfeed.MAX_LIMIT)):
                 self._refuse(400, "give one session id (ses_...) and, optionally, a limit from 1 to 200")
@@ -822,7 +831,7 @@ def make_server(
             use_demo = demo or params.get("demo", [None])[0] == "1"
             try:
                 if use_demo:
-                    feed = chatfeed.demo_feed(wanted)
+                    feed = chatfeed.demo_feed(wanted, first=first)
                 else:
                     snapshot = self._live_snapshot()
                     document = snapshot_document(snapshot, "live", None, session=session,
@@ -830,8 +839,8 @@ def make_server(
                     tree = {document["root"]["id"]} if document["root"] else set()
                     tree.update(item["id"] for agent in document["agents"] for item in agent["sessions"])
                     side = sidechat.side_session(cwd or Path.cwd(), document["root"]["id"]) if document["root"] else None
-                    feed = chatfeed.read_chat(wanted, limit=limit,
-                                              db_path=sessions_db if sessions_db is not None else DB_PATH) \
+                    db = sessions_db if sessions_db is not None else DB_PATH
+                    feed = (chatfeed.read_first(wanted, db_path=db) if first else chatfeed.read_chat(wanted, limit=limit, db_path=db)) \
                         if wanted in tree or (side is not None and wanted == side and side not in tree) else None
                     if feed is not None and wanted == side and wanted not in tree:
                         feed = sidechat.side_feed(feed)  # only that one session besides the tree; each question cut before its brief

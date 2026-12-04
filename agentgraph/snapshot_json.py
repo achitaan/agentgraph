@@ -11,9 +11,9 @@ from itertools import pairwise
 from math import isfinite
 from pathlib import Path
 
-from . import contract, names, paths
+from . import contract, implloops, names, paths
 from .contract import Agent, Session, Snapshot, TaskGraph
-from .demo import demo_activity, demo_snapshot
+from .demo import demo_activity, demo_loop_reads, demo_snapshot
 from .sources import CONFIG_DIR, ORCHESTRATION_GRAPH_DIR, build_snapshot, top_level_session
 
 
@@ -522,9 +522,21 @@ def live_activity(snapshot: Snapshot, db_path=None, *, detail: bool = True) -> d
     return chatfeed.busy_activities(found, hub_id, detail=detail, db_path=path) if found else found
 
 
+def live_loop_reads(snapshot: Snapshot, db_path=None) -> dict[str, dict]:
+    """The passes and last verdict of each verifier session that pairs with an implementer of the snapshot
+    (chatfeed.loop_reads), for `snapshot_document`'s `loop_reads`; {} when the database cannot be read."""
+    from . import chatfeed
+    from .sources import DB_PATH
+    sessions = [item for item in snapshot.sessions if item.id]
+    mates = {(item.parent_id, implloops.clean_title(item.title)) for item in sessions if implloops.is_implementer(item.agent)}
+    ids = [item.id for item in sessions if item.agent == implloops.VERIFIER_AGENT
+           and (item.parent_id, implloops.verified_name(item.title)) in mates]
+    return chatfeed.loop_reads(ids, db_path=db_path if db_path is not None else DB_PATH) if ids else {}
+
+
 def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, *,
                       session: str | None = None, structure: dict | None = None,
-                      activity: dict[str, dict] | None = None) -> dict:
+                      activity: dict[str, dict] | None = None, loop_reads: dict[str, dict] | None = None) -> dict:
     """Project a snapshot onto the web contract without modifying the input.
 
     `session` is the session id the caller asked to watch (it may be a
@@ -554,6 +566,8 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
     names.update(dict.fromkeys(name for name, related in by_agent.items()
                                if name not in disabled and any(item.busy for item in related)))
     names.pop("user", None)  # Reserved even if supplied by the roster or a session.
+    loops = implloops.build([item for item in snapshot.sessions if item is not root], snapshot.now, loop_reads)
+    hidden = {n for n in names if implloops.is_implementer(n) and n != (root.agent if root is not None else None)}
     # Whoever runs the watched session is the hub. Another configured hub
     # plays no part in this session unless it is busy, so it is left out.
     # It is always listed, working or not, so the picture keeps its centre
@@ -586,12 +600,31 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
             "team": contract.team_of(name or ""), "parent": shape.parent_of(name or "", names),
             "busy": sum(bool(session.busy) for session in related),
             "sessions": [_session_document(session) for session in related],
+            **({"hidden": True} if name in hidden else {}),  # an implementer is drawn as one planet for each session, below
         })
         if activity:
             current = next((item.id for item in related if item.busy), None)  # `related` is newest first
             if current in activity:
                 grouped[group][-1]["activity"] = activity[current]
 
+    sessions_by_id = {item.id: item for item in sessions}
+    for loop in loops:
+        impl = sessions_by_id.get(loop["id"])
+        real = roster.get(impl.agent)
+        group = shape.group_of(impl.agent)
+        if group not in grouped:
+            loop["planet"] = None  # a group the structure does not have: the loop is listed, with no planet
+            continue
+        entry = {
+            "name": loop["planet"], "group": group, "model": impl.model or (real.model if real else ""),
+            "effort": impl.effort or (real.effort if real else ""), "pool": shape.pool(impl.agent, real.pool if real else None),
+            "configured": False, "skills": [], "about": shape.about(impl.agent), "team": contract.team_of(impl.agent),
+            "parent": "", "busy": int(bool(impl.busy)), "sessions": [_session_document(impl)],
+            "label": loop["label"], "role": impl.agent, "loop": loop["id"],
+        }
+        if activity and impl.id in activity and impl.busy:
+            entry["activity"] = activity[impl.id]
+        grouped[group].append(entry)
     grouped["hub"].sort(key=lambda entry: entry["name"] != root_name)  # stable: the root first
     handoffs: set[tuple[str, str]] = set()
     busy_ids = {session.id for session in sessions if session.busy and session.id is not None}
@@ -617,6 +650,7 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
                     "agents": [agent["name"] for agent in agents]}
                    for group, agents in grouped.items()],
         "agents": listed,
+        "implementer_loops": loops,
         "escalation": [{"from": a, "to": b, "used": (a, b) in handoffs}
                        for a, b in shape.escalation if a in names and b in names],
         "graph": graph_doc,
@@ -729,7 +763,9 @@ def live_document(snapshot: Snapshot, source: str, task: str | None = None, *, s
     document = snapshot_document(snapshot, source, task, session=session,
                                  structure=load_structure() if source == "live" else None,
                                  activity=live_activity(snapshot, detail=detail) if source == "live"
-                                 else demo_activity(snapshot.now, detail=detail) if source == "demo" else None)
+                                 else demo_activity(snapshot.now, detail=detail) if source == "demo" else None,
+                                 loop_reads=live_loop_reads(snapshot) if source == "live"
+                                 else demo_loop_reads(snapshot.now) if source == "demo" else None)
     if source == "live":
         from . import mcpview, roster, skillfiles, skillset  # each imports this module
         document["learning"] = _json_safe(learning_document())

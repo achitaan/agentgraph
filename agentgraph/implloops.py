@@ -1,0 +1,143 @@
+"""The implementer loops of a session tree: an implementer, its `verify: <same name>` sibling, and where the loop stands.
+
+How the main chat runs implementers (the orchestrator's rule): it dispatches an implementer (`impl-*`) whose
+description is the session title `<name>`; when it returns, it dispatches a `verifier` titled `verify: <name>`; on a
+FAIL it sends the findings to the SAME implementer session (a debug round) and the next pass to the SAME verifier
+session; at most three rounds; the result is taken only after a PASS. This module reads that from the sessions the
+snapshot already has plus two small facts about each verifier session (`chatfeed.loop_reads`: how many passes were
+sent to it, and the verdict word at the end of its last reply). The reply's text is never kept: only `PASS`, `FAIL` or
+nothing leaves `verdict_of`.
+
+`build()` gives the snapshot's `implementer_loops` (WEB_API.md): [{id, name, label, planet, implementer, verifier,
+stage, round, verdict, state, updated}], where an implementer session with no verifier yet is a loop of its own.
+"""
+from __future__ import annotations
+
+import re
+
+IMPLEMENTER_PREFIX = "impl-"
+VERIFIER_AGENT = "verifier"
+MAX_ROUNDS = 3          # FAIL rounds before a loop is stuck
+STALL_SECONDS = 600     # a loop between steps this long (neither session working) is stuck
+SHOWN_SECONDS = 1800    # a loop with nothing working is listed this long after its last activity
+LABEL_CAP = 24          # characters of a session's title in a label
+NAME_CAP = 160
+STAGES = ("implement", "debug", "verify")
+
+_SUFFIX = re.compile(r"\s*\(@[A-Za-z0-9_.-]+ subagent\)\s*$")
+_VERIFY = re.compile(r"(?i)^\s*verify\s*:\s*(.+)$")
+_EXPLICIT = re.compile(r"(?i)\bverdict\b[\s:*_`>=-]*(PASS|FAIL)\b")
+_WORD = re.compile(r"\b(PASS|FAIL)\b")
+
+
+def is_implementer(agent) -> bool:
+    return isinstance(agent, str) and agent.startswith(IMPLEMENTER_PREFIX)
+
+
+def clean_title(title) -> str:
+    """A session title without the host's ` (@agent subagent)` tail, on one line."""
+    text = _SUFFIX.sub("", " ".join(str(title or "").split()))
+    return text[:NAME_CAP]
+
+
+def short(title, cap: int = LABEL_CAP) -> str:
+    """`title` cut to `cap` characters with an ellipsis."""
+    text = clean_title(title)
+    return text if len(text) <= cap else text[:max(1, cap - 1)].rstrip() + "…"
+
+
+def label_of(title) -> str:
+    """How an implementer is named in every view: `implementer · Limiter core`."""
+    name = short(title)
+    return "implementer · " + name if name else "implementer"
+
+
+def verified_name(title) -> str | None:
+    """`X` for a title `verify: X`, else None."""
+    match = _VERIFY.match(clean_title(title))
+    return match.group(1).strip() if match and match.group(1).strip() else None
+
+
+def verdict_of(text) -> str | None:
+    """`PASS` or `FAIL` from the end of a verifier's reply: the last `VERDICT: PASS|FAIL`, else the reply's final word
+    when it is PASS or FAIL, else the last PASS or FAIL word of its last 200 characters. Anything else: None."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    found = _EXPLICIT.findall(text)
+    if found:
+        return found[-1].upper()
+    last = re.sub(r"[^A-Za-z]+$", "", text.strip()).rsplit(None, 1)[-1:]
+    word = re.sub(r"^[^A-Za-z]+", "", last[0]).upper() if last else ""
+    if word in ("PASS", "FAIL"):
+        return word
+    tail = _WORD.findall(text[-200:])
+    return tail[-1] if tail else None
+
+
+def planet_name(agent: str, session_id: str) -> str:
+    """The key of an implementer's own planet: the agent and the session, so two sessions of one agent are two planets."""
+    return f"{agent}#{session_id}"
+
+
+def _ref(session) -> dict:
+    return {"id": session.id, "agent": session.agent, "title": clean_title(session.title), "busy": bool(session.busy),
+            "model": session.model, "effort": session.effort, "cost": session.cost, "updated": session.updated}
+
+
+def _stage(implementer, verifier, passes: int, verdict, now: float, updated: float) -> tuple[str, str, int]:
+    """(stage, state, round) of one loop. round: verifier passes so far, one more while a session works."""
+    if verifier is not None and verifier.busy:
+        return "verify", "working", passes + 1
+    if implementer.busy:
+        return ("implement" if passes == 0 else "debug"), "working", passes + 1
+    if passes >= 1 and verdict == "PASS":
+        return "done", "done", max(1, passes)
+    if passes >= MAX_ROUNDS and verdict == "FAIL":
+        return "stuck", "stuck", passes
+    stalled = now - updated > STALL_SECONDS
+    if verifier is None or passes == 0:
+        stage, number = "verify", max(1, passes)
+    elif verdict == "FAIL":
+        stage, number = "debug", passes + 1
+    else:
+        stage, number = "verify", max(1, passes)
+    return (stage, "stuck", number) if stalled else (stage, "waiting", number)
+
+
+def build(sessions, now: float, reads: dict | None = None) -> list[dict]:
+    """The loops of `sessions` (the session tree), newest first. `reads` maps a verifier session id to
+    {"passes": int, "verdict": "PASS"|"FAIL"|None} (`chatfeed.loop_reads`); a verifier without one has no passes."""
+    reads = reads or {}
+    implementers = sorted((s for s in sessions if is_implementer(s.agent) and s.id), key=lambda s: s.created)
+    verifiers = [s for s in sessions if s.agent == VERIFIER_AGENT and s.id and verified_name(s.title)]
+    owned: dict[str, object] = {}  # implementer id -> its verifier (the newest, if there are several)
+    for verifier in sorted(verifiers, key=lambda s: s.created):
+        name = verified_name(verifier.title)
+        mates = [s for s in implementers if s.parent_id == verifier.parent_id and clean_title(s.title) == name]
+        if not mates:
+            continue
+        before = [s for s in mates if s.created <= verifier.created]
+        owned[(before[-1] if before else mates[0]).id] = verifier
+    found = []
+    for implementer in implementers:
+        verifier = owned.get(implementer.id)
+        read = reads.get(verifier.id) if verifier is not None else None
+        passes = max(0, int(read.get("passes") or 0)) if isinstance(read, dict) else 0
+        if verifier is not None and verifier.busy and passes:
+            passes -= 1  # the pass under way is counted by the reader as sent; only finished ones count
+        verdict = read.get("verdict") if isinstance(read, dict) and read.get("verdict") in ("PASS", "FAIL") else None
+        if verifier is not None and verifier.busy:
+            verdict = None  # the last reply is the pass before the one under way
+        updated = max(implementer.updated or 0, verifier.updated or 0 if verifier is not None else 0)
+        working = implementer.busy or (verifier is not None and verifier.busy)
+        if not working and now - updated > SHOWN_SECONDS:
+            continue
+        stage, state, number = _stage(implementer, verifier, passes, verdict, now, updated)
+        found.append({
+            "id": implementer.id, "name": clean_title(implementer.title) or implementer.id,
+            "label": label_of(implementer.title), "planet": planet_name(implementer.agent, implementer.id),
+            "implementer": _ref(implementer), "verifier": _ref(verifier) if verifier is not None else None,
+            "stage": stage, "round": number, "verdict": verdict, "state": state, "updated": updated,
+        })
+    found.sort(key=lambda item: (-item["updated"], item["id"]))
+    return found

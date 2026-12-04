@@ -545,7 +545,7 @@ class Demo(unittest.TestCase):
 
     def test_the_demo_activity_is_for_busy_sessions_only(self):
         found = demo_activity(1000.0)
-        self.assertEqual(sorted(found), ["ses_g", "ses_h", "ses_j", "ses_root"])
+        self.assertEqual(sorted(found), ["ses_g", "ses_h", "ses_j", "ses_k", "ses_root", "ses_vl"])
         self.assertEqual(found["ses_g"], {"kind": "tool", "tool": "shell", "text": None, "time": 994.0, "zone": "terminal",
                                           "status": "running", "target": "npm test -- middleware"})
         self.assertEqual((found["ses_h"]["kind"], found["ses_h"]["tool"]), ("reasoning", None))
@@ -593,12 +593,15 @@ class SnapshotActivity(unittest.TestCase):
         by_name = {agent["name"]: agent for agent in doc["agents"]}
         busy = {name for name, agent in by_name.items() if agent["busy"]}
         self.assertEqual({name for name, agent in by_name.items() if "activity" in agent}, busy)
-        self.assertEqual(busy, {"orchestrator", "impl-claude", "designer", "explorer"})
-        self.assertEqual(by_name["impl-claude"]["activity"]["tool"], "shell")
+        # (an implementer is a planet of its own for each session: `impl-claude#ses_g`; the roster's entry is hidden)
+        self.assertEqual(busy, {"orchestrator", "impl-claude", "impl-openai", "impl-claude#ses_g", "impl-openai#ses_k",
+                                "verifier", "designer", "explorer"})
+        self.assertEqual(by_name["impl-claude#ses_g"]["activity"]["tool"], "shell")
         self.assertNotIn("activity", by_name["oracle"])
         for agent in by_name.values():
-            self.assertEqual(set(agent) - {"activity"}, set("name group model effort pool configured skills about busy "
-                                                            "sessions team parent".split()))
+            self.assertEqual(set(agent) - {"activity", "hidden", "label", "role", "loop"},
+                             set("name group model effort pool configured skills about busy "
+                                 "sessions team parent".split()))
 
     def test_an_activity_for_an_idle_session_is_not_shown(self):
         snap = demo_snapshot(1000.0)
@@ -610,14 +613,14 @@ class SnapshotActivity(unittest.TestCase):
         with redirect_stdout(out):
             self.assertEqual(snapshot_json.main(["--demo"]), 0)
         agents = {a["name"]: a for a in json.loads(out.getvalue())["agents"]}
-        self.assertEqual(agents["impl-claude"]["activity"]["kind"], "tool")
+        self.assertEqual(agents["impl-claude#ses_g"]["activity"]["kind"], "tool")
         self.assertNotIn("activity", agents["oracle"])
 
     def test_live_activity_reads_only_busy_sessions(self):
         snap = demo_snapshot(1000.0)
         with patch("agentgraph.chatfeed.activities", return_value={}) as read:
             snapshot_json.live_activity(snap, "x.db")
-        self.assertEqual(sorted(read.call_args.args[0]), ["ses_g", "ses_h", "ses_j", "ses_root"])
+        self.assertEqual(sorted(read.call_args.args[0]), ["ses_g", "ses_h", "ses_j", "ses_k", "ses_root", "ses_vl"])
 
 
 class Route(Case):

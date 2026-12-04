@@ -20,6 +20,7 @@ _ROSTER = [
     ("impl-claude", "Claude Opus 5.5 Fast", "xhigh"),
     ("impl-hard", "Claude Fable 5.2 Fast", "high"),
     ("designer", "GPT-6.1 Sol Ultrafast", "high"),
+    ("verifier", "GPT-6.2 Astra Fast", "high"),
     ("reviewer", "GPT-6.2 Astra Ultrafast", "high"),
 ]
 
@@ -47,6 +48,14 @@ def demo_snapshot(now: float | None = None) -> Snapshot:
         session("ses_h", "designer", "429 error page", True, 420, 777, 0.09, 600, 5200),
         session("ses_i", "reviewer", "Review the combined change", False, 545, 575, 0.21, 700, 3100),
         session("ses_j", "explorer", "Find where the 429 page is served", True, 690, 777, 0.31, 520, 3300),
+        # The implementer loops (implloops.py): one in every stage. `ses_d` is done, `ses_e` waits for its verifier,
+        # `ses_f` is stuck, `ses_g` is in a debug round, `ses_k` implements, `ses_l` is being verified.
+        session("ses_vd", "verifier", "verify: Limiter core module", False, 525, 560, 0.07, 300, 900),
+        session("ses_vf", "verifier", "verify: Middleware integration", False, 605, 640, 0.09, 400, 1100),
+        session("ses_vg", "verifier", "verify: Middleware integration (escalated)", False, 700, 720, 0.05, 280, 700),
+        session("ses_k", "impl-openai", "Rate limit docs", True, 740, 777, 0.03, 120, 900),
+        session("ses_l", "impl-claude", "Redis script tests", False, 600, 740, 0.22, 800, 4100),
+        session("ses_vl", "verifier", "verify: Redis script tests", True, 745, 777, 0.02, 150, 300),
     ]
 
     def node(nid, ntype, agent, goal, status, deps=(), scope=(), done_when="", attempts=0, tiers=None,
@@ -172,6 +181,12 @@ def demo_snapshot(now: float | None = None) -> Snapshot:
     return Snapshot(now, roster, root, sessions, [graph], [])
 
 
+def demo_loop_reads(now: float | None = None) -> dict[str, dict]:
+    """What `chatfeed.loop_reads` gives for the demo's verifier sessions: passes sent and the last verdict."""
+    return {"ses_vd": {"passes": 2, "verdict": "PASS"}, "ses_vf": {"passes": 3, "verdict": "FAIL"},
+            "ses_vg": {"passes": 1, "verdict": "FAIL"}, "ses_vl": {"passes": 1, "verdict": None}}
+
+
 def demo_setup() -> dict:
     """The snapshot's `setup` object for the demo: sample names only, no file is read."""
     return {"preset": "normal", "presets": ["ultra-fast", "fast", "normal"], "override": None,
@@ -223,6 +238,23 @@ _WORKING = {
         (40, "tool", "read", "completed"),
         (4, "tool", "grep", "running"),
     ],
+}
+
+# The brief each loop session was given (its first message): made up, in the shape the orchestrator writes one.
+_BRIEFS = {
+    "ses_d": "Goal: the limiter core: token bucket maths and the Redis script.\nScope: src/limiter/, tests/limiter/.\n"
+             "Success: pytest tests/limiter -q passes.\nContext: decision.md picked a token bucket with Redis counters; "
+             "the limiter interface is Limiter.check(user_id) -> Decision.",
+    "ses_e": "Goal: config keys and env wiring for the limiter.\nScope: src/config.py, .env.example.\nSuccess: pytest tests/config -q.",
+    "ses_f": "Goal: apply the limiter in the middleware chain.\nScope: src/app.ts, src/middleware/.\nSuccess: npm test -- middleware.",
+    "ses_g": "Goal: apply the limiter in the middleware chain (retry on a higher tier). Same failure twice: headers are missing on a 429.\n"
+             "Scope: src/app.ts, src/middleware/.\nSuccess: npm test -- middleware.\nFindings from the verifier are sent back to this session.",
+    "ses_k": "Goal: document the new limits in docs/rate-limits.md.\nScope: docs/.\nSuccess: the page lists every limit key.",
+    "ses_l": "Goal: tests for the Redis script.\nScope: tests/limiter/.\nSuccess: pytest tests/limiter -q.",
+    "ses_vd": "Verify: Limiter core module. Rerun pytest tests/limiter -q and read the diff against the scope. End with VERDICT: PASS or VERDICT: FAIL.",
+    "ses_vf": "Verify: Middleware integration. Rerun npm test -- middleware. End with VERDICT: PASS or VERDICT: FAIL.",
+    "ses_vg": "Verify: Middleware integration (escalated). Rerun npm test -- middleware. End with VERDICT: PASS or VERDICT: FAIL.",
+    "ses_vl": "Verify: Redis script tests. Rerun pytest tests/limiter -q. End with VERDICT: PASS or VERDICT: FAIL.",
 }
 
 # What a busy worker is doing now in the demo, for the detail: (target of its running tool, a made-up one).
@@ -280,6 +312,9 @@ def demo_chat(session_id, now: float | None = None) -> dict | None:
         return None
     script = _WORKING.get(session.id) if session.busy else None
     script = script or _generic(session.title)
+    if session.id in _BRIEFS:
+        script = [(ago, kind, _BRIEFS[session.id] if kind == "user" and i == 0 else value, status)
+                  for i, (ago, kind, value, status) in enumerate(script)]
     items = []
     for ago, kind, value, status in script:
         item = {"kind": kind, "time": round(now - ago, 3)}

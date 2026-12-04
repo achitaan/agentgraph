@@ -37,7 +37,7 @@ class StructureDescriptions(unittest.TestCase):
         from agentgraph.demo import demo_snapshot
         doc = snapshot_json.snapshot_document(demo_snapshot(1000), "demo", structure=self.shape)
         for agent in doc["agents"]:
-            self.assertEqual(agent["about"], self.about.get(agent["name"], ""))
+            self.assertEqual(agent["about"], self.about.get(agent.get("role") or agent["name"], ""))
 
 
 if __name__ == "__main__":
