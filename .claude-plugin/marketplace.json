@@ -13,7 +13,7 @@
     {
       "name": "agentgraph-panel",
       "source": "./claude-panel",
-      "description": "The agentgraph view for Claude Code, as a side panel: the agent graph you can turn, tilt and click, and a builder on it: click agents to draw flows and loops, make agents, set up and run loops, and make teams. Also each agent's model and runs, Claude Code's background agents, teammates, background tasks, task list and other sessions, every session's tokens and cost, presets, model overrides, a spend limit, saved setups, steering and a side chat."
+      "description": "A Claude Code side panel where you draw your own agent graph: a live canvas of the session's agents, subagents and chats that you can zoom and turn to 3D; a builder for agents, lines, loops, paths and teams; loop runs through agentgraph; and a verifier loop on coding subagents."
     }
   ]
 }

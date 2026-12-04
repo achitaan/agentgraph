@@ -30,26 +30,36 @@ before you enable the plugin; without it the agents, skill and commands still lo
 
 ## The side panel (a plugin of its own)
 
-`claude-panel/` is a second plugin in the same marketplace, `agentgraph-panel`: the agentgraph view as a Claude Code side
-panel, drawn by Claude Code itself (no browser, no server) from Claude Code's own data (nothing of OpenCode is read). Its
-top is the agentgraph picture in 3D: the session as the sun and the agents on their rings, live, with the drawn flows; drag
-it to turn and tilt it, click an agent, the sun, the side chat or the spend to show it. Its Build section is a builder
-on the picture: click agents to draw a flow, back to an earlier one for a loop, one agent twice for a loop on itself; make
-agents (real files in `~/.claude/agents`), set a loop's check and limits and run it (`agentgraph loop start --host
-claude`), make teams, and undo. Flows, loops and teams are written by `agentgraph structure` and `agentgraph loop` into
-agentgraph's own structure folder, so the orchestrator in every session follows them. Under it: each agent's model, runs
-and estimated cost; Claude Code's own work (background agents and teammates, background shells, monitors and workflows,
-scheduled wake-ups, the task list, and the other Claude sessions it can reach, with Stop and a message box); every
-session's tokens; and the settings that act when the session starts a subagent: presets, a model per agent, agents switched
-off, a spend limit, saved setups. A side chat answers questions about the session. It is separate from `agentgraph`, so
-either can be installed, updated or removed without the other:
+`claude-panel/` is a second plugin in the same marketplace, `agentgraph-panel`: a Claude Code side panel where you draw
+your own agent graph. Claude Code draws it itself (no browser, no server), and it never runs OpenCode.
+
+- **One graph per chat.** A new chat starts with the panel's team: explorer, researcher and oracle above the sun (the
+  session), and a council below it. Implementers, the verifier and the other agents join when the main chat starts them
+  or when you bring them in.
+- **The canvas** draws the agents as planets round the sun, flat or in 3D, with zoom and six corner controls (zoom
+  out, zoom in, 3D, add, fit, runs). Each subagent at work is a planet of its own. Chats the main chat starts are small
+  stars with their own agents, and side chats you make are moons.
+- **The builder:** draw lines between agents and a line back for a loop. You can also make and copy agents (files in
+  `<config>/agents`), make councils and workforces, name paths and use them as `/commands`, and undo. Each agent's card is
+  a plain form: name, model (opus, sonnet, haiku, fable or inherit), when to pick it, description, instructions, team
+  and loops.
+- **Loops** run through `agentgraph loop start --host claude`, with a goal, a check and limits, and optional blocks. The
+  Runs sheet follows each run, with pause, resume, approve, send back and stop.
+- **The default implementer and verifier loop:** a coding subagent spawn runs as the panel's `implementer`, and the
+  panel's `verifier` (opus, high effort) checks each pass, sending failures back, up to a set number of rounds. A
+  subagent's card can change its own loop.
+- **Claude reads the graph** through the panel's `graph` tool (`show`, and changes when you ask), and the agents
+  appear in its list of subagents.
+
+It is separate from `agentgraph`, so either can be installed, updated or removed without the other:
 
 ```
 /plugin install agentgraph-panel@agentgraph
 ```
 
-It ships its own reader (`bin/ccsessions.py`, Python 3) and needs no launcher. `/agentgraph` opens the panel again. See
-[claude-panel/README.md](../claude-panel/README.md) for the tabs, where the data comes from and what is not ported yet.
+It needs Python 3 for its sync script (`bin/ccbuild.py`), and the `agentgraph` plugin to sync and run loops. Without
+that plugin you can still draw, save graphs and write agent files. **Agent graph** above the message box, or
+`/agentgraph`, opens the panel again. See [claude-panel/README.md](../claude-panel/README.md) for the full guide.
 
 ## Loops and blocks on Claude Code
 
