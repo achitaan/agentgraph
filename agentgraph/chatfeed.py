@@ -522,7 +522,9 @@ def _tool_sql(detail: bool, parts: bool = False) -> str:
     )
 
 
-_STATUS = {"streaming": "running", "running": "running", "completed": "completed", "error": "error"}
+_STATUS = {"streaming": "running", "pending": "running", "running": "running", "completed": "completed", "error": "error"}
+HOLD = 2.5                # seconds a finished tool call stays the main chat's activity while the next step starts (a short
+                          # command is over before the next poll; the label would never be seen)
 
 
 def _call_row(row, detail: bool) -> dict:
@@ -535,21 +537,35 @@ def _call_row(row, detail: bool) -> dict:
             "status": _STATUS.get(status), "time": _seconds(created, message_time), "seconds": done}
 
 
-def _enriched(base: dict, rows, detail: bool, trail: bool) -> dict:
+def _enriched(base: dict, rows, detail: bool, trail: bool, now: float | None = None) -> dict:
     """`base` with `zone`, `status` and, when `detail`, `target` (and, with `trail`, `recent`) from the newest
     tool-call rows (newest first). The one place that decides what a busy agent's activity says, for the hub
-    and for every worker alike."""
+    and for every worker alike. With `trail` (the hub) and a `now`, a tool call that ended less than `HOLD` seconds
+    ago stays the activity while the next step only thinks or writes (the activity then is that tool call, status
+    `completed` or `error`): a short command is over before a view next asks."""
     calls = [_call_row(row, detail) for row in rows]
     found = dict(base)
     if base.get("kind") == "tool":
-        now = calls[0] if calls and calls[0]["tool"] == base.get("tool") else None
-        found["zone"] = now["zone"] if now else zone_of(base.get("tool"))
-        found["status"] = now["status"] if now else None
+        # The newest call is the truth: the base was read a moment earlier, and a newer call may have begun since.
+        now_call = calls[0] if calls else None
+        if now_call is not None and now_call["tool"] != base.get("tool"):
+            found["tool"], found["time"] = now_call["tool"], now_call["time"] or base.get("time")
+        found["zone"] = now_call["zone"] if now_call else zone_of(base.get("tool"))
+        found["status"] = now_call["status"] if now_call else None
         if detail:
-            found["target"] = now["target"] if now else None
+            found["target"] = now_call["target"] if now_call else None
             if trail:
-                found["recent"] = calls[1:TRAIL + 1] if now else []
+                found["recent"] = calls[1:TRAIL + 1] if now_call else []
     else:
+        ended = _seconds(rows[0][4]) if trail and rows and now is not None else None
+        if ended is not None and 0 <= now - ended < HOLD:
+            held = calls[0]
+            found.update(kind="tool", tool=held["tool"], text=None, time=held["time"] or base.get("time"),
+                         zone=held["zone"], status=held["status"])
+            if detail:
+                found["target"] = held["target"]
+                found["recent"] = calls[1:TRAIL + 1]
+            return found
         if base.get("kind") == "reasoning":
             found["zone"] = "thinking"
         found["status"] = None
@@ -561,13 +577,16 @@ def _enriched(base: dict, rows, detail: bool, trail: bool) -> dict:
 
 
 def busy_activities(entries: dict, hub_id=None, *, detail: bool = True, db_path=DB_PATH,
-                    timeout: float = TIMEOUT) -> dict:
+                    timeout: float = TIMEOUT, now: float | None = None) -> dict:
     """`entries` (session id to one `activities()` entry of a busy session) with each entry's `zone`, `status`
     and, when `detail`, its `target`: one connection for all of them. The hub's session (`hub_id`) also gets
     `recent` (one query over its last messages); a worker is read only when its item is a tool call, with one
     query over its newest message, and has no `recent`. The same cleaning and masking (`target_of`) for every
     entry, and with `detail` False no `state.input` is read except an `execute` tool's code (for its zone).
-    An entry that cannot be read keeps its `base` unchanged; so does everything when the database is missing."""
+    The hub's entry holds a tool call that ended less than `HOLD` seconds before `now` (default: the clock) while the
+    next step only thinks or writes. An entry that cannot be read keeps its `base` unchanged; so does everything when
+    the database is missing."""
+    now = time.time() if now is None else now
     found = {sid: base for sid, base in entries.items()}
     if not found or not Path(db_path).exists():
         return found
@@ -590,7 +609,7 @@ def busy_activities(entries: dict, hub_id=None, *, detail: bool = True, db_path=
                     rows = conn.execute(_tool_sql(detail, parts), (sid, 1, 1)).fetchall()
                 else:
                     rows = []
-                found[sid] = _enriched(base, rows, detail, hub)
+                found[sid] = _enriched(base, rows, detail, hub, now)
             except Exception:  # noqa: BLE001
                 found[sid] = base
     finally:
@@ -598,14 +617,15 @@ def busy_activities(entries: dict, hub_id=None, *, detail: bool = True, db_path=
     return found
 
 
-def hub_activity(session_id, base: dict, *, detail: bool = True, db_path=DB_PATH, timeout: float = TIMEOUT) -> dict:
+def hub_activity(session_id, base: dict, *, detail: bool = True, db_path=DB_PATH, timeout: float = TIMEOUT,
+                 now: float | None = None) -> dict:
     """`base` (one `activities()` entry of the hub's session) with `zone`, `status` and, when `detail`,
     `target` and `recent`. `zone` is `thinking` for reasoning and absent for text. With `detail` False no
     `state.input` is read except an `execute` tool's code (for its zone), and `target` and `recent` are left out.
     Any failure returns `base` unchanged."""
     if not isinstance(base, dict) or not valid_session(session_id):
         return base
-    return busy_activities({session_id: base}, session_id, detail=detail, db_path=db_path, timeout=timeout)[session_id]
+    return busy_activities({session_id: base}, session_id, detail=detail, db_path=db_path, timeout=timeout, now=now)[session_id]
 
 
 def activity_of(item: dict) -> dict | None:

@@ -2950,6 +2950,31 @@
         }
       });
     });
+    // The orchestrator's chip (and its trail of recent actions) is part of what the view fits, wherever the chip stands.
+    function hubChipFixture() {
+      const data = fixture(), hub = data.agents.find(item => item.name === 'orchestrator');
+      data.generated = 1000; hub.busy = 1;
+      hub.sessions = [{ id: 's0', title: 'Work', busy: true, model: 'Test model', cost: 0.2 }];
+      hub.activity = { kind: 'tool', tool: 'shell', text: null, time: 999, zone: 'terminal', status: 'running', target: 'make build-demo --flag',
+        recent: ['read', 'grep', 'edit', 'shell', 'webfetch'].map((tool, i) => ({ zone: ['files', 'search', 'files', 'terminal', 'web'][i], tool, target: 'made-up ' + i, status: 'completed', seconds: 1, time: 990 + i })) };
+      return data;
+    }
+    await test('the orchestrator\'s chip and its trail stay drawn through every poll (also when nothing changed), inside the canvas or with the pan cue saying there is more, and under the sun when nothing is in the way', async () => {
+      for (const [width, height] of [[1400, 900], [900, 600], [530, 670]]) await using(hubChipFixture(), async (root, app) => {
+        await resizeTo(root, width, height); await settled();
+        const seen = [];
+        for (let poll = 0; poll < 5; poll++) {  // the same snapshot again and again, as while one long command runs
+          await app.refresh(); await settled();
+          seen.push(root.querySelectorAll('.ag-drawing [data-agent="orchestrator"] > .ag-live').length);
+        }
+        assert(seen.every(count => count === 1), 'the chip comes and goes with each poll at ' + width + 'x' + height + ': ' + seen);
+        await new Promise(resolve => setTimeout(resolve, 450)); await settled(); // (the chip holds its side for 300 ms)
+        const group = root.querySelector('.ag-drawing .ag-live'), view = box(root.querySelector('.ag-viewport')), b = box(group);
+        assert(group.querySelectorAll('.ag-live-dot').length === 5, 'the trail is not drawn');
+        assert(b.left >= view.left - .5 && b.right <= view.right + .5 && b.top >= view.top - .5 && b.bottom <= view.bottom + .5 || !root.querySelector('.ag-pan-cue').hidden,
+          'the chip is cut off at ' + width + 'x' + height + ' (' + group.dataset.side + '): ' + [b.left, b.top, b.right, b.bottom].map(Math.round) + ' in ' + [view.left, view.top, view.right, view.bottom].map(Math.round));
+      });
+    });
     await test('worker spend: "· $1.20" beside a name above one cent (the name text stays the name), nothing under a cent or at zero or for the orchestrator; names stay 11 px, apart from each other and inside the canvas', async () => {
       for (const [width, height] of [[1400, 900], [900, 600], [530, 670]]) await using(workerFixture(), async root => {
         {

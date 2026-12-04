@@ -3846,6 +3846,31 @@ await check("labels: the chip goes below the sun, above when that covers fewer p
   assert.equal(LABELS.placeChip(chip, [{ cx: 300, cy: 400, r: 20, z: -5 }], { now: 0 }).side, "above");
 });
 
+await check("labels: the chip comes back under the sun when that covers no more than where it is (a tie is no reason to stay away)", () => {
+  const chip = { cx: 300, cy: 300, r: 40, s: 1, top: 70, bottom: 110, width: 200 };
+  const planet = (cx, cy) => ({ cx, cy, r: 20, z: 0 });
+  // a planet under the sun pushes the chip above; the planet moves off: the chip returns after the hold, not never
+  const away = LABELS.placeChip(chip, [planet(300, 400)], { now: 0, hold: 300 });
+  assert.equal(away.side, "above");
+  const wait = LABELS.placeChip(chip, [], { now: 100, hold: 300, prev: away });
+  assert.equal(wait.side, "above", "not at once"); assert.ok(wait.since !== null);
+  assert.equal(LABELS.placeChip(chip, [], { now: 450, hold: 300, prev: wait }).side, "below", "back under the sun");
+  // a planet on every side: all tie, and the sun's own place wins
+  const all = [planet(300, 400), planet(300, 200), planet(470, 300), planet(130, 300)];
+  const stuck = LABELS.placeChip(chip, all, { now: 0, hold: 300, prev: away });
+  assert.deepEqual(Object.values(stuck.covers), [1, 1, 1, 1]);
+  assert.equal(stuck.side, "above");
+  const wait2 = LABELS.placeChip(chip, all, { now: 100, hold: 300, prev: stuck });
+  assert.equal(wait2.side, "above"); assert.ok(wait2.since !== null);
+  assert.equal(LABELS.placeChip(chip, all, { now: 500, hold: 300, prev: wait2 }).side, "below", "a tie goes back under the sun");
+  // beside the sun, with below and above both covered, then below clears: back under the sun
+  const three = [planet(300, 400), planet(300, 200), planet(470, 300)];
+  const beside = LABELS.placeChip(chip, three, { now: 0, hold: 300 });
+  assert.equal(beside.side, "left");
+  const w3 = LABELS.placeChip(chip, [planet(300, 200), planet(470, 300)], { now: 10, hold: 300, prev: beside });
+  assert.equal(LABELS.placeChip(chip, [planet(300, 200), planet(470, 300)], { now: 400, hold: 300, prev: w3 }).side, "below");
+});
+
 await check("native Windows: the default Python is found with py -3, then python, as a real python.exe path; elsewhere python3", async () => {
   const definition = resolveDefault(mainLoad.module.exports);
   const caller = { window: 1, signal: new AbortController().signal };

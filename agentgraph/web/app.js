@@ -290,10 +290,12 @@
     };
     const covers = {};
     CHIP_SIDES.forEach(side => { const box = boxFor(side); covers[side] = planets.reduce((sum, p) => sum + (boxMeetsDisc(box, p) ? 1 : 0), 0); });
+    // Under the sun is where it belongs: another side only while below covers a planet that the other side does not, and back
+    // under the sun as soon as that is no worse than where it is (a tie is not a reason to stay away).
     const better = CHIP_SIDES.reduce((best, side) => covers[side] < covers[best] ? side : best, 'below');
     const prev = opts.prev && CHIP_SIDES.includes(opts.prev.side) ? opts.prev : null;
     let side = prev ? prev.side : better, since = null;
-    if (prev && better !== prev.side && covers[better] < covers[prev.side]) {
+    if (prev && better !== prev.side && (better === 'below' ? covers.below <= covers[prev.side] : covers[better] < covers[prev.side])) {
       since = Number.isFinite(prev.since) ? prev.since : now;
       if (now - since >= hold) { side = better; since = null; }
     }
@@ -672,11 +674,27 @@
     function extentOf(p) {
       return { left: Math.min(-p.r - 14, p.labelMin ?? -40), right: Math.max(p.r + 14, p.labelMax ?? 40), top: -p.r - (p.labelUp ? 26 : 16), bottom: p.r + (p.labelUp ? 16 : 28) };
     }
+    // What the hub's drawn chip (with its trail) takes up round the hub's centre, on the side it is on now; null when there is none
+    // (and in 3D, where it is not drawn).
+    function chipReach(p) {
+      if (orbit.shown && orbit.view) return null;
+      const group = nodes.get(hubName)?.querySelector(':scope > .ag-live'), width = Number(group?.dataset.boxW), top = Number(group?.dataset.boxTop), bottom = Number(group?.dataset.boxBottom);
+      if (!group || !(width > 0) || !Number.isFinite(top) || !Number.isFinite(bottom)) return null;
+      const side = group.dataset.side, beside = (Number(p.r) || 0) + CHIP_BESIDE + width;
+      return side === 'above' ? { left: -width / 2, right: width / 2, top: -bottom, bottom: -top }
+        : side === 'right' ? { left: 0, right: beside, top: -(bottom - top) / 2, bottom: (bottom - top) / 2 }
+        : side === 'left' ? { left: -beside, right: 0, top: -(bottom - top) / 2, bottom: (bottom - top) / 2 }
+        : { left: -width / 2, right: width / 2, top, bottom };
+    }
     function graphBounds() {
       // (Where agents are going: a fit during a glide fits where it ends.)
       const points = visibleAgents.map(a => finalOf(a.name)).filter(Boolean);
       if (!points.length) return null;
       const spans = points.map(p => { const e = extentOf(p); return { left: p.x + e.left, right: p.x + e.right, top: p.y + e.top, bottom: p.y + e.bottom }; });
+      // The hub's chip and trail hang off its circle (below it, above it or beside it): the view keeps room for them, so a chip
+      // that has moved off the bottom is not cut at the panel's edge.
+      const hubPoint = hubName ? finalOf(hubName) : null, wing = hubPoint && chipReach(hubPoint);
+      if (wing) spans.push({ left: hubPoint.x + wing.left, right: hubPoint.x + wing.right, top: hubPoint.y + wing.top, bottom: hubPoint.y + wing.bottom });
       // And every loop's circle (n114): the fit shows it, and a drag reaches it.
       spans.push(...ringBoxes());
       return {
@@ -1909,7 +1927,7 @@
         // A worker that is busy gets only a small still mark of its zone inside its circle (never a chip, never its target).
         const live = busy || isHub ? liveOf(agent) : null, shownLive = node.querySelector(':scope > .ag-live');
         const zoneMark = node.querySelector(':scope > .ag-zone-mark');
-        if (!live || isHub) { shownLive?.remove(); }
+        if (!live || !isHub) { shownLive?.remove(); }  // (the hub's chip is kept, or replaced below, never removed and left out)
         if (!live) delete node.dataset.zone;
         if (!live || isHub) zoneMark?.remove();
         else {

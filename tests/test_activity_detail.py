@@ -297,6 +297,61 @@ class Hub(Case):
         self.assertEqual((got["kind"], got["text"], got["target"]), ("text", "done", None))
         self.assertNotIn("zone", got)
 
+    def test_a_command_that_just_ended_stays_the_activity_while_the_next_step_thinks(self):
+        ended = (T0 + 3200) / 1000  # when the shell call below completes
+        self.db.assistant("ses_root", [call("read", {"path": "/p/a.py"}, at=500, took=100),
+                                       call("shell", {"command": "npm test"}, at=1000)])
+        self.db.assistant("ses_root", [{"type": "reasoning", "text": "hm", "time": {"created": T0 + 3500}}])
+        for after in (0.2, 1.0, chatfeed.HOLD - 0.1):
+            with self.subTest(after=after):
+                got = self.hub(now=ended + after)
+                self.assertEqual((got["kind"], got["tool"], got["zone"], got["status"], got["target"], got["text"]),
+                                 ("tool", "shell", "terminal", "completed", "npm test", None))
+                self.assertEqual([r["tool"] for r in got["recent"]], ["read"])
+                self.assertEqual(got["time"], (T0 + 1000) / 1000)
+        for after in (chatfeed.HOLD, chatfeed.HOLD + 5):  # then the step's own activity
+            got = self.hub(now=ended + after)
+            self.assertEqual((got["kind"], got["zone"], got["status"], got["target"]), ("reasoning", "thinking", None, None))
+            self.assertEqual([r["tool"] for r in got["recent"]], ["shell", "read"])
+        # no clock given: the real one, long after these made-up times
+        self.assertEqual(self.hub()["kind"], "reasoning")
+        # a finished command stays while a text-only step follows, and a failed one says so
+        self.db.assistant("ses_root", [call("shell", {"command": "false"}, "error", at=5000, took=400)])
+        self.db.assistant("ses_root", [{"type": "text", "text": "it failed"}])
+        got = self.hub(now=(T0 + 5500) / 1000 + 0.5)
+        self.assertEqual((got["kind"], got["status"], got["target"], got["zone"]), ("tool", "error", "false", "terminal"))
+        self.assertEqual(self.hub(now=(T0 + 5500) / 1000 + 5)["kind"], "text")
+        self.assertNotIn(MARKER, json.dumps(got))
+
+    def test_the_hold_needs_a_call_that_has_ended(self):
+        # a call still running is the activity as it is; a held call is only the newest one, never an older one
+        part = call("shell", {"command": "sleep 9"}, "running", at=1000)
+        del part["time"]["completed"]
+        self.db.assistant("ses_root", [part])
+        got = self.hub(now=(T0 + 1100) / 1000)
+        self.assertEqual((got["kind"], got["status"]), ("tool", "running"))
+        self.db.assistant("ses_root", [{"type": "reasoning", "text": "hm", "time": {"created": T0 + 9000}}])
+        self.assertEqual(self.hub(now=(T0 + 9100) / 1000)["kind"], "reasoning")
+        # a worker has no hold and no trail
+        base = {"kind": "reasoning", "tool": None, "text": "x", "time": 1.0}
+        self.assertEqual(chatfeed.busy_activities({"ses_root": base}, None, db_path=self.db.path, now=(T0 + 9100) / 1000)["ses_root"]["kind"],
+                         "reasoning")
+
+    def test_a_newer_call_than_the_one_read_first_is_the_activity(self):
+        self.db.assistant("ses_root", [call("read", {"path": "/p/a.py"}, at=1000)])
+        old = self.base()
+        self.db.assistant("ses_root", [call("shell", {"command": "make"}, "running", at=2000)])
+        got = chatfeed.hub_activity("ses_root", old, db_path=self.db.path)
+        self.assertEqual((got["tool"], got["zone"], got["status"], got["target"]), ("shell", "terminal", "running", "make"))
+        self.assertEqual([r["tool"] for r in got["recent"]], ["read"])
+
+    def test_a_call_still_being_prepared_counts_as_running(self):
+        part = call("write", {"path": "/p/b.py"}, "pending")
+        del part["time"]["ran"], part["time"]["completed"]
+        self.db.assistant("ses_root", [part])
+        got = self.hub()
+        self.assertEqual((got["tool"], got["zone"], got["status"]), ("write", "files", "running"))
+
     def test_without_detail_there_is_no_target_or_trail_and_no_input_is_read(self):
         self.db.assistant("ses_root", [call("shell", {"command": f"echo {MARKER}"}), call("webfetch", {"url": "https://example.com/x"})])
         statements = []
