@@ -9,7 +9,11 @@
   // Out of the canvas counts against a place, but less than running into a circle or a name (n103).
   const RING_OUT = .25;
   const DETAIL_WIDTH = 340; // the details panel beside a wide graph (style.css: .ag-details-open .ag-network margin)
-  const READABLE = 11 / 12; // agent names are 12 px: the automatic view never shows them under 11 px; it pans instead
+  const READABLE_FULL = 11 / 12; // agent names are 12 px: the automatic view never shows them under 11 px; it pans instead
+  // ...down to a panel 360 px wide. Narrower than that the whole picture shrinks with the panel (names 11 px at 360, about
+  // 6 px at 200): the floor follows the width, never under half size.
+  const NARROW_FROM = 360, NARROW_LEAST = .5;
+  function readableFor(width) { return width > 0 && width < NARROW_FROM ? Math.max(NARROW_LEAST, READABLE_FULL * width / NARROW_FROM) : READABLE_FULL; }
   // The sun and its moons (n119), one model with the terminal (tui-plugin): a moon's lap round its planet, the tilt of the
   // moons' orbit planes, how much wider each next moon's orbit is (MOON_GROW, a share of the first's), the gap kept between moons and their planet at rest size, how far (in ring radii) a moon's depth is
   // from its planet's at the nearest and farthest point of its orbit, the least share of its size the 3D figure keeps
@@ -289,7 +293,9 @@
       return { left, right: left + width * s, top, bottom: top + height * s };
     };
     const covers = {};
-    CHIP_SIDES.forEach(side => { const box = boxFor(side); covers[side] = planets.reduce((sum, p) => sum + (boxMeetsDisc(box, p) ? 1 : 0), 0); });
+    const bounds = opts.bounds && Number.isFinite(opts.bounds.left) && Number.isFinite(opts.bounds.right) ? opts.bounds : null;
+    // A narrow panel: a side that leaves the canvas counts against it like a planet it covers (twice over).
+    CHIP_SIDES.forEach(side => { const box = boxFor(side); covers[side] = planets.reduce((sum, p) => sum + (boxMeetsDisc(box, p) ? 1 : 0), 0) + (bounds && (box.left < bounds.left || box.right > bounds.right || box.top < bounds.top || box.bottom > bounds.bottom) ? 2 : 0); });
     // Under the sun is where it belongs: another side only while below covers a planet that the other side does not, and back
     // under the sun as soon as that is no worse than where it is (a tie is not a reason to stay away).
     const better = CHIP_SIDES.reduce((best, side) => covers[side] < covers[best] ? side : best, 'below');
@@ -302,9 +308,12 @@
     return { side, box: boxFor(side), covers, since, ...shift(side) };
   }
   // The chip and the trail under the hub's name, as one group around the hub's centre; r is the hub's radius.
-  function liveGroup(live, r, fresh) {
+  // `room`: the most stage units the chip may take (a narrow panel), or nothing.
+  function liveGroup(live, r, fresh, room) {
     const group = svg('g', { class: 'ag-live', 'data-zone': live.zone, 'data-status': live.status, 'data-key': live.key, 'data-fresh': String(!!fresh), 'aria-hidden': 'true' });
-    const shown = live.target ? liveCut(live.target, LIVE_CHIP_CHARS) : '';
+    const fixed = 8 + 12 + 5 + 9 + live.chip.length * LIVE_CHAR + 6;
+    const chars = room > 0 ? Math.max(4, Math.min(LIVE_CHIP_CHARS, Math.floor((room - fixed) / LIVE_CHAR))) : LIVE_CHIP_CHARS;
+    const shown = live.target ? liveCut(live.target, chars) : '';
     const verbW = live.chip.length * LIVE_CHAR, targetW = shown.length * LIVE_CHAR;
     const width = 8 + 12 + 5 + verbW + (shown ? 6 + targetW : 0) + 9, top = r + 31, height = 20, left = -width / 2;
     // The reach of the chip and its row of icons under the hub's centre (labelsPlace puts them above when that covers fewer planets).
@@ -369,6 +378,7 @@
 
   function mount(root, options) {
     if (!root || !options || typeof options.fetchSnapshot !== 'function') throw new Error('A root and fetchSnapshot are required');
+    let READABLE = readableFor(root.clientWidth); // the smallest scale the automatic view uses; follows the panel's width
     let alive = true, snapshot = null, pending = null, selected = null, selectedOrigin = null;
     let initialSelection = root.dataset.initialSelection || '', detailSignature = '', highlightedStep = '', renderRevision = 0;
     const uid = 'ag-flow-' + (++instance);
@@ -801,11 +811,11 @@
     }
     // Zooming out (wheel, pinch, keys) stops before names go under 11 px (agent names are 12 px in the drawing), the
     // floor Fit keeps too: the user's rule is that names are never drawn smaller.
-    const NAME_FLOOR = READABLE;
+    const nameFloor = () => READABLE;
     function zoomAt(next, x, y) {
       const rect = viewport.getBoundingClientRect();
       x = x === undefined ? rect.width / 2 : x; y = y === undefined ? rect.height / 2 : y;
-      next = clamp(next, NAME_FLOOR, 3);
+      next = clamp(next, nameFloor(), 3);
       camera.x = x - (x - camera.x) * next / camera.scale;
       camera.y = y - (y - camera.y) * next / camera.scale;
       camera.scale = next; camera.touched = true; camera.own = true; transform();
@@ -852,6 +862,7 @@
       if (!positions.size) return;
       const rect = viewport.getBoundingClientRect(), bounds = graphBounds();
       if (!rect.width || !rect.height || !bounds) return;
+      READABLE = readableFor(root.clientWidth);
       if (arrangement === 'compact' && !userAction) {
         // Every agent, its name and its count fit in the space left (the details sheet takes the lower part):
         // full size when they fit, smaller as far as names stay readable; past that the graph pans.
@@ -1432,6 +1443,7 @@
       const rect = { width: root.clientWidth, height: Math.max(1, root.clientHeight - (notice.hidden ? 0 : notice.offsetHeight)) };
       if (rect.width <= 0 || viewport.clientWidth <= 0 || viewport.clientHeight <= 0) return;
       const compact = arrangement === 'compact';
+      READABLE = readableFor(root.clientWidth);
       // A narrow canvas is laid out for what the bottom sheet leaves of it (n103), open or not: every circle and name fits
       // above the sheet at a readable size, and opening or closing it never re-lays out the agents.
       const sheetOpen = compact && root.classList.contains('ag-details-open'), sheetHigh = Math.max(0, Math.min(root.clientHeight * .4, root.clientHeight - 112));
@@ -1485,11 +1497,12 @@
       if (compact) {
         // What the sheet leaves is wider than tall: the oval takes the width the canvas shows at the smallest readable
         // size (names either side) and is as flat as that allows.
-        rx = Math.max(60, (rect.width - 4) / READABLE / 2 - 50);
+        const narrowness = READABLE_FULL / READABLE; // 1 from 360 px up, more as the panel gets narrower
+        rx = Math.max(60, (rect.width - 4) / READABLE / 2 - 50 - 80 * (1 - 1 / narrowness));
         ry = least;
         if (perimeter(rx, ry) < needed) ry = grow(value => perimeter(rx, value) >= needed);
         // A tall panel is used, not left empty: the oval grows into spare height above the sheet.
-        ry = Math.max(ry, Math.min(rx * 2.2, canvasHeight / 2 - Math.max(depth + 34, 96)));
+        ry = Math.max(ry, Math.min(rx * 2.2 * narrowness * narrowness, canvasHeight / 2 * narrowness - Math.max(depth + 34, 96)));
       } else {
         const oval = a => perimeter(a * least, least) < needed ? grow(value => perimeter(a * value, value) >= needed) : least;
         let shape = aspect;
@@ -1531,7 +1544,7 @@
         const seat = !!seed.parent && !!saved && Number.isFinite(saved.dx) ? { dx: saved.dx, dy: saved.dy } : {};
         return { name, ...seed, ...seat, ...(pinned ? { x: saved.x, y: saved.y } : {}), pinned, still: pinned || name === hubName };
       });
-      const bodies = targets.filter(target => !target.parent), limit = body => Math.max(0, rect.width / 2 - body.reach - EDGE);
+      const bodies = targets.filter(target => !target.parent), limit = body => Math.max(0, rect.width / 2 * READABLE_FULL / READABLE - body.reach - EDGE);
       const settle = () => {
         for (let iteration = 0; iteration < 80; iteration++) {
           let moved = false;
@@ -1787,6 +1800,12 @@
       }
       return size;
     }
+    // In a panel narrower than 360 px a name or the chip never leaves the canvas (the picture is shrunk to make room for them).
+    function narrowBounds() {
+      if (arrangement !== 'compact' || READABLE >= READABLE_FULL || !(viewport.clientWidth > 0)) return null;
+      const k = camera.scale || 1;
+      return { left: -camera.x / k - LABEL_PAD, top: -camera.y / k - LABEL_PAD, right: (viewport.clientWidth - camera.x) / k + LABEL_PAD, bottom: (viewport.clientHeight - camera.y) / k + LABEL_PAD };
+    }
     function labelsPlace() {
       if (!snapshot || !nodes.size) return;
       const now = performance.now(), in3d = !!(orbit.shown && orbit.view), calm = reducedMotion();
@@ -1811,7 +1830,7 @@
         const s = hubThing.s, top = Number(chipGroup.dataset.boxTop), bottom = Number(chipGroup.dataset.boxBottom);
         const discs = things.filter(t => t !== hubThing).map(t => ({ cx: t.p.x, cy: t.p.y, r: (t.p.r + 3) * t.s }));
         if (moon) discs.push({ cx: pose.x, cy: pose.y, r: (SIDE_R + 3) * pose.scale });
-        const chip = placeChip({ cx: hub.x, cy: hub.y, r: hub.r, s, top, bottom, width: Number(chipGroup.dataset.boxW) }, discs, { now, hold: LABEL_HOLD, prev: labelChip });
+        const chip = placeChip({ cx: hub.x, cy: hub.y, r: hub.r, s, top, bottom, width: Number(chipGroup.dataset.boxW) }, discs, { now, hold: LABEL_HOLD, prev: labelChip, bounds: narrowBounds() });
         labelChip = chip;
         chipWaits = chip.since !== null;
         const want = chip.dx || chip.dy ? 'translate(' + chip.dx.toFixed(2) + ' ' + chip.dy.toFixed(2) + ')' : '';
@@ -1839,7 +1858,7 @@
           places: !in3d && pose.y < hubY ? labelOrder(['above', 'below', 'right', 'left']) : undefined, prev: labelState.get(SIDE_KEY), size });
       }
       // In 3D a name stays inside the canvas (the fit leaves room for it below its planet, not beside it).
-      const k = camera.scale || 1, bounds = in3d && viewport.clientWidth > 0 ? { left: -camera.x / k - LABEL_PAD, top: -camera.y / k - LABEL_PAD, right: (viewport.clientWidth - camera.x) / k + LABEL_PAD, bottom: (viewport.clientHeight - camera.y) / k + LABEL_PAD } : null;
+      const k = camera.scale || 1, bounds = (in3d || narrowBounds()) && viewport.clientWidth > 0 ? { left: -camera.x / k - LABEL_PAD, top: -camera.y / k - LABEL_PAD, right: (viewport.clientWidth - camera.x) / k + LABEL_PAD, bottom: (viewport.clientHeight - camera.y) / k + LABEL_PAD } : null;
       const result = placeLabels(items, { now, hold: LABEL_HOLD, gap: LABEL_GAP, depth: in3d, chips, bounds });
       const seen = new Set();
       items.forEach(item => {
@@ -1939,9 +1958,11 @@
           }
         }
         if (live && isHub) {
-          const stamp = JSON.stringify([live, p.r]);
+          // A panel narrower than 360 px: the chip's target is cut to what the panel's width can hold.
+          const room = READABLE < READABLE_FULL && viewport.clientWidth > 0 ? Math.max(60, viewport.clientWidth - 16) : 0;
+          const stamp = JSON.stringify([live, p.r, room]);
           if (!shownLive || shownLive.dataset.stamp !== stamp) {
-            const next = liveGroup(live, p.r, !reducedMotion() && (!shownLive || shownLive.dataset.key !== live.key)); next.dataset.stamp = stamp;
+            const next = liveGroup(live, p.r, !reducedMotion() && (!shownLive || shownLive.dataset.key !== live.key), room); next.dataset.stamp = stamp;
             if (shownLive) shownLive.replaceWith(next); else node.append(next);
           }
         }
@@ -8321,7 +8342,7 @@
       if (hold?.id === event.pointerId && !hold.fired && Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > MOVE_PX) clearHold();
       if (pinch && pointers.size >= 2) {
         const [a, b] = Array.from(pointers.values()), rect = viewport.getBoundingClientRect();
-        camera.scale = clamp(pinch.scale * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, pinch.distance), NAME_FLOOR, 3);
+        camera.scale = clamp(pinch.scale * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, pinch.distance), nameFloor(), 3);
         camera.x = (a.x + b.x) / 2 - rect.left - pinch.x * camera.scale;
         camera.y = (a.y + b.y) / 2 - rect.top - pinch.y * camera.scale;
         camera.touched = true; camera.own = true; transform(); return;
@@ -8457,6 +8478,7 @@
         resizeFrame = null;
         if (!alive || root.clientWidth <= 0 || root.clientHeight <= 0) return;
         root.classList.toggle('ag-compact', root.clientWidth <= 650);
+        READABLE = readableFor(root.clientWidth);
         updateDetailSpace();
         fitFigures();
         const rect = viewport.getBoundingClientRect();

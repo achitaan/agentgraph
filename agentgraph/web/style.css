@@ -585,6 +585,26 @@
 /* A narrow view always drops them (in the same order: dots and tokens, then the bar); the measuring adds to that. */
 @container (max-width: 330px) { .agentgraph .ag-usage-tokens, .agentgraph .ag-wear-dots, .agentgraph .ag-wear-count { display: none; } }
 @container (max-width: 300px) { .agentgraph .ag-wear-bar { display: none; } }
+/* A narrow panel (the desktop side panel pulled in) scales its text and spacing down with its own width, not the window's:
+   the details sheet and the popovers shrink in steps (zoom on their content, so the sheet's height stays the one the script
+   measures), the readouts and buttons a step less; the graph itself is fitted smaller by app.js (readableFor). Normal widths: none of this applies. */
+@container (max-width: 359px) {
+  .agentgraph .ag-detail-header, .agentgraph .ag-detail-scroll, .agentgraph .ag-mcp-panel { zoom: .92; }
+  .agentgraph .ag-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .agentgraph .ag-detail-scroll { overflow-x: hidden; }
+}
+@container (max-width: 299px) {
+  .agentgraph .ag-detail-header, .agentgraph .ag-detail-scroll, .agentgraph .ag-mcp-panel { zoom: .84; }
+  .agentgraph .ag-usage { font-size: 10px; gap: 6px; padding: 3px 4px; right: 4px; }
+  .agentgraph .ag-attention, .agentgraph .ag-status-note, .agentgraph .ag-activity { font-size: 10px; }
+  .agentgraph .ag-network > .ag-status { left: 6px; gap: 6px; }
+  .agentgraph .ag-control { width: 22px; height: 22px; font-size: 13px; }
+  .agentgraph .ag-controls, .agentgraph .ag-orbit-dock { right: 4px; bottom: 4px; }
+}
+@container (max-width: 239px) {
+  .agentgraph .ag-detail-header, .agentgraph .ag-detail-scroll, .agentgraph .ag-mcp-panel { zoom: .76; }
+  .agentgraph .ag-usage, .agentgraph .ag-attention, .agentgraph .ag-status-note, .agentgraph .ag-activity { font-size: 9px; }
+}
 .agentgraph .ag-alert { display: none; fill: var(--ag-danger); stroke: var(--ag-bg); stroke-width: 2; pointer-events: none; }
 .agentgraph .ag-agent[data-attention="true"] .ag-alert { display: initial; }
 .agentgraph .ag-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px 10px; margin: 0 0 12px; }

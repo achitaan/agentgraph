@@ -51,6 +51,28 @@ const tonesOf = (line) => line.map((s) => [s.text, s.tone]);
 const ses = (id, busy, ago, extra = {}) => Object.assign({ id, busy, created: demo.generated - ago, updated: demo.generated - 1, cost: 0.1 }, extra);
 const AS = (name, group, busy, sessions) => ({ name, group, busy, parent: "", sessions });
 
+test("list: at every width from 6 to 60 columns no line is wider than the panel, none is empty or wraps, and the secondary columns go before the names (time, idle count, goal, then the bar)", () => {
+  const first = (w) => listText(keep(demo), w)[0];
+  for (let w = 6; w <= 60; w++) {
+    for (const extra of [{}, { cursor: true, selected: 1 }]) {
+      const lines = listText(demo, w, extra);
+      assert.ok(lines.length >= 3 && lines.length <= 9, `${w} columns: ${lines.length} lines`);
+      lines.forEach((line, i) => {
+        assert.ok(R.displayWidth(line) <= w, `${w} columns, line ${i}: ${R.displayWidth(line)} wide: ${line}`);
+        assert.ok(line.trim().length > 0, `${w} columns, line ${i} is empty`);
+        assert.ok(!/[\u0000-\u001f\u007f]/.test(line), `${w} columns, line ${i} holds a control character`);
+      });
+    }
+  }
+  // what goes first as the sidebar narrows: the minutes at the right edge go before the stalled word and its retries
+  assert.ok(/7m$/.test(first(28)) && /↻5/.test(first(28)), "at 28 the first line has its time and its retries");
+  assert.ok(!/7m/.test(first(20)) && /↻5/.test(first(20)), "at 20 the time has gone, the retries stay");
+  assert.ok(/…/.test(first(20)) && /stalled/.test(first(20)), "at 20 the name is cut with an ellipsis, not the status");
+  assert.ok(listText(demo, 12).every((line) => R.displayWidth(line) <= 12), "12 columns still fits");
+  // the narrower panel never shows more than the wider one does: the hub line keeps its name down to 20 columns
+  assert.ok(listText(demo, 20).some((line) => line.includes("orchestrator")), "the hub keeps its name at 20 columns");
+});
+
 test("list: the demo in the sidebar at 37: what needs you, the hub with the idle count, who works, progress, spend", () => {
   assert.deepEqual(listText(keep(demo), 37), [
     pad("! impl-claude stalled ↻5", "7m"),

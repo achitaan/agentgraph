@@ -112,6 +112,9 @@
       const at = (type, py) => viewport.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: id, pointerType: 'mouse', button: 0, clientX: x, clientY: py }));
       at('pointerdown', y); at('pointermove', y + Math.sign(dy || 1) * 20); at('pointermove', y + dy); at('pointerup', y + dy);
     }
+    // The smallest scale the automatic view takes at a panel width (app.js readableFor): names are 11 px from 360 px up, and
+    // below that the picture shrinks with the panel (never under half size).
+    const readableAt = width => width > 0 && width < 360 ? Math.max(.5, 11 / 12 * width / 360) : 11 / 12;
     function assertFits(root) {
       const viewport = root.querySelector('.ag-viewport').getBoundingClientRect(), circles = circleBounds(root);
       const compact = root.classList.contains('ag-canvas-compact') || root.classList.contains('ag-compact');
@@ -119,7 +122,7 @@
       const anchorY = anchor?.getBoundingClientRect().y;
       assert(viewport.width > 0 && viewport.height > 0, 'canvas has no room');
       // Round 6 (R): a wide canvas too small for the graph with names at 11 px (1000x300) keeps that size and pans.
-      const atFloor = root.querySelector('.ag-drawing > g').getCTM().a <= 11 / 12 + .001;
+      const atFloor = root.querySelector('.ag-drawing > g').getCTM().a <= readableAt(root.clientWidth) + .001;
       circles.forEach(({ name, bounds: b }) => {
         assert(b.left >= viewport.left - .1 && b.right <= viewport.right + .1, name + ' is horizontally clipped');
         // Round 6 (R): names never go under 11 px, so a compact canvas too short for the graph at that size pans.
@@ -141,8 +144,8 @@
         // just enough to fit (the graph then fills the height or the width) and never under the floor; past it, it pans.
         const scale = root.querySelector('.ag-drawing > g').getCTM().a;
         assert(scale <= 1.001, 'the compact layout is enlarged: ' + scale);
-        assert(scale >= .85, 'automatic layout shrank below readable scale: ' + scale);
-        root.querySelectorAll('.ag-agent-name').forEach(label => assert(parseFloat(getComputedStyle(label).fontSize) * scale >= 11 - .01, 'agent label is too small: ' + (parseFloat(getComputedStyle(label).fontSize) * scale).toFixed(2) + ' px'));
+        assert(scale >= Math.min(.85, readableAt(root.clientWidth) - .07), 'automatic layout shrank below readable scale: ' + scale);
+        root.querySelectorAll('.ag-agent-name').forEach(label => assert(parseFloat(getComputedStyle(label).fontSize) * scale >= 12 * readableAt(root.clientWidth) - .01, 'agent label is too small: ' + (parseFloat(getComputedStyle(label).fontSize) * scale).toFixed(2) + ' px'));
         const overflowing = circles.some(({ bounds: b }) => b.top < viewport.top || b.bottom > viewport.bottom);
         if (scale < .999 && !overflowing) {
           const parts = [...circles.map(c => c.bounds), ...[...root.querySelectorAll('.ag-agent-name')].map(label => label.getBoundingClientRect())];
@@ -561,6 +564,39 @@
     await test('missing loops remain backward compatible', async () => {
       await using(fixture(), root => assert(!root.querySelector('[data-loop]'), 'missing loops drew a circuit'));
     });
+    // A panel pulled in narrow shrinks the whole picture with its own width (app.js readableFor): names are 11 px from 360 px up, and
+    // below that the floor falls in proportion to the width (never under half size). Nothing overlaps, nothing is cut, nothing scrolls sideways.
+    await test('narrow panel: at 420, 360, 300, 260 and 220 px the picture, its names and the figures scale down with the panel width; no name is cut, over another or past the edge, nothing scrolls sideways (graph, details sheet)', async () => {
+      assert(Math.abs(readableAt(420) - 11 / 12) < 1e-9 && Math.abs(readableAt(360) - 11 / 12) < 1e-9 && readableAt(180) === .5, 'the width breakpoints moved');
+      const problems = [], sizes = {};
+      for (const [width, height] of [[420, 760], [360, 760], [300, 760], [260, 760], [220, 760]]) {
+        await using(trialRoster(), async root => {
+          await resizeTo(root, width, height); await sleep(250);
+          const view = root.querySelector('.ag-viewport').getBoundingClientRect(), scale = root.querySelector('.ag-drawing > g').getCTM().a, floor = readableAt(width);
+          sizes[width] = scale;
+          if (scale > 1.001 || scale < floor - .001) problems.push(width + ': scale ' + scale.toFixed(3) + ' outside ' + floor.toFixed(3) + '..1');
+          if (width >= 360 && 12 * scale < 11 - .01) problems.push(width + ': names under 11 px');
+          if (width < 360 && !(12 * scale < 11)) problems.push(width + ': names did not shrink with the panel (' + (12 * scale).toFixed(1) + ' px)');
+          if (root.scrollWidth > root.clientWidth + 1 || root.querySelector('.ag-network').scrollWidth > root.querySelector('.ag-network').clientWidth + 1) problems.push(width + ': the panel scrolls sideways');
+          const names = [...root.querySelectorAll('.ag-agent-name')].filter(label => label.dataset.shown !== '0' && label.style.opacity !== '0' && label.closest('[data-agent]')?.dataset.agent !== 'orchestrator').map(label => ({ text: label.textContent, box: label.getBoundingClientRect() }));
+          names.forEach(({ text, box }) => { if (box.left < view.left - 1 || box.right > view.right + 1) problems.push(width + ': name "' + text + '" is past the edge (' + Math.round(box.left - view.left) + '..' + Math.round(box.right - view.left) + ')'); });
+          for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++) {
+            const a = names[i].box, b = names[j].box;
+            if (a.left < b.right - .5 && a.right > b.left + .5 && a.top < b.bottom - .5 && a.bottom > b.top + .5) problems.push(width + ': names "' + names[i].text + '" and "' + names[j].text + '" overlap');
+          }
+          const usage = root.querySelector('.ag-usage'), status = root.querySelector('.ag-network > .ag-status');
+          if (usage && !usage.hidden && usage.getClientRects().length) { const u = usage.getBoundingClientRect(); if (u.right > root.getBoundingClientRect().right + 1 || u.left < root.getBoundingClientRect().left - 1) problems.push(width + ': the spend line is cut'); if (status && status.getClientRects().length) { const t = [...status.children].filter(item => !item.hidden && item.getClientRects().length).map(item => item.getBoundingClientRect().right); if (t.length && Math.max(...t) > u.left + .5) problems.push(width + ': the status line runs into the spend line'); } }
+          open(root, 'impl-hard'); await sleep(250);
+          const sheet = root.querySelector('.ag-detail-scroll');
+          if (sheet.scrollWidth > sheet.clientWidth + 1) problems.push(width + ': the details sheet scrolls sideways');
+          const frame = root.getBoundingClientRect();
+          root.querySelectorAll('.ag-detail *').forEach(item => { if (!item.getClientRects().length || item.closest('.ag-detail-scroll') && item.closest('[style*="overflow"]') !== null) return; const b = item.getBoundingClientRect(); if (b.width && b.right > frame.right + 1) problems.push(width + ': ' + item.className + ' in the details is cut at the right'); });
+          root.querySelector('.ag-close')?.click(); await sleep(250);
+        });
+      }
+      if (!(sizes[300] < sizes[420] + .001 && sizes[220] <= sizes[300] + .001)) problems.push('the picture does not get smaller as the panel does: ' + JSON.stringify(sizes));
+      assert(!problems.length, problems.length + ': ' + problems.slice(0, 20).join('; '));
+    });
     await test('readable 400 and 320 panels reflow across the width and Fit shows the whole graph as far as names stay 11 px', async () => {
       await using(loopFixture(crowdedFixture()), async root => {
         for (const [width, height] of [[400, 820], [320, 700]]) {
@@ -580,8 +616,8 @@
           root.querySelector('.ag-fit').click();
           // Pass n98 (user rule): Fit never takes names under 11 px. Every circle shows when that allows it; when it
           // does not, Fit stops at 11 px with the hub in view and the rest a pan away.
-          const fitScale = root.querySelector('.ag-drawing > g').getCTM().a, atFloor = Math.abs(fitScale - 11 / 12) < .001;
-          assert(fitScale >= 11 / 12 - .0001, 'Fit took names under 11 px');
+          const fitScale = root.querySelector('.ag-drawing > g').getCTM().a, atFloor = Math.abs(fitScale - readableAt(root.clientWidth)) < .001;
+          assert(fitScale >= readableAt(root.clientWidth) - .0001, 'Fit took names under 11 px');
           circleBounds(root).filter(({ name }) => !atFloor || name === 'orchestrator').forEach(({ name, bounds: b }) => assert(b.left >= viewport.left - .1 && b.right <= viewport.right + .1 && b.top >= viewport.top - .1 && b.bottom <= viewport.bottom + .1, 'Fit does not show ' + name));
           assert(root.querySelector('.ag-drawing > g').getCTM().a <= 1.0001, 'manual Fit enlarged the sidebar picture');
         }
@@ -740,7 +776,7 @@
           if (scale >= .999) {
             assert(left - viewport.left <= 14 && viewport.right - right <= 14, 'circle margins remain wider than 12px');
             assert((right - left) / viewport.width >= .9, 'circles do not span 90% of the available width');
-          } else assert(scale * 12 >= 11 - .01 && ((bottom - top) / viewport.height >= .8 || !root.querySelector('.ag-pan-cue').hidden), 'a sidebar too short for full size is neither filled top to bottom nor panned: ' + scale);
+          } else assert(scale * 12 >= 12 * readableAt(width) - .01 && ((bottom - top) / viewport.height >= .8 || !root.querySelector('.ag-pan-cue').hidden), 'a sidebar too short for full size is neither filled top to bottom nor panned: ' + scale);
           // Council seats are a tight circle round their lead by design; every other agent keeps its distance.
           const apart = [...root.querySelectorAll('[data-agent]')].filter(node => !node.dataset.parent).map(node => node.querySelector('.ag-core').getBoundingClientRect());
           let smallest = Infinity;
@@ -1071,7 +1107,9 @@
           assert(quadrants.size >= 3, width + 'px agents do not surround the hub');
           if (width <= 650) {
             const viewport = root.querySelector('.ag-viewport').getBoundingClientRect();
-            assert(Math.abs(y - viewport.y - viewport.height / 2) <= viewport.height * .1, 'sidebar does not open on the hub');
+            // Under 360 px the picture is shrunk with the panel and a short one still pans: the hub is then in view, though the figures may have moved it off the middle.
+            if (width < 360) assert(hub.top >= viewport.top - .5 && hub.bottom <= viewport.bottom + .5, 'sidebar does not show the hub at ' + width);
+            else assert(Math.abs(y - viewport.y - viewport.height / 2) <= viewport.height * .1, 'sidebar does not open on the hub at ' + width + ': ' + Math.round(y - viewport.y) + ' of ' + Math.round(viewport.height));
           }
           assertFits(root); assertLoopCorridors(root, data); assertLoopShapes(root);
         }
@@ -3950,7 +3988,7 @@
           root.querySelector('.ag-fit').click(); await settle();
           const scale = root.querySelector('.ag-drawing > g').getCTM().a, name = root.querySelector('[data-agent="impl-hard"] .ag-agent-name');
           const px = parseFloat(getComputedStyle(name).fontSize) * scale;
-          assert(px >= 11 - .01, width + 'x' + height + (details ? ' with details' : '') + ': Fit took names to ' + px.toFixed(2) + ' px');
+          assert(px >= 12 * readableAt(width) - .01, width + 'x' + height + (details ? ' with details' : '') + ': Fit took names to ' + px.toFixed(2) + ' px');
         });
       }
     });
@@ -4374,8 +4412,8 @@
         const data = longFigures(); data.agents = data.agents.filter(a => !['explorer', 'oracle-lite', 'designer'].includes(a.name));
         await using(data, async root => {
           await resizeTo(root, width, height);
-          const fits = () => (12 * root.querySelector('.ag-drawing > g').getCTM().a) > 11 + .01;
-          const check = label => { const scale = root.querySelector('.ag-drawing > g').getCTM().a; if (12 * scale < 11 - .01) problems.push(width + ' ' + label + ': names at ' + (12 * scale).toFixed(1) + ' px'); if (fits()) problems.push(...outsideVisible(root).map(problem => width + ' ' + label + ': ' + problem)); };
+          const fits = () => (12 * root.querySelector('.ag-drawing > g').getCTM().a) > 12 * readableAt(root.clientWidth) + .01;
+          const check = label => { const scale = root.querySelector('.ag-drawing > g').getCTM().a; if (12 * scale < 12 * readableAt(root.clientWidth) - .01) problems.push(width + ' ' + label + ': names at ' + (12 * scale).toFixed(1) + ' px'); if (fits()) problems.push(...outsideVisible(root).map(problem => width + ' ' + label + ': ' + problem)); };
           check('at rest');
           open(root, 'impl-hard'); await sleep(30); await resizeTo(root, width, height); check('details open');
           root.querySelector('.ag-close').click(); await settle(); await resizeTo(root, width, height); check('details closed');
