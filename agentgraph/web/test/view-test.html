@@ -8501,10 +8501,12 @@
     }
     // A host's chat, send and stop (each as asked), with the feeds it answers, one gate to hold reads and replies to set.
     function chatHost(feeds, config = {}) {
-      const calls = { chat: [], send: [], stop: [] }; let flying = 0, most = 0;
+      const calls = { chat: [], first: [], send: [], stop: [] }; let flying = 0, most = 0;
       const host = { calls, feeds, hold: null, fail: false, sendReply: { ok: true }, stopReply: { ok: true }, flying: () => flying, most: () => most, holdSend: null, holdStop: null };
       host.actions = {};
       if (config.chat !== false) host.actions.chat = async (id, opts) => {
+        // The details' Instructions read a session's first message through the same action: counted apart from the chat's reads.
+        if (opts && opts.first) { calls.first.push([id, opts]); return { session: id, items: [{ kind: 'user', time: 1, text: 'the brief of ' + id, cut: false }], first: true }; }
         calls.chat.push([id, opts]); flying++; most = Math.max(most, flying);
         try { if (host.hold) await host.hold.promise; if (host.fail) throw new Error('no read'); return JSON.parse(JSON.stringify(host.feeds[id] || chatFeed(id))); } finally { flying--; }
       };
@@ -8773,7 +8775,8 @@
 
     await test('chat: the web page (no chat, send or stop from a host) reads /api/chat itself, with demo=1 in the demo, only for the open agent, and shows a read-only transcript with no controls', async () => {
       const urls = [], realFetch = window.fetch, data = chatFixture();
-      window.fetch = async url => { urls.push(String(url)); return { ok: true, json: async () => chatFeed('ses_work', CHAT_ITEMS, { busy: false }) }; };
+      // (The details' Instructions read the session's first message from the same route, `&first=1`: not the chat's read.)
+      window.fetch = async url => { if (!String(url).includes('&first=1')) urls.push(String(url)); return { ok: true, json: async () => chatFeed('ses_work', CHAT_ITEMS, { busy: false }) }; };
       try {
         for (const demo of [false, true]) {
           urls.length = 0;
