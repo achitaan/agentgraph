@@ -45,12 +45,14 @@ def split(canvas: str) -> tuple[str, str, str]:
     return canvas[:start], canvas[start : stop + len(END)], canvas[stop + len(END) :]
 
 
-def key_file(canvas: str) -> str:
+def key_file(canvas: str, version: str) -> str:
     digest = hashlib.sha256(canvas.encode("utf-8")).hexdigest()[:12]
     return (
         "// Made by bin/inline-core.py from canvas.tsx; do not edit. The app keeps a canvas running while its key\n"
         "// stays the same, a reload of the plugin included, so the key changes with the canvas's code.\n"
         f"export const CANVAS = 'canvas-{digest}'\n"
+        "// The plugin's version, from plugin.json: the panel's header shows it, so a reload can be seen.\n"
+        f"export const VERSION = '{version}'\n"
     )
 
 
@@ -67,15 +69,15 @@ def main(argv: list[str]) -> int:
         if canvas != want:
             print(f"{CANVAS.name}: its copy of {CORE.name} or its version is out of date; run bin/inline-core.py", file=sys.stderr)
             return 1
-        if key != key_file(want):
+        if key != key_file(want, version):
             print(f"{KEY.name}: the canvas's key is out of date; run bin/inline-core.py", file=sys.stderr)
             return 1
         return 0
     if canvas != want:
         CANVAS.write_text(want, encoding="utf-8")
         print(f"{CANVAS.name}: core and version {version} written")
-    if key != key_file(want):
-        KEY.write_text(key_file(want), encoding="utf-8")
+    if key != key_file(want, version):
+        KEY.write_text(key_file(want, version), encoding="utf-8")
         print(f"{KEY.name}: key written")
     return 0
 

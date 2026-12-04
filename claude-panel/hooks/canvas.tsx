@@ -133,6 +133,13 @@ export const isHub = (n: { id: string }) => n.id === HUB
  */
 export const CHAT_ID = 'chat-'
 export const isChat = (n: { id: string }) => n.id.startsWith(CHAT_ID)
+/**
+ * A line of the verifier loop's check, drawn while a verifier checks an implementer's report: the hooks module adds it to
+ * the graph the canvas is handed, never to a saved one or an undo step. It is only looked at: not deleted, wired,
+ * reversed, relabelled, and no loop of the settings sheet or a Run.
+ */
+export const CHECK_ID = 'chk-'
+export const isCheck = (e: { id: string }) => e.id.startsWith(CHECK_ID)
 export const hubNode = (x: number, y: number): GNode => ({ id: HUB, agent: HUB_AGENT, x, y, model: 'inherit', kind: 'hub' })
 
 // A node is drawn as a planet with its name under it. Shapes are worked out in
@@ -866,6 +873,12 @@ export type CanvasProps = {
    * sheet opening, which shrinks only the canvas, does not. Without it, only a taller pane is worked out again.
    */
   full?: number
+  /**
+   * A button of the panel's toolbar under the canvas, pressed: `n` counts the presses (an instance acts once for each
+   * `n` it has not seen, and not on its first draw, so a remount does not act again); `act` is what the button does.
+   * Anything malformed is ignored.
+   */
+  act?: { n: number; act: Act }
 }
 
 /** The overlay's buttons: the 3D view, add an agent, fit the graph in the view, the runs; zoom out and zoom in, which the canvas answers itself. */
@@ -887,6 +900,8 @@ type Drag =
   | ({ k: 'wire'; from: string; x: number; y: number } & Press)
   | ({ k: 'node'; id: string; x: number; y: number; dx: number; dy: number } & Press)
   | ({ k: 'item'; hit: Hit } & Press)
+  /** A side chat's moon, taken round the sun to where the pointer is. */
+  | ({ k: 'moon'; id: string } & Press)
   /** `x0`, `y0`: the graph cell the lasso began on; `x`, `y`: the one it is at. */
   | ({ k: 'empty'; x0: number; y0: number; x: number; y: number } & Press)
   | { k: 'pan'; sx: number; sy: number; ox: number; oy: number }
@@ -949,6 +964,15 @@ type Machine = {
   /** The newest scene drawn, as SVG with its animations' phases left as tokens, and its size in pixels; the one the hooks module draws. */
   scene: { n: number; base: string; w: number; h: number } | undefined
   sceneAck: number
+  /** Whether the hooks module says which scene it drew: then one scene is on its way at a time, so none queue behind the pointer. */
+  acks: boolean
+  /** The newest scene posted, and when. */
+  scenePosted: number
+  scenePostAt: number
+  /** The sun's middle in screen pixels, as the flat view draws it: a dragged moon's angle is taken from there. */
+  sunAt: () => { x: number; y: number } | undefined
+  /** The angles round the sun the person took side chats' moons to, by moon id: the hooks module keeps them. */
+  moonSet: Record<string, number>
   /** Posts now: for a drawing that made a new scene. */
   postNow: () => void
   /** While the 3D view turns on its own on the desktop: the turn the scene is drawn at and when, the SVG turning it from there. */
@@ -986,6 +1010,10 @@ type Machine = {
   vector: boolean
   /** One zoom step, a factor on the zoom (>1 in), about the screen point (ax, ay) in cells; the planets view's about its middle. */
   zoomBy: (by: number, ax: number, ay: number) => void
+  /** The newest `act` prop's `n` this instance has seen. */
+  actN: number
+  /** What a toolbar button does, as the panel's toolbar presses it. */
+  press: (act: Act) => void
 }
 /**
  * The 3D view: wanted or not; the morph between the views, from `from` (0 flat, 1 3D) at `at`; the camera's turn and
@@ -1006,7 +1034,7 @@ type Fig = {
 type State = { m: Machine; v: number }
 
 /** The plugin's version, written by bin/inline-core.py from plugin.json; shown top right, so a picture of the pane says which canvas drew it. */
-const VERSION = '0.7.3'
+const VERSION = '0.7.6'
 
 // agentgraph's own dark scheme.
 const GROUND = '#131111'
@@ -1135,7 +1163,6 @@ export function signRuns(zone: string, size: number, t: number): SignRun[] {
 /** What a node does now, as the props say it (only zones with a sign). */
 type Doing = { zone: string; verb: string; target: string; status: string; recent: { zone: string; status: string }[] }
 /** Tokens in a few figures: 950, 12.5k, 120k, 1.2M. */
-const amount = (v: number) => (v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1000 ? `${(v / 1000).toFixed(v >= 1e5 ? 0 : 1)}k` : String(Math.round(v)))
 const PILL = '#ead9cd1f'
 const PILL_CELL = '#2a2422'
 const TEAM_COLORS = ['#e58fb0', '#8fcf9a', '#7fc3d9', '#e8b07a', '#c4a3e3']
@@ -1152,6 +1179,24 @@ function solid(c: string) {
 
 const HUB_ONLY = 'the hub can only end a path'
 const CHAT_ONLY = 'a chat is drawn from what it does: click it to see it'
+const CHECK_ONLY = 'check lines are drawn, not edited'
+/** Whether an op names a line of the check loop: those are drawn, never changed. */
+const touchesCheck = (op: Op): boolean => {
+  switch (op.t) {
+    case 'del':
+      return op.edges.some(id => isCheck({ id }))
+    case 'connect':
+      return isCheck(op.edge)
+    case 'edge':
+      return isCheck(op)
+    case 'loop':
+      return op.key.split('+').some(k => isCheck({ id: k }))
+    case 'batch':
+      return op.ops.some(touchesCheck)
+    default:
+      return false
+  }
+}
 /** The colours of another chat's planet: a cooler stone than an agent's. */
 // ---- the side chats: each a moon of the sun, as the original's side chat is (its SIDE_R, SIDE_GAP, SIDE_TILT,
 // SIDE_START and MOON_LAP_MS): a small ball SIDE_GAP out from the sun's rim, the first at SIDE_START and the next
@@ -1239,6 +1284,8 @@ const DOUBLE_MS = 500
 const STATUS_MS = 4000
 /** The overlay's clock, and the ticks a press is held still for its details. */
 const TICK_MS = 100
+/** A scene not said to be drawn this long after it went is taken as lost: the newest goes anyway. */
+const SCENE_WAIT_MS = 250
 const HOLD_TICKS = 6
 /** A halo's radius past its planet's, in pixels. */
 const HALO_GAP = 6
@@ -1261,25 +1308,6 @@ const MAX_STEP = 16
 const RUN_CHARS = 130
 /** How far each run reaches past its ends, in pixels, so a line has no gaps. */
 const OVERLAP = 0.4
-/** The overlay's buttons, left to right to the corner; the 3D view's is drawn in pixels, and only where there are pixels. */
-const GLYPHS: { ch: string; act: Act }[] = [
-  { ch: '−', act: 'zoomOut' },
-  { ch: '+', act: 'zoomIn' },
-  { ch: '', act: 'orbit' },
-  // Not a plus, which is zoom in: an empty planet's place, the agent to be.
-  { ch: '◌', act: 'add' },
-  { ch: '⌖', act: 'fit' },
-  { ch: '≡', act: 'runs' },
-]
-/** What each button does, in the status line while the pointer is on it: in 2D, and in 3D. */
-const HINTS: Record<Act, [string, string]> = {
-  orbit: ['3D view · D', '2D view · D'],
-  add: ['add an agent · N', 'add an agent (in 2D) · N'],
-  fit: ['fit the graph · F', 'face the front · F'],
-  runs: ['runs', 'runs'],
-  zoomOut: ['zoom out · -', 'zoom out · -'],
-  zoomIn: ['zoom in · +', 'zoom in · +'],
-}
 /** What a zoom says when it cannot go on, and where it does not work. */
 const ZOOM_DESKTOP = 'zoom works on the desktop'
 const ZOOM_NONE = 'nothing to zoom yet: add an agent'
@@ -1749,6 +1777,11 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       fig: undefined,
       scene: undefined,
       sceneAck: 0,
+      acks: false,
+      scenePosted: 0,
+      scenePostAt: 0,
+      sunAt: () => undefined,
+      moonSet: {},
       postNow: () => undefined,
       spin: undefined,
       spinOff: '',
@@ -1769,6 +1802,9 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       zoomN: isRec(props.zoom) && typeof props.zoom.n === 'number' && Number.isFinite(props.zoom.n) ? props.zoom.n : 0,
       vector: false,
       zoomBy: () => undefined,
+      // As with the wheel: the first draw only remembers the count.
+      actN: isRec(props.act) && typeof props.act.n === 'number' && Number.isFinite(props.act.n) ? props.act.n : 0,
+      press: () => undefined,
     }
     let v = 0
     const redraw = () => surface.setState({ m, v: ++v })
@@ -1778,16 +1814,23 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       m.lastPost = Math.max(1, Date.now())
       // The scene goes with every post until the hooks module draws it, its animations at the phase they are at now.
       const sc = m.scene && m.sceneAck !== m.scene.n ? { n: m.scene.n, svg: phased(m.scene.base, Date.now()), w: m.scene.w, h: m.scene.h } : undefined
-      surface.post({ nonce: m.nonce, ops: m.outbox, sel: m.sel, view: area(), log: m.log, ...(sc ? { scene: sc } : {}) } as unknown as JsonValue)
+      if (sc) {
+        m.scenePosted = sc.n
+        m.scenePostAt = Date.now()
+      }
+      const moonAt = Object.keys(m.moonSet).length > 0 ? { moonAt: m.moonSet } : {}
+      surface.post({ nonce: m.nonce, ops: m.outbox, sel: m.sel, view: area(), log: m.log, ...moonAt, ...(sc ? { scene: sc } : {}) } as unknown as JsonValue)
     }
     m.postNow = () => post()
     /** A chat's planet, or a side chat's moon: drawn from what it does, and only looked at. */
     const apart = (id: string) => isChat({ id }) || isSide(id) || id.startsWith('sub-')
-    /** An op without the chats in it: they are drawn from what they do, not moved, wired or deleted. */
+    /** Another chat's small star, or a helper's planet: the person may put it where they like, and it stays there. */
+    const movable = (id: string) => isChat({ id }) || id.startsWith('sub-')
+    /** An op without the chats in it: they are drawn from what they do, not wired or deleted, and only chats' stars and helpers are moved. */
     const offChats = (op: Op): Op | undefined => {
-      const isChatEdge = (id: string) => m.view.edges.some(e => e.id === id && (apart(e.from) || apart(e.to)))
+      const isChatEdge = (id: string) => m.view.edges.some(e => e.id === id && (apart(e.from) || apart(e.to))) || isCheck({ id })
       if (op.t === 'move') {
-        const to = op.to.filter(x => !apart(x.id))
+        const to = op.to.filter(x => !apart(x.id) || movable(x.id))
         return to.length ? { ...op, to } : undefined
       }
       if (op.t === 'del') {
@@ -1795,10 +1838,11 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
         const edges = op.edges.filter(id => !isChatEdge(id))
         return nodes.length || edges.length || op.teams?.length || op.paths?.length ? { ...op, nodes, edges } : undefined
       }
-      if (op.t === 'connect') return apart(op.edge.from) || apart(op.edge.to) ? undefined : op
+      if (op.t === 'connect') return apart(op.edge.from) || apart(op.edge.to) || isCheck(op.edge) ? undefined : op
       if (op.t === 'path') return op.path.nodes.some(apart) ? undefined : op
       if (op.t === 'team') return op.team.members.some(apart) ? undefined : op
       if (op.t === 'edge' || op.t === 'node') return apart(op.id) || isChatEdge(op.id) ? undefined : op
+      if (op.t === 'loop') return op.key.split('+').some(k => isCheck({ id: k })) ? undefined : op
       if (op.t === 'batch') {
         const ops = op.ops.map(offChats)
         return ops.every(o => o !== undefined) ? op : undefined
@@ -1807,7 +1851,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     }
     const send = (op: Op) => {
       const kept = offChats(op)
-      if (!kept) return say(CHAT_ONLY)
+      if (!kept) return say(touchesCheck(op) ? CHECK_ONLY : CHAT_ONLY)
       op = kept
       m.seq += 1
       m.outbox.push({ seq: m.seq, op })
@@ -2054,10 +2098,13 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
         const ids = s.ids.filter(i => i !== HUB && !apart(i))
         if (ids.length === 0) return say(s.ids.includes(HUB) ? `${HUB_NAME} stays: it is this session` : CHAT_ONLY)
         send({ t: 'del', nodes: ids, edges: [] })
-      } else if (s.kind === 'edge') send({ t: 'del', nodes: [], edges: s.ids })
-      else if (s.kind === 'path') send({ t: 'unpath', id: s.ids[0]! })
+      } else if (s.kind === 'edge') {
+        if (s.ids.some(i => isCheck({ id: i }))) return say(CHECK_ONLY)
+        send({ t: 'del', nodes: [], edges: s.ids })
+      } else if (s.kind === 'path') send({ t: 'unpath', id: s.ids[0]! })
       else if (s.kind === 'loop') {
         const c = m.loops.find(l => l.key === s.ids[0])
+        if (c?.edges.some(i => isCheck({ id: i }))) return say(CHECK_ONLY)
         if (c) send({ t: 'del', nodes: [], edges: [c.edges[c.edges.length - 1]!] })
       } else return
       m.trail = []
@@ -2084,7 +2131,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
      */
     const tidy = () => {
       const g = m.view
-      const agents = g.nodes.filter(n => !isHub(n))
+      const agents = g.nodes.filter(n => !isHub(n) && !apart(n.id))
       if (agents.length === 0) return say('nothing to tidy')
       const ids = new Set(agents.map(n => n.id))
       const next = new Map<string, string[]>()
@@ -2140,7 +2187,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       const over = nodeAt(m.view, d.x, d.y)?.node
       if (d.k === 'wire') {
         say(d.from === HUB ? HUB_ONLY : !over ? `connect ${name(d.from)} → ?` : over.id === d.from ? `release for a loop on ${name(d.from)}` : `connect ${name(d.from)} → ${name(over.id)}`)
-      } else if (over && over.id !== d.id) say(d.id === HUB ? HUB_ONLY : `connect ${name(d.id)} → ${name(over.id)}`)
+      } else if (over && over.id !== d.id && !apart(d.id)) say(d.id === HUB ? HUB_ONLY : `connect ${name(d.id)} → ${name(over.id)}`)
       else {
         const many = groupOf(d.id).length
         say(many > 1 ? `move ${many} agents` : `move ${name(d.id)}`)
@@ -2233,6 +2280,12 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       } else if (act === 'add' && isLook()) say(LOOK)
       else send({ t: 'cmd', cmd: act })
     }
+    // The panel's toolbar: as a click on a button here, then the view is posted and drawn again.
+    m.press = act => {
+      press(act)
+      post()
+      redraw()
+    }
 
     surface.onPointer((e: ClientPointerEvent) => {
       // The pointer on screen, in cells with their fractions; the graph cell and point under it.
@@ -2278,7 +2331,10 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
           else m.drag = { k: 'turn', sx: e.x, sy: e.y, fx, fy, turn: m.orbit.turn, elev: m.orbit.elev, hit, moved: false, alt: e.alt === true }
           return redraw()
         }
-        if ((hit?.k === 'port' || hit?.k === 'node') && apart(hit.id)) m.drag = { k: 'item', hit: { k: 'node', id: hit.id }, ...press }
+        // A side chat's moon goes round the sun; another chat's star and a helper's planet go anywhere; neither is wired.
+        if ((hit?.k === 'port' || hit?.k === 'node') && isSide(hit.id)) m.drag = { k: 'moon', id: hit.id, ...press }
+        else if ((hit?.k === 'port' || hit?.k === 'node') && movable(hit.id)) m.drag = { k: 'node', id: hit.id, x: px, y: py, dx: 0, dy: 0, ...press }
+        else if ((hit?.k === 'port' || hit?.k === 'node') && apart(hit.id)) m.drag = { k: 'item', hit: { k: 'node', id: hit.id }, ...press }
         else if (hit?.k === 'port' || (hit?.k === 'node' && e.alt)) {
           m.drag = { k: 'wire', from: hit.id, x: px, y: py, ...press }
           say(hit.id === HUB ? HUB_ONLY : `connect ${name(hit.id)} → ?`)
@@ -2327,6 +2383,14 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
           d.y = py
           ;[d.dx, d.dy] = inView(groupOf(d.id), ...went(d.sx, d.sy))
           hover(d)
+        } else if (d.k === 'moon') {
+          const c = m.sunAt()
+          const st = m.moons.get(d.id)
+          if (c && st) {
+            st.a = Math.atan2(fy * CELL_H - c.y, fx * CELL_W - c.x)
+            st.since = 0
+          }
+          say(`move ${name(d.id)}`)
         } else if (d.k === 'empty') {
           d.x = gx
           d.y = gy
@@ -2375,7 +2439,13 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
         }
       } else if (d.k === 'node') {
         const over = d.moved ? upOn : undefined
-        if (!d.moved) {
+        if (!d.moved && apart(d.id)) {
+          // A click on a chat's star or a helper picks it, as it did before they could be moved: no step of a path.
+          m.trail = []
+          pickHit({ k: 'node', id: d.id }, d.alt)
+          m.status = ''
+          inspect()
+        } else if (!d.moved) {
           if (d.shift) {
             const ids = picked()
             const next = ids.includes(d.id) ? ids.filter(i => i !== d.id) : [...ids, d.id]
@@ -2383,7 +2453,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
             m.trail = []
             m.status = ''
           } else clickNode(d.id, true)
-        } else if (over && over.id !== d.id) {
+        } else if (over && over.id !== d.id && !apart(d.id)) {
           m.trail = []
           connect(d.id, over.id)
         } else {
@@ -2393,6 +2463,18 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
           if (dx !== 0 || dy !== 0) send({ t: 'move', to })
           if (ids.length === 1 && m.trail.length === 0) select({ kind: 'node', ids })
           say(ids.length > 1 ? `moved ${ids.length} agents` : `moved ${name(d.id)}`)
+        }
+      } else if (d.k === 'moon') {
+        if (!d.moved) {
+          m.trail = []
+          pickHit({ k: 'node', id: d.id }, d.alt)
+          m.status = ''
+          inspect()
+        } else {
+          // It rests where it was let go, and a busy one goes on round from there; the hooks module keeps the angle.
+          const st = m.moons.get(d.id)
+          if (st) m.moonSet = { ...m.moonSet, [d.id]: r3(Math.atan2(Math.sin(st.a), Math.cos(st.a))) }
+          say(`moved ${name(d.id)}`)
         }
       } else if (d.k === 'item') {
         if (!d.moved && d.hit.k === 'ui') press(d.hit.act)
@@ -2504,11 +2586,11 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     // It draws only when a held press comes due, once for it.
     surface.every(TICK_MS, () => {
       const d = m.drag
-      if ((d.k === 'node' || d.k === 'wire' || d.k === 'item') && !d.moved && !(d.k === 'item' && d.hit.k === 'ui')) {
+      if ((d.k === 'node' || d.k === 'wire' || d.k === 'item' || d.k === 'moon') && !d.moved && !(d.k === 'item' && d.hit.k === 'ui')) {
         m.held += 1
         if (m.held === HOLD_TICKS) {
           m.drag = { k: 'none' }
-          pickHit(d.k === 'node' ? { k: 'node', id: d.id } : d.k === 'wire' ? { k: 'node', id: d.from } : d.hit, d.alt)
+          pickHit(d.k === 'node' || d.k === 'moon' ? { k: 'node', id: d.id } : d.k === 'wire' ? { k: 'node', id: d.from } : d.hit, d.alt)
           details()
           post()
           return redraw()
@@ -2555,7 +2637,10 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     m.outbox = m.outbox.filter(o => o.seq > props.ack.seq)
     m.log = m.log.filter(l => l.n > (props.ack.log ?? 0))
   }
-  if (isRec(props.sceneAck) && props.sceneAck.nonce === m.nonce && typeof props.sceneAck.n === 'number') m.sceneAck = props.sceneAck.n
+  if (isRec(props.sceneAck) && props.sceneAck.nonce === m.nonce && typeof props.sceneAck.n === 'number') {
+    m.sceneAck = props.sceneAck.n
+    m.acks = true
+  }
   m.taken = Array.isArray(props.taken) ? props.taken : []
   let view: Graph = graph
   for (const o of m.outbox) view = applyOp(view, o.op)
@@ -2570,12 +2655,13 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   const loops = cycles(view)
   m.loops = loops
   // The side chats, as the props have them: SIDE_MAX at most, each with an id of its own that begins `side-`, its name cut short.
-  const moons: { id: string; label: string; busy: boolean }[] = []
+  const moons: { id: string; label: string; busy: boolean; a?: number }[] = []
   for (const v of Array.isArray(props.moons) ? (props.moons as unknown[]) : []) {
     if (moons.length >= SIDE_MAX) break
     if (!isRec(v) || typeof v.id !== 'string' || !isSide(v.id) || v.id.length > 80 || moons.some(q => q.id === v.id)) continue
     const label = typeof v.label === 'string' ? v.label.replace(/[⟦⟧⟪⟫§]/g, '').replace(/\s+/g, ' ').trim() : ''
-    moons.push({ id: v.id, label: label.length > SIDE_NAME ? `${label.slice(0, SIDE_NAME - 1).trimEnd()}…` : label || 'side chat', busy: v.busy === true })
+    const a = typeof v.a === 'number' && Number.isFinite(v.a) && Math.abs(v.a) <= 7 ? v.a : undefined
+    moons.push({ id: v.id, label: label.length > SIDE_NAME ? `${label.slice(0, SIDE_NAME - 1).trimEnd()}…` : label || 'side chat', busy: v.busy === true, ...(a !== undefined ? { a } : {}) })
   }
   // The agents of each chat the main chat started, as the props have them: by the chat's node id, MINI_MAX at most
   // each, a name cut short; a list for no chat that is drawn, or one that is no list, is left out.
@@ -2597,6 +2683,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   const frameNow = Date.now()
   const moonsMove = props.fine !== false && props.vector === true
   for (const id of [...m.moons.keys()]) if (!moons.some(q => q.id === id)) m.moons.delete(id)
+  for (const id of Object.keys(m.moonSet)) if (!moons.some(q => q.id === id)) delete m.moonSet[id]
   const freePlace = (near: number, but: string) => {
     const taken = [...m.moons].filter(([id, st]) => id !== but && (Number.isNaN(near) || st.since === 0)).map(([, st]) => st.a)
     const places = SIDE_PLACES.filter(a => !taken.some(t => apartBy(t, a) < SIDE_STEP / 2))
@@ -2604,9 +2691,11 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     return places.sort((a, b) => apartBy(a, near) - apartBy(b, near))[0] ?? near
   }
   for (const q of moons) {
-    const st = m.moons.get(q.id) ?? { label: q.label, a: freePlace(Number.NaN, q.id), since: 0 }
+    const st = m.moons.get(q.id) ?? { label: q.label, a: q.a ?? freePlace(Number.NaN, q.id), since: 0 }
     st.label = q.label
     m.moons.set(q.id, st)
+    // The one the person is taking round stays where the pointer has it.
+    if (m.drag.k === 'moon' && m.drag.moved && m.drag.id === q.id) continue
     if (q.busy && moonsMove && st.since === 0) st.since = Math.max(1, frameNow)
     else if (!(q.busy && moonsMove) && st.since !== 0) {
       const a = st.a + (2 * Math.PI * ((frameNow - st.since) % MOON_LAP_MS)) / MOON_LAP_MS
@@ -2721,6 +2810,16 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       void Promise.resolve().then(() => m.postNow())
     }
   }
+  // A toolbar button, from the panel: once for each count not seen. A malformed one is ignored.
+  const pressed = props.act
+  if (isRec(pressed) && typeof pressed.n === 'number' && Number.isFinite(pressed.n) && pressed.n !== m.actN) {
+    m.actN = pressed.n
+    const act = pressed.act
+    if (act === 'orbit' || act === 'fit' || act === 'zoomIn' || act === 'zoomOut') {
+      const doIt = m.press
+      void Promise.resolve().then(() => doIt(act))
+    }
+  }
   /** The pane in graph cells, as the flat view shows it. */
   const vw = cols / m.z
   const vh = H / m.z
@@ -2771,7 +2870,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   let shown = view
   if (d.k === 'node' && d.moved) {
     const over = nodeAt(view, d.x, d.y)?.node
-    if (!over || over.id === d.id) {
+    if (!over || over.id === d.id || isChat({ id: d.id }) || d.id.startsWith('sub-')) {
       const ids = withTeams(view, m.sel.kind === 'nodes' && m.sel.ids.includes(d.id) ? m.sel.ids : [d.id])
       shown = applyOp(view, { t: 'move', to: view.nodes.filter(n => ids.includes(n.id)).map(n => ({ id: n.id, x: Math.max(MIN_X, n.x + d.dx), y: Math.max(MIN_Y, n.y + d.dy) })) })
     }
@@ -4120,9 +4219,13 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     }
     if (svgBase.length > SVG_LIMIT) svgBase = ''
   }
-  // A new scene goes to the hooks module at once; an empty one, when the graph is too big for it, takes the old one away.
-  if (vector && svgBase !== (m.scene?.base ?? '')) {
-    m.scene = { n: (m.scene?.n ?? 0) + 1, base: svgBase, w: Math.round(W * 10) / 10, h: rows * CELL_H }
+  // A new scene goes to the hooks module; an empty one, when the graph is too big for it, takes the old one away. Where
+  // the hooks module says which scene it drew, one is on its way at a time: the newest goes once the last is drawn (or a
+  // while after), so a drag's scenes never queue up behind the pointer and the pane is drawn as often as it can be.
+  if (vector && svgBase !== (m.scene?.base ?? '')) m.scene = { n: (m.scene?.n ?? 0) + 1, base: svgBase, w: Math.round(W * 10) / 10, h: rows * CELL_H }
+  if (vector && m.scene && m.scene.n > m.scenePosted && (!m.acks || m.sceneAck >= m.scenePosted || Date.now() - m.scenePostAt > SCENE_WAIT_MS)) {
+    m.scenePosted = m.scene.n
+    m.scenePostAt = Date.now()
     void Promise.resolve().then(() => m.postNow())
   }
   /** The desktop draws the scene from the SVG: this instance draws only its overlay, on a clear ground. */
@@ -4197,6 +4300,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       const box = moonName(q.label, p)
       out.push(textAt((box[0] + box[2]) / 2, r2(box[1] / CELL_H), q.label, { color: isSel ? INK : MUTED }))
     }
+  m.sunAt = () => (fine && hub ? at(hub) : undefined)
   // The pointer finds a moon where it is drawn now: the desktop's scene moves it on its own.
   m.moonAt = (x, y) => {
     if (!fine || !hub || moonList.length === 0) return undefined
@@ -4222,7 +4326,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   const taken = new Set<string>()
   const marks: RenderNode[] = []
   for (const k of markers) {
-    const y = [0, 1, -1, 2, -2, 3, -3].map(dy => k.y + dy).find(y => y >= 0 && y < H && !taken.has(`${k.x},${y}`))
+    const y = [0, 1, -1, 2, -2, 3, -3].map(dy => k.y + dy).find(y => y >= 1 && y < H && !taken.has(`${k.x},${y}`))
     if (y === undefined) continue
     taken.add(`${k.x},${y}`)
     marks.push(
@@ -4257,8 +4361,6 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   const attention = Math.floor(count(work.attention))
   const spent = count(work.spent)
   const limit = count(work.limit)
-  const tokensIn = count(work.tokensIn)
-  const tokensOut = count(work.tokensOut)
   let lx = 1
   if (working > 0) {
     const text = `● ${working} working`
@@ -4271,15 +4373,11 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     chrome.push(textFrom(lx, 0, text, { color: CHIP_INK, ...strong, ...(fine ? {} : { backgroundColor: CHIP_CELL }) }))
     spots.push({ x0: lx, y0: 0, x1: lx + text.length, y1: 1, hit: { k: 'ui', act: 'runs' } })
   }
-  // The tokens the session's turns used beside the cost, input then output, as agentgraph shows them; left out where they do not fit.
-  const hasTokens = tokensIn > 0 || tokensOut > 0
+  // The tokens and the version are in the panel's header, as text, so nothing here overlaps the markers.
   {
     const a = spent > 0 ? money(spent) : ''
     const b = spent > 0 && limit > 0 ? ` / ${money(limit, true)}` : ''
-    const toks = hasTokens ? `${a ? '  ' : ''}${amount(tokensIn)}↑ ${amount(tokensOut)}↓` : ''
-    const mark = VERSION && fine ? `${a || toks ? '  ' : ''}v${VERSION}` : ''
-    const fits = (s: string) => lx + a.length + b.length + s.length <= cols - 1
-    const t = fits(toks + mark) ? toks + mark : fits(toks) ? toks : ''
+    const t = ''
     const x = Math.max(lx, cols - 1 - a.length - b.length - t.length)
     chrome.push(
       <Box position="absolute" left={x} top={0} width={a.length + b.length + t.length}>
@@ -4315,33 +4413,8 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       }
     }
   }
-  // The 3D view's button is drawn only where there are pixels, the zoom buttons only where the desktop draws the scene
-  // (the cell drawing's planets are whole boxes, which do not scale). Where a narrow pane has no room the leftmost go first.
-  const glyphs = GLYPHS.filter(g => (g.act !== 'orbit' || fine) && ((g.act !== 'zoomOut' && g.act !== 'zoomIn') || vector))
-  glyphs.forEach((g, i) => {
-    const x = cols - glyphs.length * 2 + i * 2
-    if (x < 1) return
-    const lit = m.hover === `ui:${g.act}`
-    // The 3D view's button is lit while 3D is on, as the original's is pressed.
-    const on = lit || (g.act === 'orbit' && o.on)
-    if (on && fine) pillAt(chrome, (x - 0.4) * CELL_W, (H + 0.06) * CELL_H, 1.8 * CELL_W, 0.88 * CELL_H, PILL)
-    if (g.act === 'orbit') {
-      // The original's sign: a ring seen from the side, tilted, round a small planet.
-      const p = { x: (x + 0.5) * CELL_W, y: (H + 0.5) * CELL_H }
-      const ink = on ? INK : MUTED
-      const tilt = (-20 * Math.PI) / 180
-      for (let j = 0; j < 14; j++) {
-        const a = (j / 14) * 2 * Math.PI
-        const ex = 6.2 * Math.cos(a)
-        const ey = 2.6 * Math.sin(a)
-        chrome.push(rectAt(p.x + ex * Math.cos(tilt) - ey * Math.sin(tilt) - 0.6, p.y + ex * Math.sin(tilt) + ey * Math.cos(tilt) - 0.6, 1.2, 1.2, ink))
-      }
-      discAt(chrome, p, 2.4, ink)
-    } else chrome.push(textFrom(x, H, g.ch, { color: lit ? INK : MUTED, ...(lit && !fine ? { backgroundColor: PILL_CELL } : {}) }))
-    spots.push({ x0: x - 0.5, y0: H, x1: i === glyphs.length - 1 ? cols : x + 1.5, y1: H + 1, hit: { k: 'ui', act: g.act } })
-  })
-  /** The status line's width: up to the buttons. */
-  const statusW = Math.max(1, cols - glyphs.length * 2 - 1)
+  // The buttons are the panel's toolbar of words under the canvas, so the status line has the whole row.
+  const statusW = Math.max(1, cols - 1)
 
   /**
    * Lines in whole cells: a glyph for each cell a stroke crosses, by its slope,
@@ -4540,8 +4613,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     const below = vector ? C.y + rad(hub) + 34 + (sunNow.recent.length ? 37 : 18) : (labelTop(hub) - m.oy + (sunNow.recent.length ? 3 : 2)) * CELL_H
     hintTop = Math.max(hintTop, Math.ceil(below / CELL_H + 0.25))
   }
-  const hint = m.hover.startsWith('ui:') ? HINTS[m.hover.slice(3) as Act]?.[in3d ? 1 : 0] : undefined
-  const status = (d.k !== 'none' || isRecent) && m.status ? m.status : trail.length > 0 ? trailLine() : hint ? hint : isCut ? TOO_BUSY : ''
+  const status = (d.k !== 'none' || isRecent) && m.status ? m.status : trail.length > 0 ? trailLine() : isCut ? TOO_BUSY : ''
   return (
     <Box width="100%" height="100%" {...(isVector ? {} : { backgroundColor: GROUND })} overflow="hidden">
       {sky}
@@ -4566,7 +4638,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
           </Text>
           {hintTop + 1 < H && (
             <Text mono color={MUTED}>
-              + then Your whole setup maps all your agents
+              or press Add agent under the picture
             </Text>
           )}
         </Box>

@@ -3,7 +3,8 @@ import type { Mounted as Drawing } from 'claude-code/testing'
 
 import { cleanGraph, cycles, emptyGraph } from './graph'
 import type { GNode, Graph, Path, Team } from './graph'
-import { CANVAS } from './canvas-key'
+import { CANVAS, VERSION } from './canvas-key'
+import { withFields } from './register'
 
 // The pane around the canvas: one quiet row with the graph list, the canvas
 // nearly its whole height, and the sheets the canvas asks for under it (add,
@@ -164,31 +165,39 @@ const canvasProps = async (ui: Mounted) => (await ui.find({ type: 'Client', key:
 
 // ---------------------------------------------------------------- the pane
 
-test("the pane: one quiet row with the session's one graph, then the canvas nearly the whole height; no header buttons, no sync text", async ($, on) => {
+test("the pane: one quiet header row with the session's one graph, its agents and its use, then the canvas, then a toolbar of words; no sync text", async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await pane($, w)
   const all = await elements(ui)
-  // No button in the pane at all while no sheet is open: no + Agent, Undo, Redo, no empty-state buttons.
-  // The one button is the graph's own name, which opens its details: a session has one graph, so there is no list of them.
-  expect(all.filter(e => e.type === 'Button').map(e => [e.props?.key, e.props?.label, e.props?.plain])).toEqual([['graph', 'Test', true]])
+  // The buttons of the pane while no sheet is open: the graph's own name, which opens its details (a session has one graph, so there is
+  // no list of them), and the toolbar under the canvas. Where the engine is old (no pixels), no zoom and no 3D.
+  expect(all.filter(e => e.type === 'Button').map(e => [e.props?.key, e.props?.label, e.props?.plain])).toEqual([
+    ['graph', 'Test', true],
+    ['fit', 'Fit', true],
+    ['add-agent', 'Add agent', true],
+    ['show-runs', 'Runs', true],
+  ])
   expect(all.some(e => e.type === 'Select')).toBe(false)
-  // Until Claude Code's system prompt has really taken the graph's section, the row says Claude reads it with its tool.
-  expect(await ui.find({ type: 'Text', text: "2 agents · this session's team: Claude reads it with its graph tool" })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /works by it from its next prompt/ })).toBeUndefined()
-  expect((await ui.find({ type: 'Client', key: CANVAS }))?.props.height).toBe(BODY_ROWS - 2)
-  // A compose that leaves the graph out (a worker has no team) changes nothing; one that adds the section does.
-  // The row is drawn again with the next redraw (here, opening and closing the add sheet).
+  // The header row: the name, the count, and (on the right) the version; no sentence about how Claude reads the team.
+  const row = (await byKey(ui, 'graph-row'))!
+  expect(textOf(row)).toBe(`2 agentsv${VERSION}`)
+  expect(textOf(await ui.find({ type: 'Text', text: '2 agents' }))).toBe('2 agents')
+  expect(await ui.find({ type: 'Text', text: `v${VERSION}` })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /this session's team|graph tool|works by it/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Client', key: CANVAS }))?.props.height).toBe(BODY_ROWS - 3)
+  // The canvas sits in a Box that clips what it draws.
+  expect(all.find(e => e.type === 'Box' && kidsOf(e).some(k => (k as El)?.type === 'Client'))?.props?.overflow).toBe('hidden')
+  // A compose that leaves the graph out (a worker has no team) changes nothing in the pane; one that adds the section adds it to the prompt only.
   const compose = (tools: string[]) => $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['desktop'], tools, outputStyle: null, traits: [] } as never)
   const redraw = async () => {
     await say(ui, w, [cmd('add')])
     await say(ui, w, [cmd('add')])
   }
-  await compose(['Read'])
+  expect((await compose(['Read'])).sections.some(x => x.id === 'agentgraph-panel:team')).toBe(false)
   await redraw()
-  expect(await ui.find({ type: 'Text', text: /works by it from its next prompt/ })).toBeUndefined()
-  await compose(['Read', 'Agent'])
+  expect((await compose(['Read', 'Agent'])).sections.some(x => x.id === 'agentgraph-panel:team')).toBe(true)
   await redraw()
-  expect(await ui.find({ type: 'Text', text: "2 agents · this session's team: Claude Code works by it from its next prompt" })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /this session's team|graph tool|works by it/ })).toBeUndefined()
   // A change syncs a moment later; a sync that works says nothing.
   await say(ui, w, [{ t: 'move', to: [{ id: 'n1', x: 8, y: 3 }] }])
   await w.clock.advance(1500)
@@ -232,7 +241,7 @@ test('arrow-key moves of the same agents within 600 ms are one undo step; a late
 
 // ---------------------------------------------------------------- the add sheet
 
-test('add: the sheet offers a blank agent, a verifier, a copy of each agent, yours and the preset; ✕ closes it', async ($, on) => {
+test('add: the sheet offers a blank agent, a verifier, a copy of each agent, yours and the preset; Close closes it', async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await pane($, w)
   await say(ui, w, [cmd('add')])
@@ -297,7 +306,7 @@ test('add: a copy of an agent on the canvas, and of one of your agent files, sta
 
 // ---------------------------------------------------------------- details
 
-test('details: asked for, the picked agent shows in sections; a hand-off picks the other agent; ✕ closes, and so does picking nothing', async ($, on) => {
+test('details: asked for, the picked agent shows in sections; a hand-off picks the other agent; Close closes, and so does picking nothing', async ($, on) => {
   const w = world(on, twoAgents([['e1', 'n1', 'n2']]))
   const ui = await pane($, w)
   // Picked only: no details yet.
@@ -306,11 +315,11 @@ test('details: asked for, the picked agent shows in sections; a hand-off picks t
   await say(ui, w, [cmd('details')], { kind: 'node', ids: ['n1'] })
   expect(await value(ui, 'name')).toBe('planner')
   // planner has a line out and nothing else: only the sections with something to show are drawn.
-  for (const head of ['AGENT', 'MODEL', 'ROLE', 'HANDS TO']) {
+  for (const head of ['Agent', 'Model', 'Role', 'Hands to']) {
     const t = await ui.find({ type: 'Text', text: head })
     expect(t?.props).toMatchObject({ size: 'caption', dimColor: true })
   }
-  for (const head of ['IN THE TEAM', 'BUILD', 'RECEIVES FROM', 'SPENT', 'HISTORY']) expect(await ui.find({ type: 'Text', text: head })).toBeUndefined()
+  for (const head of ['In the team', 'Build', 'Receives from', 'Spent', 'History']) expect(await ui.find({ type: 'Text', text: head })).toBeUndefined()
   for (const none of ['None', 'Nothing yet', 'No runs yet']) expect(await ui.find({ type: 'Text', text: none })).toBeUndefined()
   const models = (await ui.find({ type: 'Select', key: 'model' }))!.props.options as { value: string }[]
   expect(models.map(o => o.value)).toEqual(['opus', 'sonnet', 'haiku', 'fable', 'inherit'])
@@ -320,8 +329,8 @@ test('details: asked for, the picked agent shows in sections; a hand-off picks t
   expect(await value(ui, 'name')).toBe('coder')
   // Now it is coder that has a line in and none out.
   expect((await ui.find({ type: 'Button', key: 'in-e1' }))?.props.label).toBe('planner')
-  expect(await ui.find({ type: 'Text', text: 'RECEIVES FROM' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'HANDS TO' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Receives from' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Hands to' })).toBeUndefined()
   await ui.press({ key: 'close' })
   await w.clock.settle()
   expect(await ui.find({ type: 'Input', key: 'name' })).toBeUndefined()
@@ -361,7 +370,7 @@ test('details: a hand-off line has its text, Reverse and Delete; a team its name
   await ui.press({ key: 'make-team' })
   await w.clock.settle()
   expect(w.saved().teams).toEqual([{ id: 't-1', name: 'team-1', lead: 'n1', members: ['n2'], text: '', kind: 'workforce' }])
-  expect(await ui.find({ type: 'Text', text: 'WORKFORCE' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Workforce' })).toBeDefined()
   await ui.input({ key: 'team-name', text: 'builders' })
   await w.clock.settle()
   await ui.input({ key: 'team-text', text: 'For the login page.' })
@@ -388,7 +397,25 @@ async function detailsOn(ui: Mounted, w: ReturnType<typeof world>, kind: string,
   await say(ui, w, [cmd('details')], { kind, ids })
 }
 const detailsOf = (ui: Mounted, w: ReturnType<typeof world>, id: string) => detailsOn(ui, w, 'node', [id])
-const heads = async (ui: Mounted) => (await elements(ui)).filter(e => e.type === 'Text' && e.props?.size === 'caption').map(e => textOf(e))
+/** The labels withFields draws above fields: the first child of each Box keyed `${key}-field` (the engine keeps no key on a Text). */
+const labelTexts = (all: El[]) => all.filter(e => e.type === 'Box' && String(e.props?.key ?? '').endsWith('-field')).map(e => kidsOf(e)[0] as El)
+/** The section heads (small captions), not the labels above fields. */
+const heads = async (ui: Mounted) => {
+  const all = await elements(ui)
+  const labels = labelTexts(all)
+  return all.filter(e => e.type === 'Text' && e.props?.size === 'caption' && !labels.includes(e)).map(e => textOf(e))
+}
+/** The label drawn above a field: a small dim caption in the Box `${key}-field`, over the control itself (which has no label prop). */
+const labelOf = async (ui: Mounted, key: string) => {
+  const box = (await byKey(ui, `${key}-field`))!
+  expect(box.props?.flexDirection).toBe('column')
+  const [label, control] = kidsOf(box) as El[]
+  expect(label?.type).toBe('Text')
+  expect(label?.props).toMatchObject({ size: 'caption', dimColor: true })
+  expect(control?.props?.key).toBe(key)
+  expect(control?.props?.label).toBeUndefined()
+  return textOf(label)
+}
 
 test('agent sheet: an agent of yours is one line (its name in bold, then its file) over Name, Model, Description and Prompt; Save and Delete file, no copy button', async ($, on) => {
   const w = world(on, twoAgents())
@@ -400,7 +427,9 @@ test('agent sheet: an agent of yours is one line (its name in bold, then its fil
   expect([textOf(from), from!.props?.dimColor]).toEqual(['~/.claude/agents/planner.md', true])
   expect(await value(ui, 'description')).toBe('Plans.')
   expect(await value(ui, 'prompt')).toBe('You are planner.')
-  expect(await heads(ui)).toEqual(['AGENT', 'MODEL', 'ROLE', 'LOOPS AND HAND-OFFS'])
+  expect(await heads(ui)).toEqual(['Agent', 'Model', 'Role', 'Loops and hand-offs'])
+  // The fields each have their label above them.
+  for (const [key, text] of [['name', 'Name'], ['description', 'Description'], ['prompt', 'Prompt'], ['when-n1', 'Use when'], ['group', 'Group'], ['pool', 'Runs at once'], ['up', 'If stuck, hand to']] as const) expect(await labelOf(ui, key)).toBe(text)
   // The actions row: Save, Remove and Delete file; no team button (it is in none), no copy.
   const keys = await controls(ui)
   expect(keys).toEqual(expect.arrayContaining(['save', 'remove', 'retire']))
@@ -439,8 +468,8 @@ test("agent sheet: a read-only agent of the team is one line with its model and 
   expect(said).toHaveLength(140)
   expect(said).toBe(`${rest.slice(0, 139)}…`)
   for (const gone of ['name', 'model', 'description', 'prompt', 'save', 'retire']) expect(await ui.find({ key: gone })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: 'MODEL' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: 'DESCRIPTION' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Model' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Description' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /^Read-only here/ })).toBeUndefined()
   expect((await ui.find({ type: 'Button', key: 'own-copy' }))?.props.label).toBe('Make my own copy')
   await ui.press({ key: 'own-copy' })
@@ -484,16 +513,16 @@ test("agent sheet: Role holds Use when, then one row of group, pool and who take
   const ui = await pane($, w)
   await detailsOf(ui, w, 'n3')
   const row = (await byKey(ui, 'team-row'))!
-  expect((kidsOf(row) as El[]).map(e => e.props?.key)).toEqual(['group', 'pool', 'up'])
+  expect((kidsOf(row) as El[]).map(e => e.props?.key)).toEqual(['group-field', 'pool-field', 'up-field'])
   expect(await value(ui, 'when-n3')).toBe('Bounded tasks')
-  expect(await optionsOf(ui, 'group')).toEqual([['', 'No group'], ['understand', 'understand'], ['decide', 'decide'], ['council', 'council'], ['build', 'build'], ['verify', 'verify']])
+  expect(await optionsOf(ui, 'group')).toEqual([['', 'None'], ['understand', 'understand'], ['decide', 'decide'], ['council', 'council'], ['build', 'build'], ['verify', 'verify']])
   expect(await value(ui, 'group')).toBe('build')
   const pools = await optionsOf(ui, 'pool')
-  expect(pools.slice(0, 3)).toEqual([['1', 'One at a time'], ['2', '×2 at once'], ['3', '×3 at once']])
+  expect(pools.slice(0, 3)).toEqual([['1', 'One'], ['2', 'Up to 2'], ['3', 'Up to 3']])
   expect(pools).toHaveLength(9)
   expect(await value(ui, 'pool')).toBe('3')
   // Who can take over: the agents on the canvas, and the one its seat names though it has not joined.
-  expect(await optionsOf(ui, 'up')).toEqual([['', 'Stuck: nobody'], ['planner', 'Stuck → planner'], ['coder', 'Stuck → coder'], ['impl-claude', 'Stuck → impl-claude']])
+  expect(await optionsOf(ui, 'up')).toEqual([['', 'Nobody'], ['planner', 'planner'], ['coder', 'coder'], ['impl-claude', 'impl-claude']])
   expect(await value(ui, 'up')).toBe('impl-claude')
   expect(await ui.find({ type: 'Text', text: /^Claude Code reads these with its next prompt/ })).toBeUndefined()
 
@@ -518,13 +547,13 @@ test('agent sheet: Loops and hand-offs has the work-loop button, the review-loop
   const ui = await pane($, w)
   await detailsOf(ui, w, 'n1')
   const row = (await byKey(ui, 'build-row'))!
-  expect((kidsOf(row) as El[]).map(e => e.props?.key)).toEqual(['loop-self-row', 'loop-with', 'hand-to'])
+  expect((kidsOf(row) as El[]).map(e => e.props?.key)).toEqual(['loop-self-row', 'loop-with-field', 'hand-to-field'])
   expect(row.props?.flexDirection).toBe('column')
-  expect(await ui.find({ type: 'Text', text: 'LOOPS AND HAND-OFFS' })).toBeDefined()
-  expect((await ui.find({ type: 'Button', key: 'loop-self' }))?.props.label).toBe('↻ Work loop on itself')
+  expect(await ui.find({ type: 'Text', text: 'Loops and hand-offs' })).toBeDefined()
+  expect((await ui.find({ type: 'Button', key: 'loop-self' }))?.props.label).toBe('Add a work loop on itself')
   // Review loop with: every other agent; hand off to: not itself and not one it hands to already, the sun included.
-  expect((await ui.find({ type: 'Select', key: 'loop-with' }))?.props.label).toBe('Review loop with')
-  expect((await ui.find({ type: 'Select', key: 'hand-to' }))?.props.label).toBe('Hand off to')
+  expect(await labelOf(ui, 'loop-with')).toBe('Review loop with')
+  expect(await labelOf(ui, 'hand-to')).toBe('Hand off to')
   expect(await optionsOf(ui, 'loop-with')).toEqual([['', 'Pick an agent…'], ['n2', 'coder']])
   expect(await optionsOf(ui, 'hand-to')).toEqual([['', 'Pick an agent…'], ['hub', 'Claude Code']])
   await ui.select({ key: 'hand-to', value: 'hub' })
@@ -540,7 +569,7 @@ test('agent sheet: Loops and hand-offs has the work-loop button, the review-loop
   await w.clock.settle()
   expect(w.saved().edges.some(e => e.from === 'n1' && e.to === 'n1')).toBe(true)
   await detailsOf(ui, w, 'n1')
-  expect((await ui.find({ type: 'Button', key: 'loop-self' }))?.props.label).toBe('↻ Its work loop')
+  expect((await ui.find({ type: 'Button', key: 'loop-self' }))?.props.label).toBe('Open its work loop')
   await ui.unmount()
 })
 
@@ -555,7 +584,7 @@ test('agent sheet: Receives from, Hands to, Spent and History appear when the ag
   w.state.run = { status: 'running', attempt: 2, limit: 5, cost: 0.12, seconds: 75, costs: { planner: 0.05, coder: 0.07 }, phase: 'work' }
   await w.clock.advance(3000)
   await detailsOf(ui, w, 'n1')
-  expect(await heads(ui)).toEqual(['AGENT', 'MODEL', 'ROLE', 'LOOPS AND HAND-OFFS', 'RECEIVES FROM', 'HANDS TO', 'SPENT', 'HISTORY'])
+  expect(await heads(ui)).toEqual(['Agent', 'Model', 'Role', 'Loops and hand-offs', 'Receives from', 'Hands to', 'Spent', 'History'])
   expect((await ui.find({ type: 'Button', key: 'in-e2' }))?.props.label).toBe('coder')
   expect((await ui.find({ type: 'Button', key: 'out-e1' }))?.props.label).toBe('coder')
   expect(await ui.find({ type: 'Text', text: '$0.05 in 1 run' })).toBeDefined()
@@ -573,11 +602,11 @@ test('agent sheet: the sun says what it is, Manages a button for each team the m
   const ui = await pane($, w)
   await detailsOf(ui, w, 'hub')
   expect(textOf(await ui.find({ type: 'Text', text: 'Claude Code' }))).toBe('Claude Code')
-  expect(await ui.find({ type: 'Text', text: 'MANAGES' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Manages' })).toBeDefined()
   expect((await ui.find({ type: 'Button', key: 'open-team-t-1' }))?.props.label).toBe('Council')
   expect((await ui.find({ type: 'Button', key: 'open-team-t-2' }))?.props.label).toBe('Workforce builders')
   expect(await ui.find({ type: 'Button', key: 'open-team-t-3' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: 'RECEIVES FROM' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Receives from' })).toBeUndefined()
   await ui.press({ key: 'open-team-t-2' })
   await w.clock.settle()
   expect(await value(ui, 'team-name')).toBe('builders')
@@ -590,7 +619,7 @@ test('agent sheet: the sun says what it is, Manages a button for each team the m
   expect(w.saved().teams.map(t => t.id)).toEqual(['t-3'])
   await say(ui, w, [{ t: 'connect', edge: { id: 'e9', from: 'n1', to: 'hub', text: 'done' } }])
   await detailsOf(ui, w, 'hub')
-  expect(await ui.find({ type: 'Text', text: 'MANAGES' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Manages' })).toBeUndefined()
   expect((await ui.find({ type: 'Button', key: 'in-e9' }))?.props.label).toBe('planner · done')
   await ui.unmount()
 })
@@ -605,7 +634,7 @@ test("agent sheet: the team button is in the actions row, and says Council, or W
   expect((await ui.find({ type: 'Button', key: 'open-team-t-2' }))?.props.label).toBe('Workforce builders')
   await ui.press({ key: 'open-team-t-2' })
   await w.clock.settle()
-  expect(await ui.find({ type: 'Text', text: 'WORKFORCE' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Workforce' })).toBeDefined()
   expect(await value(ui, 'team-name')).toBe('builders')
   await ui.unmount()
 })
@@ -620,7 +649,7 @@ test('team sheet: the head says Council or Workforce, the name, the kind and the
   const w = world(on, plus(twoAgents(), { teams: [council] }))
   const ui = await pane($, w)
   await openTeam(ui, w)
-  expect(await ui.find({ type: 'Text', text: 'COUNCIL' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Council' })).toBeDefined()
   expect(await value(ui, 'team-name')).toBe('council')
   expect((kidsOf((await byKey(ui, 'team-kind-row'))!) as El[]).map(e => e.props?.key)).toEqual(['team-kind', 'lead'])
   expect(await optionsOf(ui, 'team-kind')).toEqual([['council', 'Council'], ['workforce', 'Workforce']])
@@ -630,7 +659,7 @@ test('team sheet: the head says Council or Workforce, the name, the kind and the
   expect(await value(ui, 'lead')).toBe('hub')
   const council_says = 'Every member gets the same question at the same time, each alone; the manager combines the answers into one view.'
   expect(await ui.find({ type: 'Text', text: council_says })).toBeDefined()
-  expect((await ui.find({ type: 'Input', key: 'team-text' }))?.props.label).toBe('For')
+  expect(await labelOf(ui, 'team-text')).toBe('For')
   expect(await ui.find({ type: 'Button', key: 'unmember-n1' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'unmember-n2' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'delete-team' })).toBeDefined()
@@ -638,7 +667,7 @@ test('team sheet: the head says Council or Workforce, the name, the kind and the
   await ui.select({ key: 'team-kind', value: 'workforce' })
   await w.clock.settle()
   expect(teamOf(w).kind).toBe('workforce')
-  expect(await ui.find({ type: 'Text', text: 'WORKFORCE' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Workforce' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: council_says })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: 'The manager splits the work, the members do the parts at the same time, and the manager checks and combines them.' })).toBeDefined()
   await ui.unmount()
@@ -679,7 +708,7 @@ test('several picked: Make council makes a council the main chat manages, of all
   await ui.press({ key: 'make-council' })
   await w.clock.settle()
   expect(w.saved().teams).toEqual([{ id: 't-1', name: 'council-1', lead: 'hub', members: ['n2', 'n1', 'n3'], text: '', kind: 'council' }])
-  expect(await ui.find({ type: 'Text', text: 'COUNCIL' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Council' })).toBeDefined()
   expect(await value(ui, 'team-name')).toBe('council-1')
   await ui.unmount()
 })
@@ -692,7 +721,7 @@ test('several picked: Make workforce makes a team of kind workforce, the first p
   await w.clock.settle()
   // t-1 is taken, so the new team is the second.
   expect(w.saved().teams[1]).toEqual({ id: 't-2', name: 'team-2', lead: 'n3', members: ['n1', 'n2'], text: '', kind: 'workforce' })
-  expect(await ui.find({ type: 'Text', text: 'WORKFORCE' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Workforce' })).toBeDefined()
   expect(await value(ui, 'lead')).toBe('n3')
   await ui.unmount()
 })
@@ -725,12 +754,12 @@ test("add: the sheet is its first row, Bring in…, then the second row; Bring i
   const w = world(on, plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'reviewer', kind: 'preset', model: 'opus' }] }))
   const ui = await pane($, w)
   await say(ui, w, [cmd('add')])
-  expect(await controls(ui)).toEqual(['graph', 'close', 'add-blank', 'add-verifier', 'add-copy', 'bring-in', 'add-all', 'add-mine', 'import'])
+  expect(await controls(ui)).toEqual(['graph', 'fit', 'add-agent', 'show-runs', 'close', 'add-blank', 'add-verifier', 'add-copy', 'bring-in', 'add-all', 'add-mine', 'import'])
   expect((await optionsOf(ui, 'bring-in')).map(o => o[1])).toEqual(['Bring in…', ...bench.slice(0, 6)])
   expect((await optionsOf(ui, 'bring-in'))[1]).toEqual(['oracle-lite', 'oracle-lite · decide'])
-  expect((await ui.find({ type: 'Button', key: 'add-all' }))?.props.label).toBe('◎ Your whole setup')
+  expect((await ui.find({ type: 'Button', key: 'add-all' }))?.props.label).toBe('Your whole setup')
   expect((await ui.find({ type: 'Button', key: 'add-mine' }))?.props.label).toBe('Your agents')
-  expect((await ui.find({ type: 'Button', key: 'import' }))?.props.label).toBe('The team')
+  expect((await ui.find({ type: 'Button', key: 'import' }))?.props.label).toBe('The default team')
   await ui.unmount()
 })
 
@@ -768,13 +797,13 @@ test('add: with every team agent on the canvas there is no Bring in', async ($, 
   const ui = await pane($, w)
   await say(ui, w, [cmd('add')])
   expect(await ui.find({ type: 'Select', key: 'bring-in' })).toBeUndefined()
-  expect(await controls(ui)).toEqual(['graph', 'close', 'add-blank', 'add-verifier', 'add-copy', 'add-all', 'add-mine', 'import'])
+  expect(await controls(ui)).toEqual(['graph', 'fit', 'add-agent', 'show-runs', 'close', 'add-blank', 'add-verifier', 'add-copy', 'add-all', 'add-mine', 'import'])
   await ui.unmount()
 })
 
 // ---------------------------------------------------------------- another chat's agents
 
-test('chat sheet: a linked chat whose record carries agents shows Its agents, the busy ones marked working while the chat works', async ($, on) => {
+test('chat sheet: a linked chat whose record carries agents shows Agents (n), the busy ones marked working while the chat works', async ($, on) => {
   const w = world(on, twoAgents())
   on('tool.call', { tool: /^mcp__ccd_session__start_session$/ }, () => ({ result: 'Started session "Fix the login" (session_id: local_abc12345-0000, name: fix-login). It runs on its own.' }) as never)
   const ui = await pane($, w)
@@ -787,19 +816,24 @@ test('chat sheet: a linked chat whose record carries agents shows Its agents, th
   await w.clock.advance(6000)
   await w.clock.settle()
   await detailsOf(ui, w, 'chat-child1')
-  expect(await ui.find({ type: 'Text', text: 'Working now.' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'Its agents: planner (working), coder' })).toBeDefined()
+  const said = async (text: string | RegExp) => (await elements(ui)).some(e => e.type === 'Text' && (typeof text === 'string' ? textOf(e) === text : text.test(textOf(e))))
+  expect(await said('● Working')).toBe(true)
+  expect(await said('Agents (2)')).toBe(true)
+  expect(await said('planner (working), coder')).toBe(true)
   // Once the chat is idle nothing is marked working; a chat with no agents has no line.
   w.files.set(`${dir}/child-1.json`, rec({ status: 'idle', at: now + 7000, agents: [{ name: 'planner', busy: true }, { name: 'coder', busy: false }] }))
   await w.clock.advance(6000)
   await w.clock.settle()
   await detailsOf(ui, w, 'chat-child1')
-  expect(await ui.find({ type: 'Text', text: 'Its agents: planner, coder' })).toBeDefined()
+  expect(await said('● Idle, waiting for a reply')).toBe(true)
+  expect(await said('Agents (2)')).toBe(true)
+  expect(await said('planner, coder')).toBe(true)
+  expect(await said('planner (working), coder')).toBe(false)
   w.files.set(`${dir}/child-1.json`, rec({ status: 'idle', at: now + 12000 }))
   await w.clock.advance(6000)
   await w.clock.settle()
   await detailsOf(ui, w, 'chat-child1')
-  expect(await ui.find({ type: 'Text', text: /^Its agents/ })).toBeUndefined()
+  expect(await said(/^Agents \(/)).toBe(false)
   await ui.unmount()
 })
 
@@ -1110,4 +1144,167 @@ test("tool calls: the main chat's newest is on the sun, the ones before trail it
   props = await canvasProps(ui)
   expect(props.activity).toMatchObject({ tokensIn: 12510, tokensOut: 74205 })
   await ui.unmount()
+})
+
+
+/** An engine that draws in pixels (2.1.331), so the toolbar has all its buttons. */
+const fine = (on: On) => on('session.version', () => ({ value: { version: '2.1.331', base: '2.1.331' } }))
+
+test('the header: the count says one agent or n, the version stands on the right, and tokens come in front of it once a turn used some', async ($, on) => {
+  const w = world(on, twoAgents())
+  on('turn.complete', ($, e) => ({ text: (e as { text?: string }).text ?? '' }) as never)
+  const ui = await pane($, w)
+  const row = async () => textOf((await elements(ui)).find(e => e.props?.key === 'graph-row'))
+  expect(await row()).toBe(`2 agentsv${VERSION}`)
+  // Nothing used yet: the version alone, with no token text and no zero.
+  expect(await ui.find({ type: 'Text', text: /tokens/ })).toBeUndefined()
+  await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 1000, isAborted: false, text: 'done', reason: 'completed', usage: { input_tokens: 1200, cache_read_input_tokens: 11000, cache_creation_input_tokens: 300, output_tokens: 74200 } } as never)
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: `Tokens: 12.5k in, 74.2k out · v${VERSION}` })).toBeDefined()
+  expect(await row()).toBe(`2 agentsTokens: 12.5k in, 74.2k out · v${VERSION}`)
+  // The canvas draws neither: they are the header's alone.
+  expect((await canvasProps(ui)).activity).toMatchObject({ tokensIn: 12500, tokensOut: 74200 })
+  // The count follows the graph.
+  await $.tool.call({ tool: 'mcp__agentgraph-panel__graph', action: 'add_agent', name: 'scribe', model: 'haiku', description: 'Writes.', prompt: 'You write.', save: false } as never)
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: '3 agents' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '2 agents' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the header: one agent is "1 agent", not "1 agents"', async ($, on) => {
+  const files = twoAgents()
+  const g = JSON.parse(files.get(`${GRAPHS}/test.json`)!) as Graph
+  g.nodes = g.nodes.filter(n => n.id !== 'n2')
+  files.set(`${GRAPHS}/test.json`, JSON.stringify(g))
+  const w = world(on, files)
+  const ui = await pane($, w)
+  expect(await ui.find({ type: 'Text', text: '1 agent' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '1 agents' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the toolbar: where the engine draws in pixels it has Zoom out, Zoom in, Fit, 3D view, Add agent and Runs, in that order, as words', async ($, on) => {
+  const w = world(on, twoAgents())
+  fine(on)
+  const ui = await pane($, w)
+  const tools = (await elements(ui)).find(e => e.props?.key === 'tools')!
+  const buttons = kidsOf(tools).map(k => k as El)
+  expect(buttons.map(b => [b.type, b.props?.key, b.props?.label])).toEqual([
+    ['Button', 'zoom-out', 'Zoom out'],
+    ['Button', 'zoom-in', 'Zoom in'],
+    ['Button', 'fit', 'Fit'],
+    ['Button', 'view-3d', '3D view'],
+    ['Button', 'add-agent', 'Add agent'],
+    ['Button', 'show-runs', 'Runs'],
+  ])
+  // The four that act on the view are quiet; Add agent and Runs open sheets and are not.
+  expect(buttons.map(b => [b.props?.key, b.props?.dimColor === true])).toEqual([['zoom-out', true], ['zoom-in', true], ['fit', true], ['view-3d', true], ['add-agent', false], ['show-runs', false]])
+  for (const b of buttons) expect(b.props?.plain).toBe(true)
+  // The graph's name, then the toolbar: the whole control list.
+  expect(await controls(ui)).toEqual(['graph', 'zoom-out', 'zoom-in', 'fit', 'view-3d', 'add-agent', 'show-runs'])
+  await ui.unmount()
+})
+
+test('the toolbar presses are acts for the canvas: Fit, Zoom in, Zoom out and 3D view set the act prop, its n one more each time, and none changes the graph', async ($, on) => {
+  const w = world(on, twoAgents())
+  fine(on)
+  const ui = await pane($, w)
+  // No press yet: no act at all.
+  expect((await canvasProps(ui)).act).toBeUndefined()
+  const before = JSON.stringify(w.saved())
+  const press = async (key: string) => {
+    await ui.press({ key })
+    await w.clock.settle()
+    return (await canvasProps(ui)).act as { n: number; act: string }
+  }
+  const first = await press('fit')
+  expect(first).toEqual({ n: expect.any(Number), act: 'fit' })
+  expect(first.n).toBe(1)
+  expect(await press('zoom-in')).toEqual({ n: 2, act: 'zoomIn' })
+  expect(await press('zoom-in')).toEqual({ n: 3, act: 'zoomIn' })
+  expect(await press('zoom-out')).toEqual({ n: 4, act: 'zoomOut' })
+  expect(await press('view-3d')).toEqual({ n: 5, act: 'orbit' })
+  expect(await press('fit')).toEqual({ n: 6, act: 'fit' })
+  // An act is a view act: the saved graph is as it was, and no sheet opened.
+  expect(JSON.stringify(w.saved())).toBe(before)
+  expect(await ui.find({ type: 'Button', key: 'close' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Add agent and Runs open their sheets under the canvas and shrink it; pressed again they close it, and each takes the other\'s place', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await pane($, w)
+  const height = async () => (await ui.find({ type: 'Client', key: CANVAS }))?.props.height
+  expect(await height()).toBe(BODY_ROWS - 3)
+  expect(await ui.find({ key: 'add-blank' })).toBeUndefined()
+  // Add agent: the add sheet, and a canvas of half the body.
+  await ui.press({ key: 'add-agent' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Add agents' })).toBeDefined()
+  expect(await ui.find({ key: 'add-blank' })).toBeDefined()
+  expect(await height()).toBe(Math.round(BODY_ROWS * 0.5))
+  // Again: it closes.
+  await ui.press({ key: 'add-agent' })
+  await w.clock.settle()
+  expect(await ui.find({ key: 'add-blank' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Add agents' })).toBeUndefined()
+  expect(await height()).toBe(BODY_ROWS - 3)
+  // Runs: its sheet, with a hint while there is none.
+  await ui.press({ key: 'show-runs' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Runs' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'No runs yet. Pick a loop, open its details and press Run.' })).toBeDefined()
+  expect(await height()).toBe(Math.round(BODY_ROWS * 0.5))
+  // Add agent while Runs is open: it takes the place, it does not close it.
+  await ui.press({ key: 'add-agent' })
+  await w.clock.settle()
+  expect(await ui.find({ key: 'add-blank' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'No runs yet. Pick a loop, open its details and press Run.' })).toBeUndefined()
+  await ui.press({ key: 'show-runs' })
+  await w.clock.settle()
+  expect(await ui.find({ key: 'add-blank' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'No runs yet. Pick a loop, open its details and press Run.' })).toBeDefined()
+  await ui.press({ key: 'show-runs' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'No runs yet. Pick a loop, open its details and press Run.' })).toBeUndefined()
+  expect(await height()).toBe(BODY_ROWS - 3)
+  // The Close in a sheet's head closes it too.
+  await ui.press({ key: 'add-agent' })
+  await w.clock.settle()
+  await ui.press({ key: 'close' })
+  await w.clock.settle()
+  expect(await ui.find({ key: 'add-blank' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('withFields: a labelled Input or Select gets its label above it as a dim caption, in a column Box of its own; one with no label is drawn as it is', () => {
+  const el = withFields({ Box: 'Box', Text: 'Text', Input: 'Input', Select: 'Select', Button: 'Button' } as never) as unknown as Record<'Input' | 'Select', (p: unknown) => El>
+  const f = () => undefined
+  const field = (n: El) => n as El
+  const input = field(el.Input({ key: 'name', label: 'Name', value: 'x', placeholder: 'p', onInput: f, onSubmit: f }))
+  expect(input.type).toBe('Box')
+  expect(input.props).toMatchObject({ key: 'name-field', flexDirection: 'column' })
+  expect((input.children as El[]).map(c => c.type)).toEqual(['Text', 'Input'])
+  expect(textOf((input.children as El[])[0])).toBe('Name')
+  expect((input.children as El[])[0]!.props).toMatchObject({ size: 'caption', dimColor: true })
+  // The control keeps its key and props, and has no label of its own.
+  expect((input.children as El[])[1]!.props).toMatchObject({ key: 'name', value: 'x', placeholder: 'p' })
+  expect((input.children as El[])[1]!.props).not.toHaveProperty('label')
+  const options = [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }]
+  const select = field(el.Select({ key: 'model', label: 'Model', value: 'a', options, onSelect: f }))
+  expect(select.props).toMatchObject({ key: 'model-field', flexDirection: 'column' })
+  expect((select.children as El[]).map(c => c.type)).toEqual(['Text', 'Select'])
+  expect(textOf((select.children as El[])[0])).toBe('Model')
+  expect((select.children as El[])[1]!.props).toMatchObject({ key: 'model', value: 'a', options })
+  expect((select.children as El[])[1]!.props).not.toHaveProperty('label')
+  // No label, or an empty one: the control alone, with no Box and no caption.
+  for (const bare of [el.Input({ key: 'name', value: 'x', onInput: f, onSubmit: f }), el.Input({ key: 'name', label: '', value: 'x', onInput: f, onSubmit: f })]) {
+    expect(bare.type).toBe('Input')
+    expect(bare.props).toMatchObject({ key: 'name', value: 'x' })
+    expect(bare.children).toBeUndefined()
+  }
+  const plainSelect = el.Select({ key: 'model', value: 'a', options, onSelect: f })
+  expect(plainSelect.type).toBe('Select')
+  expect(plainSelect.props).toMatchObject({ key: 'model', value: 'a' })
 })

@@ -1,9 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, Hook, Register, RenderChildren, RenderNode } from 'claude-code'
 
-import { applyOp, cleanGraph, isChat, CHAT_ID, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
+import { applyOp, cleanGraph, isChat, CHAT_ID, CHECK_ID, isCheck, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
 import type { Area, Cycle, GEdge, GNode, Graph, Kind, LoopCfg, Op, Path, Team, TeamKind } from './graph'
-import { CANVAS } from './canvas-key'
+import { CANVAS, VERSION } from './canvas-key'
 import type { LiveLoop, LiveStep, PanelUi, Pick, RunRow, Sheet, Zone } from '../types'
 
 // The agent graph builder. The canvas (canvas.tsx) draws the graph and turns
@@ -179,9 +179,11 @@ type ChatAgent = { name: string; busy: boolean }
  * A chat's record. `was`: the records of the Claude Code sessions the app carried this chat on from, which are this
  * chat too and no chats of their own. `agents`: the agents on its graph, and which of them work now. `sids`: the
  * Claude Code sessions it has run as. `forkOf`: the session it was forked from, for a side chat the person made of
- * another chat in the app.
+ * another chat in the app. `spots`: where the person dropped the chat stars (two numbers, the cell) and the moons (one,
+ * the angle round the sun) on this chat's canvas, by their ids on it: kept with this chat and out of the graph.
+ * `talks`: the ids of the chats it exchanged messages with (a cross-session message came from them, or it sent one to them).
  */
-type ChatRec = { v: 1; id: string; title: string; cwd: string; startedAt: number; at: number; status: 'running' | 'idle' | 'ended'; doing?: ChatDoing; first: string; spawned: ChatSpawn[]; was?: string[]; agents?: ChatAgent[]; sids?: string[]; forkOf?: string }
+export type ChatRec = { v: 1; id: string; title: string; cwd: string; startedAt: number; at: number; status: 'running' | 'idle' | 'ended'; doing?: ChatDoing; first: string; spawned: ChatSpawn[]; was?: string[]; agents?: ChatAgent[]; sids?: string[]; forkOf?: string; spots?: Record<string, number[]>; talks?: string[] }
 /** The names a chat goes by in the other chats' records: its id, the sessions it ran as, and the records it took over. */
 const namesOf = (c: ChatRec) => new Set([c.id, ...(c.sids ?? []), ...(c.was ?? [])])
 /** The app's own id of a chat, from its record's: what a link to the chat names. '' for a chat the app gave no id. */
@@ -198,6 +200,11 @@ const CHAT_DAY_MS = 24 * 60 * 60 * 1000
 /** What a chat is doing is written at most this often. */
 const CHAT_DOING_MS = 8000
 const CHAT_MAX = 16
+/** A chat keeps this many dropped places, the newest of them. */
+const SPOTS_MAX = 32
+const SPOT_KEY = /^[A-Za-z0-9-]{1,80}$/
+/** The places the person dropped chat stars and moons at in this session, by id: set at once, ahead of the write to this chat's record. */
+const spots = new Map<string, number[]>()
 let me: ChatRec | undefined
 /** This chat's id, once known (`idNow`). */
 let chatId: string | undefined
@@ -216,16 +223,21 @@ const isNested = (a: string, b: string) => !a || !b || a === b || a.startsWith(`
  * around it (`<system-reminder>` blocks, one cut off too), and, for a chat another started, only its Task part,
  * without the Background before it or the shared notes folder after it.
  */
-function promptOf(text: string): string {
+export function promptOf(text: string): string {
   let t = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/<system-reminder>[\s\S]*$/, '')
+  // Notes from other agents and the app are no one's words; a message from another chat is, so its text stays.
+  for (const tag of ['agent-message', 'task-notification']) t = t.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?</${tag}>`, 'g'), '').replace(new RegExp(`<${tag}\\b[\\s\\S]*$`), '')
+  t = t.replace(/<\/?cross-session-message\b[^>]*>/g, '')
   const task = /(?:^|\n)Task:[ \t]*\n/.exec(t)
   if (task && /(?:^|\n)Background \(from the session that started this one\):/.test(t.slice(0, task.index + 1))) t = t.slice(task.index + task[0].length)
   t = t.replace(/\n\s*Shared notes folder for this group of sessions[\s\S]*$/, '')
   return t.trim()
 }
+/** The id of the chat a cross-session message came from, in a prompt as handed on: '' when it holds none. Dashes only, as ids are kept. */
+const talkerOf = (text: string) => (/<cross-session-message\b[^>]*?\bfrom="(local[_-][A-Za-z0-9_-]{8,64})"/.exec(text)?.[1] ?? '').replace(/[^A-Za-z0-9]+/g, '-')
 const ZONES: readonly Zone[] = ['web', 'terminal', 'files', 'search', 'thinking', 'messaging', 'tasks', 'spawn', 'tools']
 
-function cleanChat(raw: unknown): ChatRec | undefined {
+export function cleanChat(raw: unknown): ChatRec | undefined {
   const o = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
   const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
   if (o.v !== 1 || typeof o.id !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(o.id)) return undefined
@@ -245,11 +257,22 @@ function cleanChat(raw: unknown): ChatRec | undefined {
   const was = idsOf(o.was).slice(0, 8)
   const sids = idsOf(o.sids).slice(-8)
   const forkOf = idsOf([o.forkOf])[0] ?? ''
+  const talks = [...new Set([...idsOf(o.talks), ...idsOf([talkerOf(str(o.first))])])].slice(-16)
   const agents = (Array.isArray(o.agents) ? o.agents : []).slice(0, CHAT_AGENTS).flatMap(x => {
     const q = (typeof x === 'object' && x !== null ? x : {}) as Record<string, unknown>
     return typeof q.name === 'string' && NAME.test(q.name) ? [{ name: q.name.slice(0, 24), busy: q.busy === true }] : []
   })
-  return { v: 1, id: o.id, title, cwd: str(o.cwd).slice(0, 400), startedAt: num(o.startedAt), at: num(o.at), status, ...(doing ? { doing } : {}), first, spawned, ...(was.length ? { was } : {}), ...(agents.length ? { agents } : {}), ...(sids.length ? { sids } : {}), ...(forkOf ? { forkOf } : {}) }
+  // Dropped places: a key as an id on the canvas, one or two finite numbers of a size a canvas has; the newest kept.
+  const kept = Object.entries(typeof o.spots === 'object' && o.spots !== null && !Array.isArray(o.spots) ? (o.spots as Record<string, unknown>) : {})
+    .flatMap(([k, v]) => (SPOT_KEY.test(k) && Array.isArray(v) && (v.length === 1 || v.length === 2) && v.every(n => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 1000) ? [[k, v as number[]] as const] : []))
+    .slice(-SPOTS_MAX)
+  return { v: 1, id: o.id, title, cwd: str(o.cwd).slice(0, 400), startedAt: num(o.startedAt), at: num(o.at), status, ...(doing ? { doing } : {}), first, spawned, ...(was.length ? { was } : {}), ...(agents.length ? { agents } : {}), ...(sids.length ? { sids } : {}), ...(forkOf ? { forkOf } : {}), ...(talks.length ? { talks } : {}), ...(kept.length ? { spots: Object.fromEntries(kept) } : {}) }
+}
+
+/** The places kept with the ones just dropped added, a place dropped again taking the newest seat; at most SPOTS_MAX. */
+function withSpots(was: Record<string, number[]> | undefined, add: Record<string, number[]>): Record<string, number[]> {
+  const rest = Object.entries(was ?? {}).filter(([k]) => !(k in add))
+  return Object.fromEntries([...rest, ...Object.entries(add)].slice(-SPOTS_MAX))
 }
 
 /**
@@ -499,8 +522,14 @@ function isStartOf(s: ChatSpawn, c: ChatRec): boolean {
   return first.includes(brief.slice(0, 80)) || brief.includes(first.slice(0, 80))
 }
 
+/** Whether an id names a chat: any id it has gone by (its own, its sessions', the records it took over), as the app, a record or a bare uuid writes it. */
+const slugOf = (id: string) => id.replace(/[^A-Za-z0-9]+/g, '-').replace(/^local-/i, '').toLowerCase()
+export const sameChat = (ref: string, c: ChatRec) => {
+  const r = slugOf(ref)
+  return r !== '' && [...namesOf(c)].some(n => slugOf(n) === r)
+}
 /** Whether a chat is the one a spawn's answer named: the app's id for the chat it started. */
-const isRefOf = (s: ChatSpawn, c: ChatRec) => /^local/i.test(s.ref) && s.ref.replace(/[^A-Za-z0-9]+/g, '-') === c.id
+const isRefOf = (s: ChatSpawn, c: ChatRec) => /^local/i.test(s.ref) && sameChat(s.ref, c)
 /** Whether another chat started this one: one of its spawns names it, or holds the brief it began with. */
 const isStarted = (every: ChatRec[], c: ChatRec) => every.some(p => p.id !== c.id && p.spawned.some(s => isRefOf(s, c) || isStartOf(s, c)))
 
@@ -517,9 +546,10 @@ type ChatShown = { node: string; title: string; word: string; rec?: ChatRec; spa
 
 /**
  * The chats linked to this one, as nodes and lines beside the agents: the chat that started this one, the ones it
- * started and the ones they started, and proposals not started yet. This chat is the sun.
+ * started and the ones they started, and proposals not started yet. This chat is the sun. A chat the person dropped
+ * somewhere (`spots`, by node id) goes there, or the free place nearest it; the chats it started follow it.
  */
-function chatLayer(g: Graph, every: ChatRec[], selfId: string, now: number): { nodes: GNode[]; edges: GEdge[]; shown: ChatShown[] } {
+export function chatLayer(g: Graph, every: ChatRec[], selfId: string, now: number, spots: Record<string, number[]> = {}): { nodes: GNode[]; edges: GEdge[]; shown: ChatShown[] } {
   const hub = g.nodes.find(isHub)
   const out = { nodes: [] as GNode[], edges: [] as GEdge[], shown: [] as ChatShown[] }
   if (!hub) return out
@@ -532,7 +562,7 @@ function chatLayer(g: Graph, every: ChatRec[], selfId: string, now: number): { n
   const low = Math.max(hub.y, ...g.nodes.filter(n => Math.abs(n.x - hub.x) <= 44).map(n => n.y))
   const byId = new Map(list.map(c => [c.id, c]))
   // Who started whom: the newest spawn of another chat whose brief this chat began with.
-  const parentOf = new Map<string, { by: string; spawn: ChatSpawn }>()
+  const parentOf = new Map<string, { by: string; spawn: ChatSpawn; how?: string }>()
   const claimed = new Set<ChatSpawn>()
   for (const c of list) {
     let best: { by: string; spawn: ChatSpawn } | undefined
@@ -563,6 +593,21 @@ function chatLayer(g: Graph, every: ChatRec[], selfId: string, now: number): { n
       claimed.add(best.spawn)
     }
   }
+  // A chat still without one: the earlier chat it exchanged messages with, in either direction, where that links no loop.
+  const talksTo = (a: ChatRec, b: ChatRec) => (a.talks ?? []).some(t => sameChat(t, b))
+  const isBelow = (id: string, top: string) => {
+    for (let at: string | undefined = id, n = 0; at && n <= list.length; at = parentOf.get(at)?.by, n++) if (at === top) return true
+    return false
+  }
+  for (const c of [...list].sort((a, b) => a.startedAt - b.startedAt || (a.id < b.id ? -1 : 1))) {
+    if (parentOf.has(c.id)) continue
+    let best: ChatRec | undefined
+    for (const p of list) {
+      if (p.id === c.id || !(p.startedAt < c.startedAt || (p.startedAt === c.startedAt && p.id < c.id)) || !(talksTo(c, p) || talksTo(p, c)) || isBelow(p.id, c.id)) continue
+      if (!best || p.startedAt > best.startedAt) best = p
+    }
+    if (best) parentOf.set(c.id, { by: best.id, spawn: { title: '', brief: '', at: c.startedAt, ref: '', isProposed: false }, how: 'messages' })
+  }
   const kids = new Map<string, string[]>()
   for (const [c, { by }] of parentOf) kids.set(by, [...(kids.get(by) ?? []), c])
   if (!byId.has(selfId)) return out
@@ -582,6 +627,8 @@ function chatLayer(g: Graph, every: ChatRec[], selfId: string, now: number): { n
   const word = (c: ChatRec) => (c.status === 'ended' ? 'closed' : c.status === 'running' && now - c.at < 10 * 60_000 ? 'working' : 'idle')
   const put = (key: string, title: string, model: string, x: number, y: number) => {
     const agent = chatName(title)
+    const kept = spots[key]
+    if (kept?.length === 2) [x, y] = kept as [number, number]
     const at = freeSpot(placed, Math.round(x), Math.max(MIN_Y, Math.round(y)), agent)
     const n: GNode = { id: key, agent, x: at.x, y: at.y, model, kind: 'chat' }
     placed.nodes.push(n)
@@ -605,7 +652,7 @@ function chatLayer(g: Graph, every: ChatRec[], selfId: string, now: number): { n
         if (k.rec.id === selfId) return
         const s = parentOf.get(k.rec.id)?.spawn
         const n = put(nodeOf(k.rec.id), chatTitle(k.rec, s), word(k.rec), cx, cy)
-        out.edges.push({ id: `ce-${n.id.slice(CHAT_ID.length)}`, from: here.id, to: n.id, text: 'started' })
+        out.edges.push({ id: `ce-${n.id.slice(CHAT_ID.length)}`, from: here.id, to: n.id, text: parentOf.get(k.rec.id)?.how ?? 'started' })
         out.shown.push({ node: n.id, title: chatTitle(k.rec, s), word: word(k.rec), rec: k.rec, ...(s ? { spawn: s } : {}), parent: here.id, parentTitle: isSelf ? 'this chat' : chatTitle(c), isMe: false })
         if (depth < 3) walk(k.rec.id, depth + 1, n.x, n.y)
       } else {
@@ -628,7 +675,7 @@ function chatLayer(g: Graph, every: ChatRec[], selfId: string, now: number): { n
       const up = parentOf.get(id)
       const n = put(nodeOf(id), chatTitle(c, up?.spawn), word(c), below.x, below.y - 12)
       const child = below.id === HUB ? selfId : chain[chain.indexOf(id) - 1]!
-      out.edges.push({ id: `ce-${nodeOf(child).replace(CHAT_ID, '') || 'me'}-up`, from: n.id, to: below.id, text: child === selfId && id === madeOf ? 'side chat' : 'started' })
+      out.edges.push({ id: `ce-${nodeOf(child).replace(CHAT_ID, '') || 'me'}-up`, from: n.id, to: below.id, text: child === selfId && id === madeOf ? 'side chat' : parentOf.get(child)?.how ?? 'started' })
       out.shown.push({ node: n.id, title: chatTitle(c, up?.spawn), word: word(c), rec: c, ...(up ? { spawn: up.spawn } : {}), isMe: false })
       below = n
     }
@@ -641,7 +688,7 @@ function chatLayer(g: Graph, every: ChatRec[], selfId: string, now: number): { n
         const c = byId.get(k)!
         const s = parentOf.get(k)?.spawn
         const m = put(nodeOf(k), chatTitle(c, s), word(c), n.x + (i + 1) * 22, n.y + 6)
-        out.edges.push({ id: `ce-${m.id.slice(CHAT_ID.length)}`, from: n.id, to: m.id, text: 'started' })
+        out.edges.push({ id: `ce-${m.id.slice(CHAT_ID.length)}`, from: n.id, to: m.id, text: parentOf.get(k)?.how ?? 'started' })
         out.shown.push({ node: m.id, title: chatTitle(c, s), word: word(c), rec: c, ...(s ? { spawn: s } : {}), parent: n.id, parentTitle: chatTitle(byId.get(id)!), isMe: false })
       })
     }
@@ -694,6 +741,17 @@ async function heardSpawn($: Api, f: Record<string, unknown>, ran: unknown) {
   await tellChats($, c => ({ ...c, spawned: [...c.spawned, { title: title.slice(0, 80), brief: brief.slice(0, 600), at, ref, isProposed }] }))
 }
 
+/** The tools that send a message to another chat, and the field of their input that names it. */
+const MESSAGE_TOOL = /^(?:SendMessage|mcp__ccd_session_mgmt__send_message)$/
+/** This chat sent a message to a chat: the chat is added to the ones this chat talks with, kept in its file. */
+async function heardTalk($: Api, f: Record<string, unknown>) {
+  const input = (typeof f.input === 'object' && f.input !== null ? f.input : f) as Record<string, unknown>
+  const to = str(f.tool) === 'SendMessage' ? str(input.to) : str(input.session_id)
+  if (!/^local[_-]/.test(to)) return
+  const id = to.replace(/[^A-Za-z0-9]+/g, '-').slice(0, 64)
+  await tellChats($, c => ((c.talks ?? []).includes(id) ? c : { ...c, talks: [...(c.talks ?? []), id].slice(-16) }))
+}
+
 /** Draws the pane again when another chat wrote its file, or a side chat or a helper of this one started, ended or left. */
 function watchChats($: Api) {
   chatTimer?.cancel()
@@ -710,8 +768,9 @@ function watchChats($: Api) {
       .catch(() => undefined)
     void (async () => {
       const agents = await $.agent.list()
-      if (sides.size === 0 && helpers.size === 0 && !agents.some(isAtWork)) return
+      if (sides.size === 0 && helpers.size === 0 && checks.size === 0 && !agents.some(isAtWork)) return
       const at = Number(await $.clock.now()) || 0
+      pruneChecks(at)
       if (liveSig(sidesNow(agents, at), helpersNow(agents, at, planetOfType((await current($)).graph))) !== liveDrawn) $.ui.invalidate('ui.render')
     })().catch(() => undefined)
   })
@@ -808,6 +867,8 @@ const HELPER_MAX = 6
 const SUB_ID = 'sub-'
 /** The wheel over the canvas, for the canvas to zoom by about the pointer's cell: `n` counts the turns. */
 let wheel: { n: number; by: number; x: number; y: number } | undefined
+/** The toolbar's newest press for the canvas to act on (zoom, fit, the 3D view): `n` counts the presses. */
+let pressed: { n: number; act: 'zoomIn' | 'zoomOut' | 'fit' | 'orbit' } | undefined
 /** The first row of the pane's body the window shows, and where the canvas is in the pane's rows, as last drawn. */
 let paneTop = 0
 let canvasAt = { top: 1, rows: 0 }
@@ -2004,7 +2065,8 @@ function helpersNow(agents: Loops, nowMs: number, isPlanet: (type: string) => bo
   return [...helpers.values()].sort((a, b) => a.at - b.at).slice(-HELPER_MAX)
 }
 /** Which side chats and helpers this session has and which of them work, as one string: the pane is drawn again when it changes. */
-const liveSig = (list: Side[], hs: Helper[]) => [...list.map(side => `${side.id}:${side.busy ? 1 : 0}`), '|', ...hs.map(h => `${h.id}:${h.busy ? 1 : 0}`)].join(',')
+const liveSig = (list: Side[], hs: Helper[]) =>
+  [...list.map(side => `${side.id}:${side.busy ? 1 : 0}`), '|', ...hs.map(h => `${h.id}:${h.busy ? 1 : 0}`), '|', ...[...checks.values()].map(c => `${c.n}:${c.phase}:${c.round}:${c.implId}:${c.verifierId ?? ''}`)].join(',')
 
 async function canvasProps($: Api, d: Doc) {
   const u = await read($, ui)
@@ -2046,6 +2108,7 @@ async function canvasProps($: Api, d: Doc) {
   const idOfType = (type: string) => byName.get(type) ?? byName.get(type.slice(type.lastIndexOf(':') + 1))
   // Side chats, forks of this chat the person made, circle the sun as moons: moving while they work, still for a while after.
   const nowAt = Number(await $.clock.now().catch(() => 0)) || 0
+  pruneChecks(nowAt)
   let circling = sidesNow(agents, nowAt)
   // Helpers, the subagents the main chat started that are no agents of the graph, are planets by the sun for as long.
   const around = helpersNow(agents, nowAt, planetOfType(d.graph))
@@ -2069,8 +2132,11 @@ async function canvasProps($: Api, d: Doc) {
   // The other chats linked to this one, beside the agents: their planets, who started whom, and what each is doing.
   let graph = forCanvas(d.graph)
   const minis: Record<string, { label: string; busy: boolean }[]> = {}
+  // Where the person dropped chat stars and moons: this chat's record, and what was dropped since it was last written.
+  let kept: Record<string, number[]> = Object.fromEntries(spots)
   try {
     const self = await meNow($)
+    kept = { ...self.spots, ...kept }
     const { list } = await readChats($)
     const now = Number(await $.clock.now())
     // The sun is lit for the whole of this chat's turn, from the prompt to the reply, not only while a tool runs.
@@ -2091,7 +2157,7 @@ async function canvasProps($: Api, d: Doc) {
       const does = busy && c.doing ? `${c.doing.verb}${c.doing.target ? ` ${c.doing.target}` : ''}` : ''
       circling.push({ id: `c${c.id.replace(/^local-/, '')}`, label: oneLine(chatTitle(c), 40), at: c.startedAt, busy, doneAt: 0, brief: c.first, chat: c.id, ...(does ? { doing: does } : {}) })
     }
-    const layer = chatLayer(d.graph, all, self.id, now)
+    const layer = chatLayer(d.graph, all, self.id, now, kept)
     chatsShown = new Map(layer.shown.map(c => [c.node, c]))
     if (layer.nodes.length) {
       graph = { ...graph, nodes: [...graph.nodes, ...layer.nodes], edges: [...graph.edges, ...layer.edges] }
@@ -2130,6 +2196,20 @@ async function canvasProps($: Api, d: Doc) {
     }
     graph = placed
   }
+  // The verifier loop at work, a loop between the implementer's planet and its verifier's, drawn only: a finished check
+  // stays a short while, lit as it ended, then drops. The lines of an existing pair are the ones lit; where one is
+  // missing a line of its own is added to this drawing (never saved, no undo step) that nobody can edit.
+  if (checks.size > 0) {
+    const planet = planetOfType(d.graph)
+    const nodeOf = (id: string | undefined, type: string) => {
+      const h = id ? helpers.get(id) : undefined
+      return h && (h.twin || !planet(type)) ? subId(h) : idOfType(type)
+    }
+    const got = checkLines([...checks.values()], graph, nodeOf)
+    Object.assign(states, got.states)
+    active.push(...got.active)
+    if (got.edges.length > 0) graph = { ...graph, edges: [...graph.edges, ...got.edges] }
+  }
   return {
     graph,
     ack: { nonce: lastNonce, seq: acked.get(lastNonce) ?? 0, log: logged.get(lastNonce) ?? 0 },
@@ -2147,14 +2227,88 @@ async function canvasProps($: Api, d: Doc) {
     states,
     waiting,
     live: doing,
-    moons: circling.map(side => ({ id: moonId(side), label: side.label, busy: side.busy })),
+    moons: circling.map(side => {
+      const rest = kept[moonId(side)]
+      return { id: moonId(side), label: side.label, busy: side.busy, ...(rest?.length === 1 ? { a: rest[0] } : {}) }
+    }),
     minis,
     ...(wheel ? { zoom: wheel } : {}), ...(fullRows > 0 ? { full: fullRows } : {}),
+    ...(pressed ? { act: pressed } : {}),
+  }
+}
+
+/**
+ * A move of chat stars and helpers: drawings that are no part of the graph, so no undo step. A helper rests where it
+ * is let go, and a chat star is kept at once for the next drawing and added to `dropped`, for this chat's record.
+ * Returns what was placed, and the ids that name nothing here.
+ */
+function placeDrawn(to: { id: string; x: number; y: number }[], dropped: Record<string, number[]>): { placed: typeof to; gone: string[] } {
+  const placed: typeof to = []
+  const gone: string[] = []
+  for (const m of to) {
+    if (m.id.startsWith(SUB_ID)) {
+      const h = [...helpers.values()].find(x => subId(x) === m.id)
+      if (!h) gone.push(m.id)
+      else {
+        h.x = m.x
+        h.y = m.y
+        placed.push(m)
+      }
+    } else if (SPOT_KEY.test(m.id)) {
+      spots.delete(m.id)
+      spots.set(m.id, [m.x, m.y])
+      dropped[m.id] = [m.x, m.y]
+      placed.push(m)
+    } else gone.push(m.id)
+  }
+  return { placed, gone }
+}
+
+/** The angles the canvas says the person dragged moons to, those that changed: kept as a moon's place, one number. */
+function placeMoons(raw: unknown, dropped: Record<string, number[]>) {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return
+  for (const [id, a] of Object.entries(raw as Record<string, unknown>).slice(0, 64)) {
+    if (!id.startsWith(SIDE_ID) || !SPOT_KEY.test(id) || typeof a !== 'number' || !Number.isFinite(a) || Math.abs(a) > 7) continue
+    const was = spots.get(id) ?? me?.spots?.[id]
+    if (was?.length === 1 && Math.abs(was[0]! - a) < 1e-9) continue
+    spots.delete(id)
+    spots.set(id, [a])
+    dropped[id] = [a]
+  }
+  // The session's own map holds no more than the record does.
+  while (spots.size > SPOTS_MAX) spots.delete(spots.keys().next().value!)
+}
+
+/**
+ * An op without the check loop's lines: they are drawn from the verifier loop, never deleted, wired, reversed, relabelled or
+ * given loop settings. An op that is only about them is refused.
+ */
+function withoutCheck(op: Op): Op | undefined {
+  switch (op.t) {
+    case 'connect':
+      return isCheck(op.edge) ? undefined : op
+    case 'edge':
+      return isCheck(op) ? undefined : op
+    case 'loop':
+      return op.key.split('+').some(k => isCheck({ id: k })) ? undefined : op
+    case 'del': {
+      const edges = op.edges.filter(id => !isCheck({ id }))
+      if (edges.length === op.edges.length) return op
+      return op.nodes.length || edges.length || op.teams?.length || op.paths?.length ? { ...op, edges } : undefined
+    }
+    case 'put':
+      return op.edges.some(isCheck) ? { ...op, edges: op.edges.filter(e => !isCheck(e)), loops: Object.fromEntries(Object.entries(op.loops).filter(([k]) => !k.split('+').some(i => isCheck({ id: i })))) } : op
+    case 'batch': {
+      const ops = op.ops.map(withoutCheck)
+      return ops.every(o => o !== undefined) ? op : undefined
+    }
+    default:
+      return op
   }
 }
 
 async function heard($: Api, data: unknown) {
-  const msg = (typeof data === 'object' && data !== null ? data : {}) as { nonce?: unknown; ops?: unknown; sel?: unknown; view?: unknown; log?: unknown; scene?: unknown }
+  const msg = (typeof data === 'object' && data !== null ? data : {}) as { nonce?: unknown; ops?: unknown; sel?: unknown; view?: unknown; log?: unknown; scene?: unknown; moonAt?: unknown }
   const nonce = str(msg.nonce)
   const v = (msg.view ?? {}) as Record<string, unknown>
   const at = [v.x0, v.y0, v.x1, v.y1].map(Number)
@@ -2188,12 +2342,34 @@ async function heard($: Api, data: unknown) {
   }
   logged.set(nonce, heardLog)
   const now = Number(await $.clock.now().catch(() => NaN))
+  // Places dropped in this message, written to this chat's record once.
+  const dropped: Record<string, number[]> = {}
   for (const item of Array.isArray(msg.ops) ? msg.ops.slice(0, 500) : []) {
     const seq = (item as { seq?: unknown }).seq
     if (typeof seq !== 'number' || !Number.isInteger(seq) || seq <= seen) continue
     seen = seq
     const raw = (item as { op?: unknown }).op
-    const op = validOp(raw)
+    let op = validOp(raw)
+    if (op) {
+      const kept = withoutCheck(op)
+      if (!kept) {
+        lines.push(`op ${seq} ${opLine(op)} refused: the check loop is drawn while a verifier checks, and cannot be edited`)
+        continue
+      }
+      op = kept
+    }
+    if (op?.t === 'move') {
+      // Chat stars and helpers are placed apart from the graph, with a line of their own; the rest moves as ever.
+      const drawn = op.to.filter(m => m.id.startsWith(CHAT_ID) || m.id.startsWith(SUB_ID))
+      if (drawn.length > 0) {
+        const { placed, gone } = placeDrawn(drawn, dropped)
+        if (placed.length) lines.push(`op ${seq} ${opLine({ t: 'move', to: placed })} placed, kept with this chat and not in the graph, no undo step`)
+        if (gone.length) lines.push(`op ${seq} move ${gone.join(',')} refused: it names what is gone`)
+        const rest = op.to.filter(m => !drawn.includes(m))
+        if (rest.length === 0) continue
+        op = { t: 'move', to: rest }
+      }
+    }
     if (!op) {
       const t = str((raw as { t?: unknown } | null)?.t).slice(0, 20) || '?'
       lines.push(`op ${seq} ${t} refused: not an op the canvas may send, or malformed`)
@@ -2216,6 +2392,8 @@ async function heard($: Api, data: unknown) {
       lines.push(`op ${seq} ${opLine(op)} applied`)
     } else lines.push(`op ${seq} ${opLine(op)} refused: it changes nothing here (already so, or it names what is gone)`)
   }
+  placeMoons(msg.moonAt, dropped)
+  if (Object.keys(dropped).length > 0) await tellChats($, c => ({ ...c, spots: withSpots(c.spots, dropped) })).catch(() => undefined)
   await log($, lines)
   acked.set(nonce, seen)
   lastNonce = nonce
@@ -2269,18 +2447,52 @@ const firstField = (sel: Pick) =>
 const tilde = (p: Paths, file: string) => (p.home && file.startsWith(`${p.home}/`) ? `~${file.slice(p.home.length)}` : file)
 
 /** The pieces every sheet is made of: its title with the ✕ that closes it, a muted section head, a row, a toggle. */
+/**
+ * The element table with each labelled field's label drawn above it, small, as the app's own forms have it. A label
+ * drawn beside a field squeezes the field and pushes a narrow card sideways.
+ */
+export function withFields(el: El): El {
+  const { Box, Text, Input, Select } = el
+  const above = (key: string, label: string, field: RenderNode) => (
+    <Box key={`${key}-field`} flexDirection="column">
+      <Text key={`${key}-label`} size="caption" dimColor>
+        {label}
+      </Text>
+      {field}
+    </Box>
+  )
+  const input = (props: Parameters<El['Input']>[0]) => {
+    const { label, ...rest } = props
+    return label ? above(props.key, label, <Input {...rest} />) : <Input {...props} />
+  }
+  const select = (props: Parameters<El['Select']>[0]) => {
+    const { label, ...rest } = props
+    return label ? above(props.key, label, <Select {...rest} />) : <Select {...props} />
+  }
+  return { ...el, Input: input as unknown as El['Input'], Select: select as unknown as El['Select'] }
+}
+
 function kit($: Api, el: El) {
   const { Box, Text, Button } = el
+  // Sentence case, as the app labels its own lists ("Running", "Finished").
   const label = (t: string) => (
     <Text size="caption" weight="semibold" dimColor>
-      {t.toUpperCase()}
+      {t}
     </Text>
   )
   return {
-    head: (t: string) => (
-      <Box justifyContent="space-between" alignItems="center">
-        {label(t)}
-        <Button key="close" label="✕" plain dimColor role="dismiss" onPress={() => bump($, { sheet: 'none' })} />
+    /** The card's top: what it is (small), its name (bold, wrapped) when given, and the close button. */
+    head: (kind: string, title?: string) => (
+      <Box key="head" justifyContent="space-between" alignItems="flex-start" gap={1}>
+        <Box key="head-text" flexDirection="column" flexShrink={1}>
+          {label(kind)}
+          {title !== undefined && title !== '' && (
+            <Text key="head-title" bold wrap="wrap">
+              {title}
+            </Text>
+          )}
+        </Box>
+        <Button key="close" label="Close" plain dimColor role="dismiss" onPress={() => bump($, { sheet: 'none' })} />
       </Box>
     ),
     section: (t: string, ...kids: RenderChildren[]) => (
@@ -2315,7 +2527,7 @@ function addSheet($: Api, el: El, d: Doc, p: Paths, mine: string[]): RenderNode 
   const bench = BENCH.filter(seat => !onCanvas.some(n => n.agent === seat.name))
   return (
     <Box flexDirection="column" gap={1}>
-      {k.head('Add')}
+      {k.head('Add agents')}
       {k.row(
         <Button key="add-blank" label="Blank agent" variant="secondary" onPress={() => addBlank($)} />,
         <Button key="add-verifier" label="Verifier" variant="secondary" onPress={() => addVerifier($)} />,
@@ -2325,9 +2537,9 @@ function addSheet($: Api, el: El, d: Doc, p: Paths, mine: string[]): RenderNode 
         <Select key="bring-in" value="" options={[{ value: '', label: 'Bring in…' }, ...bench.map(seat => ({ value: seat.name, label: `${seat.name} · ${seat.group}` }))]} onSelect={v => (v ? bringIn($, v) : undefined)} />
       )}
       {k.row(
-        <Button key="add-all" label="◎ Your whole setup" variant="primary" onPress={() => void mapSystem($)} />,
+        <Button key="add-all" label="Your whole setup" variant="primary" onPress={() => void mapSystem($)} />,
         <Button key="add-mine" label="Your agents" variant="secondary" onPress={() => addAgents($, 'add-mine')} />,
-        <Button key="import" label="The team" variant="secondary" onPress={() => addAgents($, 'import')} />,
+        <Button key="import" label="The default team" variant="secondary" onPress={() => addAgents($, 'import')} />,
       )}
     </Box>
   )
@@ -2386,7 +2598,7 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
     if (es.length === 0) return <Text dimColor>None</Text>
     return es.map(e => {
       const peer = dir === 'in' ? e.from : e.to
-      const text = `${peer === n.id ? '↻ itself' : who(d, peer)}${e.text ? ` · ${clip(e.text, 48)}` : ''}`
+      const text = `${peer === n.id ? 'itself' : who(d, peer)}${e.text ? ` · ${clip(e.text, 48)}` : ''}`
       return <Button key={`${dir}-${e.id}`} label={text} plain onPress={() => pickNode($, peer)} />
     })
   }
@@ -2452,17 +2664,17 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
       {k.section(
         'Role',
         <Input key={`when-${n.id}`} label="Use when" rows={2} value={n.when ?? ''} placeholder="The work Claude Code sends this agent" onSubmit={v => edit($, { t: 'node', id: n.id, when: v.trim().slice(0, WHEN_MAX) })} />,
-        <Box key="team-row" gap={1} flexWrap="wrap" alignItems="center">
-          <Select key="group" value={n.group ?? ''} options={[{ value: '', label: 'No group' }, ...groupsOf(g, n.group).map(v => ({ value: v, label: v }))]} onSelect={v => edit($, { t: 'node', id: n.id, group: v })} />
-          <Select key="pool" value={String(n.pool ?? 1)} options={Array.from({ length: POOL_MAX }, (_, i) => ({ value: String(i + 1), label: i === 0 ? 'One at a time' : `×${i + 1} at once` }))} onSelect={v => edit($, { t: 'node', id: n.id, pool: Number(v) > 1 ? Number(v) : 0 })} />
-          <Select key="up" value={n.up ?? ''} options={[{ value: '', label: 'Stuck: nobody' }, ...ups.map(o => ({ value: o, label: `Stuck → ${o}` }))]} onSelect={v => edit($, { t: 'node', id: n.id, up: v })} />
+        <Box key="team-row" gap={1} flexWrap="wrap" alignItems="flex-start">
+          <Select key="group" label="Group" value={n.group ?? ''} options={[{ value: '', label: 'None' }, ...groupsOf(g, n.group).map(v => ({ value: v, label: v }))]} onSelect={v => edit($, { t: 'node', id: n.id, group: v })} />
+          <Select key="pool" label="Runs at once" value={String(n.pool ?? 1)} options={Array.from({ length: POOL_MAX }, (_, i) => ({ value: String(i + 1), label: i === 0 ? 'One' : `Up to ${i + 1}` }))} onSelect={v => edit($, { t: 'node', id: n.id, pool: Number(v) > 1 ? Number(v) : 0 })} />
+          <Select key="up" label="If stuck, hand to" value={n.up ?? ''} options={[{ value: '', label: 'Nobody' }, ...ups.map(o => ({ value: o, label: o }))]} onSelect={v => edit($, { t: 'node', id: n.id, up: v })} />
         </Box>,
       )}
       {k.section(
         'Loops and hand-offs',
         <Box key="build-row" flexDirection="column" gap={1}>
           <Box key="loop-self-row">
-            <Button key="loop-self" label={g.edges.some(e => e.from === n.id && e.to === n.id) ? '↻ Its work loop' : '↻ Work loop on itself'} variant="secondary" onPress={() => makeLoop($, n.id)} />
+            <Button key="loop-self" label={g.edges.some(e => e.from === n.id && e.to === n.id) ? 'Open its work loop' : 'Add a work loop on itself'} variant="secondary" onPress={() => makeLoop($, n.id)} />
           </Box>
           {others.length > 0 && (
             <Select key="loop-with" label="Review loop with" value="" options={[{ value: '', label: 'Pick an agent…' }, ...others.map(o => ({ value: o.id, label: o.agent }))]} onSelect={v => (v ? makeLoop($, n.id, v) : undefined)} />
@@ -2544,7 +2756,7 @@ function pathDetails($: Api, el: El, d: Doc, id: string): RenderNode {
       {text.length > PATH_TEXT * 0.9 && <Text color={text.length > PATH_TEXT ? WARN : undefined} dimColor={text.length <= PATH_TEXT}>{`${thousands(text.length)} of ${thousands(PATH_TEXT)}`}</Text>}
       {k.toggle('path-command', isOn, 'Use as /command', () => toggleCommand($, id))}
       {isOn && (
-        <Input key="command-name" label="/" value={f.command ?? p.command} placeholder={commandOf(p.name) || 'ship-it'} onInput={keep('command')} onSubmit={v => nameCommand($, id, v)} />
+        <Input key="command-name" label="Slash command" value={f.command ?? p.command} placeholder={commandOf(p.name) || 'ship-it'} onInput={keep('command')} onSubmit={v => nameCommand($, id, v)} />
       )}
       {p.command !== '' && k.hint(`/${p.command} <goal> runs this path from the prompt. Its file is in Claude Code's commands folder.`)}
       {said.map(n => (
@@ -2931,7 +3143,7 @@ function blocksSection($: Api, el: El, d: Doc, fid: string | undefined, agents: 
             <Box key={`bk-moves-${addr}`} gap={2}>
               {i > 0 && <Button key={`bk-up-${addr}`} label="↑ Up" plain dimColor onPress={() => move(at, -1)} />}
               {i < count - 1 && <Button key={`bk-down-${addr}`} label="↓ Down" plain dimColor onPress={() => move(at, 1)} />}
-              <Button key={`bk-del-${addr}`} label="✕ Remove" plain dimColor onPress={() => drop(at)} />
+              <Button key={`bk-del-${addr}`} label="Remove" plain dimColor onPress={() => drop(at)} />
             </Box>
           </Box>
         )}
@@ -3247,7 +3459,7 @@ function teamDetails($: Api, el: El, d: Doc, id: string): RenderNode {
             {t.members.map(m => (
               <Box alignItems="center">
                 <Text>{who(d, m)}</Text>
-                <Button key={`unmember-${m}`} label="✕" plain dimColor onPress={() => put({ ...t, members: t.members.filter(x => x !== m) })} />
+                <Button key={`unmember-${m}`} label="Remove" plain dimColor onPress={() => put({ ...t, members: t.members.filter(x => x !== m) })} />
               </Box>
             ))}
           </Box>
@@ -3347,143 +3559,245 @@ async function viewAgent($: Api, agentId?: string) {
   if ('deny' in got && got.deny) await say($, `Could not show it here: ${oneLine(String(got.deny), 80)}`)
 }
 
-/** A side chat, picked on the canvas: what it was asked, whether it still works, the way to open it, and the other side chats. */
-/**
- * The way to another chat of the app. A pane can hold no link to one (the app draws it as plain text) and no call
- * opens one, so the way is Claude: the request goes in the prompt box, in the person's sight, and is sent only when
- * they send it. Where the app takes no text in its prompt box, the note says where the chat is.
- */
-async function askOpen($: Api, title: string, app: string): Promise<void> {
-  const text = `Open the side chat “${oneLine(title, 60)}” (#${app}) beside this chat, or give me its link.`
-  const got = await $.prompt.fill({ text, mode: 'append' }).catch(() => undefined)
-  await say($, got?.isFilled ? 'In the prompt box: send it and Claude opens that side chat.' : `The prompt box took no text here. That side chat is in the sidebar as “${oneLine(title, 40)}”.`)
+/** A chat of the app as its id is written, `local_` and a uuid: only such an id goes into a link or a call. */
+const APP_ID = /^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+type AnyToolCall = Parameters<Api['tool']['call']>[0]
+
+/** The app's id of a chat shown on the canvas: from its record's ids, or from the answer of the call that started it. */
+function appOf(c: { rec?: ChatRec; spawn?: ChatSpawn }): string {
+  for (const id of [c.rec?.id ?? '', ...(c.rec?.sids ?? [])]) {
+    const app = appIdOf(id)
+    if (APP_ID.test(app)) return app
+  }
+  const ref = c.spawn?.ref ?? ''
+  return APP_ID.test(ref) ? ref : ''
 }
 
+/** One of the desktop app's own tools, called on the person's press: whether it did it, and its answer or refusal as text. */
+async function appTool($: Api, tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; text: string }> {
+  try {
+    const got = await $.tool.call({ tool, ...args } as unknown as AnyToolCall)
+    if (got.deny !== undefined) return { ok: false, text: String(got.deny) }
+    const text = typeof got.text === 'string' ? got.text : JSON.stringify(got.result ?? '')
+    return { ok: got.isError !== true, text }
+  } catch (err) {
+    return { ok: false, text: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/**
+ * Opens another chat of the app, on the person's press. Beside this one: the app's window tool, which takes only a chat
+ * this one started. Otherwise, or when that is refused: the chat's own app link (from the app's session tool), handed
+ * to the system, which hands it to the app as a click on the chat's row in the sidebar does.
+ */
+export async function openChat($: Api, app: string, title: string, beside: boolean): Promise<void> {
+  const name = `“${oneLine(title, 40)}”`
+  if (!APP_ID.test(app)) return void (await say($, `${name} has no id in the app yet, so open it from the sidebar.`))
+  let note = ''
+  if (beside) {
+    const got = await appTool($, 'mcp__ccd_window__open_session_in', { session_id: app, target: 'split' })
+    if (got.ok && !/refus|cannot|can't|not on screen|no-op|nothing|only/i.test(got.text)) return void (await say($, `${name} is open beside this chat.`))
+    note = ' The app puts only the chats this one started beside it.'
+  }
+  const asked = await appTool($, 'mcp__ccd_session_mgmt__get_session', { session_id: app })
+  const link = /"link"\s*:\s*"(claude:\/\/[^"\s]{1,300})"/.exec(asked.text)?.[1] ?? `claude://claude.ai/epitaxy/${app}`
+  for (const argv of [['open', link], ['xdg-open', link]]) {
+    const ran = await $.process.run(argv, { timeoutMs: 8000 }).catch(() => undefined)
+    if (ran && ran.exitCode === 0) return void (await say($, `Opened ${name}.${note}`))
+  }
+  await say($, `Could not open ${name} from here. It is in the app's sidebar under that name.`)
+}
+
+/** How long ago, in a few words. */
+const ago = (ms: number) => {
+  const m = Math.round(Math.max(0, ms) / 60000)
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`
+}
+
+/** A chat's state in plain words, its dot's colour, and what to know about it. */
+function chatState(word: string, doing: string): { text: string; color: string; more: string } {
+  switch (word) {
+    case 'working':
+      return { text: 'Working', color: '#e7a08a', more: doing }
+    case 'proposed':
+      return { text: 'Suggested, not started', color: '#8a7f78', more: 'Start it from its card in the chat that suggested it.' }
+    case 'starting':
+      return { text: 'Starting', color: '#c9a35a', more: '' }
+    case 'started':
+      return { text: 'Started', color: '#c9a35a', more: 'Its status shows here once the Agent graph panel runs in it.' }
+    case 'closed':
+    case 'ended':
+      return { text: 'Closed', color: '#8a7f78', more: '' }
+    default:
+      return { text: 'Idle, waiting for a reply', color: '#7fb07f', more: '' }
+  }
+}
+
+/** The top of a chat's or helper's card: its state with a dot, what it does now, and how it is tied to this chat. */
+function stateLines(el: El, state: { text: string; color: string; more: string }, tie: string): RenderNode {
+  const { Box, Text } = el
+  return (
+    <Box key="state" flexDirection="column">
+      <Text>
+        <Text color={state.color}>● </Text>
+        {state.text}
+      </Text>
+      {state.more !== '' && (
+        <Text dimColor wrap="wrap">
+          {oneLine(state.more, 160)}
+        </Text>
+      )}
+      {tie !== '' && (
+        <Text dimColor wrap="wrap">
+          {tie}
+        </Text>
+      )}
+    </Box>
+  )
+}
+
+/** A side chat, picked on the canvas: its state, a button that opens it, what it was asked, and the other side chats. */
 function sideDetails($: Api, el: El, id: string): RenderNode {
   const { Box, Text, Button } = el
   const k = kit($, el)
   const side = sidesShown.get(id)
-  const word = (s: Side) => (s.busy ? 'working' : s.chat ? 'idle' : 'ended')
-  // The way to a side chat: a request to Claude for a chat of its own, the agent's transcript for one that runs here.
-  const open = (key: string, s: Side, isPicked: boolean): RenderNode | false => {
-    const app = s.chat ? appIdOf(s.chat) : ''
-    if (app) return <Button key={`ask-${key}`} label={isPicked ? 'Ask Claude to open it' : 'Ask to open'} {...(isPicked ? {} : { plain: true as const })} onPress={() => askOpen($, s.label, app)} />
-    if (s.chat) return false
-    return <Button key={`open-${key}`} label={isPicked ? 'Show it here' : 'Show'} plain onPress={() => viewAgent($, s.id)} />
-  }
+  const word = (s: Side) => (s.busy ? 'Working' : s.chat ? 'Idle' : 'Finished')
   const others = [...sidesShown].filter(([key]) => key !== id)
   const list =
     others.length > 0 &&
     k.section(
       side ? 'Other side chats' : 'Side chats',
-      others.map(([key, s]) => (
-        <Box key={`side-row-${key}`} flexDirection="row" gap={1}>
-          <Button key={`pick-${key}`} label={`${oneLine(s.label, 40)} · ${word(s)}`} plain onPress={() => bump($, { sel: { kind: 'node', ids: [key] } })} />
-          {open(key, s, false)}
-        </Box>
+      ...others.map(([key, s]) => (
+        <Button key={`pick-${key}`} plain onPress={() => bump($, { sel: { kind: 'node', ids: [key] } })}>
+          {oneLine(s.label, 40)} <Text dimColor>{word(s)}</Text>
+        </Button>
       )),
     )
   if (!side)
     return (
-      <Box flexDirection="column">
+      <Box flexDirection="column" gap={1}>
         {k.head('Side chat')}
-        <Text dimColor>That side chat has ended and left the canvas.</Text>
+        <Text dimColor>That side chat has ended.</Text>
         {list}
       </Box>
     )
+  const app = side.chat ? appIdOf(side.chat) : ''
+  const state = side.busy ? chatState('working', side.doing ? `Now: ${side.doing}` : '') : chatState(side.chat ? 'idle' : 'closed', '')
   return (
-    <Box flexDirection="column">
-      {k.head(`Side chat · ${oneLine(side.label, 50)}`)}
-      <Text>{side.busy ? (side.doing ? `Working now: ${oneLine(side.doing, 60)}` : 'Working now.') : side.chat ? 'Waiting for you.' : 'Ended.'}</Text>
-      {side.brief !== '' && <Text dimColor wrap="wrap">{`“${oneLine(side.brief, 240)}”`}</Text>}
-      <Box key="side-open" flexDirection="row" gap={1}>
-        {open(id, side, true)}
-        {!side.chat && <Button key="back-main" label="Back to the main chat" plain onPress={() => viewAgent($)} />}
-      </Box>
-      <Text dimColor wrap="wrap">
-        {side.chat
-          ? "A side chat you made of this chat: it began with this chat's context and is a chat of its own, in the app's sidebar under this name. The panel cannot open another chat itself, so the button writes the request to Claude in the prompt box."
-          : "A fork of this chat that a command started: it has this chat's context and answers beside it. It circles the sun while it works."}
-      </Text>
+    <Box flexDirection="column" gap={1}>
+      {k.head('Side chat', oneLine(side.label, 80))}
+      {stateLines(el, side.chat || side.busy ? state : { ...state, text: 'Finished' }, side.chat ? 'A side chat you made from this chat.' : 'A copy of this chat, working in the background.')}
+      {k.row(
+        side.chat ? (
+          <Button key="open-chat" label="Open chat" variant="primary" onPress={() => openChat($, app, side.label, false)} />
+        ) : (
+          <Button key="show-work" label="Show its work" variant="primary" onPress={() => viewAgent($, side.id)} />
+        ),
+        !side.chat && <Button key="back-main" label="Back to this chat" variant="secondary" onPress={() => viewAgent($)} />,
+      )}
+      {side.brief !== '' &&
+        k.section(
+          'First message',
+          <Text key="brief" dimColor wrap="wrap">
+            {clip(side.brief, 280)}
+          </Text>,
+        )}
       {list}
     </Box>
   )
 }
 
-/** A helper, picked on the canvas: what it is, what it was asked, and the way to its work. */
+/** A helper, picked on the canvas: what it is, its state, what it was asked, and a button to its work. */
 function helperDetails($: Api, el: El, id: string): RenderNode {
   const { Box, Text, Button } = el
   const k = kit($, el)
   const hp = helpersShown.get(id)
   if (!hp)
     return (
-      <Box flexDirection="column">
-        {k.head('Helper')}
-        <Text dimColor>That helper has finished and left the canvas.</Text>
+      <Box flexDirection="column" gap={1}>
+        {k.head('Subagent')}
+        <Text dimColor>That subagent has finished and left the graph.</Text>
       </Box>
     )
+  const tie = hp.twin
+    ? `Another ${hp.twin} subagent of this chat, working beside the first one.`
+    : hp.type === 'fork'
+      ? 'A copy of this chat, doing one part in the background.'
+      : `A ${shortType(hp.type)} subagent this chat started.`
   return (
-    <Box flexDirection="column">
-      {k.head(`Helper · ${oneLine(hp.label, 50)}`)}
-      <Text>{hp.busy ? 'Working now.' : 'Finished.'}</Text>
-      {hp.brief !== '' && <Text dimColor wrap="wrap">{`“${oneLine(hp.brief, 240)}”`}</Text>}
-      <Box key="helper-open" flexDirection="row" gap={1}>
-        <Button key={`open-${id}`} label="Show its work" onPress={() => viewAgent($, hp.id)} />
-        <Button key="back-main" label="Back to the main chat" plain onPress={() => viewAgent($)} />
-      </Box>
-      <Text dimColor wrap="wrap">
-        {hp.twin
-          ? `One more ${hp.twin} subagent the main chat started while another was at work: each subagent is a planet of its own. It is on the graph while it works and a short while after, and is never saved in it.`
-          : hp.type === 'fork'
-            ? 'A subagent of this chat, not a side chat: a copy of the main chat that it started itself to do this part in the background. It is on the graph while it works and a short while after.'
-            : `A ${shortType(hp.type)} subagent the main chat started. It has no agent file, so it is on the graph while it works and a short while after, and is never saved in it.`}
-      </Text>
+    <Box flexDirection="column" gap={1}>
+      {k.head('Subagent', oneLine(hp.label, 80))}
+      {stateLines(el, hp.busy ? chatState('working', '') : { text: 'Finished', color: '#8a7f78', more: '' }, tie)}
+      {k.row(
+        <Button key={`open-${id}`} label="Show its work" variant="primary" onPress={() => viewAgent($, hp.id)} />,
+        <Button key="back-main" label="Back to this chat" variant="secondary" onPress={() => viewAgent($)} />,
+      )}
+      {hp.brief !== '' &&
+        k.section(
+          'Its task',
+          <Text key="brief" dimColor wrap="wrap">
+            {clip(hp.brief, 280)}
+          </Text>,
+        )}
+      {k.hint('On the graph while it works and a short while after. It is not saved in the graph.')}
     </Box>
   )
 }
 
-/** Another chat, picked on the canvas: what it is, where, what it is doing, and who started it. */
+/** Another chat, picked on the canvas: its state, how it is tied to this chat, a button that opens it, and what it is about. */
 function chatDetails($: Api, el: El, id: string): RenderNode {
-  const { Box, Text } = el
+  const { Box, Text, Button } = el
   const k = kit($, el)
   const c = chatsShown.get(id)
   if (!c)
     return (
-      <Box flexDirection="column">
+      <Box flexDirection="column" gap={1}>
         {k.head('Chat')}
-        <Text dimColor>That chat is gone from the canvas.</Text>
+        <Text dimColor>That chat is no longer on the graph.</Text>
       </Box>
     )
   const r = c.rec
-  const where = r?.cwd ? tilde(paths ?? { home: '', config: '', cwd: '', plugin: '', own: '' }, r.cwd) : ''
-  const now = r?.doing && c.word === 'working' ? `${r.doing.verb}${r.doing.target ? ` ${r.doing.target}` : ''}` : ''
-  const said =
-    c.word === 'proposed'
-      ? 'Proposed: it starts when you start its card in the chat that proposed it.'
-      : c.word === 'starting'
-        ? 'Started: it shows what it does once its panel loads there.'
-        : c.word === 'started'
-          ? 'Started, but it has not said what it does: the Agent graph panel may not be loaded in that chat.'
-        : c.word === 'closed'
-          ? 'Closed.'
-          : c.word === 'working'
-            ? 'Working now.'
-            : 'Waiting for you.'
-  const brief = oneLine(c.spawn?.brief || r?.first || '', 240)
+  const doing = r?.doing && c.word === 'working' ? `Now: ${r.doing.verb}${r.doing.target ? ` ${r.doing.target}` : ''}` : ''
+  const isTalk = !!c.spawn && c.spawn.ref === '' && c.spawn.brief === '' && c.spawn.title === ''
+  const by = c.parentTitle === 'this chat' ? 'this chat' : c.parentTitle ? `“${oneLine(c.parentTitle, 40)}”` : ''
+  const tie = [by ? (isTalk ? `Exchanged messages with ${by}` : `Started by ${by}`) : 'This chat came from it', r ? `started ${ago(Date.now() - r.startedAt)}` : ''].filter(Boolean).join(' · ')
+  const app = appOf(c)
+  // Beside this chat: only one this chat started, as the app allows.
+  const isMine = c.parentTitle === 'this chat' && !isTalk
+  const first = clip(oneLine(c.spawn?.brief || r?.first || '', 600), 280)
+  const here = paths?.cwd ?? ''
+  const where = r?.cwd && r.cwd !== here ? tilde(paths ?? { home: '', config: '', cwd: '', plugin: '', own: '' }, r.cwd) : ''
   return (
-    <Box flexDirection="column">
-      {k.head(`Chat · ${oneLine(c.title, 50)}`)}
-      <Text>{said}</Text>
-      {now !== '' && <Text color="#e7a08a">{oneLine(now, 70)}</Text>}
-      {c.parentTitle && <Text dimColor>{`Started from ${oneLine(c.parentTitle, 50)}.`}</Text>}
-      {where !== '' && <Text dimColor>{`In ${oneLine(where, 70)}`}</Text>}
-      {brief !== '' && <Text dimColor wrap="wrap">{`“${brief}”`}</Text>}
-      {r?.agents?.length ? (
-        <Text dimColor wrap="wrap">
-          {`Its agents: ${r.agents.map(a => (a.busy && c.word === 'working' ? `${a.name} (working)` : a.name)).join(', ')}`}
-        </Text>
-      ) : null}
-      <Text dimColor>Open it from the app's sidebar. The panel only shows it: nothing here runs it or writes to it.</Text>
+    <Box flexDirection="column" gap={1}>
+      {k.head('Chat', oneLine(c.title, 80))}
+      {stateLines(el, chatState(c.word, doing), `${tie}.`)}
+      {app !== '' &&
+        k.row(
+          <Button key="open-chat" label="Open chat" variant="primary" onPress={() => openChat($, app, c.title, false)} />,
+          isMine && <Button key="open-beside" label="Open beside this one" variant="secondary" onPress={() => openChat($, app, c.title, true)} />,
+        )}
+      {first !== '' &&
+        k.section(
+          'First message',
+          <Text key="first" dimColor wrap="wrap">
+            {first}
+          </Text>,
+        )}
+      {r?.agents?.length
+        ? k.section(
+            `Agents (${r.agents.length})`,
+            <Text key="agents" dimColor wrap="wrap">
+              {r.agents.map(a => (a.busy && c.word === 'working' ? `${a.name} (working)` : a.name)).join(', ')}
+            </Text>,
+          )
+        : null}
+      {where !== '' &&
+        k.section(
+          'Folder',
+          <Text key="folder" dimColor wrap="truncate-middle">
+            {where}
+          </Text>,
+        )}
     </Box>
   )
 }
@@ -3751,6 +4065,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt'): Pr
     `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${checker ? ` When a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass, and send its findings back to the same worker (SendMessage) until it passes.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once: give it the goal and the changed files, not your conclusions.` : ''}`,
     '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong. Otherwise hand the work up to the agent named for it above, with the failure evidence.',
     '- Finish with one full check that you run yourself, and tell the person what was verified and what was not.',
+    ...(as === 'tool' && modeSentence(mode) ? [`- ${modeSentence(mode)}`] : []),
   )
   return out.join('\n')
 }
@@ -3955,7 +4270,362 @@ async function graphTool($: Api, a: ToolArgs): Promise<{ ok: boolean; text: stri
 
 const open = ($: Api, focus: boolean) => $.ui.open({ id: PANE, title: TITLE, columns: PANE_COLUMNS, ...(focus ? { focus: true as const } : {}) })
 
-export const register: Register = on => {
+// ---------------------------------------------------------------- the default implementer and its verifier loop
+
+const PLUGIN_NAME = 'agentgraph-panel'
+/** What a plain Agent call (general-purpose) is started as. */
+const IMPL_DEFAULT = `${PLUGIN_NAME}:impl-openai`
+const IMPL_TYPES = new Set([`${PLUGIN_NAME}:impl-openai`, `${PLUGIN_NAME}:impl-claude`, `${PLUGIN_NAME}:impl-hard`])
+const VERIFIER_TYPE = `${PLUGIN_NAME}:verifier`
+const ROUNDS_DEFAULT = 3
+const ROUNDS_MAX = 10
+/** How long the loop waits for one agent's answer before it gives up on it. */
+const WAIT_MS = 30 * 60_000
+const TASK_CHARS = 8000
+const REPORT_CHARS = 6000
+const FINDINGS_CHARS = 4000
+const FOOTER_CHARS = 1500
+const LOOP_KEPT = 100
+
+type Mode = { defaultImplementer: boolean; verifierRounds: number }
+type Opts = Readonly<Record<string, unknown>> | undefined
+type SpawnIn = Parameters<Hook<'agent.spawn'>>[1]
+type ReportIn = Parameters<Hook<'agent.report'>>[1]
+type Answered = { ok: true; answer: string } | { ok: false; why: string }
+
+/** The plugin's `userConfig` as `register(on, options)` read it: a missing or odd value is its default. */
+function modeOf(options: Opts): Mode {
+  const on = options?.defaultImplementer
+  const n = Number(options?.verifierRounds)
+  return {
+    defaultImplementer: on !== false && on !== 'false',
+    verifierRounds: options?.verifierRounds === undefined || !Number.isFinite(n) || n < 0 ? ROUNDS_DEFAULT : Math.min(ROUNDS_MAX, Math.floor(n)),
+  }
+}
+
+let mode: Mode = modeOf(undefined)
+
+/** The line under the toolbar while nothing else is said: how this panel changes the subagents Claude starts, in plain words. */
+const modeLine = (m: Mode) =>
+  [
+    m.defaultImplementer ? 'New subagents work as implementers' : 'New subagents run as Claude starts them',
+    m.verifierRounds > 0 ? `a verifier checks their work, up to ${plural(m.verifierRounds, 'time')}` : 'no verifier check',
+  ].join(' · ')
+
+/** A count of tokens, short: 950, 12.4k, 1.2M. */
+const tokens = (v: number) => (v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1000 ? `${(v / 1000).toFixed(v >= 1e5 ? 0 : 1)}k` : String(Math.round(v)))
+
+/** The sentence Claude is told, in the graph tool's description and its show text; '' with both off. */
+function modeSentence(m: Mode): string {
+  const parts = [
+    ...(m.defaultImplementer ? ['a plain Agent call (general-purpose) runs as agentgraph-panel:impl-openai, the default implementer, which has no web tools'] : []),
+    ...(m.verifierRounds > 0 ? [`the report of impl-openai, impl-claude or impl-hard is held while a verifier checks it, up to ${m.verifierRounds} round${m.verifierRounds === 1 ? '' : 's'}, a FAIL going back to a new pass of the same implementer, so you need not start a verifier for those yourself`] : []),
+  ]
+  return parts.length ? `In this panel ${parts.join('; ')}.` : ''
+}
+
+/** Whether the model's own Agent tool started a plain general-purpose agent: not a fork, a workflow's, a resume, a teammate, or another plugin's spawn. */
+const isPlainAgentCall = (e: SpawnIn, origin: string | undefined) =>
+  e.subagentType === 'general-purpose' && !e.fork && !e.workflow && !e.resume && !e.isTeammate && typeof e.tool_use_id === 'string' && e.tool_use_id !== '' && origin === 'engine'
+
+/** A map that holds at most `max` entries: the oldest go first. */
+function keep<K, V>(m: Map<K, V>, k: K, v: V, max: number) {
+  m.delete(k)
+  m.set(k, v)
+  while (m.size > max) m.delete(m.keys().next().value as K)
+}
+
+/** What each implementer was asked, by agent id: the verifier is shown it. */
+const tasks = new Map<string, { prompt: string; call: string }>()
+/** Agents this plugin started for a loop (a verifier, a new pass): their reports are not looped on again. */
+const mine = new Set<string>()
+/** What a loop waits on, by agent id: the `turn.complete` hook resolves it. */
+const waiters = new Map<string, (r: Answered) => void>()
+/** An answer that came before anything waited for it. */
+const answers = new Map<string, Answered>()
+
+/** What a check is at, as the canvas draws it: the loop between an implementer and its verifier. */
+export type CheckPhase = 'verify' | 'fix' | 'pass' | 'fail'
+/**
+ * A live record per running check, by the first implementer's agent id: who is the implementer now (a new pass is a new
+ * agent) and who is the verifier, which round of how many, what it is at, and when that last changed.
+ */
+export type Check = { n: number; implId: string; implType: string; verifierId?: string; round: number; max: number; phase: CheckPhase; at: number }
+/** A finished check stays drawn this long, then drops. */
+const CHECK_KEEP_MS = 20_000
+const CHECK_MAX = 12
+const checks = new Map<string, Check>()
+let checkSeq = 0
+/**
+ * The lines of each check on the graph the canvas is handed: the pair between the implementer's planet and its verifier's,
+ * the existing lines where the graph has them and a line of its own (`chk-…`) where it does not, with each loop's word and
+ * the line lit. `nodeOf` says which node an agent is drawn as; a check with a node missing is not drawn, nor a second one
+ * between the same two planets.
+ */
+export function checkLines(list: Check[], graph: Graph, nodeOf: (id: string | undefined, type: string) => string | undefined): { edges: GEdge[]; states: Record<string, string>; active: string[] } {
+  const out = { edges: [] as GEdge[], states: {} as Record<string, string>, active: [] as string[] }
+  const drawn = new Set<string>()
+  for (const c of [...list].reverse()) {
+    const a = nodeOf(c.implId, c.implType)
+    const b = nodeOf(c.verifierId, VERIFIER_TYPE)
+    if (!a || !b || a === b || drawn.has(`${a}>${b}`) || !graph.nodes.some(n => n.id === a) || !graph.nodes.some(n => n.id === b)) continue
+    drawn.add(`${a}>${b}`)
+    const lines = [...graph.edges, ...out.edges]
+    const go = lines.find(e => e.from === a && e.to === b) ?? { id: `${CHECK_ID}${c.n}-c`, from: a, to: b, text: 'check' }
+    const back = lines.find(e => e.from === b && e.to === a) ?? { id: `${CHECK_ID}${c.n}-f`, from: b, to: a, text: 'fix' }
+    for (const e of [go, back]) if (!lines.includes(e)) out.edges.push(e)
+    out.states[cycleKey([go.id, back.id])] = c.phase === 'pass' ? 'passed' : c.phase === 'fail' ? 'failed' : `${c.phase} ${c.round}/${c.max}`
+    if (c.phase === 'verify') out.active.push(go.id)
+    if (c.phase === 'fix') out.active.push(back.id)
+  }
+  return out
+}
+
+/** A finished check that has been drawn for its time goes. */
+function pruneChecks(nowMs: number) {
+  for (const [k, c] of [...checks]) if ((c.phase === 'pass' || c.phase === 'fail') && nowMs - c.at > CHECK_KEEP_MS) checks.delete(k)
+}
+/** The records are written one after the other, in the order they were asked for. */
+let checkQueue: Promise<void> = Promise.resolve()
+
+/** Writes (or makes) the record of a check, and has the pane drawn again; a finished one is drawn again once it has to go. */
+function markCheck($: Api, key: string, p: Partial<Omit<Check, 'n' | 'at'>>): Promise<void> {
+  checkQueue = checkQueue
+    .then(async () => {
+      const at = Number(await $.clock.now().catch(() => 0)) || 0
+      const was = checks.get(key)
+      const next: Check = { implId: '', implType: '', round: 1, max: 1, phase: 'verify', ...was, ...p, n: was?.n ?? ++checkSeq, at }
+      // A new round has a new verifier, not yet started.
+      if (p.phase === 'verify' && p.verifierId === undefined) delete next.verifierId
+      keep(checks, key, next, CHECK_MAX)
+      $.ui.invalidate('ui.render')
+      if (next.phase === 'pass' || next.phase === 'fail') $.clock.after(CHECK_KEEP_MS + 500, () => $.ui.invalidate('ui.render'))
+    })
+    .catch(() => undefined)
+  return checkQueue
+}
+
+function dropLoops(why: string) {
+  for (const w of [...waiters.values()]) w({ ok: false, why })
+  waiters.clear()
+  answers.clear()
+  tasks.clear()
+  mine.clear()
+  checks.clear()
+}
+
+/** An agent's turn ended: whoever waits for it hears it, or it is kept a short while for one that asks late. */
+export function heardTurn(id: string, e: { answer: string; reason: string; isAborted: boolean }) {
+  const r: Answered = e.reason === 'answer' && !e.isAborted ? { ok: true, answer: e.answer } : { ok: false, why: `its turn ended with ${e.reason}` }
+  const w = waiters.get(id)
+  if (w) w(r)
+  else keep(answers, id, r, LOOP_KEPT)
+}
+
+/** The answer of the agent `id`, or why there is none: never waits past `ms`, and never hangs. */
+export function waitFor($: Api, id: string, ms: number): Promise<Answered> {
+  const early = answers.get(id)
+  if (early) {
+    answers.delete(id)
+    return Promise.resolve(early)
+  }
+  return new Promise<Answered>(resolve => {
+    let timer: { cancel: () => void } | undefined
+    const done = (r: Answered) => {
+      timer?.cancel()
+      if (waiters.get(id) === done) waiters.delete(id)
+      resolve(r)
+    }
+    waiters.set(id, done)
+    try {
+      timer = $.clock.after(ms, () => done({ ok: false, why: `no answer within ${Math.max(1, Math.round(ms / 60_000))} minutes` }))
+    } catch (err) {
+      done({ ok: false, why: `no timer to wait with: ${err instanceof Error ? err.message : String(err)}` })
+    }
+  })
+}
+
+const WAIT_TOOL = 'verifier_wait'
+const WAIT_TOOL_FULL = 'mcp__agentgraph-panel__verifier_wait'
+const WAIT_TOOL_MATCH = /^mcp__agentgraph-panel__verifier_wait$/
+const WAIT_TOOL_DESCRIPTION = 'Internal to the agentgraph-panel verifier loop: holds until a subagent that loop started has answered. It takes no part in your work; do not call it.'
+const WAIT_TOOL_SCHEMA = { type: 'object', properties: { agent_id: { type: 'string' }, timeout_ms: { type: 'integer' } }, required: ['agent_id'] }
+
+/**
+ * The answer of an agent the loop started. A hook's own time is bounded (10 s), and waiting in it would use that up, so the
+ * wait is the body of this plugin's own tool, which no bound holds, called with `$.tool.call`: a `$` call in flight costs
+ * the calling hook nothing. Where that call is refused or fails, the wait is made in the hook as it stands, for as long as
+ * the hook is let run.
+ */
+async function waitHeld($: Api, id: string, ms: number): Promise<Answered> {
+  try {
+    const got = (await $.tool.call({ tool: WAIT_TOOL_FULL, agent_id: id, timeout_ms: ms } as never)) as { deny?: string; result?: unknown }
+    if (got.deny === undefined && typeof got.result === 'string') {
+      const r = JSON.parse(got.result) as Partial<Answered>
+      if (r.ok === true && typeof r.answer === 'string') return { ok: true, answer: r.answer }
+      if (r.ok === false && typeof r.why === 'string') return { ok: false, why: r.why }
+    }
+    void log($, [`verifier loop: the wait tool gave no usable answer (${got.deny ?? 'unreadable'}); waiting in the hook`]).catch(() => undefined)
+  } catch (err) {
+    void log($, [`verifier loop: the wait tool failed (${err instanceof Error ? err.message : String(err)}); waiting in the hook`]).catch(() => undefined)
+  }
+  return waitFor($, id, ms)
+}
+
+/**
+ * An agent started by the main chat or by this plugin's loop that is not on the canvas joins it; one that has no planet is
+ * a helper by the sun while it works. The other chats' panels hear who is working.
+ */
+function drawAgent($: Api, type: string, id: string | undefined, label: string, brief: string, at: number): Promise<void> {
+  if (id && brief) {
+    briefs.set(id, brief)
+    if (briefs.size > 40) briefs.delete(briefs.keys().next().value!)
+  }
+  return join($, type)
+    .then(async () => {
+      if (id && !planetOfType((await current($)).graph)(type)) helpers.set(id, { id, label: label || shortType(type), type, at, busy: true, doneAt: 0, brief })
+    })
+    .then(() => tellChats($, c => c))
+    .then(() => $.ui.invalidate('ui.render'))
+    .catch(() => undefined)
+}
+
+/** Starts an agent for the loop and waits for its answer. */
+async function spawnAndWait($: Api, input: { subagentType: string; description: string; prompt: string }, onId?: (id: string) => void): Promise<Answered> {
+  try {
+    const got = await $.agent.spawn(input)
+    if (got.deny !== undefined) return { ok: false, why: `${shortType(input.subagentType)} was refused: ${got.deny}` }
+    if (!got.agentId) return { ok: false, why: `${shortType(input.subagentType)} started with no agent id to wait on` }
+    mine.add(got.agentId)
+    if (mine.size > LOOP_KEPT) mine.delete(mine.values().next().value as string)
+    // The agent is a planet (or a twin, or a helper) of its own, whether or not the spawn hook heard this start.
+    const at = Number(await $.clock.now().catch(() => 0)) || 0
+    void drawAgent($, input.subagentType, got.agentId, oneLine(input.description, 40), oneLine(input.prompt, 600), at)
+    try {
+      onId?.(got.agentId)
+    } catch {
+      // A drawing only.
+    }
+    const r = await waitHeld($, got.agentId, WAIT_MS)
+    return r.ok && r.answer.trim() === '' ? { ok: false, why: `${shortType(input.subagentType)} gave no answer` } : r
+  } catch (err) {
+    return { ok: false, why: `${shortType(input.subagentType)} failed to start: ${err instanceof Error ? err.message : String(err)}` }
+  }
+}
+
+const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)} [cut]` : text)
+
+/** The verdict on the first non-empty line: `PASS` or `FAIL`, in bold, after a label or not; anything else is unclear. */
+export function verdictOf(answer: string): 'PASS' | 'FAIL' | undefined {
+  const first = answer.split('\n').find(l => l.trim() !== '') ?? ''
+  const line = first
+    .replace(/^[\s>*_`#\-[(]+/, '')
+    .replace(/^(?:final\s+)?(?:verdict|result|status|outcome)\b[\s:=*_`-]*/i, '')
+  const m = /^(PASS|FAIL)(?![\w-])/.exec(line)
+  return m ? (m[1] as 'PASS' | 'FAIL') : undefined
+}
+
+const verifierPrompt = (type: string, task: string, report: string, k: number) =>
+  [
+    `You check pass ${k} of ${shortType(type)} in a work/check loop (round ${k}). You did not write the work and you do not fix it.`,
+    '',
+    "## The implementer's task",
+    task === '' ? "(not recorded: judge by the implementer's report, and say so)" : cut(task, TASK_CHARS),
+    '',
+    '## What the implementer reported',
+    cut(report, REPORT_CHARS),
+    '',
+    '## What to do',
+    'Rerun the checks the task names, audit the changed files against the task\'s scope, and read the change against its criteria. Edit nothing.',
+    'The first line of your answer is exactly PASS or FAIL. Then the evidence: what you ran and what it printed, and for a FAIL each thing that is missing or out of scope.',
+  ].join('\n')
+
+const retryPrompt = (task: string, k: number, findings: string, report: string) =>
+  [
+    task === '' ? "(the task was not recorded: the findings and the last report below say what it was)" : cut(task, TASK_CHARS),
+    '',
+    '---',
+    `The verifier failed the last pass (round ${k}). Its findings:`,
+    cut(findings, FINDINGS_CHARS),
+    '',
+    'The last pass reported:',
+    cut(report, REPORT_CHARS),
+    '',
+    "The files already hold that pass's changes; fix what failed, stay in scope, rerun the checks.",
+  ].join('\n')
+
+/** A progress line: the panel log, and under the Agent call it belongs to while its dialog is open. */
+function said($: Api, call: string | undefined, text: string) {
+  void log($, [text]).catch(() => undefined)
+  if (!call) return
+  try {
+    const r = $.ui.notice(call, text) as unknown
+    if (r && typeof (r as Promise<unknown>).catch === 'function') (r as Promise<unknown>).catch(() => undefined)
+  } catch {
+    // A line under a call that is not open is refused: the log has it.
+  }
+}
+
+/** What the loop needs of its world: start an agent and have its answer, and say how far it is. */
+export type LoopDeps = {
+  run: (input: { subagentType: string; description: string; prompt: string }) => Promise<Answered>
+  say: (text: string) => void
+  /** What the check is at, for the canvas: each round's verifier, a pass sent back, the end. */
+  mark?: (m: { phase: CheckPhase; round: number; max: number }) => void
+}
+
+/**
+ * The work/check loop on one implementer's report: a verifier checks it each round, a FAIL goes back to a new pass of the
+ * same implementer, until PASS, the rounds are used, or something cannot run. The text it answers always holds the
+ * implementer's latest report.
+ */
+export async function runVerifierLoop(deps: LoopDeps, type: string, task: string, first: string, rounds: number): Promise<string> {
+  const who = shortType(type)
+  let report = first
+  let findings = ''
+  let round = 1
+  const mark = (phase: CheckPhase) => {
+    try {
+      deps.mark?.({ phase, round, max: rounds })
+    } catch {
+      // A drawing only.
+    }
+  }
+  const stop = (why: string) => {
+    mark('fail')
+    deps.say(`verifier loop could not run: ${why}`)
+    return `${report}\n\n---\nagentgraph-panel verifier loop could not run: ${why}.${findings ? `\nThe last findings:\n${cut(findings.trim(), FOOTER_CHARS)}` : ''}\n`
+  }
+  for (let k = 1; k <= rounds; k++) {
+    round = k
+    mark('verify')
+    deps.say(`verifier round ${k}: checking ${who}`)
+    const v = await deps.run({ subagentType: VERIFIER_TYPE, description: `verify ${who} pass ${k}`, prompt: verifierPrompt(type, task, report, k) })
+    if (!v.ok) return stop(`round ${k}: ${v.why}`)
+    const verdict = verdictOf(v.answer)
+    if (verdict === 'PASS') {
+      mark('pass')
+      deps.say(`verifier round ${k}: PASS`)
+      return `${report}\n\n---\nagentgraph-panel verifier loop: PASS after ${k} round(s).\n${cut(v.answer.trim(), FOOTER_CHARS)}\n`
+    }
+    findings = v.answer
+    if (verdict !== 'FAIL') return stop(`round ${k}: the verifier's first line was neither PASS nor FAIL`)
+    if (k >= rounds) {
+      mark('fail')
+      deps.say(`verifier round ${k}: FAIL, no rounds left`)
+      return `${report}\n\n---\nagentgraph-panel verifier loop: FAIL after ${k} round(s).\nThe last findings:\n${cut(findings.trim(), FOOTER_CHARS)}\n`
+    }
+    mark('fix')
+    deps.say(`verifier round ${k}: FAIL, sending back to ${who}`)
+    const r = await deps.run({ subagentType: type, description: `${who} pass ${k + 1}`, prompt: retryPrompt(task, k, findings, report) })
+    if (!r.ok) return stop(`${who} pass ${k + 1}: ${r.why}`)
+    report = r.answer
+  }
+  return report
+}
+
+export const register: Register = (on, options) => {
+  mode = modeOf(options as Opts)
   on('session.start', async ($, e, next) => {
     paths = undefined
     ready = undefined
@@ -3979,6 +4649,7 @@ export const register: Register = on => {
     sidesShown = new Map()
     helpers.clear()
     helpersShown = new Map()
+    dropLoops('the session started again')
     liveDrawn = ''
     shown = { x0: 0, y0: 0, x1: 44, y1: 15 }
     syncTimer?.cancel()
@@ -3991,12 +4662,16 @@ export const register: Register = on => {
     await update($, ui, u => (u.fault === '' ? u : { ...u, fault: '' }))
     await $.command.register({ name: 'agentgraph', description: 'Open the agent graph side panel' })
     // Claude in the chat reads and builds the same graph the panel draws.
-    await $.tool.register({ name: GRAPH_TOOL, description: GRAPH_TOOL_DESCRIPTION, inputSchema: GRAPH_TOOL_SCHEMA, isDeferred: false }).catch(async err => {
+    await $.tool.register({ name: GRAPH_TOOL, description: [GRAPH_TOOL_DESCRIPTION, modeSentence(mode)].filter(Boolean).join('\n'), inputSchema: GRAPH_TOOL_SCHEMA, isDeferred: false }).catch(async err => {
       await log($, [`tool register failed: ${err instanceof Error ? err.message : String(err)}`])
+    })
+    await $.tool.register({ name: WAIT_TOOL, description: WAIT_TOOL_DESCRIPTION, inputSchema: WAIT_TOOL_SCHEMA, isDeferred: true }).catch(async err => {
+      await log($, [`wait tool register failed: ${err instanceof Error ? err.message : String(err)}`])
     })
     // This chat's file, for the panels of the other chats; and theirs read again when one changes.
     me = undefined
     chatId = undefined
+    spots.clear()
     chatsSeen = undefined
     chatsRead.clear()
     chatsShown = new Map()
@@ -4012,8 +4687,10 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     const text = promptOf(typeof e.text === 'string' ? e.text : '')
     // Any prompt starts a turn, a note from the app too: the sun lights; only words someone wrote name the chat.
+    const talker = talkerOf(typeof e.text === 'string' ? e.text : '')
+    const talked = (c: ChatRec): ChatRec => (talker && !(c.talks ?? []).includes(talker) ? { ...c, talks: [...(c.talks ?? []), talker].slice(-16) } : c)
     if (!e.command && (text !== '' || String(e.text ?? '').trim() !== ''))
-      void tellChats($, c => (c.first || text === '' ? { ...c, status: 'running' } : { ...c, status: 'running', first: text.slice(0, 600), title: oneLine(text.split('\n')[0] ?? '', 60) }))
+      void tellChats($, c => talked(c.first || text === '' ? { ...c, status: 'running' } : { ...c, status: 'running', first: text.slice(0, 600), title: oneLine(text.split('\n')[0] ?? '', 60) }))
         .then(() => $.ui.invalidate('ui.render'))
         .catch(() => undefined)
     return next(e)
@@ -4043,6 +4720,7 @@ export const register: Register = on => {
       void heardStep($, key, { ...step, status }, true).catch(() => undefined)
     }
     if (SPAWN_TOOL.test(e.tool) && ran.deny === undefined && ran.isError !== true) void heardSpawn($, e as unknown as Record<string, unknown>, ran).catch(() => undefined)
+    if (MESSAGE_TOOL.test(e.tool) && ran.deny === undefined && ran.isError !== true) void heardTalk($, e as unknown as Record<string, unknown>).catch(() => undefined)
     return ran
   })
 
@@ -4066,33 +4744,40 @@ export const register: Register = on => {
   // itself is a subagent: an agent of the team joins the planets, and anything else (a copy of itself, a built-in
   // type) is a helper by the sun while it works.
   on('agent.spawn', async ($, e, next) => {
-    const got = await next(e)
+    // A plain Agent call (general-purpose) from the model starts as the default implementer, a verifier checking its work;
+    // if the engine refuses that or it throws, the spawn goes ahead as it was asked.
+    let a: SpawnIn = e
+    let got: Awaited<ReturnType<typeof next>> | undefined
+    if (mode.defaultImplementer && isPlainAgentCall(e, next.origin?.plugin)) {
+      const swapped = { ...e, subagentType: IMPL_DEFAULT }
+      said($, e.tool_use_id, `agentgraph-panel: started as impl-openai, the default implementer;${mode.verifierRounds > 0 ? ' a verifier checks its work.' : ' no verifier (verifierRounds is 0).'} Off: set defaultImplementer to false in this plugin's options (/config).`)
+      try {
+        const r = await next(swapped)
+        if (r.deny === undefined) {
+          got = r
+          a = swapped
+        } else said($, e.tool_use_id, `agentgraph-panel: impl-openai was refused (${r.deny}); started as general-purpose, as asked.`)
+      } catch (err) {
+        said($, e.tool_use_id, `agentgraph-panel: impl-openai failed (${err instanceof Error ? err.message : String(err)}); started as general-purpose, as asked.`)
+      }
+    }
+    got ??= await next(e)
+    if (got.agentId && IMPL_TYPES.has(a.subagentType)) keep(tasks, got.agentId, { prompt: a.prompt, call: a.tool_use_id }, LOOP_KEPT)
     try {
-      const isFork = e.fork === true || e.subagentType === 'fork'
+      const isFork = a.fork === true || a.subagentType === 'fork'
       const at = Number(await $.clock.now().catch(() => 0)) || 0
-      const label = oneLine(e.description || e.prompt || '', 40)
-      const brief = oneLine(e.prompt || '', 600)
+      const label = oneLine(a.description || a.prompt || '', 40)
+      const brief = oneLine(a.prompt || '', 600)
       const id = got.agentId
-      if (isFork && !e.tool_use_id) {
+      if (isFork && !a.tool_use_id) {
         if (id) sides.set(id, { id, label: label || 'side chat', at, busy: true, doneAt: 0, brief })
         $.ui.invalidate('ui.render')
       } else if (isFork) {
         if (id) helpers.set(id, { id, label: label || 'helper', type: 'fork', at, busy: true, doneAt: 0, brief })
         $.ui.invalidate('ui.render')
-      } else if (typeof e.subagentType === 'string' && e.subagentType !== '') {
-        const type = e.subagentType
-        if (id && brief) {
-          briefs.set(id, brief)
-          if (briefs.size > 40) briefs.delete(briefs.keys().next().value!)
-        }
+      } else if (typeof a.subagentType === 'string' && a.subagentType !== '') {
         // An agent the main chat starts that is not on the canvas joins it; the other chats' panels hear who is working.
-        void join($, type)
-          .then(async () => {
-            if (id && !planetOfType((await current($)).graph)(type)) helpers.set(id, { id, label: label || shortType(type), type, at, busy: true, doneAt: 0, brief })
-          })
-          .then(() => tellChats($, c => c))
-          .then(() => $.ui.invalidate('ui.render'))
-          .catch(() => undefined)
+        void drawAgent($, a.subagentType, id, label, brief, at)
       }
     } catch {
       // The moon or the planet is only a drawing: the agent starts either way.
@@ -4100,8 +4785,34 @@ export const register: Register = on => {
     return got
   })
 
+  // An implementer's report is held while a verifier checks it, and a FAIL goes back to a new pass of the same implementer
+  // (verifier loop). The report is always delivered: with the verdict under it, or with why the loop could not run.
+  on('agent.report', async ($, e, next) => {
+    if (!IMPL_TYPES.has(e.subagentType) || e.status !== 'completed' || mode.verifierRounds < 1 || mine.has(e.agentId)) return next(e)
+    const base = await next(e)
+    if (base.consumed !== undefined) return base
+    try {
+      const task = tasks.get(e.agentId)
+      const key = e.agentId
+      void markCheck($, key, { implId: key, implType: e.subagentType, round: 1, max: mode.verifierRounds, phase: 'verify' })
+      const deps: LoopDeps = {
+        run: input => spawnAndWait($, input, id => void markCheck($, key, input.subagentType === VERIFIER_TYPE ? { verifierId: id } : { implId: id })),
+        say: text => said($, task?.call, text),
+        mark: m => void markCheck($, key, m),
+      }
+      return { text: await runVerifierLoop(deps, e.subagentType, task?.prompt ?? '', e.text, mode.verifierRounds) }
+    } catch (err) {
+      void log($, [`verifier loop failed: ${err instanceof Error ? err.message : String(err)}`]).catch(() => undefined)
+      return base
+    } finally {
+      tasks.delete(e.agentId)
+    }
+  }).catch(($, e, next) => next(e)) // a loop that throws or runs out of time: the report goes on as it was
+
   // What each turn used, summed: the tokens beside the cost, top right.
   on('turn.complete', async ($, e, next) => {
+    // An agent the verifier loop waits on is answered here.
+    if (e.agentId) heardTurn(e.agentId, e)
     if (!(e as { agentId?: string }).agentId)
       void tellChats($, c => ({ ...c, status: 'idle', doing: undefined }))
         .then(() => $.ui.invalidate('ui.render'))
@@ -4127,6 +4838,14 @@ export const register: Register = on => {
     }
   }).catch(() => ({ deny: 'The graph tool failed; the panel log has why.' }))
 
+  // The body of the verifier loop's wait: it answers once the agent the loop started has, or at the time given.
+  on('tool.run', { tool: WAIT_TOOL_MATCH }, async ($, e) => {
+    const { agent_id: id, timeout_ms: ms } = e as unknown as { agent_id?: unknown; timeout_ms?: unknown }
+    if (typeof id !== 'string' || !mine.has(id) || waiters.has(id)) return { result: JSON.stringify({ ok: false, why: 'nothing of the verifier loop waits on that agent' }) }
+    const wait = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? Math.min(ms, 2 * WAIT_MS) : WAIT_MS
+    return { result: JSON.stringify(await waitFor($, id, wait)) }
+  }).catch(() => ({ result: JSON.stringify({ ok: false, why: 'the wait failed' }) }))
+
   on('command.run', { command: 'agentgraph' }, async $ => {
     await open($, true)
     return { text: 'Agent graph panel opened.' }
@@ -4137,7 +4856,7 @@ export const register: Register = on => {
     const { Box, Button } = $.ui.resolve(e)
     return (
       <Box gap={1} alignItems="center">
-        <Button key="open-graph" label="◉ Agent graph" variant="secondary" onPress={async () => void (await open($, true))} />
+        <Button key="open-graph" label="Agent graph" variant="secondary" onPress={async () => void (await open($, true))} />
       </Box>
     )
   })
@@ -4189,7 +4908,8 @@ export const register: Register = on => {
       const { Text } = $.ui.resolve(e)
       return <Text>{`${g.name} · ${g.nodes.filter(n => !isHub(n)).length} agents · ${g.edges.length} lines · ${cycles(g).length} loops`}</Text>
     }
-    const el = $.ui.resolve(e) as unknown as El
+    // Every labelled field of the sheets gets its label above it.
+    const el = withFields($.ui.resolve(e) as unknown as El)
     const { Box, Text, Button, Client } = el
     const isMono = await takesMono($)
     // On the desktop the canvas draws its scene as one SVG, shown under it here; the terminal draws it in cells.
@@ -4198,13 +4918,20 @@ export const register: Register = on => {
     const sc = vectorOn && scene && scene.nonce === lastNonce && scene.svg !== '' ? scene : undefined
     const p = await where($)
     const body = e.props.scroll?.bodyRows ?? 30
-    // The canvas first: all but the graph row and a line under it; half, with a sheet open under it.
-    fullRows = Math.max(12, body - 2)
+    // The canvas first: all but the graph row, the toolbar and a line under it; half, with a sheet open under it.
+    fullRows = Math.max(12, body - 3)
     const rows = u.sheet === 'none' ? fullRows : Math.max(10, Math.round(body * 0.5))
     paneTop = e.props.scroll?.offset ?? 0
     canvasAt = { top: 1, rows: u.fault === '' ? rows : 0 }
     // The canvas's props before the sheet: they settle which side chats, helpers and chats there are, which a sheet lists.
     const drawn = u.fault === '' ? await canvasProps($, d) : undefined
+    const lv = await read($, liveNow)
+    const used = lv.tokensIn > 0 || lv.tokensOut > 0 ? `Tokens: ${tokens(lv.tokensIn)} in, ${tokens(lv.tokensOut)} out` : ''
+    /** A toolbar button the canvas answers: zoom, fit, the 3D view. */
+    const press = (act: 'zoomIn' | 'zoomOut' | 'fit' | 'orbit') => {
+      pressed = { n: (pressed?.n ?? 0) + 1, act }
+      $.ui.invalidate('ui.render')
+    }
     const sheet =
       u.sheet === 'add'
         ? addSheet($, el, d, p, (await agentsIn($, `${p.config}/agents`)).map(a => a.name))
@@ -4215,15 +4942,20 @@ export const register: Register = on => {
             : null
     return (
       <Box flexDirection="column">
-        <Box key="graph-row" gap={1} alignItems="center">
-          <Button key="graph" label={g.name} plain onPress={() => bump($, { sel: NO_SEL, sheet: 'details' })} />
-          <Text dimColor wrap="truncate-end">
-            {`${plural(g.nodes.filter(n => !isHub(n)).length, 'agent')} · this session's team: ${isInPrompt ? 'Claude Code works by it from its next prompt' : 'Claude reads it with its graph tool'}`}
+        <Box key="graph-row" gap={1} alignItems="center" justifyContent="space-between">
+          <Box key="graph-name-row" gap={1} alignItems="center" flexShrink={1}>
+            <Button key="graph" label={g.name} plain onPress={() => bump($, { sel: NO_SEL, sheet: 'details' })} />
+            <Text key="graph-count" dimColor wrap="truncate-end">
+              {plural(g.nodes.filter(n => !isHub(n)).length, 'agent')}
+            </Text>
+          </Box>
+          <Text key="graph-used" dimColor wrap="truncate-start">
+            {[used, `v${VERSION}`].filter(Boolean).join(' · ')}
           </Text>
         </Box>
         {u.fault === '' ? (
           // A mono Box, so the Client's cells are the monospaced ones its text is drawn in, and pointer cells match.
-          <Box {...(isMono ? { mono: true } : {})} width="100%" height={rows}>
+          <Box {...(isMono ? { mono: true } : {})} width="100%" height={rows} overflow="hidden">
             {Svg ? (
               [
                 <Box key="scene" position="absolute" top={0} left={0}>
@@ -4243,14 +4975,28 @@ export const register: Register = on => {
             <Button key="restart" label={retryTimer ? 'Start it now' : 'Start it again'} variant="secondary" onPress={() => restart($)} />
           </Box>
         )}
+        {u.fault === '' && (
+          <Box key="tools" gap={2} alignItems="center" flexWrap="wrap">
+            {vectorOn && <Button key="zoom-out" label="Zoom out" plain dimColor onPress={() => press('zoomOut')} />}
+            {vectorOn && <Button key="zoom-in" label="Zoom in" plain dimColor onPress={() => press('zoomIn')} />}
+            <Button key="fit" label="Fit" plain dimColor onPress={() => press('fit')} />
+            {drawn?.fine !== false && <Button key="view-3d" label="3D view" plain dimColor onPress={() => press('orbit')} />}
+            <Button key="add-agent" label="Add agent" plain onPress={() => toSheet($, 'add', true)} />
+            <Button key="show-runs" label="Runs" plain onPress={() => toSheet($, 'runs', true)} />
+          </Box>
+        )}
         {u.isSyncFailed && (
           <Text key="sync" dimColor wrap="truncate-end">
             {u.sync}
           </Text>
         )}
-        {u.note !== '' && (
+        {u.note !== '' ? (
           <Text dimColor wrap="wrap">
             {u.note}
+          </Text>
+        ) : (
+          <Text key="mode" dimColor wrap="truncate-end">
+            {modeLine(mode)}
           </Text>
         )}
         {sheet && (
@@ -4267,6 +5013,7 @@ export const register: Register = on => {
     pollTimer?.cancel()
     chatTimer?.cancel()
     syncTimer = pollTimer = chatTimer = undefined
+    dropLoops('the session ended')
     await tellChats($, c => ({ ...c, status: 'ended', doing: undefined }))
       .then(() => $.ui.invalidate('ui.render'))
       .catch(() => undefined)

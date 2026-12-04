@@ -184,14 +184,17 @@ show the graph, and it reads it then.
 
 - A **side chat** is a chat you made of this one: a fork you made in the app, or one a command such as `/btw` started.
   It is a moon of the sun and moves while it works. Click a moon to see what it was asked, what it is doing, and the
-  list of this chat's other side chats.
+  list of this chat's other side chats. Drag a moon round the sun and it rests where you let go; a busy one goes on
+  round from there.
 - The panel cannot open another chat of the app by itself. **Ask Claude to open it** writes the request in the prompt
   box. Send it, and Claude opens that chat or answers with its link. If the prompt box takes no text, the panel says
   the name the chat has in the sidebar.
 - In a side chat's own panel, the chat it was made of sits above the sun on a line marked "side chat".
 - A **chat the main chat started** is a small star of its own, with a line back to this chat's sun and its own agents
   circling it. While it works its flames burn and flicker; when it waits, they are still embers. Click it to see what
-  it was asked and what it is doing.
+  it was asked and what it is doing. Chat stars and helpers can be dragged anywhere and stay there.
+- Where you put them is kept with this chat, in its own file, and not in the graph, so it is no undo step and no other
+  chat's graph holds it.
 - A side chat made under an older version of the panel has no note of the chat it was made of. The panel finds it from
   the start of its transcript, so it is a moon too.
 - When the app carries this chat on into a new Claude Code session, the chats it started stay with it, also when the
@@ -260,6 +263,39 @@ The panel never writes to the `agentgraph` plugin's own folder or to OpenCode's 
 Run is turned off, with the reason shown, when the `agentgraph` plugin is not installed or the session has no project
 folder. Run also says what is missing when an agent in the loop is an unsaved draft, when a loop on one agent has no
 check, or when there is no goal.
+
+## The default implementer and the verifier loop
+
+Two things the panel does on its own, each with a switch in the plugin's options (`/config`):
+
+- **Default implementer** (`defaultImplementer`, on). A plain Agent call, the `general-purpose` type, is started as
+  `agentgraph-panel:impl-openai` instead. A fork, a workflow's agent, a resume, a teammate and another plugin's spawn
+  are left as they were asked, and an Agent call for any other type is too. If the engine refuses the swap, the spawn
+  goes ahead as `general-purpose`. A notice under the Agent call says what happened, and the pane's mode line shows the
+  state. Set `defaultImplementer` to false to turn it off. **A swapped call loses the web tools:** `impl-openai`
+  disallows WebFetch, WebSearch and Agent, so research that a `general-purpose` call would do on the web needs the
+  explorer or another agent.
+- **Verifier loop** (`verifierRounds`, 3; 0 turns it off). When `impl-openai`, `impl-claude` or `impl-hard` finishes,
+  its report is held while `agentgraph-panel:verifier` checks it. The verifier is given the task, the report and the
+  round, reruns the checks and answers with PASS or FAIL on its first line. A FAIL starts a new pass of the same
+  implementer, with the verifier's findings and its last report, until PASS or the rounds are used. The report you get
+  carries the verdict under it ("verifier loop: PASS after 2 round(s)", "FAIL after 3 round(s)", or why the loop could not
+  run). Each wait is cut at 30 minutes, and a verifier that answers with neither PASS nor FAIL stops the loop. Agents
+  the loop starts are not looped on again.
+
+While a check runs it shows on the canvas as a loop between the implementer and its verifier ("verify 1/3", "fix 1/3",
+then "passed" or "failed", kept about 20 seconds). It uses the lines between the two if the graph has them, and
+otherwise two lines of its own, drawn only: they are never saved, and you cannot delete, wire or edit them. Each agent
+the loop starts is a planet of its own, or a twin beside its type's planet when another of the type is at work. The
+loop's agents are never grouped.
+
+**Skills.** The panel carries nine skills from OpenCode's agentgraph team in `skills/`, and each agent file names the
+ones it uses: `impl-openai` has `engineering-delivery`, `code-assurance` and `supabase-postgres-best-practices`;
+`impl-claude` has `engineering-delivery`, `code-assurance` and `codebase-map`; `impl-hard` has `code-assurance`,
+`research-software-engineering`, `performance-speedup`, `ml-experiment-standards` and `sympy`; `verifier` has
+`code-assurance` and `playwright-cli`; `explorer` has `codebase-map`; `reviewer` has `code-assurance`,
+`research-software-engineering` and `ml-experiment-standards`. They load with the Skill tool, as
+`agentgraph-panel:<name>`.
 
 ## For developers
 

@@ -127,6 +127,13 @@ export const isHub = (n: { id: string }) => n.id === HUB
  */
 export const CHAT_ID = 'chat-'
 export const isChat = (n: { id: string }) => n.id.startsWith(CHAT_ID)
+/**
+ * A line of the verifier loop's check, drawn while a verifier checks an implementer's report: the hooks module adds it to
+ * the graph the canvas is handed, never to a saved one or an undo step. It is only looked at: not deleted, wired,
+ * reversed, relabelled, and no loop of the settings sheet or a Run.
+ */
+export const CHECK_ID = 'chk-'
+export const isCheck = (e: { id: string }) => e.id.startsWith(CHECK_ID)
 export const hubNode = (x: number, y: number): GNode => ({ id: HUB, agent: HUB_AGENT, x, y, model: 'inherit', kind: 'hub' })
 
 // A node is drawn as a planet with its name under it. Shapes are worked out in
