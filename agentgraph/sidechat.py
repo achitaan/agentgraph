@@ -27,7 +27,9 @@ process has none (the Desktop app). It is taken only when a service is running (
 timeout, nothing from the question or the project) AND its executable is the very file this module is about to run:
 a CLI of another version attached to the shared service would restart that service and kill the user's running
 sessions. **standalone** (`--standalone`: a private server that takes its providers from the caller's environment) is
-every other case: no service, another executable, any doubt. `AGENTGRAPH_SIDECHAT_ROUTE` = `service` | `standalone` |
+every other case: no service, another executable, any doubt. Unless OPENCODE_CLI names one, the CLI is the file the
+running service runs from when there is exactly one such file (a service started by another install, such as a
+packaged `opencode`, is used as it is); only with no service found is it the macOS app's CLI. `AGENTGRAPH_SIDECHAT_ROUTE` = `service` | `standalone` |
 `auto` (the default) overrides the choice; `service` while the executables differ is refused, never attached. The
 first question has no `--session` and creates the side session, archived so
 it stays out of the user's session list (its cost stays readable); its id is remembered per main session in
@@ -527,6 +529,12 @@ def build_brief(question: str, snapshot, project, main: str, *, db_path, previou
 
 # --- the route ------------------------------------------------------------------------------------------------
 
+def _opencode_name(path: str) -> bool:
+    """Whether an executable's file name is an OpenCode one (`opencode`, `opencode-cli`, `opencode.exe`, a packaged
+    `.opencode2-wrapped`): other processes whose command line happens to end in `serve --service` are not services."""
+    return "opencode" in re.split(r"[\\/]", path)[-1].lower()
+
+
 def _windows_service_executables(run, windows: bool) -> list[str] | None:
     """The Windows form of `service_executables`: the process list comes from PowerShell (`osproc.list_processes`), and a service is a
     process whose command line is `<absolute executable> serve --service` (a path in double quotes, or one without spaces); a
@@ -539,6 +547,8 @@ def _windows_service_executables(run, windows: bool) -> list[str] | None:
             if words[-2:] != ["serve", "--service"]:
                 continue
             split = osproc.split_executable(row.command)
+            if split is not None and not _opencode_name(split[0]):
+                continue
             if split is None or not os.path.isabs(split[0]):
                 return None
             if split[1].split() == ["serve", "--service"]:  # started as the executable itself, not through a shell
@@ -568,7 +578,12 @@ def service_executables(*, run=subprocess.run, windows=None) -> list[str] | None
                 lines.append((int(parts[0]), " ".join(parts[1].split())))
         found = []
         for pid, command in lines:
-            path = ps(["ps", "-p", str(pid), "-o", "comm="]).strip()
+            out = run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True, timeout=PS_TIMEOUT, shell=False)
+            path = (out.stdout or "").strip()
+            if not path and out.returncode != 0:
+                continue  # gone between the two calls
+            if not _opencode_name(path):
+                continue  # not an OpenCode process: `grep serve --service`, an editor, an exited pid
             if not path.startswith("/"):
                 return None
             if command == f"{path} serve --service":  # started as the executable itself, not `sh -c "... serve --service"`
@@ -583,6 +598,21 @@ def _same_file(a: str, b: str) -> bool:
         return os.path.samefile(a, b)
     except OSError:
         return False
+
+
+def run_binary(executable: str | None = None, *, environ=None, found=None) -> str:
+    """The CLI a question runs: `executable` when given, else OPENCODE_CLI when set, else the one file every running
+    background service runs from (so the service route is taken whichever install started the service, and the
+    executables are the same file by construction), else `binary()`."""
+    if executable:
+        return executable
+    environ_in_use = os.environ if environ is None else environ
+    if environ_in_use.get(ENV_BINARY):
+        return environ_in_use[ENV_BINARY]
+    found = service_executables() if found is None else found
+    if found and os.path.isfile(found[0]) and all(_same_file(path, found[0]) for path in found):
+        return found[0]
+    return binary()
 
 
 def choose_route(executable: str | None = None) -> tuple[str | None, str | None]:
@@ -738,6 +768,7 @@ def ask(question, *, main, project=None, db_path=None, config_dir=None, session_
     db_path = Path(db_path) if db_path is not None else sources.DB_PATH
     config_dir = Path(config_dir) if config_dir is not None else sources.CONFIG_DIR
     started = time.time()
+    executable = run_binary(executable)
     route, why_not = choose_route(executable)
     if route is None:
         raise SidechatError(why_not)
@@ -837,7 +868,7 @@ def status(*, main=None, project=None, db_path=None, agents_dir=None, executable
     out = {"installed": where is not None, "where": where, "session": side, "model": state.get("model") if side else None,
            "busy": is_busy(project), "asks": int(state.get("asks") or 0) if side else 0}
     if with_route:
-        out["route"], note = choose_route(executable)
+        out["route"], note = choose_route(run_binary(executable))
         if note:
             out["route_note"] = note
     spent = session_cost(db_path, side) if side else None

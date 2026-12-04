@@ -631,11 +631,38 @@ class ServiceLookupTests(unittest.TestCase):
     def test_a_failure_a_timeout_or_nonsense_is_none(self):
         for fail in (OSError("no ps"), subprocess.TimeoutExpired("ps", 3)):
             self.assertIsNone(sidechat.service_executables(run=self.runner("", fail=fail), windows=False))
-        self.assertIsNone(sidechat.service_executables(run=self.runner("  7 /x/cli serve --service\n", {"7": ""}), windows=False))
-        self.assertIsNone(sidechat.service_executables(run=self.runner("  7 /x/cli serve --service\n", {"7": "cli"}), windows=False))
+        self.assertIsNone(sidechat.service_executables(run=self.runner("  7 opencode serve --service\n", {"7": "opencode"}),
+                                                       windows=False))
         bad = mock.Mock(return_value=subprocess.CompletedProcess(["ps"], 1, "", "boom"))
         self.assertIsNone(sidechat.service_executables(run=bad, windows=False))
 
+
+    def test_other_processes_ending_in_serve_service_are_skipped(self):
+        # A search for the service (`grep serve --service`), an exited pid, a non-OpenCode tool: none is a service and
+        # none makes the answer "cannot be told".
+        table = ("  10 grep serve --service\n  11 /opt/oc/.opencode2-wrapped serve --service\n  12 /x/vanished serve --service\n"
+                 "  13 rg serve --service\n")
+        def run(cmd, **kw):
+            if cmd[:3] == ["ps", "-x", "-o"]:
+                return subprocess.CompletedProcess(cmd, 0, table, "")
+            comm = {"10": "grep", "11": "/opt/oc/.opencode2-wrapped", "13": "rg"}.get(cmd[2])
+            return subprocess.CompletedProcess(cmd, 0 if comm else 1, (comm or "") + "\n", "")
+        self.assertEqual(sidechat.service_executables(run=run, windows=False), ["/opt/oc/.opencode2-wrapped"])
+
+    def test_the_cli_is_the_services_own_file_when_nothing_names_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, ".opencode2-wrapped")
+            Path(exe).write_text("")
+            self.assertEqual(sidechat.run_binary(environ={}, found=[exe]), exe)
+            self.assertEqual(sidechat.run_binary(environ={}, found=[exe, exe]), exe)
+            self.assertEqual(sidechat.run_binary("/given", environ={}, found=[exe]), "/given")
+            self.assertEqual(sidechat.run_binary(environ={"OPENCODE_CLI": "/set"}, found=[exe]), "/set")
+            other = os.path.join(tmp, "opencode")
+            Path(other).write_text("")
+            for found in ([], None, [exe, other], [os.path.join(tmp, "missing-opencode")]):
+                with mock.patch.object(sidechat, "binary", return_value="/default"), \
+                        mock.patch.object(sidechat, "service_executables", return_value=found):
+                    self.assertEqual(sidechat.run_binary(environ={}, found=found if found is not None else None), "/default")
 
 class StatusTests(Case):
     def test_status_and_snapshot_field(self):
