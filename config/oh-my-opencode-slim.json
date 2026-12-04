@@ -75,7 +75,10 @@
           "impeccable",
           "playwright-cli"
         ],
-        "mcps": []
+        "mcps": [],
+        "permission": {
+          "task": "deny"
+        }
       },
       "impl-openai": {
         "model": "openai/gpt-6.2-sol-ultrafast",
@@ -193,7 +196,20 @@
       },
       "council": {
         "model": "anthropic/claude-opus-5-5",
-        "variant": "high"
+        "variant": "high",
+        "permission": {
+          "*": "deny",
+          "bash": "deny",
+          "edit": "deny",
+          "write": "deny",
+          "apply_patch": "deny",
+          "ast_grep_replace": "deny",
+          "question": "deny",
+          "task": {
+            "*": "deny",
+            "councillor-*": "allow"
+          }
+        }
       },
       "reviewer": {
         "model": "openai/gpt-6.2-astra-ultrafast",
@@ -328,7 +344,10 @@
           "impeccable",
           "playwright-cli"
         ],
-        "mcps": []
+        "mcps": [],
+        "permission": {
+          "task": "deny"
+        }
       },
       "impl-openai": {
         "model": "openai/gpt-6.1-sol-ultrafast",
@@ -478,7 +497,20 @@
       },
       "council": {
         "model": "anthropic/claude-haiku-5-5",
-        "variant": "medium"
+        "variant": "medium",
+        "permission": {
+          "*": "deny",
+          "bash": "deny",
+          "edit": "deny",
+          "write": "deny",
+          "apply_patch": "deny",
+          "ast_grep_replace": "deny",
+          "question": "deny",
+          "task": {
+            "*": "deny",
+            "councillor-*": "allow"
+          }
+        }
       },
       "verifier": {
         "model": "google/gemini-4-hydrogen",
@@ -581,7 +613,10 @@
           "impeccable",
           "playwright-cli"
         ],
-        "mcps": []
+        "mcps": [],
+        "permission": {
+          "task": "deny"
+        }
       },
       "impl-openai": {
         "model": "openai/gpt-6.2-sol-fast",
@@ -731,7 +766,20 @@
       },
       "council": {
         "model": "anthropic/claude-sonnet-5-5",
-        "variant": "medium"
+        "variant": "medium",
+        "permission": {
+          "*": "deny",
+          "bash": "deny",
+          "edit": "deny",
+          "write": "deny",
+          "apply_patch": "deny",
+          "ast_grep_replace": "deny",
+          "question": "deny",
+          "task": {
+            "*": "deny",
+            "councillor-*": "allow"
+          }
+        }
       },
       "verifier": {
         "model": "anthropic/claude-haiku-5-5",
@@ -834,7 +882,10 @@
           "impeccable",
           "playwright-cli"
         ],
-        "mcps": []
+        "mcps": [],
+        "permission": {
+          "task": "deny"
+        }
       },
       "impl-openai": {
         "model": "anthropic/claude-sonnet-5-5",
@@ -984,7 +1035,20 @@
       },
       "council": {
         "model": "anthropic/claude-sonnet-5-5",
-        "variant": "medium"
+        "variant": "medium",
+        "permission": {
+          "*": "deny",
+          "bash": "deny",
+          "edit": "deny",
+          "write": "deny",
+          "apply_patch": "deny",
+          "ast_grep_replace": "deny",
+          "question": "deny",
+          "task": {
+            "*": "deny",
+            "councillor-*": "allow"
+          }
+        }
       },
       "verifier": {
         "model": "anthropic/claude-haiku-5-5",
@@ -1074,5 +1138,8 @@
         }
       }
     }
-  }
+  },
+  "disabled_hooks": [
+    "council-inject"
+  ]
 }
