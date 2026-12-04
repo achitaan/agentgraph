@@ -1117,7 +1117,7 @@ type Fig = {
 type State = { m: Machine; v: number }
 
 /** The plugin's version, written by bin/inline-core.py from plugin.json; shown top right, so a picture of the pane says which canvas drew it. */
-const VERSION = '0.7.9'
+const VERSION = '0.7.10'
 
 // agentgraph's own dark scheme.
 const GROUND = '#131111'

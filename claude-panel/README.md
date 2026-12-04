@@ -34,53 +34,37 @@ plugin you can still draw, save graphs and write agent files.
   **◌ ⌖ ≡** in its corner (and the 3D icon from Claude Code 2.1.331), and a row of plain buttons under it: **Fit**,
   **3D view**, **Add agent** and **Runs**.
 - On the desktop the whole pane is on agentgraph's dark ground (#131111), edge to edge, with no other colour or border
-  round the canvas. Its words are in agentgraph's ink, and its quieter words in agentgraph's muted colour.
+  round the canvas. With Claude Code 2.1.331 or later its words are in agentgraph's ink (#e8e0da), and its quieter words
+  in agentgraph's muted colour (#b0a39c).
   While a verifier loop runs, the canvas draws the implementer and its verifier together on a ring, the check going one way
   round it and the fix the other, with the round written inside ("verify 2/3", "fix 2/3", "passed", "failed"). In the planets view the two go round
   their common centre while it runs. The ring is only drawn: it is never saved, and its verifier cannot be wired, dragged or deleted.
-- **A sheet** opens under the canvas only when it is asked for, on the same ground with no seam, and its **Close** closes it.
-  On the desktop (Claude Code 2.1.331 or later) a sheet looks like the agentgraph view's detail panel. Every button is
-  agentgraph's own button: a dark fill, a thin border, round corners and light words. Under the pointer it gets lighter.
-  When a key has reached it, it has an orange ring, and Return or Space presses it. A button that deletes, removes,
-  cancels or stops has coral words. **Close** is agentgraph's ×. Fields are agentgraph's dark inputs. The card's content
-  is still Scratch blocks: the hat, the slots, the C-blocks and the coloured tags.
-  On the terminal, and on an older Claude Code, every button that does something is a block, and a block takes the colour of the kind of thing it does or makes:
-  - work colour: agents and running: **Blank agent**, an agent's **Save**, **Run**, **Try without saving**, **Run blocks**, **Approve**,
-    **Resume**, **Resume: do the step again**, **Start it again** (**Start it now** while a retry waits);
-  - tasks colour: verifiers, teams and keeping a step: **Verifier**, **The default team**, **Make workforce**, **Resume: keep the step**, a team's name;
-  - terminal colour: bringing in agents from your files: **Your whole setup**, **Your agents**;
-  - loop colour: loops: **Repeat until checked**, **Start from the drawing**, **Replace with the drawing**;
-  - messaging colour: chats and what passes between agents: **Reverse**, **Open chat**, **Open beside this one**, **Show its work**, **Send back**;
-  - search colour: **Make council**;
-  - files colour: saving and syncing a loop or its blocks: a loop's **Save**, **Save blocks**, **Sync now**;
-  - tools colour: housekeeping: **Make my own copy**, **Discard edits**, **Refresh**, **Reset to defaults**, **Pause**, **Back to this chat**,
-    **Agent graph**, **Close**;
-  - danger colour: a block that only deletes, removes, cancels or stops: **Delete**, **Delete file**, **Remove**, **Remove blocks**, **Cancel**, **Stop**.
-
-  A tick box is a block too: the tasks colour when it is on, a white slot when it is off.
-  The palette of blocks to add has one block for each kind of step, in that kind's colour. A word inside a block takes that
-  block's colour, whatever it does: the **Remove** on a step inside a block takes its step block's colour, which is the danger
-  colour only for an Escalate step. A block darkens under the pointer where pressing it does something: every button block,
-  a pill, the bar of a C-block, a **Hand result to** block and a step block that is shut. It does not where it only holds
-  fields (a hat, a step that is open), and a tick box shows on or off by its fill instead. A few buttons stay plain text, because each only opens something or folds something
-  and does nothing else: the graph's name above the sheet (opens the graph's own details), a path in the graph's details,
-  a side chat in the list of side chats, a run in the list of block runs, and the **Blocks** and **Settings** lines, which fold a
-  part of the sheet open or shut. A pressable word that sits inside a block (a value in a slot, the head of a C-block) is part
-  of that block. The sheets:
-  - **Add** (the canvas's **◌**, or **Add agent** on the terminal): a blank agent, a verifier, a copy of an agent on the canvas or of one of your agent
-    files, **Bring in…** (one of the team's other agents), **Your whole setup**, **Your agents** (yours and the
-    project's), and **The default team** (the starting team, if you removed some of it).
-  - **Details** (asked for on the canvas, or opened by a new draft): the settings of what is picked, drawn as a script
-    of Scratch blocks. For an agent: its name, kind and where it comes from at the top, then a hat block, **When Claude
-    Code sends work to** its name, with the blocks stacked under it: **Use model**, **Pick it when**, **Describe it
-    as**, **Follow these instructions**, **In team**, **Run** a number **at once**, and **If stuck, hand to**. Each
-    loop it is in is a C-block, **Repeat until** a checker **passes, up to** some rounds, with who does the work and
-    who checks inside its mouth; **Repeat until checked** and **Review loop with** make new ones. Each line out is a
-    **Hand result to** block (press it to pick the agent it hands to), and one more **Hand result to** block adds a
-    line. **Receives from** shows a pill for each line in. Then **Save**, a block named for the team the agent is in (it opens that team), **Remove** and the rest,
-    then **Spent** and **History**. **Receives from**, **Spent** and **History** show only when there is something in
-    them. Picking something and then picking nothing closes the details of that pick. The graph's own details, opened from
-    its name above the sheet, stay open until **Close**.
+- **A sheet** opens under the canvas only when it is asked for, on the same ground with no seam. It reads like one of
+  Claude Code's own settings forms: a short header with the name in bold, a muted line under it saying what it is (for an
+  agent, its kind, its model and its file), and **Close** beside them; then each setting with its label above it, small,
+  muted and in sentence case. Every button is Claude Code's own Button with its normal look, on the desktop and on the
+  terminal alike: the panel gives none of them a colour, a border or a picture of its own. A tick box is a Button too,
+  ticked (☑) when it is on and not (☐) when it is off. A few buttons only open or fold something and do nothing else, so
+  they are plain text: the graph's name above the sheet (opens the graph's own details), a path in the graph's details,
+  a side chat in the list of side chats, a step or a run in the blocks, and the **Blocks** and **Settings** lines, which
+  fold a part of the sheet open or shut. The sheets:
+  - **Add** (the canvas's **◌**, or **Add agent** on the terminal), headed **Add agents**: under **New agent**, **Blank
+    agent** and **Verifier**; **Copy an agent** (a copy of an agent on the canvas or of one of your agent files);
+    **Bring in a team agent** (one of the team's other agents); and under **Add several**, **Your whole setup**, **Your
+    agents** (yours and the project's) and **The default team** (the starting team, if you removed some of it).
+  - **Details** (asked for on the canvas, or opened by a new draft): the settings of what is picked. For an agent: its
+    name, and under it a muted line with its kind, model and file. Then **Name**, **Model**, **Pick it when**,
+    **Description**, **Instructions**, **Team**, **Run at once** and **If stuck, hand to**. Under **Loops**, each loop it
+    is in is one line, "Repeat until" a checker "passes, up to" some rounds, with who does the work and who checks under
+    it and a button that opens it; **Repeat until checked** and **Review loop with** make new ones. Under **Hands result
+    to**, each line out is a row of **Hand result to** and the agent it hands to (press either to pick that agent), and
+    **Pick an agent…** adds a line. **Receives from** has a button for each line in. Then **Save**, a button named for
+    the team the agent is in (it opens that team), **Remove** and the rest, then **Spent** and **History**. **Receives
+    from**, **Spent** and **History** show only when there is something in them. A team or project agent is read-only:
+    its name, model and description are shown as its file has them, read again each time the card opens, so the card
+    and the graph follow a model changed in the file; **Make my own copy** gives you one to edit. Picking something and
+    then picking nothing closes the details of that pick. The graph's own details, opened from its name above the sheet,
+    stay open until **Close**.
   - **Runs** (the canvas's **≡**, or **Runs** on the terminal): each run's status, "N of M attempts", time and cost, and what it allows: Pause,
     Resume, Approve, Send back (with a note), Stop. A run that waits says who is asking and what.
 - A sync that fails is one muted line under the canvas. A sync that works says nothing.
@@ -99,7 +83,7 @@ and glows.
 | To do this | Do this |
 | --- | --- |
 | Add an agent | Double-click empty canvas, press **N**, or use the **Add** sheet. |
-| Connect A to B | Drag from just right of A's planet (its port) onto B, or Alt-drag from A onto B. Or open A's card and use its **Hand result to** block. |
+| Connect A to B | Drag from just right of A's planet (its port) onto B, or Alt-drag from A onto B. Or open A's card and pick B under its **Hands result to**. |
 | Make a loop | Connect A to B, then connect B back to A (drag from just right of B onto A). Or use **Review loop with** on A's card. |
 | Loop on one agent | Drag from just right of the planet and release on the same planet, pick it and press **L**, or press **Repeat until checked** on its card. |
 | Move an agent | Drag the planet itself. It is always a move: let go over another planet and it is set down beside it, never on it, and no line is made. A team goes whole, each member clear of every other planet and in view; if there is no room beside that planet, nothing moves and the status says "no room beside" it. |
@@ -164,7 +148,7 @@ in both.
 ## Agents
 
 An agent's details hold its name, model (opus, sonnet, haiku, fable or inherit), description and prompt. **Save**
-writes the agent file. A new agent is a draft until you save it. Its **Hand result to** blocks and **Receives from** pills list its lines; press one to
+writes the agent file. A new agent is a draft until you save it. Its **Hands result to** and **Receives from** list its lines as buttons; press one to
 pick the agent at its other end. **Spent** adds up what the agent cost in this graph's runs.
 
 - **Blank agent** is `agent-1`, `agent-2`, ... on sonnet.
@@ -200,7 +184,7 @@ planet and each one more is a planet beside it ("planner 2", "planner 3"), lit w
 after it finishes. The small systems of linked chats count them the same way.
 
 A team groups agents under a manager. Pick several agents and press **Make council** or **Make workforce**. An agent
-in a team has a block named for the team in its details, which opens the team's sheet. There you set its name, its kind, its
+in a team has a button named for the team in its details, which opens the team's sheet. There you set its name, its kind, its
 manager, what it is for, and its members.
 
 - A **council** gets one question. Every member answers it at the same time, each alone, and the manager combines the
@@ -294,13 +278,13 @@ The panel never writes to the `agentgraph` plugin's own folder or to OpenCode's 
    passes**. **Allow actions that would ask** is off by default: then an action that would ask for permission is
    refused. The default is 3 attempts and at most $2.00. **Reset to defaults** sets them back.
 
-   **Blocks**, closed too, builds each attempt from steps drawn as Scratch blocks in agentgraph's colours: an agent is
-   work red, a judge messaging pink, a check task green, a branch file brown, lanes at once search blue, a for-each
-   teal, an escalate danger red, a call terminal blue. The loop's **Repeat up to** block, **For each**, **At once**, **If /
-   else** and **Escalate** are C-blocks: the steps they hold sit inside their mouths. Press a block in the palette row
-   under **Add a step** (it says what it does when the pointer is on it) to add it, into **the main steps** or into the
-   mouth chosen in **Into**. Open a step to change its fields, which sit in white slots, or to move it **Up** or
-   **Down**, or **Remove** it. **Edit as JSON** shows the steps as JSON for the rare change the form has no field for.
+   **Blocks**, closed too, builds each attempt from steps: agent turns, judges, checks, if / else, lanes at once, for
+   each, escalate and calls to another flow. Under **Repeat** are **Times, at most** and **Until**. Under **Steps** each
+   step is one line, its kind and then what it does in muted words; the steps an **If / else**, **At once**, **For each**
+   or **Escalate** holds are listed under it, indented, each list under a muted label saying when it runs (**Then**,
+   **Else**, **Lane 1**, **From attempt 3**). Under **Add a step**, a button for each kind (its name says what it does)
+   adds one, into **the main steps** or into the list chosen in **Into**. Open a step to change its settings, each with
+   its label above it, or to move it **Up** or **Down**, or **Remove** it. **Edit as JSON** shows the steps as JSON for the rare change the form has no field for.
 2. Press **Run**, which saves the settings first, or **Try without saving**, which runs once with what the sheet shows
    and leaves the saved loop as it was.
 3. The panel syncs the graph to its structure folder through `bin/ccbuild.py`. Then it calls
@@ -345,8 +329,12 @@ Two things the panel does on its own, each with a switch in the plugin's options
 - **Verifier rounds** (`verifierRounds`, 3; 0 turns the verifier loop off). When `implementer` finishes, its report is held while `agentgraph-panel:verifier` checks it. The verifier is given the task, the report and the
   round, reruns the checks and answers with PASS, FAIL or UNVERIFIABLE on its first line, then its `<verdict>` block.
   The verdict is read from that first line; when the first line has none, a `Verdict:` line anywhere (the block's) is
-  read. A PASS counts only when no line of the answer says FAIL or UNVERIFIABLE in capitals, or failed, fails, failing, failure or
-  failures in any case (except as "0 failed", "0 failing" or "no failures"); anything else is unclear, and the loop stops. A FAIL
+  read. A PASS stands when the first line and a `Verdict:` line both say PASS, unless another line is a FAIL or UNVERIFIABLE
+  verdict (a `Verdict:` line, or a line that starts with the word) or a copied template line such as `PASS | FAIL | UNVERIFIABLE`;
+  lowercase failure words in the prose do not spoil it then, but a capital FAIL, FAILED, FAILS, FAILING, FAILURE, FAILURES or UNVERIFIABLE anywhere in the answer still does ("0 FAILED" and "no FAILURES" are fine), as does a line that starts with Fail or Failed. With one verdict alone, a line that says FAIL or UNVERIFIABLE in capitals, or
+  failed, fails, failing, failure or failures in any case, spoils it, unless the word is negated or counted as none ("0 failed",
+  "no tests failed", "zero failures", "nothing failed", "without failing", "never fails"). When a PASS is spoiled the loop stops, and
+  the message names the line that did it; anything else without a clear verdict is unclear, and the loop stops. A FAIL
   starts a new pass of the same implementer, with the verifier's findings and its last report, until PASS or the rounds are used. UNVERIFIABLE (the verifier could not run the check) is not a pass and stops the
   loop, as does an answer with no PASS, FAIL or UNVERIFIABLE verdict. A report whose `Status:` line says BLOCKED is
   not checked: it comes back with "verifier loop: not run, the implementer reported BLOCKED". The report you get
@@ -366,9 +354,9 @@ otherwise two lines of its own, drawn only: they are never saved, and you cannot
 the loop starts is a planet of its own, or a twin beside its type's planet when another of the type is at work. The
 loop's agents are never grouped.
 
-**A subagent's own loop.** Click a subagent's planet and its card shows the loop it runs in, drawn the way the team
-card draws a loop: "Repeat until verifier passes, up to 3 rounds", with who does the work, the checker and the round
-limit inside it. **Check its work** turns the loop on or off for that subagent alone. An implementer's loop is on, with
+**A subagent's own loop.** Click a subagent's planet and its card shows the loop it runs in, said the way the team
+card says a loop: "Repeat until verifier passes, up to 3 rounds" and who does the work, then **Checked by** and **Up
+to**, each with its label above it. **Check its work** turns the loop on or off for that subagent alone. An implementer's loop is on, with
 the options above. Any other subagent's loop is off until you turn it on; then its report goes through the same loop,
 and a FAIL goes back to a new pass of the same type. The checker is the panel's verifier unless you pick `reviewer` or
 one of your own or the project's agents that is read-only, can run Bash, runs on Claude and says in its name or

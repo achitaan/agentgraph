@@ -322,8 +322,10 @@ test('details: asked for, the picked agent shows in sections; a hand-off picks t
   expect(await ui.find({ type: 'Input', key: 'name' })).toBeUndefined()
   await say(ui, w, [cmd('details')], { kind: 'node', ids: ['n1'] })
   expect(await value(ui, 'name')).toBe('planner')
-  // planner has a line out and nothing else: it reads as a script of blocks, and only what has something to show is drawn.
-  for (const words of ['When Claude Code sends work to', 'Use model', 'Pick it when', 'In team', 'If stuck, hand to', 'Hand result to']) expect(await ui.find({ type: 'Text', text: words })).toBeDefined()
+  // planner has a line out and nothing else: it reads as a settings form, each setting under its label, and only what
+  // has something to show is drawn.
+  for (const words of ['Name', 'Model', 'Pick it when', 'Team', 'Run at once', 'If stuck, hand to', 'Loops', 'Hands result to']) expect(await ui.find({ type: 'Text', text: words })).toBeDefined()
+  await isPlain(ui)
   for (const head of ['In the team', 'Build', 'Receives from', 'Spent', 'History']) expect(await ui.find({ type: 'Text', text: head })).toBeUndefined()
   for (const none of ['None', 'Nothing yet', 'No runs yet']) expect(await ui.find({ type: 'Text', text: none })).toBeUndefined()
   const models = (await ui.find({ type: 'Select', key: 'model' }))!.props.options as { value: string }[]
@@ -384,10 +386,11 @@ test('details: a hand-off line has its text, Reverse and Delete; a team its name
   await ui.input({ key: 'edge-text', text: 'the plan' })
   await w.clock.settle()
   expect(w.saved().edges[0]).toMatchObject({ from: 'n1', to: 'n2', text: 'the plan' })
-  // The sheet's buttons are blocks too, in agentgraph's colours: no stock button is left.
-  await isBlock(ui, 'reverse-block', 'Reverse', PAINT.messaging)
-  await isBlock(ui, 'delete-edge-block', 'Delete', PAINT.danger)
-  expect((await elements(ui)).filter(e => e.type === 'Button').every(e => e.props?.plain === true && e.props?.variant === undefined)).toBe(true)
+  // The sheet's buttons are the app's own, with their normal look: no colour, no block round them.
+  expect((await ui.find({ type: 'Button', key: 'reverse' }))?.props.label).toBe('Reverse')
+  expect((await ui.find({ type: 'Button', key: 'delete-edge' }))?.props.label).toBe('Delete')
+  expect(await labelOf(ui, 'edge-text')).toBe('Hand-off')
+  await isPlain(ui)
   await ui.press({ key: 'reverse' })
   await w.clock.settle()
   expect(w.saved().edges[0]).toMatchObject({ from: 'n2', to: 'n1' })
@@ -435,78 +438,93 @@ const heads = async (ui: Mounted) => {
   const labels = labelTexts(all)
   return all.filter(e => e.type === 'Text' && e.props?.size === 'caption' && !labels.includes(e)).map(e => textOf(e))
 }
-/** The label drawn above a field: a small dim caption in the Box `${key}-field`, over the control itself (which has no label prop). */
-const labelOf = async (ui: Mounted, key: string) => {
-  const box = (await byKey(ui, `${key}-field`))!
-  expect(box.props?.flexDirection).toBe('column')
-  const [label, slot] = kidsOf(box) as El[]
+/** The elements among a Box's children, nested lists flattened and nothing (false, null) left out. */
+const elementsIn = (xs: unknown[]): El[] => xs.flatMap(x => (Array.isArray(x) ? elementsIn(x) : x !== null && typeof x === 'object' ? [x as El] : []))
+/** A card's header: its title, bold, and the muted line under it (a Text keeps no key, so both are found in their Box). */
+const headOf = async (ui: Mounted) => {
+  const [title, sub] = elementsIn(kidsOf((await byKey(ui, 'head-text'))!))
+  expect(title?.props?.bold).toBe(true)
+  if (sub) expect(sub.props?.dimColor).toBe(true)
+  return { title: textOf(title), sub: sub === undefined ? undefined : textOf(sub) }
+}
+/**
+ * A setting as the app's own settings forms draw it: a plain column Box `${key}-field` (no fill, no border), a small
+ * muted label first, in sentence case, and what sets it under the label. Returns the label's words and what is under it.
+ */
+const fieldOf = async (ui: Mounted, key: string) => {
+  const box = await byKey(ui, `${key}-field`)
+  expect(box, `no field ${key}`).toBeDefined()
+  expect(box!.props?.flexDirection).toBe('column')
+  for (const prop of ['backgroundColor', 'borderColor', 'borderStyle']) expect(box!.props, `${key} ${prop}`).not.toHaveProperty(prop)
+  const [label, ...under] = elementsIn(kidsOf(box!))
   expect(label?.type).toBe('Text')
   expect(label?.props).toMatchObject({ size: 'caption', dimColor: true })
-  // The field sits in a slot, Scratch's white oval.
-  expect(slot?.props).toMatchObject({ key: `${key}-slot`, backgroundColor: '#fffdf9', borderStyle: 'round', borderColor: '#d6ccc2' })
-  const control = kidsOf(slot!)[0] as El
-  expect(control?.props?.key).toBe(key)
-  expect(control?.props?.label).toBeUndefined()
-  return textOf(label)
+  expect(textOf(label).charAt(0)).toBe(textOf(label).charAt(0).toUpperCase())
+  return { label: textOf(label), under }
+}
+/** The label above a field: the Input or Select itself straight under it, with its own key and no label of its own. */
+const labelOf = async (ui: Mounted, key: string) => {
+  const { label, under } = await fieldOf(ui, key)
+  expect(['Input', 'Select']).toContain(under[0]?.type)
+  expect(under[0]?.props?.key).toBe(key)
+  expect(under[0]?.props?.label).toBeUndefined()
+  return label
+}
+/** The Buttons that open or fold a row (a disclosure, a link to something else): drawn with no chrome, as they were. */
+const DISCLOSURE = /^(graph|bk-show|bk-open-|loop-more|open-path-|pick-)/
+/**
+ * The plain design, as the app's own settings forms are: outside the canvas no Box has a fill or a border (on the desktop
+ * only the root and the canvas's Box hold agentgraph's ground), no Text has a fill, nothing is a block, a hat, a slot, a
+ * C-block's arm or a coloured tag, and every Button is the app's own with its normal look: no colour, no variant, no
+ * chrome taken off an action, and no Client of the panel's over it.
+ */
+async function isPlain(ui: Mounted) {
+  // The tree is drawn afresh at each ask: its root is the first element of this one.
+  const all = await elements(ui)
+  const root = all[0]
+  const holdsCanvas = (b: El) => kidsOf(b).some(k => (k as El)?.type === 'Client' || (k as El)?.props?.key === 'scene')
+  expect(all.filter(e => e.type === 'Box' && e.props?.backgroundColor !== undefined && e !== root && !holdsCanvas(e)).map(e => e.props?.key)).toEqual([])
+  expect(all.filter(e => e.props?.borderColor !== undefined || e.props?.borderStyle !== undefined).map(e => e.props?.key)).toEqual([])
+  expect(all.filter(e => e.type === 'Text' && e.props?.backgroundColor !== undefined).map(textOf)).toEqual([])
+  expect(all.filter(e => /-(block|slot|hat|cap|top|arm|foot|inner|pill|tag)$/.test(String(e.props?.key ?? ''))).map(e => e.props?.key)).toEqual([])
+  const buttons = all.filter(e => e.type === 'Button')
+  expect(buttons.length).toBeGreaterThan(0)
+  for (const b of buttons) {
+    const key = String(b.props?.key)
+    for (const prop of ['backgroundColor', 'color', 'borderColor', 'variant']) expect(b.props, `${key} ${prop}`).not.toHaveProperty(prop)
+    if (!DISCLOSURE.test(key)) expect(b.props?.plain, key).toBeUndefined()
+  }
+  expect(all.filter(e => e.type === 'Client').map(e => e.props?.key)).toEqual([CANVAS])
 }
 
-/** The Scratch colours: a block's fill and its border one shade darker. */
-const PAINT = { work: ['#ac563d', '#8a4330'], terminal: ['#66709a', '#4f587d'], files: ['#8c6f43', '#6e5734'], tasks: ['#7d8450', '#636a3d'], messaging: ['#a4687f', '#84506a'], loop: ['#857487', '#6a5b6c'], danger: ['#b64f42', '#933c31'], search: ['#5f7d93', '#4a6375'], tools: ['#8b7d74', '#6f635c'] } as const
-/** A Box of the pane by key: its words (all its Text, joined), its fill and its border. */
-const blockOf = async (ui: Mounted, key: string) => {
-  const box = (await byKey(ui, key))
-  expect(box, `no block ${key}`).toBeDefined()
-  return { words: textOf(box), fill: box!.props?.backgroundColor, edge: box!.props?.borderColor, style: box!.props?.borderStyle, box: box! }
-}
-/** Asserts a block says these words in this colour, hugging its content, with a round border. */
-const isBlock = async (ui: Mounted, key: string, words: string, tone: readonly [string, string]) => {
-  const b = await blockOf(ui, key)
-  expect([b.words, b.fill, b.edge, b.style]).toEqual([words, tone[0], tone[1], 'round'])
-  expect(b.box.props).toMatchObject({ alignSelf: 'flex-start' })
-}
-/** Asserts the control with this key sits in a white slot. */
-const inSlot = async (ui: Mounted, key: string) => {
-  const slot = (await byKey(ui, `${key}-slot`))!
-  expect(slot.props).toMatchObject({ backgroundColor: '#fffdf9', borderStyle: 'round', borderColor: '#d6ccc2' })
-  expect((kidsOf(slot) as El[]).some(c => c.props?.key === key)).toBe(true)
-}
-
-test('agent sheet: an agent of yours is a script of blocks (a hat, model, use-when, description, instructions, team, pool, escalate) under its name, a kind tag and its file; Save and Delete file, no copy button', async ($, on) => {
+test('agent sheet: an agent of yours reads as a settings form: its name, a muted line with its kind, model and file, then each setting under its label (name, model, use-when, description, instructions, team, pool, escalate); Save and Delete file, no copy button', async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await pane($, w)
   await detailsOf(ui, w, 'n1')
-  const [name, tag] = kidsOf((await byKey(ui, 'head-line'))!) as El[]
-  expect([textOf(name), name!.props?.bold, name!.props?.size]).toEqual(['planner', true, 'heading'])
-  expect([textOf(tag), tag!.props?.backgroundColor]).toEqual(['Your agent', PAINT.work[0]])
-  const from = (await ui.find({ type: 'Text', text: '~/.claude/agents/planner.md' }))!
-  expect(from.props).toMatchObject({ dimColor: true, mono: true })
+  // A short plain header: the name, then what it is, its model and its file, muted; Close beside it.
+  expect(await headOf(ui)).toEqual({ title: 'planner', sub: 'Your agent · sonnet · ~/.claude/agents/planner.md' })
+  expect((kidsOf((await byKey(ui, 'head'))!) as El[]).map(e => e.props?.key)).toEqual(['head-text', 'close'])
+  expect((await ui.find({ type: 'Button', key: 'close' }))?.props).toMatchObject({ label: 'Close', role: 'dismiss' })
+  expect(await value(ui, 'name')).toBe('planner')
+  expect(await value(ui, 'model')).toBe('sonnet')
   expect(await value(ui, 'description')).toBe('Plans.')
   expect(await value(ui, 'prompt')).toBe('You are planner.')
-  // The script, top to bottom, each block in its own colour.
-  await isBlock(ui, 'hat', 'When Claude Code sends work to', PAINT.work)
-  await isBlock(ui, 'model-block', 'Use model', PAINT.terminal)
-  await isBlock(ui, 'when-block', 'Pick it when', PAINT.files)
-  await isBlock(ui, 'description-block', 'Describe it as', PAINT.files)
-  await isBlock(ui, 'prompt-block', 'Follow these instructions', PAINT.files)
-  await isBlock(ui, 'group-block', 'In team', PAINT.tasks)
-  await isBlock(ui, 'pool-block', 'Runat once', PAINT.tasks)
-  await isBlock(ui, 'up-block', 'If stuck, hand to', PAINT.danger)
-  // The hat has its cap, and each field sits in a white slot inside its block.
-  expect(await byKey(ui, 'hat-cap')).toBeDefined()
-  for (const key of ['name', 'model', 'when-n1', 'description', 'prompt', 'group', 'pool', 'up']) await inSlot(ui, key)
-  // The prompt slot has a line of its own inside its block, and the block wraps.
-  expect((await byKey(ui, 'prompt-slot'))!.props?.width).toBe('100%')
-  expect((await byKey(ui, 'prompt-block'))!.props).toMatchObject({ flexWrap: 'wrap' })
-  // The blocks stack with no gap, as a Scratch script does.
-  const script = (await byKey(ui, 'script'))!
-  expect(script.props?.gap).toBeUndefined()
-  expect((kidsOf(script) as El[]).map(e => String(e.props?.key)).slice(0, 8)).toEqual(['hat-hat', 'model-block', 'when-block', 'description-block', 'prompt-block', 'group-block', 'pool-block', 'up-block'])
-  // The controls in the order of the script.
+  // Each setting, top to bottom, with its label above it in sentence case: no blocks, no slots, no colours.
+  const labels: [string, string][] = [['name', 'Name'], ['model', 'Model'], ['when-n1', 'Pick it when'], ['description', 'Description'], ['prompt', 'Instructions'], ['group', 'Team'], ['pool', 'Run at once'], ['up', 'If stuck, hand to']]
+  for (const [key, words] of labels) expect(await labelOf(ui, key)).toBe(words)
+  const order = (await elements(ui)).filter(e => String(e.props?.key ?? '').endsWith('-field')).map(e => String(e.props?.key).replace(/-field$/, ''))
+  expect(order.filter(k => labels.some(([key]) => key === k))).toEqual(labels.map(([key]) => key))
+  // The instructions field is a few rows tall, the use-when and description two.
+  expect((await ui.find({ type: 'Input', key: 'prompt' }))?.props.rows).toBe(4)
+  expect((await ui.find({ type: 'Input', key: 'when-n1' }))?.props.rows).toBe(2)
+  // Its loops: a button that makes a work loop on it, under the label Loops.
+  expect((await fieldOf(ui, 'loops')).label).toBe('Loops')
+  expect((await ui.find({ type: 'Button', key: 'loop-self' }))?.props.label).toBe('Repeat until checked')
+  expect(await labelOf(ui, 'loop-with')).toBe('Review loop with')
+  // The controls in the order of the form.
   expect((await controls(ui)).filter(k => ['model', 'group', 'pool', 'up'].includes(k))).toEqual(['model', 'group', 'pool', 'up'])
-  // The actions row: Save, Remove and Delete file as block buttons; no team button (it is in none), no copy.
-  await isBlock(ui, 'save-block', 'Save', PAINT.work)
-  await isBlock(ui, 'remove-block', 'Remove', PAINT.danger)
-  await isBlock(ui, 'retire-block', 'Delete file', PAINT.danger)
+  await isPlain(ui)
+  // The actions row: Save, Remove and Delete file, the app's own Buttons; no team button (it is in none), no copy.
   const keys = await controls(ui)
   expect(keys).toEqual(expect.arrayContaining(['save', 'remove', 'retire']))
   expect(keys).not.toContain('own-copy')
@@ -521,9 +539,7 @@ test('agent sheet: a draft says draft, not saved yet, and has Save but not Delet
   await say(ui, w, [cmd('add')])
   await ui.press({ key: 'add-blank' })
   await w.clock.settle()
-  const [name, tag] = kidsOf((await byKey(ui, 'head-line'))!) as El[]
-  expect([textOf(name), textOf(tag)]).toEqual(['agent-1', 'Draft'])
-  expect(await ui.find({ type: 'Text', text: 'draft, not saved yet' })).toBeDefined()
+  expect(await headOf(ui)).toEqual({ title: 'agent-1', sub: 'Draft · sonnet · draft, not saved yet' })
   const keys = await controls(ui)
   expect(keys).toEqual(expect.arrayContaining(['save', 'remove']))
   expect(keys).not.toContain('retire')
@@ -531,29 +547,33 @@ test('agent sheet: a draft says draft, not saved yet, and has Save but not Delet
   await ui.unmount()
 })
 
-test("agent sheet: a read-only agent of the team is one line with its model and where it comes from, its description beyond the use-when line cut to 140 characters, no fields, and Make my own copy", async ($, on) => {
+test("agent sheet: a read-only agent of the team has its name, model and where it comes from in the header, its name and model as values under their labels, its description beyond the use-when line cut to 140 characters, no fields to edit, and Make my own copy", async ($, on) => {
   const rest = 'Reruns the evaluation and audits the change against the criteria. '.repeat(6).trim()
   const files = plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'verifier', model: 'haiku', kind: 'preset', when: 'One implementer pass', group: 'verify' }] })
   files.set(`${PLUGIN}/claude/agents/verifier.md`, agentFile('verifier', `One implementer pass. ${rest}`, 'haiku'))
   const w = world(on, files)
   const ui = await pane($, w)
   await detailsOf(ui, w, 'n3')
-  const [name, tag] = kidsOf((await byKey(ui, 'head-line'))!) as El[]
-  expect([textOf(name), textOf(tag)]).toEqual(['verifier', 'Team agent'])
-  expect(await ui.find({ type: 'Text', text: "haiku · the team's agent, read-only" })).toBeDefined()
-  // Read-only: its name and model are values in slots, not fields.
-  expect(textOf(await byKey(ui, 'name-slot'))).toBe('verifier')
-  expect(textOf(await byKey(ui, 'model-slot'))).toBe('haiku')
-  // What the file says beyond the "use when" line: no Model or Description section, no Read-only hint.
-  const said = textOf((await elements(ui)).find(e => e.type === 'Text' && textOf(e).startsWith('Reruns the evaluation')))
+  expect(await headOf(ui)).toEqual({ title: 'verifier', sub: "Team agent · haiku · the team's agent, read-only" })
+  // Read-only: its name and model are values under their labels, not fields.
+  const name = await fieldOf(ui, 'name')
+  expect([name.label, name.under.map(e => [e.type, textOf(e)])]).toEqual(['Name', [['Text', 'verifier']]])
+  const model = await fieldOf(ui, 'model')
+  expect([model.label, model.under.map(e => [e.type, textOf(e)])]).toEqual(['Model', [['Text', 'haiku']]])
+  // What the file says beyond the "use when" line, under Description; no Read-only hint.
+  const description = await fieldOf(ui, 'description')
+  expect(description.label).toBe('Description')
+  const said = textOf(description.under[0])
   expect(said).toHaveLength(140)
   expect(said).toBe(`${rest.slice(0, 139)}…`)
   for (const gone of ['name', 'model', 'description', 'prompt', 'save', 'retire']) expect(await ui.find({ key: gone })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: 'Model' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: 'Description' })).toBeUndefined()
+  expect(await ui.find({ type: 'Input', key: 'prompt' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Instructions' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /^Read-only here/ })).toBeUndefined()
+  // Its place on the canvas can still be set: use-when, team, pool and who takes over.
+  for (const [key, words] of [['when-n3', 'Pick it when'], ['group', 'Team'], ['pool', 'Run at once'], ['up', 'If stuck, hand to']]) expect(await labelOf(ui, key!)).toBe(words)
   expect((await ui.find({ type: 'Button', key: 'own-copy' }))?.props.label).toBe('Make my own copy')
-  await isBlock(ui, 'own-copy-block', 'Make my own copy', PAINT.tools)
+  await isPlain(ui)
   await ui.press({ key: 'own-copy' })
   await w.clock.settle()
   // A draft copy beside it: its own name, the preset's model and description, the original untouched.
@@ -564,15 +584,42 @@ test("agent sheet: a read-only agent of the team is one line with its model and 
   await ui.unmount()
 })
 
+test("agent sheet: a team agent follows its file as it is now: a model changed there since it joined is the one its card shows and the one kept on the graph", async ($, on) => {
+  // The verifier joined when its file said haiku; the file says opus now.
+  const files = plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'verifier', model: 'haiku', kind: 'preset', when: 'One implementer pass', group: 'verify' }] })
+  files.set(`${PLUGIN}/claude/agents/verifier.md`, agentFile('verifier', 'One implementer pass. Reruns the evaluation.', 'opus'))
+  const w = world(on, files)
+  const ui = await pane($, w)
+  expect(w.saved().nodes.find(n => n.id === 'n3')?.model).toBe('haiku')
+  await detailsOf(ui, w, 'n3')
+  expect((await headOf(ui)).sub).toBe("Team agent · opus · the team's agent, read-only")
+  expect((await fieldOf(ui, 'model')).under.map(textOf)).toEqual(['opus'])
+  await w.clock.settle()
+  expect(w.saved().nodes.find(n => n.id === 'n3')?.model).toBe('opus')
+  // Changed again in the file, the card follows it the next time it opens: nothing stale is kept.
+  w.files.set(`${PLUGIN}/claude/agents/verifier.md`, agentFile('verifier', 'One implementer pass. Reruns the evaluation.', 'sonnet'))
+  await detailsOf(ui, w, 'n2')
+  await detailsOf(ui, w, 'n3')
+  expect((await fieldOf(ui, 'model')).under.map(textOf)).toEqual(['sonnet'])
+  await w.clock.settle()
+  expect(w.saved().nodes.find(n => n.id === 'n3')?.model).toBe('sonnet')
+  // An agent of yours is not changed under you: its model is what you set on its card until you save.
+  await detailsOf(ui, w, 'n1')
+  await ui.select({ key: 'model', value: 'haiku' })
+  await detailsOf(ui, w, 'n2')
+  await detailsOf(ui, w, 'n1')
+  expect(await value(ui, 'model')).toBe('haiku')
+  await ui.unmount()
+})
+
 test("agent sheet: a project agent says its .claude/agents file and that it is read-only; a short description beyond the use-when line is shown whole", async ($, on) => {
   const files = plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'auditor', model: 'opus', kind: 'project' }] })
   files.set(`${PROJECT}/.claude/agents/auditor.md`, agentFile('auditor', 'Audits the billing code.', 'opus'))
   const w = world(on, files)
   const ui = await pane($, w)
   await detailsOf(ui, w, 'n3')
-  expect(textOf((kidsOf((await byKey(ui, 'head-line'))!) as El[])[0])).toBe('auditor')
-  expect(await ui.find({ type: 'Text', text: 'opus · .claude/agents/auditor.md, read-only' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'Audits the billing code.' })).toBeDefined()
+  expect(await headOf(ui)).toEqual({ title: 'auditor', sub: 'Project agent · opus · .claude/agents/auditor.md, read-only' })
+  expect(textOf((await fieldOf(ui, 'description')).under[0])).toBe('Audits the billing code.')
   expect(await ui.find({ type: 'Button', key: 'own-copy' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'retire' })).toBeUndefined()
   await ui.unmount()
@@ -589,14 +636,17 @@ test('agent sheet: a planet that joined because the main chat started it says so
   await ui.unmount()
 })
 
-test("agent sheet: pick it when, then team, pool and who takes over, each its own block; each choice is saved on the agent, and the current up shows even when it is not on the canvas", async ($, on) => {
+test("agent sheet: pick it when, then team, pool and who takes over, each under its own label; each choice is saved on the agent, and the current up shows even when it is not on the canvas", async ($, on) => {
   const files = plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'implementer', model: 'sonnet', kind: 'preset', group: 'build', pool: 3, up: 'oracle', when: 'Bounded tasks' }] })
   files.set(`${PLUGIN}/claude/agents/implementer.md`, agentFile('implementer', 'Bounded tasks.'))
   const w = world(on, files)
   const ui = await pane($, w)
   await detailsOf(ui, w, 'n3')
   expect((await controls(ui)).filter(k => ['group', 'pool', 'up'].includes(k))).toEqual(['group', 'pool', 'up'])
-  await isBlock(ui, 'up-block', 'If stuck, hand to', PAINT.danger)
+  expect(await labelOf(ui, 'when-n3')).toBe('Pick it when')
+  expect(await labelOf(ui, 'group')).toBe('Team')
+  expect(await labelOf(ui, 'pool')).toBe('Run at once')
+  expect(await labelOf(ui, 'up')).toBe('If stuck, hand to')
   expect(await value(ui, 'when-n3')).toBe('Bounded tasks')
   expect(await optionsOf(ui, 'group')).toEqual([['', 'None'], ['understand', 'understand'], ['decide', 'decide'], ['council', 'council'], ['build', 'build'], ['verify', 'verify']])
   expect(await value(ui, 'group')).toBe('build')
@@ -625,42 +675,50 @@ test("agent sheet: pick it when, then team, pool and who takes over, each its ow
   await ui.unmount()
 })
 
-test('agent sheet: a block button for a loop on itself, a review-loop block and a hand-off block, one under another; each draws the lines it says, and a loop is a C-block', async ($, on) => {
+test('agent sheet: a button for a loop on itself, a review-loop choice and its hand-offs, one under another; each draws the lines it says, and a loop it is in says what it repeats until, who works and who checks', async ($, on) => {
   const w = world(on, twoAgents([['e1', 'n1', 'n2']]))
   const ui = await pane($, w)
   await detailsOf(ui, w, 'n1')
-  // Without a work loop: a block button in the loop colour, and the review-loop choice in a slot.
-  await isBlock(ui, 'loop-self-block', 'Repeat until checked', PAINT.loop)
+  // Without a work loop: a Button under Loops, and the review-loop choice under its own label.
+  expect((await fieldOf(ui, 'loops')).label).toBe('Loops')
   expect((await ui.find({ type: 'Button', key: 'loop-self' }))?.props.label).toBe('Repeat until checked')
-  await isBlock(ui, 'loop-with-block', 'Review loop with', PAINT.loop)
-  await inSlot(ui, 'loop-with')
-  // The existing line out is a hand-off block; the choice that adds one is another, in a slot.
-  await isBlock(ui, 'hand-e1', 'Hand result tocoder', PAINT.messaging)
-  await isBlock(ui, 'hand-to-block', 'Hand result to', PAINT.messaging)
-  await inSlot(ui, 'hand-to')
+  expect(await labelOf(ui, 'loop-with')).toBe('Review loop with')
+  // The existing line out is a row under Hands result to (the words and the agent both press); the choice that adds one is under it.
+  const hands = await fieldOf(ui, 'hand-offs')
+  expect(hands.label).toBe('Hands result to')
+  expect(hands.under.map(e => e.props?.key)).toEqual(['hand-e1', 'hand-to'])
+  expect(elementsIn(kidsOf(hands.under[0]!)).map(e => [e.type, e.props?.key, e.props?.label])).toEqual([
+    ['Button', 'hand-words-e1', 'Hand result to'],
+    ['Button', 'out-e1', 'coder'],
+  ])
+  expect(hands.under[1]!.type).toBe('Select')
+  await isPlain(ui)
   // Review loop with: every other agent; hand off to: not itself and not one it hands to already, the sun included.
   expect(await optionsOf(ui, 'loop-with')).toEqual([['', 'Pick an agent…'], ['n2', 'coder']])
   expect(await optionsOf(ui, 'hand-to')).toEqual([['', 'Pick an agent…'], ['hub', 'Claude Code']])
   await ui.select({ key: 'hand-to', value: 'hub' })
   await w.clock.settle()
   expect(w.saved().edges.map(e => [e.from, e.to])).toEqual([['n1', 'n2'], ['n1', 'hub']])
-  await isBlock(ui, `hand-${w.saved().edges[1]!.id}`, 'Hand result toClaude Code', PAINT.messaging)
+  const toHub = w.saved().edges[1]!.id
+  expect(elementsIn(kidsOf((await byKey(ui, `hand-${toHub}`))!)).map(e => e.props?.label)).toEqual(['Hand result to', 'Claude Code'])
   await ui.select({ key: 'loop-with', value: 'n2' })
   await w.clock.settle()
   expect(w.saved().edges.map(e => [e.from, e.to])).toEqual([['n1', 'n2'], ['n1', 'hub'], ['n2', 'n1']])
   // The loop's sheet opens on it.
   expect(await ui.find({ type: 'Text', text: /^↻ loop 1 · review loop$/ })).toBeDefined()
   await detailsOf(ui, w, 'n1')
-  // The review loop is a C-block: its top bar says what it repeats until, its mouth who works and who checks.
+  // The review loop under Loops: a line on what it repeats until, a muted line each on who works and who checks, and a Button that opens it.
   const key = loopKey(w)
-  const top = await blockOf(ui, `loop-${key}-top`)
-  expect([top.words, top.fill, top.edge]).toEqual(['Repeat until coder passes, up to 3 rounds', ...PAINT.loop])
-  expect((await byKey(ui, `loop-${key}-arm`))!.props?.backgroundColor).toBe(PAINT.loop[0])
-  expect((await byKey(ui, `loop-${key}-foot`))!.props?.backgroundColor).toBe(PAINT.loop[0])
-  const mouth = (await byKey(ui, `loop-${key}-inner`))!
-  expect((kidsOf(mouth) as El[]).map(textOf)).toEqual(['Planner does the work', 'Coder checks it'])
-  expect((kidsOf(mouth) as El[]).map(e => e.props?.backgroundColor)).toEqual([PAINT.work[0], PAINT.tasks[0]])
-  // Pressing the top bar opens the loop.
+  const entry = (await byKey(ui, `loop-${key}`))!
+  expect(entry.props?.backgroundColor).toBeUndefined()
+  const lines = elementsIn(kidsOf(entry))
+  expect(lines.slice(0, 3).map(e => [e.type, textOf(e), e.props?.dimColor])).toEqual([
+    ['Text', 'Repeat until coder passes, up to 3 rounds', undefined],
+    ['Text', 'Planner does the work', true],
+    ['Text', 'Coder checks it', true],
+  ])
+  expect((await ui.find({ type: 'Button', key: `loop-open-${key}` }))?.props.label).toBe('Open the loop with coder')
+  // Pressing it opens the loop.
   await ui.press({ key: `loop-open-${key}` })
   await w.clock.settle()
   expect(await ui.find({ type: 'Text', text: /^↻ loop 1 · review loop$/ })).toBeDefined()
@@ -670,10 +728,10 @@ test('agent sheet: a block button for a loop on itself, a review-loop block and 
   expect(w.saved().edges.some(e => e.from === 'n1' && e.to === 'n1')).toBe(true)
   await detailsOf(ui, w, 'n1')
   expect((await ui.find({ type: 'Button', key: 'loop-self' }))?.props.label).toBe('Open its work loop')
-  // Its own loop is a C-block too: with no check set yet, its mouth says so.
-  const own = (await elements(ui)).find(e => String(e.props?.key ?? '').endsWith('-top') && textOf(e).startsWith('Repeat until its check passes'))
-  expect(textOf(own)).toBe('Repeat until its check passes, up to 3 rounds')
-  expect(await isBlockSays(ui, 'A check still to set')).toBe(true)
+  // Its own loop says so too: with no check set yet, its line says that.
+  const own = (await elements(ui)).find(e => e.type === 'Box' && String(e.props?.key ?? '').startsWith('loop-') && textOf(elementsIn(kidsOf(e))[0]).startsWith('Repeat until its check passes'))!
+  expect(elementsIn(kidsOf(own)).slice(0, 3).map(textOf)).toEqual(['Repeat until its check passes, up to 3 rounds', 'Planner does the work', 'A check still to set'])
+  await isPlain(ui)
   // Opening its own loop says what the loop does, as the block that made it did: the note is not lost by the open.
   const said = { type: 'Text', text: 'Work loop on planner: it works, then the check runs, until the check passes.' } as const
   await detailsOf(ui, w, 'n2')
@@ -686,20 +744,20 @@ test('agent sheet: a block button for a loop on itself, a review-loop block and 
   await ui.unmount()
 })
 
-/** Whether a block of the pane says exactly these words. */
-const isBlockSays = async (ui: Mounted, words: string) => (await elements(ui)).some(e => e.type === 'Box' && textOf(e) === words)
-
-test('agent sheet: pressing a hand-off block picks the agent it hands to; a receives-from pill picks the sender', async ($, on) => {
+test('agent sheet: pressing a hand-off picks the agent it hands to; a receives-from button picks the sender', async ($, on) => {
   const w = world(on, twoAgents([['e1', 'n1', 'n2']]))
   const ui = await pane($, w)
   await detailsOf(ui, w, 'n1')
-  // Either part of the block presses: its words, or its target in the slot.
+  // Either Button of the row presses: its words, or the agent it hands to.
   expect((await ui.find({ type: 'Button', key: 'hand-words-e1' }))?.props.label).toBe('Hand result to')
   await ui.press({ key: 'hand-words-e1' })
   await w.clock.settle()
   expect(await value(ui, 'name')).toBe('coder')
-  const pill = await blockOf(ui, 'in-e1-pill')
-  expect([pill.words, pill.fill]).toEqual(['planner', PAINT.search[0]])
+  // Receives from: a plain Button for each sender, under its label.
+  const receives = await fieldOf(ui, 'receives')
+  expect(receives.label).toBe('Receives from')
+  expect(elementsIn(kidsOf(receives.under[0]!)).map(e => [e.type, e.props?.key, e.props?.label])).toEqual([['Button', 'in-e1', 'planner']])
+  await isPlain(ui)
   await ui.press({ key: 'in-e1' })
   await w.clock.settle()
   expect(await value(ui, 'name')).toBe('planner')
@@ -720,8 +778,8 @@ test('agent sheet: receives from, Spent and History appear when the agent has so
   w.state.run = { status: 'running', attempt: 2, limit: 5, cost: 0.12, seconds: 75, costs: { planner: 0.05, coder: 0.07 }, phase: 'work' }
   await w.clock.advance(3000)
   await detailsOf(ui, w, 'n1')
-  expect(await heads(ui)).toEqual(['Your agent', 'Spent', 'History'])
-  expect(await ui.find({ type: 'Text', text: 'Receives from' })).toBeDefined()
+  expect(await heads(ui)).toEqual(['Spent', 'History'])
+  expect((await fieldOf(ui, 'receives')).label).toBe('Receives from')
   expect((await ui.find({ type: 'Button', key: 'in-e2' }))?.props.label).toBe('coder')
   expect((await ui.find({ type: 'Button', key: 'out-e1' }))?.props.label).toBe('coder')
   expect(await ui.find({ type: 'Text', text: '$0.05 in 1 run' })).toBeDefined()
@@ -738,13 +796,12 @@ test('agent sheet: the sun says what it is, Manages a button for each team the m
   const w = world(on, plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'verifier', kind: 'preset', model: 'haiku' }], teams }))
   const ui = await pane($, w)
   await detailsOf(ui, w, 'hub')
-  expect(textOf(await ui.find({ type: 'Text', text: 'Claude Code' }))).toBe('Claude Code')
-  expect(await ui.find({ type: 'Text', text: 'Manages' })).toBeDefined()
-  // The sun answers to you: a hat, "When you send work".
-  await isBlock(ui, 'hat', 'When you send work', PAINT.work)
+  expect(await headOf(ui)).toEqual({ title: 'Claude Code', sub: 'Agent' })
+  expect(await ui.find({ type: 'Text', text: 'This session. A path can end here, when an agent reports back; none starts here.' })).toBeDefined()
+  expect((await fieldOf(ui, 'manages')).label).toBe('Manages')
   expect((await ui.find({ type: 'Button', key: 'open-team-t-1' }))?.props.label).toBe('Council')
-  await isBlock(ui, 'open-team-t-1-block', 'Council', PAINT.tasks)
   expect((await ui.find({ type: 'Button', key: 'open-team-t-2' }))?.props.label).toBe('Workforce builders')
+  await isPlain(ui)
   expect(await ui.find({ type: 'Button', key: 'open-team-t-3' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: 'Receives from' })).toBeUndefined()
   await ui.press({ key: 'open-team-t-2' })
@@ -790,9 +847,13 @@ test('team sheet: the head says Council or Workforce, the name, the kind and the
   const w = world(on, plus(twoAgents(), { teams: [council] }))
   const ui = await pane($, w)
   await openTeam(ui, w)
-  expect(await ui.find({ type: 'Text', text: 'Council' })).toBeDefined()
+  expect(await headOf(ui)).toEqual({ title: 'Council', sub: undefined })
   expect(await value(ui, 'team-name')).toBe('council')
-  expect((kidsOf((await byKey(ui, 'team-kind-row'))!) as El[]).map(e => e.props?.key)).toEqual(['team-kind', 'lead'])
+  expect(await labelOf(ui, 'team-name')).toBe('Name')
+  // The kind and the manager side by side, each under its label.
+  expect((kidsOf((await byKey(ui, 'team-kind-row'))!) as El[]).map(e => e.props?.key)).toEqual(['team-kind-field', 'lead-field'])
+  expect(await labelOf(ui, 'team-kind')).toBe('Kind')
+  expect(await labelOf(ui, 'lead')).toBe('Manager')
   expect(await optionsOf(ui, 'team-kind')).toEqual([['council', 'Council'], ['workforce', 'Workforce']])
   expect(await value(ui, 'team-kind')).toBe('council')
   // The manager: the main chat first, then everyone in the team.
@@ -801,10 +862,10 @@ test('team sheet: the head says Council or Workforce, the name, the kind and the
   const council_says = 'Every member gets the same question at the same time, each alone; the manager combines the answers into one view.'
   expect(await ui.find({ type: 'Text', text: council_says })).toBeDefined()
   expect(await labelOf(ui, 'team-text')).toBe('For')
-  await isBlock(ui, 'unmember-n1-block', 'Remove', PAINT.danger)
-  await isBlock(ui, 'unmember-n2-block', 'Remove', PAINT.danger)
-  expect(await ui.find({ type: 'Button', key: 'delete-team' })).toBeDefined()
-  await isBlock(ui, 'delete-team-block', 'Delete', PAINT.danger)
+  expect((await ui.find({ type: 'Button', key: 'unmember-n1' }))?.props.label).toBe('Remove')
+  expect((await ui.find({ type: 'Button', key: 'unmember-n2' }))?.props.label).toBe('Remove')
+  expect((await ui.find({ type: 'Button', key: 'delete-team' }))?.props.label).toBe('Delete')
+  await isPlain(ui)
   // Another kind: the head and the hint change, and it is saved.
   await ui.select({ key: 'team-kind', value: 'workforce' })
   await w.clock.settle()
@@ -845,10 +906,8 @@ test('several picked: Make council makes a council the main chat manages, of all
   expect(await ui.find({ type: 'Text', text: '3 agents' })).toBeDefined()
   expect((await ui.find({ type: 'Button', key: 'make-council' }))?.props.label).toBe('Make council')
   expect((await ui.find({ type: 'Button', key: 'make-team' }))?.props.label).toBe('Make workforce')
-  expect(await ui.find({ type: 'Button', key: 'remove-many' })).toBeDefined()
-  await isBlock(ui, 'make-council-block', 'Make council', PAINT.search)
-  await isBlock(ui, 'make-team-block', 'Make workforce', PAINT.tasks)
-  await isBlock(ui, 'remove-many-block', 'Remove', PAINT.danger)
+  expect((await ui.find({ type: 'Button', key: 'remove-many' }))?.props.label).toBe('Remove')
+  await isPlain(ui)
   expect(await ui.find({ type: 'Text', text: 'A council asks them all the same question and combines the answers. A workforce splits one piece of work between them.' })).toBeDefined()
   await ui.press({ key: 'make-council' })
   await w.clock.settle()
@@ -895,23 +954,24 @@ test('several picked with the sun: the sun is named, never a member, and one age
 
 const bench = ['oracle-lite · decide', 'implementer · build', 'designer · build', 'verifier · verify', 'reviewer · verify']
 
-test('add: the sheet is a palette of blocks, as Scratch has: block buttons for the five ways in, and the two choices in slots inside blocks', async ($, on) => {
+test('add: the sheet is a short form: the five ways in as Buttons in two rows under their labels, and the two choices under theirs', async ($, on) => {
   const w = world(on, plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'reviewer', kind: 'preset', model: 'opus' }] }))
   const ui = await pane($, w)
   await say(ui, w, [cmd('add')])
-  await isBlock(ui, 'add-blank-block', 'Blank agent', PAINT.work)
-  await isBlock(ui, 'add-verifier-block', 'Verifier', PAINT.tasks)
-  await isBlock(ui, 'add-all-block', 'Your whole setup', PAINT.terminal)
-  await isBlock(ui, 'add-mine-block', 'Your agents', PAINT.terminal)
-  await isBlock(ui, 'import-block', 'The default team', PAINT.tasks)
-  await isBlock(ui, 'copy-block', 'Add', PAINT.work)
-  await isBlock(ui, 'bring-block', 'Add', PAINT.work)
-  await inSlot(ui, 'add-copy')
-  await inSlot(ui, 'bring-in')
-  // The sheet's Close is a block too, its word white.
-  await isBlock(ui, 'close-block', 'Close', PAINT.tools)
-  expect((await ui.find({ type: 'Button', key: 'close' }))?.props).toMatchObject({ label: 'Close', role: 'dismiss', plain: true })
-  // Pressing a block adds the agent, as the button did.
+  expect(await headOf(ui)).toEqual({ title: 'Add agents', sub: undefined })
+  const row = async (key: string) => {
+    const f = await fieldOf(ui, key)
+    return [f.label, elementsIn(kidsOf(f.under[0]!)).map(e => [e.type, e.props?.key, e.props?.label])]
+  }
+  expect(await row('new')).toEqual(['New agent', [['Button', 'add-blank', 'Blank agent'], ['Button', 'add-verifier', 'Verifier']]])
+  expect(await row('setups')).toEqual(['Add several', [['Button', 'add-all', 'Your whole setup'], ['Button', 'add-mine', 'Your agents'], ['Button', 'import', 'The default team']]])
+  expect(await labelOf(ui, 'add-copy')).toBe('Copy an agent')
+  expect(await labelOf(ui, 'bring-in')).toBe('Bring in a team agent')
+  // The sheet's Close is the app's own, with its dismiss role and its normal look.
+  expect((await ui.find({ type: 'Button', key: 'close' }))?.props).toMatchObject({ label: 'Close', role: 'dismiss' })
+  expect((await ui.find({ type: 'Button', key: 'close' }))?.props.plain).toBeUndefined()
+  await isPlain(ui)
+  // Pressing a Button adds the agent.
   await ui.press({ key: 'add-blank' })
   await w.clock.settle()
   expect(w.saved().nodes.some(n => n.agent === 'agent-1' && n.kind === 'draft')).toBe(true)
@@ -1025,8 +1085,12 @@ test('a loop: every setting round-trips through the sheet, the saved graph and t
   await ui.input({ key: 'goal', text: 'g'.repeat(4100), kind: 'change' })
   await w.clock.settle()
   expect(await ui.find({ type: 'Text', text: 'Too long: 4,100 of 4,000 characters' })).toBeDefined()
-  await isBlock(ui, 'save-loop-block', 'Save', PAINT.files)
-  await isBlock(ui, 'run-block', 'Run', PAINT.work)
+  // A form like the others: its header, Goal and Check under their labels, and Run, Save and Try as the app's own Buttons.
+  expect(await headOf(ui)).toEqual({ title: 'Loop', sub: undefined })
+  expect(await labelOf(ui, 'goal')).toBe('Goal')
+  expect(await labelOf(ui, 'check')).toBe('Check · optional')
+  for (const [k, words] of [['run', 'Run'], ['save-loop', 'Save'], ['try', 'Try without saving']]) expect((await ui.find({ type: 'Button', key: k! }))?.props.label).toBe(words)
+  await isPlain(ui)
   await ui.press({ key: 'save-loop' })
   await w.clock.settle()
   expect(w.saved().loops[key]).toBeUndefined()
@@ -1086,7 +1150,9 @@ test('a loop: every setting round-trips through the sheet, the saved graph and t
 
   // Reset to defaults.
   expect((await ui.find({ type: 'Button', key: 'remove-loop' }))?.props.label).toBe('Reset to defaults')
-  await isBlock(ui, 'remove-loop-block', 'Reset to defaults', PAINT.tools)
+  // Every setting under its own label, the toggles the app's own Buttons ticked or not.
+  for (const [k, words] of [['attempts', 'Attempts'], ['cost', 'Most $'], ['attempt-seconds', 'Seconds per attempt'], ['seconds', 'Seconds in total'], ['session', 'Each attempt'], ['worker', 'Worker'], ['files', 'Files the worker must write']]) expect(await labelOf(ui, k!)).toBe(words)
+  await isPlain(ui)
   await ui.press({ key: 'remove-loop' })
   await w.clock.settle()
   expect(w.saved().loops[key]).toBeUndefined()
@@ -1111,7 +1177,7 @@ test('Run saves and starts the loop flow; Try without saving runs the values sho
   await say(ui, w, [cmd('details')], { kind: 'loop', ids: [key] })
   await ui.press({ key: 'loop-more' })
   await ui.input({ key: 'attempts', text: '9' })
-  await isBlock(ui, 'try-block', 'Try without saving', PAINT.work)
+  expect((await ui.find({ type: 'Button', key: 'try' }))?.props.label).toBe('Try without saving')
   await ui.press({ key: 'try' })
   await w.clock.settle()
   const trial = w.last('loop-start')!
@@ -1173,8 +1239,11 @@ test('runs: status, attempts, time and cost; Pause, Resume, Send back with a not
   expect((await canvasProps(ui)).live).toEqual({})
 
   w.state.run = { ...w.state.run, status: 'paused' }
-  await isBlock(ui, 'pause-r1-block', 'Pause', PAINT.tools)
-  await isBlock(ui, 'stop-r1-block', 'Stop', PAINT.danger)
+  // The runs sheet: its header, and each run's Buttons the app's own.
+  expect(await headOf(ui)).toEqual({ title: 'Runs', sub: undefined })
+  expect((await ui.find({ type: 'Button', key: 'pause-r1' }))?.props.label).toBe('Pause')
+  expect((await ui.find({ type: 'Button', key: 'stop-r1' }))?.props.label).toBe('Stop')
+  await isPlain(ui)
   await ui.press({ key: 'pause-r1' })
   await w.clock.settle()
   expect(w.last('loop-pause')).toMatchObject(ref)
@@ -1184,7 +1253,7 @@ test('runs: status, attempts, time and cost; Pause, Resume, Send back with a not
   expect(props.active).toEqual([])
 
   w.state.run = { ...w.state.run, status: 'waiting', asking: 'coder', question: 'Pass the login page?' }
-  await isBlock(ui, 'resume-r1-block', 'Resume', PAINT.work)
+  expect((await ui.find({ type: 'Button', key: 'resume-r1' }))?.props.label).toBe('Resume')
   await ui.press({ key: 'resume-r1' })
   await w.clock.settle()
   expect(w.last('loop-resume')).toMatchObject(ref)
@@ -1196,8 +1265,10 @@ test('runs: status, attempts, time and cost; Pause, Resume, Send back with a not
   expect(props.states).toEqual({ [key]: 'Waiting' })
 
   await ui.input({ key: 'note-r1', text: 'Add a test for a wrong password.' })
-  await isBlock(ui, 'send-back-r1-block', 'Send back', PAINT.messaging)
-  await isBlock(ui, 'approve-r1-block', 'Approve', PAINT.work)
+  expect(await labelOf(ui, 'note-r1')).toBe('Note')
+  expect((await ui.find({ type: 'Button', key: 'send-back-r1' }))?.props.label).toBe('Send back')
+  expect((await ui.find({ type: 'Button', key: 'approve-r1' }))?.props.label).toBe('Approve')
+  await isPlain(ui)
   await ui.press({ key: 'send-back-r1' })
   await w.clock.settle()
   expect(w.last('loop-answer')).toMatchObject({ ...ref, answer: 'reject', note: 'Add a test for a wrong password.' })
@@ -1237,23 +1308,29 @@ test('runs: status, attempts, time and cost; Pause, Resume, Send back with a not
 
 // ---------------------------------------------------------------- paths
 
-test('a path that is a loop has a Run block in the work colour next to Delete in the danger colour', async ($, on) => {
+test('a path that is a loop has Run next to Delete, the app\'s own Buttons in one row', async ($, on) => {
   const path: Path = { id: 'p-1', name: 'Ship it', text: '', nodes: ['n1', 'n2', 'n1'], command: '' }
   const w = world(on, twoAgents([['e1', 'n1', 'n2'], ['e2', 'n2', 'n1']], [path]))
   const ui = await pane($, w)
   await say(ui, w, [cmd('details')], { kind: 'path', ids: ['p-1'] })
-  await isBlock(ui, 'run-path-block', 'Run', PAINT.work)
-  await isBlock(ui, 'delete-path-block', 'Delete', PAINT.danger)
+  const run = (await elements(ui)).find(e => e.type === 'Box' && elementsIn(kidsOf(e)).some(k => k.props?.key === 'run-path'))!
+  expect(elementsIn(kidsOf(run)).map(e => [e.type, e.props?.key, e.props?.label])).toEqual([
+    ['Button', 'run-path', 'Run'],
+    ['Button', 'delete-path', 'Delete'],
+  ])
+  expect(run.props).toMatchObject({ gap: 1, flexWrap: 'wrap' })
+  await isPlain(ui)
   await ui.unmount()
 })
 
-test('a path that is not a loop has a Delete block and no Run', async ($, on) => {
+test('a path that is not a loop has Delete and no Run', async ($, on) => {
   const path: Path = { id: 'p-1', name: 'Ship it', text: '', nodes: ['n1', 'n2'], command: '' }
   const w = world(on, twoAgents([['e1', 'n1', 'n2']], [path]))
   const ui = await pane($, w)
   await say(ui, w, [cmd('details')], { kind: 'path', ids: ['p-1'] })
   expect(await ui.find({ type: 'Button', key: 'run-path' })).toBeUndefined()
-  await isBlock(ui, 'delete-path-block', 'Delete', PAINT.danger)
+  expect((await ui.find({ type: 'Button', key: 'delete-path' }))?.props.label).toBe('Delete')
+  await isPlain(ui)
   await ui.unmount()
 })
 
@@ -1293,7 +1370,8 @@ test('a path: its name, instruction and /command are saved and synced; turning t
   expect(w.saved().paths[0]!.command).toBe('')
   await w.clock.advance(1500)
   expect((w.last('sync')!.graph as Graph).paths[0]!.command).toBe('')
-  await isBlock(ui, 'delete-path-block', 'Delete', PAINT.danger)
+  expect(await labelOf(ui, 'path-name')).toBe('Name')
+  expect(await labelOf(ui, 'path-text')).toBe('Instruction')
   await ui.press({ key: 'delete-path' })
   await w.clock.settle()
   expect(w.saved().paths).toEqual([])
@@ -1472,21 +1550,22 @@ test('withFields: a labelled Input or Select gets its label above it as a dim ca
   const input = field(el.Input({ key: 'name', label: 'Name', value: 'x', placeholder: 'p', onInput: f, onSubmit: f }))
   expect(input.type).toBe('Box')
   expect(input.props).toMatchObject({ key: 'name-field', flexDirection: 'column' })
-  expect((input.children as El[]).map(c => c.type)).toEqual(['Text', 'Box'])
+  expect(input.props).not.toHaveProperty('backgroundColor')
+  expect(input.props).not.toHaveProperty('borderStyle')
+  expect((input.children as El[]).map(c => c.type)).toEqual(['Text', 'Input'])
   expect(textOf((input.children as El[])[0])).toBe('Name')
   expect((input.children as El[])[0]!.props).toMatchObject({ size: 'caption', dimColor: true })
-  // The control sits in a slot, Scratch's white oval, keeps its key and props, and has no label of its own.
-  const inputSlot = (input.children as El[])[1]!
-  expect(inputSlot.props).toMatchObject({ key: 'name-slot', backgroundColor: '#fffdf9', borderStyle: 'round', borderColor: '#d6ccc2' })
-  expect((inputSlot.children as El[]).map(c => c.type)).toEqual(['Input'])
-  expect((inputSlot.children as El[])[0]!.props).toMatchObject({ key: 'name', value: 'x', placeholder: 'p' })
-  expect((inputSlot.children as El[])[0]!.props).not.toHaveProperty('label')
+  expect((input.children as El[])[0]!.props).not.toHaveProperty('color')
+  // The control is the app's own, straight under its label: its key and props kept, and no label of its own.
+  const inputIn = (input.children as El[])[1]!
+  expect(inputIn.props).toMatchObject({ key: 'name', value: 'x', placeholder: 'p' })
+  expect(inputIn.props).not.toHaveProperty('label')
   const options = [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }]
   const select = field(el.Select({ key: 'model', label: 'Model', value: 'a', options, onSelect: f }))
   expect(select.props).toMatchObject({ key: 'model-field', flexDirection: 'column' })
-  expect((select.children as El[]).map(c => c.type)).toEqual(['Text', 'Box'])
+  expect((select.children as El[]).map(c => c.type)).toEqual(['Text', 'Select'])
   expect(textOf((select.children as El[])[0])).toBe('Model')
-  const selectIn = ((select.children as El[])[1]!.children as El[])[0]!
+  const selectIn = (select.children as El[])[1]!
   expect(selectIn.type).toBe('Select')
   expect(selectIn.props).toMatchObject({ key: 'model', value: 'a', options })
   expect(selectIn.props).not.toHaveProperty('label')
@@ -1499,13 +1578,18 @@ test('withFields: a labelled Input or Select gets its label above it as a dim ca
   const plainSelect = el.Select({ key: 'model', value: 'a', options, onSelect: f })
   expect(plainSelect.type).toBe('Select')
   expect(plainSelect.props).toMatchObject({ key: 'model', value: 'a' })
+  // On the desktop's dark ground the label is in agentgraph's muted colour instead of the app's dim.
+  const dark = withFields({ Box: 'Box', Text: 'Text', Input: 'Input', Select: 'Select', Button: 'Button' } as never, true) as unknown as Record<'Input', (p: unknown) => El>
+  const onDark = dark.Input({ key: 'name', label: 'Name', value: 'x', onInput: f, onSubmit: f })
+  expect((onDark.children as El[])[0]!.props).toMatchObject({ size: 'caption', color: '#b0a39c' })
+  expect((onDark.children as El[])[0]!.props).not.toHaveProperty('dimColor')
 })
 
-// ---------------------------------------------------------------- the desktop's sheets in agentgraph's own style
+// ---------------------------------------------------------------- the desktop's sheets on agentgraph's ground
 
-/** agentgraph's dark scheme: the ground, its controls, the control under the pointer, the focus ring, the danger words. */
-const AG = { ground: '#131111', ink: '#e8e0da', muted: '#b0a39c', fill: '#28211e', edge: '#594a42', hover: '#3b302a', hoverEdge: '#a68a79', focus: '#dfa183', danger: '#ed9583' }
-/** The pane on an engine that draws pictures (2.1.331), where the sheets' buttons are drawn as agentgraph's own. */
+/** agentgraph's dark scheme: the ground, the words on it, and the muted words. */
+const AG = { ground: '#131111', ink: '#e8e0da', muted: '#b0a39c' }
+/** The pane on an engine that draws pictures (2.1.331): the scene is a picture under the canvas, on agentgraph's ground. */
 async function drawnPane($: Engine, on: On, w: ReturnType<typeof world>, cols = COLS) {
   fine(on)
   await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
@@ -1514,28 +1598,13 @@ async function drawnPane($: Engine, on: On, w: ReturnType<typeof world>, cols = 
   await w.clock.settle()
   return ui
 }
-/** A drawn button: its Box, the picture in it and the Client over it. */
-async function drawnButton(ui: Mounted, key: string) {
-  const all = await elements(ui)
-  const box = all.find(e => e.type === 'Box' && e.props?.key === `agb:${key}-box`)
-  const art = all.find(e => e.type === 'Box' && e.props?.key === `agb:${key}-art`)
-  const svg = art ? (kidsOf(art).find(k => (k as El)?.type === 'Svg') as El | undefined) : undefined
-  const client = all.find(e => e.type === 'Client' && e.props?.key === `agb:${key}`)
-  return { box, svg: String(svg?.props?.source ?? ''), alt: svg?.props?.alt, client }
-}
-let drawnN = 0
-/** What a drawn button's Client says (buttons.tsx): its presses and keys counted, and the pointer over it or not. */
-async function drawnSays(ui: Mounted, w: ReturnType<typeof world>, key: string, said: { n?: number; k?: number; hover?: boolean }) {
-  expect((await drawnButton(ui, key)).client, `no drawn button ${key}`).toBeDefined()
-  await ui.post({ at: `test-${key}`, n: said.n ?? 0, k: said.k ?? 0, hover: said.hover ?? false } as never, { in: `agb:${key}` })
-  await w.clock.settle()
-}
-/** Presses a drawn button as a click on it does: its Client posts one press more. */
-async function pressDrawn(ui: Mounted, w: ReturnType<typeof world>, key: string) {
-  expect((await drawnButton(ui, key)).client, `no drawn button ${key}`).toBeDefined()
-  drawnN += 1
-  await ui.post({ at: 'test-press', n: drawnN, k: 0, hover: true } as never, { in: `agb:${key}` })
-  await w.clock.settle()
+/** Words on the dark ground: a Text with no colour of its own is in agentgraph's ink, a dim one (a label among them) in its muted colour. */
+async function inkOnGround(ui: Mounted) {
+  const texts = (await elements(ui)).filter(e => e.type === 'Text')
+  expect(texts.filter(t => t.props?.color === undefined).map(textOf)).toEqual([])
+  expect(texts.filter(t => t.props?.dimColor === true).map(textOf)).toEqual([])
+  expect(texts.filter(t => t.props?.size === 'caption' && t.props?.color !== AG.muted).map(textOf)).toEqual([])
+  expect(texts.some(t => t.props?.color === AG.ink)).toBe(true)
 }
 
 test('the ground: on the desktop the pane\'s root and its canvas are agentgraph\'s ground, edge to edge, with the scene as wide as the canvas', async ($, on) => {
@@ -1551,6 +1620,10 @@ test('the ground: on the desktop the pane\'s root and its canvas are agentgraph\
   const svg = kidsOf(scene).find(k => (k as El)?.type === 'Svg') as El
   expect(svg.props).toMatchObject({ alt: 'The agent graph', width: 4096 })
   expect(String(svg.props?.source)).toContain('preserveAspectRatio="none"')
+  // A sheet open under it keeps the ground: the root and the canvas hold it, and no Box of the sheet has a fill of its own.
+  await say(ui, w, [cmd('add')])
+  expect(((await ui.drawn()) as El).props?.backgroundColor).toBe(AG.ground)
+  await isPlain(ui)
   // On the terminal there is no ground of the panel's own: the terminal's colours.
   await ui.unmount()
   const t = await terminalPane($, w)
@@ -1558,159 +1631,115 @@ test('the ground: on the desktop the pane\'s root and its canvas are agentgraph\
   await t.unmount()
 })
 
-test('the desktop\'s sheets: no native Button in a sheet; each button is agentgraph\'s, drawn with a clear Client over it; the Close is its × and closes', async ($, on) => {
+test("the desktop's sheets: every button is the app's own Button with its normal look, with no picture or Client of the panel's over it; the only picture is the scene, the only Client the canvas; the Close is the app's and closes", async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await drawnPane($, on, w)
+  expect((await elements(ui)).filter(e => e.type === 'Svg').map(e => e.props?.alt)).toEqual(['The agent graph'])
   await say(ui, w, [cmd('add')])
-  // The graph's name stays the app's own plain Button; the sheet has none.
-  expect((await elements(ui)).filter(e => e.type === 'Button').map(e => e.props?.key)).toEqual(['graph'])
-  for (const key of ['add-blank', 'add-verifier', 'add-all', 'add-mine', 'import', 'close']) {
-    const b = await drawnButton(ui, key)
-    expect(b.box?.props, key).toMatchObject({ mono: true, position: 'relative', height: 2, flexShrink: 0 })
-    expect(b.client?.props, key).toMatchObject({ module: 'hooks/buttons.tsx', width: '100%', height: 2 })
-    expect(b.svg.startsWith('<svg'), key).toBe(true)
-  }
-  // agentgraph's button: its control fill, its 1px border and radius 6, its ink at 12px in the canvas's sans type.
-  const blank = await drawnButton(ui, 'add-blank')
-  expect(blank.svg).toContain(`fill="${AG.fill}" stroke="${AG.edge}" stroke-width="2" clip-path="url(#b)"`)
-  expect(blank.svg).toContain('rx="6"')
-  expect(blank.svg).toContain(`font-size="12" fill="${AG.ink}">Blank agent</text>`)
-  expect(blank.svg).toContain("font-family=\"-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif\"")
-  expect(blank.alt).toBe('Blank agent')
-  // The Close: agentgraph's ×, muted at 17px, no fill at rest, 24px square; labelled Close, and no dismiss role anywhere.
-  const close = await drawnButton(ui, 'close')
-  expect(close.box?.props).toMatchObject({ width: 4 })
-  expect(close.svg).not.toContain('<rect')
-  expect(close.svg).toContain(`font-size="17" fill="${AG.muted}">×</text>`)
-  expect(close.alt).toBe('Close')
-  expect((await elements(ui)).some(e => e.props?.role === 'dismiss')).toBe(false)
-  // The fields are agentgraph's inputs: its control fill and border, in the blocks too.
-  const slot = (await elements(ui)).find(e => e.props?.key === 'add-copy-slot')
-  expect(slot?.props).toMatchObject({ backgroundColor: AG.fill, borderColor: AG.edge, borderStyle: 'round' })
-  // Text with no colour of its own is set in agentgraph's ink or its muted colour: never left to the app.
-  const texts = (await elements(ui)).filter(e => e.type === 'Text')
-  expect(texts.filter(t => t.props?.color === undefined)).toEqual([])
-  expect(texts.some(t => t.props?.color === AG.muted)).toBe(true)
-  expect(texts.some(t => t.props?.dimColor === true)).toBe(false)
+  const all = await elements(ui)
+  expect(all.filter(e => e.type === 'Button').map(e => e.props?.key)).toEqual(['graph', 'close', 'add-blank', 'add-verifier', 'add-all', 'add-mine', 'import'])
+  expect((await ui.find({ type: 'Button', key: 'add-blank' }))?.props.label).toBe('Blank agent')
+  await isPlain(ui)
+  // No picture but the scene's (redrawn by the canvas for its new height).
+  expect(all.filter(e => e.type === 'Svg' && e.props?.alt !== 'The agent graph').map(e => e.props?.alt)).toEqual([])
+  expect(all.filter(e => String(e.props?.key ?? '').startsWith('agb:')).map(e => e.props?.key)).toEqual([])
+  // The Close: the app's own, labelled Close, with its dismiss role.
+  expect((await ui.find({ type: 'Button', key: 'close' }))?.props).toMatchObject({ label: 'Close', role: 'dismiss' })
+  // The fields are the app's own, each under its label in agentgraph's muted colour.
+  const copy = (await byKey(ui, 'add-copy-field'))!
+  const [label, field] = elementsIn(kidsOf(copy))
+  expect([label!.type, textOf(label), label!.props?.color, label!.props?.size]).toEqual(['Text', 'Copy an agent', AG.muted, 'caption'])
+  expect([field!.type, field!.props?.key, field!.props?.backgroundColor]).toEqual(['Select', 'add-copy', undefined])
+  await inkOnGround(ui)
   // Close closes.
-  await drawnSays(ui, w, 'close', { hover: true })
-  await pressDrawn(ui, w, 'close')
-  expect((await drawnButton(ui, 'add-blank')).client).toBeUndefined()
-  expect((await drawnButton(ui, 'close')).client).toBeUndefined()
-  // A press runs the button's own press: a blank agent, its details open on it.
+  await ui.press({ key: 'close' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Button', key: 'add-blank' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'close' })).toBeUndefined()
+  // A press runs the Button's own press: a blank agent, its details open on it.
   await say(ui, w, [cmd('add')])
-  // The next card's Close is drawn at rest: the pointer that was over the last one is forgotten with it.
-  expect((await drawnButton(ui, 'close')).svg).not.toContain('<rect')
-  await pressDrawn(ui, w, 'add-blank')
+  await ui.press({ key: 'add-blank' })
+  await w.clock.settle()
   expect(w.saved().nodes.find(n => n.agent === 'agent-1')?.kind).toBe('draft')
   expect(await value(ui, 'name')).toBe('agent-1')
   await ui.unmount()
 })
 
-test('the desktop\'s sheets: under the pointer a button takes agentgraph\'s hover colours, a key ringed in its focus colour, and Return presses it; a remove is in its danger colour', async ($, on) => {
-  const w = world(on, twoAgents())
+test("the desktop's agent card: the plain header and the labels above its fields read on the dark ground, every button the app's own; its controls work when pressed", async ($, on) => {
+  const w = world(on, twoAgents([['e1', 'n1', 'n2']]))
   const ui = await drawnPane($, on, w)
-  await say(ui, w, [cmd('add')])
-  await drawnSays(ui, w, 'add-blank', { hover: true })
-  let blank = await drawnButton(ui, 'add-blank')
-  expect(blank.svg).toContain(`fill="${AG.hover}" stroke="${AG.hoverEdge}" stroke-width="2"`)
-  expect((await drawnButton(ui, 'add-verifier')).svg).toContain(`fill="${AG.fill}" stroke="${AG.edge}"`)
-  await drawnSays(ui, w, 'close', { hover: true })
-  const close = await drawnButton(ui, 'close')
-  expect(close.svg).toContain(`width="24" height="24" rx="6" fill="${AG.hover}"`)
-  expect(close.svg).toContain(`fill="${AG.ink}">×</text>`)
-  // The pointer leaves: back as it was.
-  await drawnSays(ui, w, 'add-blank', { hover: false })
-  blank = await drawnButton(ui, 'add-blank')
-  expect(blank.svg).toContain(`fill="${AG.fill}" stroke="${AG.edge}" stroke-width="2"`)
-  // A key reaches it (a click gave it the keyboard): ringed 2px in the focus colour; no other button is.
-  await drawnSays(ui, w, 'add-blank', { k: 1 })
-  expect((await drawnButton(ui, 'add-blank')).svg).toContain(`stroke="${AG.focus}" stroke-width="4"`)
-  expect((await drawnButton(ui, 'add-verifier')).svg).not.toContain(AG.focus)
-  // Return presses it: one press more, one key more.
-  expect(w.saved().nodes.some(n => n.agent === 'agent-1')).toBe(false)
-  await drawnSays(ui, w, 'add-blank', { n: 1, k: 2 })
-  expect(w.saved().nodes.find(n => n.agent === 'agent-1')?.kind).toBe('draft')
-  // Its details: Remove is a danger, its words in agentgraph's danger colour.
-  const remove = await drawnButton(ui, 'remove')
-  expect(remove.svg).toContain(`font-size="12" fill="${AG.danger}">Remove</text>`)
-  await ui.unmount()
-})
-
-test('a drawn button\'s own Client (buttons.tsx): the pointer over it lights it, a click on it presses it; a key rings it and Return presses it', async ($, on) => {
-  const w = world(on, twoAgents())
-  const ui = await drawnPane($, on, w)
-  const settle = async () => {
-    await ui.advance(50)
-    await w.clock.settle()
+  await detailsOf(ui, w, 'n1')
+  // The header: the name in ink, bold, then the muted line with its kind, model and file.
+  const [title, sub] = elementsIn(kidsOf((await byKey(ui, 'head-text'))!))
+  expect([textOf(title), title!.props?.bold, title!.props?.color]).toEqual(['planner', true, AG.ink])
+  expect([textOf(sub), sub!.props?.color]).toEqual(['Your agent · sonnet · ~/.claude/agents/planner.md', AG.muted])
+  // Each setting under its label, in sentence case.
+  for (const [key, words] of [['name', 'Name'], ['model', 'Model'], ['when-n1', 'Pick it when'], ['description', 'Description'], ['prompt', 'Instructions'], ['group', 'Team'], ['pool', 'Run at once'], ['up', 'If stuck, hand to'], ['loop-with', 'Review loop with']]) {
+    const [label, field] = elementsIn(kidsOf((await byKey(ui, `${key}-field`))!))
+    expect([textOf(label), label!.props?.color, field!.props?.key], key).toEqual([words, AG.muted, key])
   }
-  await say(ui, w, [cmd('add')])
-  await ui.pointer({ type: 'move', x: 2, y: 1, fine: { x: 2.5, y: 1.5 }, in: 'agb:add-verifier' })
-  await settle()
-  expect((await drawnButton(ui, 'add-verifier')).svg).toContain(`fill="${AG.hover}" stroke="${AG.hoverEdge}"`)
-  await ui.pointer({ type: 'leave', x: 2, y: 1, in: 'agb:add-verifier' })
-  await settle()
-  expect((await drawnButton(ui, 'add-verifier')).svg).toContain(`fill="${AG.fill}" stroke="${AG.edge}"`)
-  // A key: the keyboard is on it, ringed; Return presses it.
-  await ui.key({ key: 'tab', in: 'agb:add-blank' })
-  await settle()
-  expect((await drawnButton(ui, 'add-blank')).svg).toContain(`stroke="${AG.focus}" stroke-width="4"`)
-  await ui.key({ key: 'return', in: 'agb:add-blank' })
-  await settle()
-  expect(w.saved().nodes.find(n => n.agent === 'agent-1')?.kind).toBe('draft')
-  // A click: down and up on it.
-  await say(ui, w, [cmd('add')])
-  await ui.pointer({ type: 'move', x: 2, y: 1, fine: { x: 2.5, y: 1.5 }, in: 'agb:add-blank' })
-  await ui.pointer({ type: 'down', x: 2, y: 1, fine: { x: 2.5, y: 1.5 }, button: 'left', in: 'agb:add-blank' })
-  await ui.pointer({ type: 'up', x: 2, y: 1, fine: { x: 2.5, y: 1.5 }, button: 'left', in: 'agb:add-blank' })
-  await settle()
-  expect(w.saved().nodes.find(n => n.agent === 'agent-2')?.kind).toBe('draft')
+  await isPlain(ui)
+  await inkOnGround(ui)
+  // Its controls work as pressed: a hand-off picks coder, a receives-from picks planner back, the loop button makes a work loop.
+  await ui.press({ key: 'out-e1' })
+  await w.clock.settle()
+  expect(await value(ui, 'name')).toBe('coder')
+  await ui.press({ key: 'in-e1' })
+  await w.clock.settle()
+  expect(await value(ui, 'name')).toBe('planner')
+  await ui.press({ key: 'loop-self' })
+  await w.clock.settle()
+  expect(w.saved().edges.some(e => e.from === 'n1' && e.to === 'n1')).toBe(true)
+  // Save writes the file; Remove takes it off the canvas.
+  await detailsOf(ui, w, 'n1')
+  await ui.input({ key: 'description', text: 'Plans the work.' })
+  await ui.press({ key: 'save' })
+  await w.clock.settle()
+  expect(w.files.get(`${CONFIG}/agents/planner.md`)).toContain('description: "Plans the work."')
+  await ui.press({ key: 'remove' })
+  await w.clock.settle()
+  expect(w.saved().nodes.some(n => n.id === 'n1')).toBe(false)
   await ui.unmount()
 })
 
-test('the desktop\'s sheets at a narrow width: no button is drawn wider than the pane, a long one is cut with …, and its row wraps', async ($, on) => {
+test("the desktop's sheets at a narrow width: each row of Buttons wraps, so the next goes under when there is no room beside it, and the Close stays beside the card's name, which gives way to it", async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await drawnPane($, on, w, 20)
   await say(ui, w, [cmd('add')])
-  const all = await elements(ui)
-  const boxes = all.filter(e => e.type === 'Box' && String(e.props?.key ?? '').startsWith('agb:') && String(e.props?.key).endsWith('-box'))
-  expect(boxes.length).toBeGreaterThan(4)
-  for (const b of boxes) expect(Number(b.props?.width)).toBeLessThanOrEqual(16)
-  const setup = await drawnButton(ui, 'add-all')
-  expect(setup.box?.props?.width).toBe(16)
-  expect(setup.svg).toContain('…</text>')
-  expect(setup.alt).toBe('Your whole setup')
-  // Each button sits in a column, or in a row that wraps, so the next one goes under when there is no room beside it;
-  // the Close stays beside the card's name, which gives way to it.
-  const head = all.find(e => e.props?.key === 'head')!
-  expect(kidsOf(head).map(k => (k as El)?.props?.key)).toEqual(['head-text', 'agb:close-box'])
-  expect((kidsOf(head)[0] as El).props).toMatchObject({ flexShrink: 1 })
-  const parentsIn = (els: El[]) =>
+  const head = (await byKey(ui, 'head'))!
+  expect(elementsIn(kidsOf(head)).map(k => k.props?.key)).toEqual(['head-text', 'close'])
+  expect(elementsIn(kidsOf(head))[0]!.props).toMatchObject({ flexShrink: 1 })
+  /** The Box each sheet Button sits in: a column, a row that wraps, or a Box of its own. */
+  const holders = (els: El[]) =>
     els
-      .filter(b => b.type === 'Box' && String(b.props?.key ?? '').startsWith('agb:') && String(b.props?.key).endsWith('-box') && b.props?.key !== 'agb:close-box')
-      .map(b => els.find(e => e.type === 'Box' && kidsOf(e).includes(b))!)
-  for (const p of parentsIn(all)) expect(p.props?.flexDirection === 'column' || p.props?.flexWrap === 'wrap', String(p.props?.key)).toBe(true)
+      .filter(b => b.type === 'Button' && b.props?.key !== 'graph' && b.props?.key !== 'close')
+      .map(b => els.find(e => e.type === 'Box' && elementsIn(kidsOf(e)).includes(b))!)
+  const wraps = (p: El) => p.props?.flexDirection === 'column' || p.props?.flexWrap === 'wrap' || elementsIn(kidsOf(p)).length === 1
+  const add = holders(await elements(ui))
+  expect(add.length).toBeGreaterThan(1)
+  for (const p of add) expect(wraps(p), String(p.props?.key)).toBe(true)
   // An agent's details: Save, Remove and Delete file in one row, which wraps.
   await detailsOf(ui, w, 'n1')
-  const details = await elements(ui)
-  const rows = parentsIn(details)
+  const rows = holders(await elements(ui))
   expect(rows.length).toBeGreaterThan(1)
-  for (const p of rows) expect(p.props?.flexDirection === 'column' || p.props?.flexWrap === 'wrap', String(p.props?.key)).toBe(true)
-  expect(rows.some(p => p.props?.flexWrap === 'wrap')).toBe(true)
-  for (const b of details.filter(e => e.type === 'Box' && String(e.props?.key ?? '').endsWith('-box') && String(e.props?.key).startsWith('agb:'))) expect(Number(b.props?.width)).toBeLessThanOrEqual(16)
+  for (const p of rows) expect(wraps(p), String(p.props?.key)).toBe(true)
+  const actions = rows.find(p => elementsIn(kidsOf(p)).some(k => k.props?.key === 'save'))!
+  expect(elementsIn(kidsOf(actions)).map(k => k.props?.key)).toEqual(['save', 'remove', 'retire'])
+  expect(actions.props?.flexWrap).toBe('wrap')
   await ui.unmount()
 })
 
-test('the terminal keeps the app\'s own Buttons in its sheets: no drawn button, no picture, and its Close is the app\'s Button', async ($, on) => {
+test('the terminal keeps the app\'s own Buttons in its sheets: no picture, no Client but the canvas, and its Close is the app\'s Button', async ($, on) => {
   const w = world(on, twoAgents())
   fine(on)
   const ui = await terminalPane($, w)
   await say(ui, w, [cmd('add')])
   const all = await elements(ui)
   expect(all.some(e => e.type === 'Svg')).toBe(false)
-  expect(all.some(e => e.type === 'Client' && String(e.props?.key).startsWith('agb:'))).toBe(false)
+  await isPlain(ui)
   for (const key of ['add-blank', 'add-verifier', 'add-mine', 'import', 'close']) expect(await ui.find({ type: 'Button', key })).toBeDefined()
-  expect((await ui.find({ type: 'Button', key: 'close' }))?.props).toMatchObject({ label: 'Close' })
+  expect((await ui.find({ type: 'Button', key: 'close' }))?.props).toMatchObject({ label: 'Close', role: 'dismiss' })
+  expect(await labelOf(ui, 'add-copy')).toBe('Copy an agent')
   await ui.press({ key: 'close' })
   await w.clock.settle()
   expect(await ui.find({ type: 'Button', key: 'add-blank' })).toBeUndefined()

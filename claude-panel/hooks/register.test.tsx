@@ -5,7 +5,7 @@ import * as core from './graph'
 import { applyOp, centreOf, clash, cleanGraph, cycleKey, cycles, DEFAULT_LOOP, discBoxes, emptyGraph, footprint, freeShift, freeSpot, invertOp, isPair, MODELS, PAIR_SPAN, pairBox, PLANET_R, radiusOf, SUN_R } from './graph'
 import type { Graph, Op } from './graph'
 import * as canvasModule from './canvas'
-import { chatLayer, checkLines, cleanChat, heardTurn, isCodingBrief, loopFailed, migrateImplementers, promptOf, runVerifierLoop, sameChat, verdictOf, waitHeld, waitSlice } from './register'
+import { chatLayer, checkLines, cleanChat, heardTurn, isCodingBrief, loopFailed, migrateImplementers, promptOf, runVerifierLoop, sameChat, spoiledPass, verdictOf, waitHeld, waitSlice } from './register'
 import type { Check } from './register'
 import type { ChatRec } from './register'
 import { CANVAS } from './canvas-key'
@@ -261,7 +261,7 @@ const walkAll = (n: unknown, f: (e: El) => void) => {
 /** The scene the desktop draws under the canvas, where there is one: it carries the status line in the canvas's small type. */
 const sceneOf = async (ui: Mounted) => {
   let svg = ''
-  // The scene's Svg: on the desktop each of a sheet's buttons is a picture as well.
+  // The scene's Svg: the only picture in the pane; a sheet's buttons are the app's own.
   walkAll(await ui.drawn(), e => {
     if (e.type === 'Svg' && e.props?.alt === 'The agent graph') svg = String(e.props.source ?? '')
   })
@@ -658,18 +658,18 @@ test('17. blocks: a loop body built from the palette, its fields edited, saved t
   expect(await ui.find({ type: 'Button', key: 'bk-init' })).toBeUndefined()
   await ui.press({ key: 'bk-show' })
   await w.clock.settle()
-  await blockIs(ui, 'bk-sync', 'Sync now', TONES.files)
+  await stockIs(ui, 'bk-sync', 'Sync now')
   await ui.press({ key: 'bk-sync' })
   await w.clock.settle()
   expect(w.asked.some(r => r.op === 'blocks-read' && r.flow === 'flow-1')).toBe(true)
   expect((await ui.find({ type: 'Button', key: 'bk-init' }))?.props.label).toBe('Start from the drawing')
-  await blockIs(ui, 'bk-init', 'Start from the drawing', TONES.loop)
-  await blockIs(ui, 'bk-save', 'Save blocks', TONES.files)
-  // A palette row of blocks adds a step, each kind in its colour with what it does; there is no JSON field until asked for.
+  await stockIs(ui, 'bk-init', 'Start from the drawing')
+  await stockIs(ui, 'bk-save', 'Save blocks')
+  // A palette row of buttons adds a step, each kind named with what it does; there is no JSON field until asked for.
   expect(await ui.find({ type: 'Select', key: 'bk-add' })).toBeUndefined()
   const kinds = ['agent', 'judge', 'check', 'branch', 'parallel', 'for_each', 'escalate', 'call']
   for (const kind of kinds) expect(await ui.find({ type: 'Button', key: `bk-add-${kind}` }), kind).toBeDefined()
-  // The palette's order is the kinds' order (a stack block, then the C-blocks), each pressable block under its own key.
+  // The palette's order is the kinds' order, each an app Button under its own key.
   expect(keysUnder(await boxOf(ui, 'bk-blocks')).filter(key => /^bk-add-[a-z_]+$/.test(key))).toEqual(kinds.map(kind => `bk-add-${kind}`))
   expect((await ui.find({ type: 'Button', key: 'bk-add-check' }))?.props.label).toBe('Check · a command that must pass')
   expect(await ui.find({ type: 'Input', key: 'bk-json-flow-1' })).toBeUndefined()
@@ -715,24 +715,24 @@ test('17. blocks: a loop body built from the palette, its fields edited, saved t
   // Edit as JSON shows the whole draft.
   await ui.press({ key: 'bk-raw' })
   expect(String((await ui.find({ type: 'Input', key: 'bk-json-flow-1' }))?.props.value)).toContain('"agent": "coder"')
-  // An edit that is not saved offers Discard edits, a block, and pressing it drops the edit.
+  // An edit that is not saved offers Discard edits, and pressing it drops the edit.
   expect(await ui.find({ type: 'Button', key: 'bk-discard' })).toBeUndefined()
   await ui.input({ key: 'bk-json-flow-1', text: '{', kind: 'submit' })
-  await blockIs(ui, 'bk-discard', 'Discard edits', TONES.tools)
+  await stockIs(ui, 'bk-discard', 'Discard edits')
   await ui.press({ key: 'bk-discard' })
   expect(await ui.find({ type: 'Button', key: 'bk-discard' })).toBeUndefined()
 
   // Run blocks with a goal: started on its flow, and its run listed, opened step by step.
   expect(w.asked.some(r => r.op === 'blocks-start')).toBe(false)
   await ui.input({ key: 'bk-goal', text: 'Ship it.', kind: 'change' })
-  await blockIs(ui, 'bk-start', 'Run blocks', TONES.work)
+  await stockIs(ui, 'bk-start', 'Run blocks')
   await ui.press({ key: 'bk-start' })
   await w.clock.settle()
   expect(w.asked.find(r => r.op === 'blocks-start')).toMatchObject({ flow: 'flow-1', goal: 'Ship it.', cwd: PROJECT })
   expect(await ui.find({ type: 'Button', key: 'bk-open-run-b1' })).toBeDefined()
-  await blockIs(ui, 'bk-cancel-b1', 'Cancel', TONES.danger)
-  await blockIs(ui, 'bk-refresh-b1', 'Refresh', TONES.tools)
-  await blockIs(ui, 'bk-remove', 'Remove blocks', TONES.danger)
+  await stockIs(ui, 'bk-cancel-b1', 'Cancel')
+  await stockIs(ui, 'bk-refresh-b1', 'Refresh')
+  await stockIs(ui, 'bk-remove', 'Remove blocks')
   await ui.press({ key: 'bk-remove' })
   await w.clock.settle()
   expect(w.blocks.has('flow-1')).toBe(false)
@@ -741,15 +741,13 @@ test('17. blocks: a loop body built from the palette, its fields edited, saved t
 
 /** The Box or Button with this key in the pane, and the text under an element. */
 const boxOf = async (ui: Awaited<ReturnType<typeof pane>>, key: string) => ui.find({ type: 'Box', key })
-/** agentgraph's block colours (fill, border), as the palette has them. */
-const TONES = { work: ['#ac563d', '#8a4330'], files: ['#8c6f43', '#6e5734'], loop: ['#857487', '#6a5b6c'], messaging: ['#a4687f', '#84506a'], tools: ['#8b7d74', '#6f635c'], danger: ['#b64f42', '#933c31'] } as const
-/** Asserts a pressable block: its Box, with the words, in this tone, round-bordered, around a plain Button of the key. */
-const blockIs = async (ui: Awaited<ReturnType<typeof pane>>, key: string, words: string, tone: readonly [string, string]) => {
-  const box = await boxOf(ui, `${key}-block`)
-  expect(box, `no block ${key}`).toBeDefined()
-  expect(box!.props).toMatchObject({ backgroundColor: tone[0], borderColor: tone[1], borderStyle: 'round' })
-  expect(textOf(box)).toBe(words)
-  expect((await ui.find({ type: 'Button', key }))?.props).toMatchObject({ plain: true })
+/** Asserts one of the app's own Buttons as it is: these words, no colour or look of its own, nothing drawn round it. */
+const stockIs = async (ui: Awaited<ReturnType<typeof pane>>, key: string, label: string) => {
+  const button = await ui.find({ type: 'Button', key })
+  expect(button, `no button ${key}`).toBeDefined()
+  expect(button!.props.label).toBe(label)
+  for (const look of ['plain', 'color', 'backgroundColor', 'borderColor', 'borderStyle', 'variant']) expect(button!.props[look], `${key} has ${look}`).toBeUndefined()
+  expect(await boxOf(ui, `${key}-block`), `${key} is drawn in a block`).toBeUndefined()
 }
 const kidsIn = (n: object): unknown[] => {
   const o = n as { props?: { children?: unknown }; children?: unknown }
@@ -765,7 +763,18 @@ const keysUnder = (n: unknown, out: string[] = []): string[] => {
 }
 const textOf = (n: unknown): string => (typeof n === 'string' ? n : typeof n === 'number' ? String(n) : n !== null && typeof n === 'object' ? kidsIn(n).map(textOf).join('') : '')
 
-test('17b. blocks are drawn as Scratch blocks in agentgraph kind colours: repeat, for each, if / else are C-blocks holding their steps, and the palette adds the same JSON as before', async ($, on) => {
+/** Every fill or border set on an element under this one, as `key look`: a plain form has none. */
+const looksUnder = (n: unknown, out: string[] = []): string[] => {
+  if (n === null || typeof n !== 'object') return out
+  const o = n as { type?: string; props?: Record<string, unknown> }
+  for (const look of ['backgroundColor', 'borderColor', 'borderStyle']) if (o.props?.[look] !== undefined) out.push(`${String(o.props.key ?? o.type)} ${look}`)
+  for (const c of kidsIn(n)) looksUnder(c, out)
+  return out
+}
+/** The kids of an element that are elements, in order. */
+const elsIn = (n: unknown) => kidsIn(n as object).filter((x): x is { type?: string; props: Record<string, unknown> } => x !== null && typeof x === 'object')
+
+test('17b. blocks are plain rows: each step a line that opens it, the steps an if / else, for each or escalate holds listed under it by a muted label, nothing coloured, and the palette adds the same JSON as before', async ($, on) => {
   const w = world(on, twoAgents([{ id: 'e1', from: 'n1', to: 'n2' }, { id: 'e2', from: 'n2', to: 'n1' }]))
   const ui = await pane($, w)
   const badge = (await picture(ui)).line(4).indexOf('↻ 1')
@@ -778,46 +787,63 @@ test('17b. blocks are drawn as Scratch blocks in agentgraph kind colours: repeat
     await ui.press({ key: 'bk-sync' })
     await w.clock.settle()
   }
-  // The palette: one block button per kind, each in its kind's colour.
-  const fillOf = async (key: string) => (await boxOf(ui, key))?.props.backgroundColor
-  const tones: Record<string, string> = { agent: '#ac563d', judge: '#a4687f', check: '#7d8450', branch: '#8c6f43', parallel: '#5f7d93', for_each: '#4f7f86', escalate: '#b64f42', call: '#66709a' }
-  for (const [kind, fill] of Object.entries(tones)) expect(await fillOf(`bk-add-${kind}-block`), kind).toBe(fill)
-  await blockIs(ui, 'bk-add-agent', '◆ Agent', TONES.work)
-  await blockIs(ui, 'bk-add-escalate', '⇡ Escalate', TONES.danger)
-  // The repeat is a loop-coloured C-block with its words and fields in slots; with no steps it holds a note.
+  // The palette: one of the app's own Buttons per kind, showing its mark and name, named with what it adds.
+  const marks: Record<string, string> = { agent: '◆ Agent', judge: '⚖ Judge', check: '✓ Check', branch: '⑂ If / else', parallel: '⇉ At once', for_each: '∀ For each', escalate: '⇡ Escalate', call: '↪ Call a flow' }
+  for (const [kind, shown] of Object.entries(marks)) {
+    const button = await ui.find({ type: 'Button', key: `bk-add-${kind}` })
+    expect(textOf(button), kind).toBe(shown)
+    expect(String(button?.props.label).startsWith(`${shown.slice(2)} · `), kind).toBe(true)
+  }
+  await stockIs(ui, 'bk-add-agent', 'Agent · one agent takes a turn')
+  await stockIs(ui, 'bk-add-escalate', 'Escalate · stronger steps on later attempts')
+  // Started from the drawing, the repeat is a section of two settings, each with its label above it.
   await ui.press({ key: 'bk-init' })
   await w.clock.settle()
-  expect(await fillOf('bk-repeat-top')).toBe('#857487')
-  expect((await boxOf(ui, 'bk-repeat-top'))?.props.borderColor).toBe('#6a5b6c')
-  for (const key of ['bk-attempts', 'bk-until']) expect(await boxOf(ui, `${key}-slot`), key).toBeDefined()
-  // Its steps sit in its mouth: the drawing's worker (an agent) and judge.
-  const repeatKeys = keysUnder(await boxOf(ui, 'bk-repeat-inner'))
-  expect(repeatKeys).toEqual(expect.arrayContaining(['bk-row-body.0', 'bk-row-body.1', 'bk-block-body.0', 'bk-block-body.1']))
-  expect(await fillOf('bk-block-body.0')).toBe('#ac563d')
-  expect(await fillOf('bk-block-body.1')).toBe('#a4687f')
-  // A for each, then an agent into it: a C-block holding the agent in its mouth.
+  expect(keysUnder(await boxOf(ui, 'bk-repeat'))).toEqual(['bk-repeat', 'bk-attempts-field', 'bk-attempts', 'bk-until-field', 'bk-until'])
+  for (const [key, label] of [['bk-attempts', 'Times, at most'], ['bk-until', 'Until']]) {
+    const [above, field] = elsIn(await boxOf(ui, `${key}-field`))
+    expect(above?.type, key).toBe('Text')
+    expect(above?.props).toMatchObject({ size: 'caption', dimColor: true })
+    expect(textOf(above)).toBe(label)
+    expect(field?.props.key).toBe(key)
+    expect(field?.props.label).toBeUndefined()
+  }
+  // Its steps are rows: the drawing's worker (an agent) and judge, each a line that opens it, then what it does, muted.
+  expect(keysUnder(await boxOf(ui, 'bk-tree')).filter(k => k.startsWith('bk-row-'))).toEqual(['bk-row-body.0', 'bk-row-body.1'])
+  const [opens, what] = elsIn(await boxOf(ui, 'bk-head-body.0'))
+  expect(opens?.props).toMatchObject({ key: 'bk-open-body.0', label: '▸ ◆ Agent' })
+  expect(what?.props.dimColor).toBe(true)
+  expect(textOf(what)).toMatch(/^planner: /)
+  expect((await ui.find({ type: 'Button', key: 'bk-open-body.1' }))?.props.label).toBe('▸ ⚖ Judge')
+  // A for each, then an agent into it: the agent is listed under it, indented.
   await ui.press({ key: 'bk-add-for_each' })
   await w.clock.settle()
   await ui.select({ key: 'bk-target', value: '["body",2,"body"]' })
   await ui.press({ key: 'bk-add-agent' })
   await w.clock.settle()
-  expect(await fillOf('bk-c-body.2-top')).toBe('#4f7f86')
-  expect(await fillOf('bk-c-body.2-arm-body.2.body')).toBe('#4f7f86')
-  expect(await fillOf('bk-c-body.2-foot')).toBe('#4f7f86')
-  expect(keysUnder(await boxOf(ui, 'bk-c-body.2-inner-body.2.body'))).toContain('bk-block-body.2.body.0')
-  expect(await fillOf('bk-block-body.2.body.0')).toBe('#ac563d')
-  // An if / else on the main steps: two mouths, each with its bar; its then holds an escalate, a C-block of rungs in danger red.
+  expect((await boxOf(ui, 'bk-in-body.2.body'))?.props.paddingLeft).toBe(2)
+  expect(keysUnder(await boxOf(ui, 'bk-row-body.2'))).toEqual(expect.arrayContaining(['bk-open-body.2', 'bk-in-body.2.body', 'bk-row-body.2.body.0', 'bk-open-body.2.body.0']))
+  // An if / else on the main steps: its then and its else, each under a muted label; an empty one says so.
   await ui.select({ key: 'bk-target', value: '["body"]' })
   await ui.press({ key: 'bk-add-branch' })
   await w.clock.settle()
-  expect(await fillOf('bk-c-body.3-top')).toBe('#8c6f43')
-  expect(textOf(await boxOf(ui, 'bk-c-body.3-bar-body.3.then'))).toBe('Then')
-  expect(textOf(await boxOf(ui, 'bk-c-body.3-bar-body.3.else'))).toBe('Else')
+  for (const [mouth, label] of [['then', 'Then'], ['else', 'Else']]) {
+    const [above, empty] = elsIn(await boxOf(ui, `bk-in-body.3.${mouth}`))
+    expect(above?.props).toMatchObject({ size: 'caption', dimColor: true })
+    expect(textOf(above)).toBe(label)
+    expect(textOf(empty)).toBe('Nothing here yet')
+  }
+  // Its then holds an escalate, whose rungs are listed under it the same way.
   await ui.select({ key: 'bk-target', value: '["body",3,"then"]' })
   await ui.press({ key: 'bk-add-escalate' })
   await w.clock.settle()
-  expect(await fillOf('bk-c-body.3.then.0-top')).toBe('#b64f42')
-  expect(keysUnder(await boxOf(ui, 'bk-c-body.3-inner-body.3.then'))).toContain('bk-row-body.3.then.0')
+  expect(keysUnder(await boxOf(ui, 'bk-in-body.3.then'))).toContain('bk-row-body.3.then.0')
+  expect(textOf(elsIn(await boxOf(ui, 'bk-in-body.3.then.0.ladder.0.body'))[0])).toBe('From attempt 1')
+  expect(textOf(elsIn(await boxOf(ui, 'bk-in-body.3.then.0.ladder.1.body'))[0])).toBe('From attempt 3')
+  // Nothing in the blocks is filled, bordered or drawn as a block, a slot or a C.
+  const bk = await boxOf(ui, 'bk')
+  expect(looksUnder(bk)).toEqual([])
+  expect(keysUnder(bk).filter(k => /^bk-(c|block)-|-(block|slot|top|arm|foot|inner|bar|cap|hat)$|-(arm|inner|bar)-/.test(k))).toEqual([])
   // The same JSON as the menu used to add.
   await ui.press({ key: 'bk-save' })
   await w.clock.settle()
@@ -1182,9 +1208,42 @@ test('16. the "Agent graph" button above the prompt opens the pane with focus; s
     props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 3, bodyColumns: 80, scroll: { offset: 0, bodyRows: 3 }, view: {} },
   })
   expect((await band.find({ type: 'Button', key: 'open-graph' }))?.props.label).toBe('Agent graph')
-  await blockIs(band as unknown as Mounted, 'open-graph', 'Agent graph', TONES.tools)
+  await stockIs(band as unknown as Mounted, 'open-graph', 'Agent graph')
   await band.press({ key: 'open-graph' })
   expect(w.opened.at(-1)).toEqual({ id: 'agentgraph', title: 'Agent graph', columns: 120, focus: true })
+  await band.unmount()
+})
+
+test('16b. the band above the prompt is one of the app\'s own Buttons, as it is, on an engine that draws pictures too; pressing it opens the pane with focus', async ($, on) => {
+  on('session.surfaces', () => ({ value: ['desktop'] }) as never)
+  const w = world(on, machine(), false, true)
+  await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
+  await w.clock.settle()
+  const band = await $.ui.mount({
+    plugin: 'agentgraph-panel',
+    component: 'AbovePrompt',
+    surface: 'desktop',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 3, bodyColumns: 80, scroll: { offset: 0, bodyRows: 3 }, view: {} },
+  })
+  // The band holds that Button and nothing else: no picture, no client, no block or colour round it.
+  const tree = (await band.drawn()) as unknown
+  const all: { type?: string; props?: Record<string, unknown> }[] = []
+  const walk = (n: unknown) => {
+    if (n === null || typeof n !== 'object') return
+    all.push(n as { type?: string; props?: Record<string, unknown> })
+    for (const c of kidsIn(n)) walk(c)
+  }
+  walk(tree)
+  expect(all.filter(n => n.type === 'Button').map(n => n.props?.key)).toEqual(['open-graph'])
+  expect(all.filter(n => n.type === 'Svg' || n.type === 'Client')).toEqual([])
+  expect(looksUnder(tree)).toEqual([])
+  await stockIs(band as unknown as Mounted, 'open-graph', 'Agent graph')
+  // Pressing it opens the pane with focus, on agentgraph's ground.
+  const before = w.opened.length
+  await band.press({ key: 'open-graph' })
+  await w.clock.settle()
+  expect(w.opened.length).toBe(before + 1)
+  expect(w.opened.at(-1)).toEqual({ id: 'agentgraph', title: 'Agent graph', columns: 120, backgroundColor: '#131111', focus: true })
   await band.unmount()
 })
 
@@ -2528,8 +2587,8 @@ test('side chats: a fork a command of the person starts circles the sun as a moo
   // A fork a command started has no chat of its own to open: its card shows its work, and goes back to this chat.
   expect(await ui.find({ key: 'open-chat' })).toBeUndefined()
   expect((await ui.find({ key: 'show-work' }))?.props.label).toBe('Show its work')
-  await blockIs(ui, 'show-work', 'Show its work', TONES.messaging)
-  await blockIs(ui, 'back-main', 'Back to this chat', TONES.tools)
+  await stockIs(ui, 'show-work', 'Show its work')
+  await stockIs(ui, 'back-main', 'Back to this chat')
   await ui.press({ key: 'show-work' })
   await w.clock.settle()
   expect(viewed).toEqual([{ agentId: 'fork-1' }])
@@ -2611,7 +2670,7 @@ test('helpers: what the main chat starts with the Agent tool that is no agent of
   expect(await ui.find({ type: 'Text', text: 'Draw the started chats as small suns.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'A copy of this chat, doing one part in the background.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^On the graph while it works and a short while after/ })).toBeDefined()
-  await blockIs(ui, 'open-sub-h-1', 'Show its work', TONES.messaging)
+  await stockIs(ui, 'open-sub-h-1', 'Show its work')
   await ui.press({ key: 'open-sub-h-1' })
   await w.clock.settle()
   expect(viewed).toEqual([{ agentId: 'h-1' }])
@@ -2742,8 +2801,8 @@ test('side chats made in the app: a chat forked from this one is a moon of its s
   expect(await ui.find({ type: 'Text', text: 'A side chat you made from this chat.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'What does the retry flag do?' })).toBeDefined()
   expect(await ui.findAll({ type: 'Link' })).toHaveLength(0)
-  expect((await ui.find({ key: 'open-chat' }))?.props).toMatchObject({ label: 'Open chat', plain: true })
-  await blockIs(ui, 'open-chat', 'Open chat', TONES.messaging)
+  expect((await ui.find({ key: 'open-chat' }))?.props).toMatchObject({ label: 'Open chat' })
+  await stockIs(ui, 'open-chat', 'Open chat')
   // The old asks to Claude are gone.
   expect(await ui.find({ key: 'ask-side-cbb000001' })).toBeUndefined()
   expect(await ui.find({ key: 'ask-side-cbb000002' })).toBeUndefined()
@@ -2860,8 +2919,8 @@ test('the card of a chat this one started: Open chat opens it, and Open beside t
   await r.w.clock.settle()
   expect(await ui.find({ type: 'Text', text: 'Chat' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'Started chat' })).toBeDefined()
-  await blockIs(ui, 'open-chat', 'Open chat', TONES.messaging)
-  await blockIs(ui, 'open-beside', 'Open beside this one', TONES.messaging)
+  await stockIs(ui, 'open-chat', 'Open chat')
+  await stockIs(ui, 'open-beside', 'Open beside this one')
   expect((await ui.find({ key: 'open-beside' }))?.props).toMatchObject({ label: 'Open beside this one' })
   await ui.press({ key: 'open-beside' })
   await r.w.clock.settle()
@@ -3718,6 +3777,56 @@ test('verifier loop: an unclear verdict stops the loop at once, with no other ro
   expect(out).toMatch(/^My report\.\n\n---\nagentgraph-panel verifier loop could not run: round 1: no PASS, FAIL or UNVERIFIABLE verdict was found in the verifier's answer\.\nThe last findings:\nI looked at it/)
 })
 
+test('verifier loop: spoiledPass names the line that spoils a PASS, and only then', async () => {
+  expect(spoiledPass('PASS\nok\n  Evaluation: 3 failed  ')).toBe('  Evaluation: 3 failed  ')
+  expect(spoiledPass('Notes first.\nFAIL: x\nVerdict: PASS')).toBe('FAIL: x')
+  expect(spoiledPass('PASS\nI note them without failing the item.')).toBeUndefined()
+  expect(spoiledPass('FAIL\nthe build fails')).toBeUndefined()
+  expect(spoiledPass('UNVERIFIABLE\nthe build fails')).toBeUndefined()
+  expect(spoiledPass('The build fails.')).toBeUndefined()
+  expect(spoiledPass('')).toBeUndefined()
+})
+
+test('verifier loop: two agreeing PASS verdicts stand over failure prose; a verdict line that disagrees spoils them, and spoiledPass names it', async () => {
+  const ok = 'PASS\n<verdict>\n- Verdict: PASS\n- Round: 1\n- Notes: the new tests cover negated and real-failure cases, without failing the item.\n</verdict>'
+  expect(spoiledPass(ok)).toBeUndefined()
+  const bad = `${ok.replace('\n</verdict>', '\n- Verdict: FAIL\n</verdict>')}`
+  expect(verdictOf(bad)).toBeUndefined()
+  expect(spoiledPass(bad)).toBe('- Verdict: FAIL')
+  const bare = ok.replace('\n</verdict>', '\nFAIL: out of scope\n</verdict>')
+  expect(spoiledPass(bare)).toBe('FAIL: out of scope')
+  expect(spoiledPass('PASS\n3 tests failed')).toBe('3 tests failed')
+  const s = scripted([ok])
+  const out = await runVerifierLoop(s.deps, IMPL, TASK, 'My report.', 3)
+  expect(out).toContain('verifier loop: PASS after 1 round(s).')
+  const s2 = scripted([bad, 'never asked'])
+  const out2 = await runVerifierLoop(s2.deps, IMPL, TASK, 'My report.', 3)
+  expect(out2).toContain('the verifier said PASS, but its answer also says "- Verdict: FAIL", so the loop stopped instead of taking the PASS')
+})
+
+test('verifier loop: a PASS that a line spoils stops the loop with a message that says so, naming the line', async () => {
+  const long = `${'x'.repeat(200)} fails`
+  const s = scripted(['PASS\nThe build fails on lint.', 'never asked'])
+  const out = await runVerifierLoop(s.deps, IMPL, TASK, 'My report.', 3)
+  expect(s.asked).toHaveLength(1)
+  expect(out).toMatch(/^My report\.\n\n---\nagentgraph-panel verifier loop could not run: round 1: the verifier said PASS, but its answer also says "The build fails on lint\.", so the loop stopped instead of taking the PASS\.\nThe last findings:\nPASS\n/)
+  expect(out).not.toContain('no PASS, FAIL or UNVERIFIABLE')
+  expect(s.said).toContain('verifier loop could not run: round 1: the verifier said PASS, but its answer also says "The build fails on lint.", so the loop stopped instead of taking the PASS')
+  // A long line is trimmed to about 120 characters.
+  const lg = scripted([`PASS\n  ${long}  `])
+  const out2 = await runVerifierLoop(lg.deps, IMPL, TASK, 'My report.', 3)
+  const named = /also says "([^"]*)"/.exec(out2)![1]!
+  expect(named.length).toBeLessThanOrEqual(120)
+  expect(named.endsWith('...')).toBe(true)
+})
+
+test('verifier loop: an answer with no verdict at all keeps the old message, not the spoiled-PASS one', async () => {
+  const s = scripted(['The build fails on lint and I found no verdict to give.', 'never asked'])
+  const out = await runVerifierLoop(s.deps, IMPL, TASK, 'My report.', 3)
+  expect(out).toContain('round 1: no PASS, FAIL or UNVERIFIABLE verdict was found in the verifier\'s answer.')
+  expect(out).not.toContain('the verifier said PASS')
+})
+
 test('verifier loop: an UNVERIFIABLE verdict stops the loop at once: it is not a pass, with one verifier call and the findings kept', async () => {
   const s = scripted(['UNVERIFIABLE\nThe test runner is missing.', 'never asked'])
   const out = await runVerifierLoop(s.deps, IMPL, TASK, 'My report.', 3)
@@ -3876,6 +3985,57 @@ test('verifier loop: verdictOf reads UNVERIFIABLE and a Verdict line of a <verdi
   // "failing" counts like the other inflected words, except as a count of none.
   expect(verdictOf('PASS\nEvaluation: pytest -> 0 passing, 1 failing')).toBeUndefined()
   expect(verdictOf('PASS\nEvaluation: pytest -> 12 passing, 0 failing')).toBe('PASS')
+  // A failure word that is plainly negated, or counted as none, does not spoil a PASS ...
+  expect(verdictOf('PASS\nI note them without failing the item.')).toBe('PASS')
+  expect(verdictOf('PASS\nThe build is not failing.')).toBe('PASS')
+  expect(verdictOf('PASS\nThe runner never fails here.')).toBe('PASS')
+  expect(verdictOf('PASS\nThe runner never failed.')).toBe('PASS')
+  expect(verdictOf('PASS\nNothing failed.')).toBe('PASS')
+  expect(verdictOf('PASS\nNone failed.')).toBe('PASS')
+  expect(verdictOf('PASS\nEvaluation: no tests failed')).toBe('PASS')
+  expect(verdictOf('PASS\nEvaluation: no test failed')).toBe('PASS')
+  expect(verdictOf('PASS\nEvaluation: 0 tests failed')).toBe('PASS')
+  expect(verdictOf('PASS\nEvaluation: zero failures')).toBe('PASS')
+  expect(verdictOf("PASS\nI didn't fail anything.")).toBe('PASS')
+  // ... but a real failure line still does, and each word on a line is judged on its own.
+  expect(verdictOf('PASS\nEvaluation: 3 failed')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: 2 failures')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: the build fails')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: tests failing')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: FAIL')).toBeUndefined()
+  expect(verdictOf('PASS\nEvaluation: 1 test failed')).toBeUndefined()
+  expect(verdictOf('PASS\nnothing failed but 2 tests failing')).toBeUndefined()
+  expect(verdictOf('PASS\n10 tests failed')).toBeUndefined()
+  expect(verdictOf('PASS\nwithout failing lint, the build fails')).toBeUndefined()
+  // The live answer: a PASS block whose only failure word is negated.
+  expect(verdictOf('PASS\n<verdict>\n- Verdict: PASS\n- Round: 1\n- Notes: two findings, both needed for the goal, and I note them without failing the item.\n</verdict>')).toBe('PASS')
+  // Two verdicts that agree (a PASS first line and a PASS Verdict line): prose with failure words does not spoil it ...
+  const agreeing = (mid: string) => `PASS\n<verdict>\n- Verdict: PASS\n- Round: 1\n${mid}\n</verdict>`
+  expect(verdictOf(agreeing('- Notes: the new tests cover negated and real-failure cases, and I note them without failing the item.'))).toBe('PASS')
+  expect(verdictOf(agreeing('- Notes: 3 tests failed before the fix and the build fails without it.'))).toBe('PASS')
+  // ... unless a line is itself a FAIL or UNVERIFIABLE verdict.
+  expect(verdictOf(agreeing('- Notes: real-failure cases\n- Verdict: FAIL'))).toBeUndefined()
+  expect(verdictOf(agreeing('- Notes: real-failure cases\n- Verdict: UNVERIFIABLE'))).toBeUndefined()
+  expect(verdictOf(agreeing('- Notes: real-failure cases\nFAIL: src/x.ts is out of scope'))).toBeUndefined()
+  expect(verdictOf(agreeing('- Notes: real-failure cases\n**UNVERIFIABLE** lint'))).toBeUndefined()
+  expect(verdictOf(agreeing('- Notes: real-failure cases\n- Verdict: PASS | FAIL | UNVERIFIABLE'))).toBeUndefined()
+  // A capital FAIL, UNVERIFIABLE or FAILED anywhere in a line spoils it too, and spoiledPass names the line.
+  for (const bad of ['- Evaluation: npm test -> FAIL', '- Findings: 1. UNVERIFIABLE: tsc could not run', 'FAILED: 2 tests', '- Evaluation: npm test -> 2 FAILED', '- Evaluation: 2 FAILURES', '- Evaluation: 3 tests FAILING', '- Evaluation: the build FAILS', '- Evaluation: 1 FAILURE', 'Fail: src/x.ts', 'Failed: 2 tests', '**Fail** lint']) {
+    expect(verdictOf(agreeing(bad))).toBeUndefined()
+    expect(spoiledPass(agreeing(bad))).toBe(bad)
+  }
+  // A count of none in capitals is fine, and lowercase prose stays allowed.
+  expect(verdictOf(agreeing('- Evaluation: npm test -> 12 passed, 0 FAILED'))).toBe('PASS')
+  expect(verdictOf(agreeing('- Evaluation: npm test -> 12 passed, 0 FAILURES'))).toBe('PASS')
+  expect(verdictOf(agreeing('- Evaluation: no FAILURES, nothing FAILING'))).toBe('PASS')
+  expect(verdictOf(agreeing('- Notes: Fail-safe paths and a failure-mode table are covered.'))).toBe('PASS')
+  // The single-verdict rule is unchanged: capital words there follow the narrow rule.
+  expect(verdictOf('PASS\nEvaluation: 2 FAILURES')).toBeUndefined()
+  expect(spoiledPass(agreeing('- Notes: the new tests cover negated and real-failure cases, and I note them without failing the item.'))).toBeUndefined()
+  // One verdict alone keeps the narrow rule: a real failure line spoils it.
+  expect(verdictOf('PASS\n3 tests failed')).toBeUndefined()
+  expect(verdictOf('<verdict>\n- Verdict: PASS\n3 tests failed\n</verdict>')).toBeUndefined()
+  expect(verdictOf('PASS\nThe new tests cover real-failure cases.')).toBeUndefined()
   // A template line that names fail or unverifiable, in any case, stops a PASS that another line decided.
   expect(verdictOf('- Verdict: PASS, fail on scope\nVerdict: PASS')).toBeUndefined()
   expect(verdictOf('PASS\n<verdict>\n- Verdict: PASS | FAIL | UNVERIFIABLE\n</verdict>')).toBeUndefined()
@@ -4470,7 +4630,7 @@ function liveScripted(answers: (string | { ok: false; why: string })[], live: (a
   return { ...s, marks, deps }
 }
 
-test('subagent loop: a subagent card shows its check loop as a C-block, off for a helper until turned on, with the checker and the round limit in slots; nothing is written', async ($, on) => {
+test('subagent loop: a subagent card shows its check loop as plain settings, off for a helper until turned on, with the checker and the round limit each under its label; nothing is written', async ($, on) => {
   const files = twoAgents()
   files.set(`${CONFIG}/agents/code-checker.md`, agentWith('code-checker', 'Reviews diffs and checks tests.', 'disallowedTools: Edit, Write\nmodel: sonnet\n'))
   // Not checkers: one that names another vendor's model, one that cannot run a check, one that can write.
@@ -4491,15 +4651,28 @@ test('subagent loop: a subagent card shows its check loop as a C-block, off for 
   expect(await toggleSaid(ui)).toBe('☐ Check its work')
   expect(await ui.find({ type: 'Text', text: 'Not checked: its report goes to Claude as it is.' })).toBeDefined()
   expect(await boxOf(ui, 'subloop')).toBeUndefined()
-  await blockIs(ui, 'loop-default', 'Use for new subagents', TONES.loop)
+  await stockIs(ui, 'loop-on', '☐ Check its work')
+  await stockIs(ui, 'loop-default', 'Use for new subagents')
   await ui.press({ key: 'loop-on' })
   await w.clock.settle()
   expect(await toggleSaid(ui)).toBe('☑ Check its work')
-  // The C-block of the team agent card's loop: its head, and who works, the checker and the limit in its mouth.
+  await stockIs(ui, 'loop-on', '☑ Check its work')
+  // Turned on, the loop reads as a plain form: what it does and who works, then the checker and the limit, each with its
+  // label above it; nothing in it is filled or bordered.
   const c = await boxOf(ui, 'subloop')
   expect(c).toBeDefined()
-  expect((await boxOf(ui, 'subloop-top'))!.props).toMatchObject({ backgroundColor: TONES.loop[0], borderColor: TONES.loop[1] })
-  expect(keysUnder(c)).toEqual(expect.arrayContaining(['subloop-top', 'subloop-work', 'subloop-check', 'loop-checker', 'subloop-rounds', 'loop-rounds']))
+  expect(keysUnder(c)).toEqual(['subloop', 'subloop-says', 'subloop-check-field', 'loop-checker', 'subloop-rounds-field', 'subloop-rounds-row', 'loop-rounds'])
+  expect(looksUnder(c)).toEqual([])
+  expect(elsIn(await boxOf(ui, 'subloop-says')).map(t => [textOf(t), t.props.dimColor === true])).toEqual([
+    ['Repeat until verifier passes, up to 3 rounds', false],
+    ['General-purpose does the work', true],
+  ])
+  for (const [key, label, under] of [['subloop-check', 'Checked by', 'loop-checker'], ['subloop-rounds', 'Up to', 'subloop-rounds-row']]) {
+    const [above, field] = elsIn(await boxOf(ui, `${key}-field`))
+    expect(above?.props).toMatchObject({ size: 'caption', dimColor: true })
+    expect(textOf(above)).toBe(label)
+    expect(field?.props.key).toBe(under)
+  }
   expect(await ui.find({ type: 'Text', text: 'Repeat until verifier passes, up to 3 rounds' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'General-purpose does the work' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'Checked by' })).toBeDefined()
@@ -4524,7 +4697,7 @@ test('subagent loop: a subagent card shows its check loop as a C-block, off for 
   expect(await ui.find({ type: 'Text', text: 'round; a FAIL goes back to a new pass' })).toBeDefined()
   expect(await selectOf(ui, 'loop-checker')).toMatchObject({ value: 'code-checker' })
   expect(await selectOf(ui, 'loop-rounds')).toMatchObject({ value: '1' })
-  // Off again, the C-block goes and the settings are kept for when it is turned on.
+  // Off again, its settings go and are kept for when it is turned on.
   await ui.press({ key: 'loop-on' })
   await w.clock.settle()
   expect(await boxOf(ui, 'subloop')).toBeUndefined()

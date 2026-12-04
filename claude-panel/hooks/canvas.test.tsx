@@ -850,7 +850,7 @@ async function sceneOf(ui: Mounted) {
   const walk = (n: unknown) => {
     if (n === null || typeof n !== 'object') return
     const e = n as El
-    // The scene's Svg: on the desktop each of a sheet's buttons is a picture as well.
+    // The scene's Svg: the only picture in the pane; a sheet's buttons are the app's own.
     if (e.type === 'Svg' && e.props?.alt === 'The agent graph') svg = e
     for (const k of kidsOf(e)) walk(k)
   }
