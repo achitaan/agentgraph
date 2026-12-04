@@ -594,8 +594,10 @@ class SnapshotActivity(unittest.TestCase):
         busy = {name for name, agent in by_name.items() if agent["busy"]}
         self.assertEqual({name for name, agent in by_name.items() if "activity" in agent}, busy)
         # (an implementer is a planet of its own for each session: `impl-claude#ses_g`; the roster's entry is hidden)
+        # (`impl-claude#ses_l`: its implementer rests and its verifier works, which is the loop working; its activity is the verifier's)
         self.assertEqual(busy, {"orchestrator", "impl-claude", "impl-openai", "impl-claude#ses_g", "impl-openai#ses_k",
-                                "verifier", "designer", "explorer"})
+                                "impl-claude#ses_l", "verifier", "designer", "explorer"})
+        self.assertEqual(by_name["impl-claude#ses_l"]["activity"], demo_activity(1000.0)["ses_vl"])
         self.assertEqual(by_name["impl-claude#ses_g"]["activity"]["tool"], "shell")
         self.assertNotIn("activity", by_name["oracle"])
         for agent in by_name.values():

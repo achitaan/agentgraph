@@ -176,6 +176,15 @@ class InSnapshot(unittest.TestCase):
         self.assertEqual(self.document(sessions)["implementer_loops"][0]["stage"], "verify")  # no read: no verdict
         self.assertEqual(self.document([])["implementer_loops"], [])
 
+    def test_a_planet_works_while_its_verifier_does_and_shows_the_verifiers_activity(self):
+        sessions = [sess("ses_a", "impl-openai", "Core", created=100), sess("ses_v", "verifier", "verify: Core", busy=True, created=200)]
+        activity = {"ses_v": {"kind": "tool", "tool": "shell", "text": None, "time": 1}}
+        doc = self.document(sessions, reads={"ses_v": {"passes": 1, "verdict": None}}, activity=activity)
+        planet = next(a for a in doc["agents"] if a.get("role"))
+        self.assertEqual((planet["busy"], planet["activity"]["tool"], [s["id"] for s in planet["sessions"]]), (1, "shell", ["ses_a"]))
+        idle = next(a for a in self.document(sessions[:1] + [sess("ses_v", "verifier", "verify: Core", created=200)], reads={"ses_v": {"passes": 1, "verdict": "PASS"}})["agents"] if a.get("role"))
+        self.assertEqual((idle["busy"], "activity" in idle), (0, False))
+
     def test_a_hub_that_is_an_implementer_is_not_hidden(self):
         snap = Snapshot(NOW, roster=[Agent("impl-hard", "M", "high", "build")], root=sess("ses_root", "impl-hard", "Main", busy=True, parent=None))
         doc = snapshot_json.snapshot_document(snap, "live")

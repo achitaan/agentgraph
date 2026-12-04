@@ -619,11 +619,13 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
             "name": loop["planet"], "group": group, "model": impl.model or (real.model if real else ""),
             "effort": impl.effort or (real.effort if real else ""), "pool": shape.pool(impl.agent, real.pool if real else None),
             "configured": False, "skills": [], "about": shape.about(impl.agent), "team": contract.team_of(impl.agent),
-            "parent": "", "busy": int(bool(impl.busy)), "sessions": [_session_document(impl)],
+            "parent": "", "busy": int(loop["state"] == "working"), "sessions": [_session_document(impl)],
             "label": loop["label"], "role": impl.agent, "loop": loop["id"],
         }
-        if activity and impl.id in activity and impl.busy:
-            entry["activity"] = activity[impl.id]
+        # The planet works while its loop does: the implementer, or the verifier of its loop; what it is doing is that session's.
+        working = impl if impl.busy else sessions_by_id.get((loop["verifier"] or {}).get("id")) if (loop["verifier"] or {}).get("busy") else None
+        if activity and working is not None and working.id in activity:
+            entry["activity"] = activity[working.id]
         grouped[group].append(entry)
     grouped["hub"].sort(key=lambda entry: entry["name"] != root_name)  # stable: the root first
     handoffs: set[tuple[str, str]] = set()
