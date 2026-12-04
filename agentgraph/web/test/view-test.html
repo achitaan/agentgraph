@@ -11460,9 +11460,8 @@
           if (low.length) problems.push(label + 'names under the floor ' + gapFloor(width).toFixed(3) + ': ' + low.slice(0, 3).join(', '));
           if (!root.querySelector('.ag-pan-cue').hidden) problems.push(label + 'the pan cue shows: the picture needs panning');
           gapChipHits(m).forEach(what => problems.push(label + 'the ' + what + ' is over the chip'));
-          // Nothing under the figures or the controls (at 700 px high at 300, 360 and 440 px only the implementers' names: the picture fills
-          // the canvas there at the readable floor, so a planet may reach the corner).
-          gapUnderCovers(m, height === 900 || width === 260, height === 700 && width !== 260).forEach(what => problems.push(label + 'the ' + what + ' is under the figures or the controls'));
+          // Nothing under the figures or the controls: no name, planet or loop ring (the picture keeps the controls' corner and the top band free).
+          gapUnderCovers(m, true, false).forEach(what => problems.push(label + 'the ' + what + ' is under the figures or the controls'));
         });
       }
       assert(!problems.length, problems.slice(0, 8).join('; ') + (problems.length > 8 ? ' (+' + (problems.length - 8) + ' more)' : ''));
@@ -11474,9 +11473,7 @@
           await resizeTo(root, width, height); await gapSettle();
           const label = width + 'x' + height + ': ', m = gapMeasure(root), loops = gapIloops(m.agents);
           if (loops.length !== 6) problems.push(label + loops.length + ' implementer planets, not 6');
-          // (At 700 px high at 300, 360 and 440 px the bottom row has no room clear of the controls for all six: one name may be hidden then, never clipped or under them.)
-          const roomy = height === 900 || width === 260, missing = loops.filter(a => !a.label);
-          if (roomy ? missing.length : missing.length > 1) missing.forEach(a => problems.push(label + a.who + ' has no name'));
+          loops.filter(a => !a.label).forEach(a => problems.push(label + a.who + ' has no name'));
           gapUnderCovers(m, false, true).forEach(what => problems.push(label + 'the ' + what + ' is under the figures or the controls'));
           loops.filter(a => a.label && !gapUnder(a)).forEach(a => problems.push(label + 'the name of ' + a.who + ' is not under its planet'));
           m.agents.filter(a => a.label && !gapInside(a.label, m.view)).forEach(a => problems.push(label + 'the name of ' + a.who + ' is out of the canvas'));
@@ -11540,6 +11537,59 @@
       }
       assert(!problems.length, problems.slice(0, 8).join('; '));
     });
+    // A narrow, tall canvas in 3D (view gaps 6): the figure is seen from higher up and stretched to the canvas's height, and its planets
+    // are spread round their rings, so at the home view (turn 0, the default tilt) the discs do not meet and every implementer's name shows.
+    const gapCircle = b => ({ x: (b.left + b.right) / 2, y: (b.top + b.bottom) / 2, r: (b.right - b.left) / 2 });
+    await test('view gaps 6: in 3D at 260, 300, 360 and 440 px wide and 700 and 900 px high (the home view, the demo\'s six implementer loops) no two planet discs meet (a moon and its council apart), all six implementer names are shown under their own planet, inside the canvas and clear of every disc, every other name, the figures on top and the controls, no planet or ring is under those, and the figure fits with no panning; wide 3D keeps the tilt it had', async () => {
+      const problems = [];
+      for (const [width, height] of [[260, 700], [260, 900], [300, 700], [300, 900], [360, 700], [360, 900], [440, 700], [440, 900]]) {
+        await using(gapData(), async root => {
+          await resizeTo(root, width, height); await gapSettle();
+          viewportOf(root).focus({ preventScroll: true }); press(viewportOf(root), 'd');
+          if (!await chatUntil(() => root.dataset.agView === '3d' && root.dataset.agBlend === '1', 5000)) { problems.push(width + 'x' + height + ': 3D did not show'); return; }
+          await gapSettle();
+          const label = width + 'x' + height + ' in 3D: ', m = gapMeasure(root), moons = new Set([...root.querySelectorAll('.ag-moon-ring[data-moon]')].map(ring => ring.dataset.moon));
+          if (!(Number(root.dataset.agElevation) > 1)) problems.push(label + 'the home tilt of a narrow panel is not from higher up (' + root.dataset.agElevation + ')');
+          // No two planet discs meet (a moon and its own council are the exception: a moon passes in front of its planet by design).
+          m.agents.forEach((a, i) => m.agents.slice(i + 1).forEach(b => {
+            if ((moons.has(a.who) && (moons.has(b.who) || b.who === 'council')) || (moons.has(b.who) && a.who === 'council')) return;
+            const ca = gapCircle(a.core), cb = gapCircle(b.core), apart = Math.hypot(ca.x - cb.x, ca.y - cb.y);
+            if (apart < ca.r + cb.r - 1) problems.push(label + 'the discs of ' + a.who + ' and ' + b.who + ' meet (' + Math.round(apart) + ' apart, ' + Math.round(ca.r + cb.r) + ' wanted)');
+          }));
+          const loops = gapIloops(m.agents);
+          if (loops.length !== 6) problems.push(label + loops.length + ' implementer planets, six wanted');
+          loops.forEach(a => {
+            if (!a.label) { problems.push(label + a.who + ' has no name'); return; }
+            if (!gapUnder(a)) problems.push(label + 'the name of ' + a.who + ' is not under its planet');
+            if (!gapInside(a.label, m.view)) problems.push(label + 'the name of ' + a.who + ' is out of the canvas');
+            m.agents.filter(o => o !== a).forEach(o => {
+              const c = gapCircle(o.core), x = Math.max(a.label.left, Math.min(c.x, a.label.right)), y = Math.max(a.label.top, Math.min(c.y, a.label.bottom));
+              if ((x - c.x) ** 2 + (y - c.y) ** 2 < (c.r - 1) ** 2) problems.push(label + 'the name of ' + a.who + ' is over the disc of ' + o.who);
+            });
+          });
+          gapOverlaps(m.agents).forEach(pair => problems.push(label + 'names overlap: ' + pair));
+          gapUnderCovers(m, true).forEach(what => problems.push(label + 'the ' + what + ' is under the figures or the controls'));
+          // The figure fits: every disc and ring in the canvas without any panning (the camera is the automatic one).
+          m.agents.forEach(a => [['disc', a.core], ['ring', a.loop]].forEach(([kind, box]) => { if (box && !gapInside(box, m.view)) problems.push(label + 'the ' + kind + ' of ' + a.who + ' is out of the canvas'); }));
+          if (m.chip) problems.push(label + 'the chip is drawn in 3D');
+          // Turning: the figure leaves no planet outside the canvas at any turn (every 30 degrees of the half turn), and a name that is shown sits inside.
+          for (let step = 0; step < 6; step++) {
+            for (let more = 0; more < 2; more++) press(viewportOf(root), 'ArrowRight');
+            await settled();
+            const t = gapMeasure(root);
+            t.agents.forEach(a => { if (!gapInside(a.core, t.view, 2)) problems.push(label + 'turned ' + (step + 1) * 30 + ' degrees the disc of ' + a.who + ' is out of the canvas'); if (a.label && !gapInside(a.label, t.view)) problems.push(label + 'turned ' + (step + 1) * 30 + ' degrees the name of ' + a.who + ' is out of the canvas'); });
+          }
+        });
+      }
+      await using(gapData(), async root => {
+        await resizeTo(root, 1400, 900); await gapSettle();
+        viewportOf(root).focus({ preventScroll: true }); press(viewportOf(root), 'd');
+        if (!await chatUntil(() => root.dataset.agView === '3d' && root.dataset.agBlend === '1', 5000)) { problems.push('1400: 3D did not show'); return; }
+        await gapSettle();
+        if (Math.abs(Number(root.dataset.agElevation) - .5) > 1e-6) problems.push('1400 in 3D: the tilt is ' + root.dataset.agElevation + ', not .5');
+      });
+      assert(!problems.length, problems.slice(0, 8).join('; ') + (problems.length > 8 ? '; and ' + (problems.length - 8) + ' more' : ''));
+    });
     // The chip moves to another side of the sun when a planet comes under it; the picture's bounds change with it.
     const gapStore = places => localStorage.setItem('agentgraph.positions.v1', JSON.stringify({ version: 1, layouts: { 'main:compact': places } }));
     await test('view gaps 5: when the chip moves to another side of the sun the narrow view is fitted again (an automatic view shows the chip and every planet, with no pan), and a view the user placed is not pulled unless none of it is in view', async () => {
@@ -11567,9 +11617,15 @@
           viewport.focus(); press(viewport, '+'); await settled(); press(viewport, 'ArrowUp'); await settled();
           const before = stage(), target = nodeOf(root, 'explorer'), at0 = target.querySelector('.ag-core').getBoundingClientRect().left;
           target.focus();
+          // (both planets under the sun go: the first alone may leave the chip where it is, beside the sun, with the second still in the way below)
           let moves = 0;
-          while (side() === start && moves < 140) { press(target, 'ArrowDown', { shiftKey: true }); moves++; await sleep(20); if (moves % 20 === 0) await gapSettle(); }
-          await gapSettle();
+          for (const mover of [target, nodeOf(root, 'researcher')]) {
+            mover.focus();
+            while (side() === start && moves < 140) { press(mover, 'ArrowDown', { shiftKey: true }); moves++; await sleep(20); if (moves % 20 === 0) await gapSettle(); if (moves === 70) break; }
+            await gapSettle();
+            if (side() !== start) break;
+            moves = 0;
+          }
           if (side() === start) problems.push(label + 'the chip did not move in ' + moves + ' nudges (the planet moved ' + Math.round(target.querySelector('.ag-core').getBoundingClientRect().top - at0) + ' px)');
           const after = stage(), b = gapMeasure(root);
           if (Math.abs(after.a - before.a) > .001) problems.push(label + 'the zoom changed');

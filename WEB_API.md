@@ -662,7 +662,11 @@ Every file written for an added agent starts with `* * deny` and ends with `suba
 //   middle of the canvas the details leave, below the top band; the rings narrowed until everything drawn round
 //   every agent, its seats or members, every name and count and the sun's glow, stays inside that canvas at every
 //   turn and at every elevation, sampled every 7.5 degrees; fitted again when that canvas changes size in 3D, e.g. the
-//   details opening, the user's zoom kept), each group its own ring tilted differently, its agents on it near their 2D places, council seats and a group's
+//   details opening, the user's zoom kept; in a panel under 520 px wide, a tall, narrow canvas, the camera is higher (1.05 rad) and the figure
+//   is stretched up to 2.4 times taller than wide to use the canvas's height, and the planets are spread round their rings (a ring may
+//   be smaller or turned) so that, at the home view (turn 0), no two planet discs meet, each implementer's name sits under its planet clear
+//   of every disc, name, the figures on top and the controls, and the figure needs no panning; turning away from the home view a planet may
+//   pass behind another, and its name then waits to be free again or hides, never clipped), each group its own ring tilted differently, its agents on it near their 2D places, council seats and a group's
 //   members round their lead; nearer agents are larger and drawn over farther ones, whose colour is mixed toward the
 //   muted one (the terminal's DEPTH_MIX .72 farthest to 0 nearest, continuous here; not while an agent works); names
 //   stay upright and at 11 px or more. Every line, loop (a closed dotted ring), group line, badge and pick follows
