@@ -140,6 +140,13 @@ export const isChat = (n: { id: string }) => n.id.startsWith(CHAT_ID)
  */
 export const CHECK_ID = 'chk-'
 export const isCheck = (e: { id: string }) => e.id.startsWith(CHECK_ID)
+/**
+ * A running check's verifier, drawn beside its implementer on a ring through both planets (`pair-1`, `pair-2`, ...): a
+ * node of the drawing the canvas is handed, never of a saved graph, an undo step or an agent file. It is only looked at,
+ * as a side chat's moon is: not moved, wired or deleted. Its two lines are `chk-<n>-c` (the check) and `chk-<n>-f` (the fix).
+ */
+export const PAIR_ID = 'pair-'
+export const isPair = (n: { id: string }) => /^pair-\d+$/.test(n.id)
 export const hubNode = (x: number, y: number): GNode => ({ id: HUB, agent: HUB_AGENT, x, y, model: 'inherit', kind: 'hub' })
 
 // A node is drawn as a planet with its name under it. Shapes are worked out in
@@ -678,6 +685,47 @@ export function freeSpot(g: Graph, x: number, y: number, agent: string, area?: A
   return { x: cx, y: cy }
 }
 
+/** How far apart the two planets of a pair are drawn, in pixels, centre to centre: the ring's width. */
+export const PAIR_SPAN = 128
+
+/** The cells a pair's ring takes: the circle through both planets' centres, centred between them, as a box. */
+export function pairBox(a: { x: number; y: number }, b: { x: number; y: number }): Area {
+  const A = centreOf(a)
+  const B = centreOf(b)
+  const mx = ((A.x + B.x) / 2) * CELL_W
+  const my = ((A.y + B.y) / 2) * CELL_H
+  const r = Math.hypot((B.x - A.x) * CELL_W, (B.y - A.y) * CELL_H) / 2
+  return { x0: Math.floor((mx - r) / CELL_W), x1: Math.ceil((mx + r) / CELL_W), y0: Math.floor((my - r) / CELL_H), y1: Math.ceil((my + r) / CELL_H) }
+}
+
+/**
+ * Where a verifier's planet goes to be a pair with `impl`: opposite it on one ring, `PAIR_SPAN` away, so the two read as
+ * going round together. It tries the sides first, then below and above, then the corners, then a wider ring; a place
+ * counts when the planet's footprint is clear of the implementer and every other node of `g` by the gap, the whole ring
+ * is clear of them too (and of `avoid`, the rings drawn already), and all of it is on the canvas. null when there is none:
+ * the lines are then drawn straight.
+ */
+export function pairSpot(g: Graph, impl: GNode, agent: string, avoid: Area[] = []): { x: number; y: number } | null {
+  const others = g.nodes.filter(n => n.id !== impl.id).map(footprint)
+  const own = footprint(impl)
+  const meets = (p: Area, q: Area) => p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1
+  for (const span of [PAIR_SPAN, PAIR_SPAN * 1.3]) {
+    for (const turn of [0, 4, 2, 6, 1, 3, 5, 7]) {
+      const a = (turn * Math.PI) / 4
+      const x = impl.x + Math.round((span * Math.cos(a)) / CELL_W)
+      const y = impl.y + Math.round((span * Math.sin(a)) / CELL_H)
+      if (x < MIN_X || y < MIN_Y || x > MAX_XY || y > MAX_XY) continue
+      const there = { id: '', agent, x, y }
+      const f = footprint(there)
+      const ring = pairBox(impl, there)
+      if (f.x0 < 0 || f.x1 > MAX_XY + 1 || f.y1 > MAX_XY + 1 || ring.x0 < 0 || ring.y0 < 0 || ring.x1 > MAX_XY + 1 || ring.y1 > MAX_XY + 1) continue
+      if (clash(own, f) || others.some(o => clash(o, f) || meets(o, ring)) || avoid.some(o => meets(o, ring) || meets(o, f))) continue
+      return { x, y }
+    }
+  }
+  return null
+}
+
 /** What of a node is at a point: its out-port (the right of its rim), its planet, or its name and model. */
 export type Part = 'port' | 'planet' | 'label'
 
@@ -1012,6 +1060,8 @@ type Machine = {
   spin: { turn: number; at: number } | undefined
   /** The graph and size whose turning scene was too big for a post: it is drawn frame by frame. */
   spinOff: string
+  /** A finished check's pair in the planets view: the turn it stopped going round at, by the verifier's node. */
+  pairStop: Map<string, number>
   /** Puts what the pointer finds where the turning scene has the planets now. */
   follow: ((turn: number) => void) | undefined
   /** The side chats' moons: each one's name, the angle it rests at round the sun, and when the lap it is on began (0: it is still). */
@@ -1067,7 +1117,7 @@ type Fig = {
 type State = { m: Machine; v: number }
 
 /** The plugin's version, written by bin/inline-core.py from plugin.json; shown top right, so a picture of the pane says which canvas drew it. */
-const VERSION = '0.7.7'
+const VERSION = '0.7.8'
 
 // agentgraph's own dark scheme.
 const GROUND = '#131111'
@@ -1367,6 +1417,12 @@ const TEAM_TILT = 0.25
 const TEAM_LAPS = 1
 const TEAM_SHRINK = 0.7
 const TEAM_SIZE = 0.8
+// A running check's two planets, the implementer's and its verifier's, in 3D: opposite each other on a small tilted
+// circle (PAIR_ORBIT out at full size) round their common centre, going round it PAIR_LAPS times in each turn of the
+// scene while the check runs and standing where they are when it ends.
+const PAIR_ORBIT = 44
+const PAIR_LAPS = 1
+const PAIR_SIZE = 0.9
 /** How far toward the muted colour a planet is, in six steps from the farthest to the nearest. */
 const DEPTH_MIX = [0.72, 0.6, 0.45, 0.3, 0.15, 0]
 /** A drag's turn and tilt, in radians a pixel; an arrow key's. */
@@ -1818,6 +1874,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       postNow: () => undefined,
       spin: undefined,
       spinOff: '',
+      pairStop: new Map(),
       follow: undefined,
       moons: new Map(),
       moonAt: () => undefined,
@@ -1856,7 +1913,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     }
     m.postNow = () => post()
     /** A chat's planet, or a side chat's moon: drawn from what it does, and only looked at. */
-    const apart = (id: string) => isChat({ id }) || isSide(id) || id.startsWith('sub-')
+    const apart = (id: string) => isChat({ id }) || isSide(id) || id.startsWith('sub-') || isPair({ id })
     /** Another chat's small star, or a helper's planet: the person may put it where they like, and it stays there. */
     const movable = (id: string) => isChat({ id }) || id.startsWith('sub-')
     /** An op without the chats in it: they are drawn from what they do, not wired or deleted, and only chats' stars and helpers are moved. */
@@ -3043,6 +3100,25 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   if (!spinning) m.spin = undefined
   else if (!m.spin) m.spin = { turn: o.turn, at: Date.now() }
   const turn0 = m.spin?.turn ?? o.turn
+  // The pairs of a running check: an implementer and its verifier on one ring, the check one half and the fix the other.
+  // They are found by the names the drawing gives them (`pair-3` with `chk-3-c` to it and `chk-3-f` back); the pair is
+  // live while either half is lit, and a finished one stops going round where it was.
+  const ringPairs = shown.nodes.filter(isPair).flatMap(b => {
+    const n = b.id.slice(PAIR_ID.length)
+    const go = shown.edges.find(e => e.id === `${CHECK_ID}${n}-c`)
+    const back = shown.edges.find(e => e.id === `${CHECK_ID}${n}-f`)
+    const a = go ? byId.get(go.from) : undefined
+    return a && go && back && go.to === b.id && back.from === b.id && back.to === a.id && !isPair(a) ? [{ a, b, go, back, live: active.has(go.id) || active.has(back.id) }] : []
+  })
+  /** The two planets of a ring, either way round: a line between them is an arc of the ring. */
+  const onRing = new Set(ringPairs.flatMap(p => [`${p.a.id}>${p.b.id}`, `${p.b.id}>${p.a.id}`]))
+  const pairOf3 = new Map(ringPairs.map(p => [p.b.id, p]))
+  const nowTurn = m.spin ? m.spin.turn + ((Date.now() - m.spin.at) * 2 * Math.PI) / TURN_MS : turn0
+  for (const p of ringPairs) {
+    if (p.live) m.pairStop.delete(p.b.id)
+    else if (!m.pairStop.has(p.b.id)) m.pairStop.set(p.b.id, nowTurn)
+  }
+  for (const id of [...m.pairStop.keys()]) if (!pairOf3.has(id)) m.pairStop.delete(id)
   // In the planets view a team's members are moons of their manager, a planet of the canvas: each has one manager (the
   // first team that has it, and never one that is under it) and no lane round the sun. The sun's team is not one.
   const managerOf = new Map<string, string>()
@@ -3068,7 +3144,8 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   /** How far a manager's moons, and theirs, reach from it at full size, in pixels, ball and all. */
   const systemR = (id: string): number => {
     const kids = moonsOf.get(id)
-    return kids ? TEAM_ORBIT * TEAM_SHRINK ** levelOf(id) + Math.max(PLANET_R * TEAM_SIZE * 1.3, ...kids.map(q => systemR(q.id))) : 0
+    const own = kids ? TEAM_ORBIT * TEAM_SHRINK ** levelOf(id) + Math.max(PLANET_R * TEAM_SIZE * 1.3, ...kids.map(q => systemR(q.id))) : 0
+    return ringPairs.some(p => p.a.id === id) ? Math.max(own, PAIR_ORBIT + PLANET_R * PAIR_SIZE * 1.3) : own
   }
   /** The moons, those of a lane's planets first, so a manager is placed before its members. */
   const moonOrder = [...managerOf.keys()].flatMap(id => byId.get(id) ?? []).sort((a, b) => levelOf(a.id) - levelOf(b.id))
@@ -3079,7 +3156,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   if (in3d) {
     const agents = shown.nodes.filter(n => !isHub(n))
     /** The agents with a lane round the sun: all but a team's members, which go round their manager. */
-    const lanes = agents.filter(n => !managerOf.has(n.id))
+    const lanes = agents.filter(n => !managerOf.has(n.id) && !pairOf3.has(n.id))
     // A group: a team, else the group the agent is set in, else the first drawn path it is on, else the rest.
     const groupOf3 = (n: GNode) => {
       const t = teamOf.get(n.id)
@@ -3190,6 +3267,28 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
           end.set(n.id, { x: q.x, y: q.y, depth: q.depth, s: 1 + (0.3 * (q.depth + 1)) / 2 })
           P3.set(n.id, { x: b.x + (q.x - b.x) * k3, y: b.y + (q.y - b.y) * k3, s: 1 + (k3 * 0.3 * (q.depth + 1)) / 2, depth: q.depth })
         }
+      /** A check's two planets: opposite on a small tilted circle round the implementer's place, going round while it runs. */
+      const placePair = (p: (typeof ringPairs)[number]) => {
+        const from = end.get(p.a.id)
+        if (!from) return
+        const t = p.live ? turn : (m.pairStop.get(p.b.id) ?? turn)
+        const base = ((seedOf(p.a.id) % 360) * Math.PI) / 180 + PAIR_LAPS * t
+        const reach = PAIR_ORBIT * (fig.ps ?? 1) * m.pz * from.s
+        const spots = [p.a, p.b].map((n, i) => {
+          const a = base + i * Math.PI
+          const e = aim([Math.cos(a), -Math.sin(a) * Math.cos(TEAM_TILT), -Math.sin(a) * Math.sin(TEAM_TILT)], turn, o.elev)
+          const depth = from.depth + (e.depth * reach) / R3
+          const s = (1 + (0.3 * (clamp(depth, -1, 1) + 1)) / 2) * (1 + 0.15 * e.depth) * PAIR_SIZE
+          return { n, q: { x: from.x + e.x * reach, y: from.y - e.up * reach, depth, s } }
+        })
+        for (const { n, q } of spots) {
+          end.set(n.id, q)
+          const b = flat(n)
+          P3.set(n.id, { x: b.x + (q.x - b.x) * k3, y: b.y + (q.y - b.y) * k3, s: 1 + (q.s - 1) * k3, depth: q.depth })
+        }
+      }
+      // The pairs of the planets on a lane go first, so a manager's moons go round where its planet is now.
+      for (const p of ringPairs) if (!managerOf.has(p.a.id)) placePair(p)
       // A team's members: each on a small tilted circle round its manager, evenly apart, going round as the scene turns.
       for (const n of moonOrder) {
         const up = managerOf.get(n.id)!
@@ -3207,6 +3306,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
         const b = flat(n)
         P3.set(n.id, { x: b.x + (q.x - b.x) * k3, y: b.y + (q.y - b.y) * k3, s: 1 + (s - 1) * k3, depth })
       }
+      for (const p of ringPairs) if (managerOf.has(p.a.id)) placePair(p)
       if (hub) {
         const b = flat(hub)
         P3.set(hub.id, { x: b.x + (cx - b.x) * k3, y: b.y + (cy - b.y) * k3, s: 1 + 0.15 * k3, depth: 0 })
@@ -3382,6 +3482,23 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     let pts: Pt[]
     let u: Pt
     let dPath: string
+    // A check's pair: the two lines are the two halves of the ring through both planets, centred between them, the
+    // check going clockwise from the implementer to the verifier and the fix on round to the implementer again.
+    const R = chord / 2
+    const way = Math.atan2(A.y - (A.y + B.y) / 2, A.x - (A.x + B.x) / 2)
+    const from = way + 2 * Math.asin(Math.min(1, (ra + 1) / (2 * R)))
+    const to = way + Math.PI - 2 * Math.asin(Math.min(1, (rb + 1) / (2 * R)))
+    if (fine && onRing.has(`${a.id}>${b.id}`) && to - from > 0.3) {
+      const M = { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 }
+      const steps = Math.max(8, Math.min(28, Math.ceil((R * (to - from)) / 14)))
+      pts = Array.from({ length: steps + 1 }, (_, i) => {
+        const g = from + ((to - from) * i) / steps
+        return { x: M.x + R * Math.cos(g), y: M.y + R * Math.sin(g) }
+      })
+      u = { x: -Math.sin(to), y: Math.cos(to) }
+      dPath = `M${f1(pts[0]!.x)} ${f1(pts[0]!.y)}A${f1(R)} ${f1(R)} 0 0 1 ${f1(pts[steps]!.x)} ${f1(pts[steps]!.y)}`
+      return { pts, u, d: dPath, rb }
+    }
     // In whole cells (an older engine) the arc's runs of characters would break up: there a pair is two straight
     // lines, each 3 px to its own side.
     if (!isBowed || !fine) {
@@ -3544,9 +3661,11 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   for (const c of loops) {
     const ns = c.nodes.map(id => byId.get(id)).filter((n): n is GNode => n !== undefined)
     if (ns.length === 0) continue
-    const badge = `↻ ${c.n}`
+    // The loop of a check's ring: its word alone, inside the ring between the two planets.
+    const inRing = fine && c.nodes.length === 2 && onRing.has(`${c.nodes[0]}>${c.nodes[1]}`) && c.edges.every(id => isCheck({ id }))
     const word = stateOf(c.key)
-    const more = word ? ` ${word}` : ''
+    const badge = inRing && word ? word : `↻ ${c.n}`
+    const more = word && !(inRing && word) ? ` ${word}` : ''
     const wide = badge.length + more.length
     let x: number
     let y: number

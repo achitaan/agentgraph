@@ -134,6 +134,13 @@ export const isChat = (n: { id: string }) => n.id.startsWith(CHAT_ID)
  */
 export const CHECK_ID = 'chk-'
 export const isCheck = (e: { id: string }) => e.id.startsWith(CHECK_ID)
+/**
+ * A running check's verifier, drawn beside its implementer on a ring through both planets (`pair-1`, `pair-2`, ...): a
+ * node of the drawing the canvas is handed, never of a saved graph, an undo step or an agent file. It is only looked at,
+ * as a side chat's moon is: not moved, wired or deleted. Its two lines are `chk-<n>-c` (the check) and `chk-<n>-f` (the fix).
+ */
+export const PAIR_ID = 'pair-'
+export const isPair = (n: { id: string }) => /^pair-\d+$/.test(n.id)
 export const hubNode = (x: number, y: number): GNode => ({ id: HUB, agent: HUB_AGENT, x, y, model: 'inherit', kind: 'hub' })
 
 // A node is drawn as a planet with its name under it. Shapes are worked out in
@@ -670,6 +677,47 @@ export function freeSpot(g: Graph, x: number, y: number, agent: string, area?: A
     }
   }
   return { x: cx, y: cy }
+}
+
+/** How far apart the two planets of a pair are drawn, in pixels, centre to centre: the ring's width. */
+export const PAIR_SPAN = 128
+
+/** The cells a pair's ring takes: the circle through both planets' centres, centred between them, as a box. */
+export function pairBox(a: { x: number; y: number }, b: { x: number; y: number }): Area {
+  const A = centreOf(a)
+  const B = centreOf(b)
+  const mx = ((A.x + B.x) / 2) * CELL_W
+  const my = ((A.y + B.y) / 2) * CELL_H
+  const r = Math.hypot((B.x - A.x) * CELL_W, (B.y - A.y) * CELL_H) / 2
+  return { x0: Math.floor((mx - r) / CELL_W), x1: Math.ceil((mx + r) / CELL_W), y0: Math.floor((my - r) / CELL_H), y1: Math.ceil((my + r) / CELL_H) }
+}
+
+/**
+ * Where a verifier's planet goes to be a pair with `impl`: opposite it on one ring, `PAIR_SPAN` away, so the two read as
+ * going round together. It tries the sides first, then below and above, then the corners, then a wider ring; a place
+ * counts when the planet's footprint is clear of the implementer and every other node of `g` by the gap, the whole ring
+ * is clear of them too (and of `avoid`, the rings drawn already), and all of it is on the canvas. null when there is none:
+ * the lines are then drawn straight.
+ */
+export function pairSpot(g: Graph, impl: GNode, agent: string, avoid: Area[] = []): { x: number; y: number } | null {
+  const others = g.nodes.filter(n => n.id !== impl.id).map(footprint)
+  const own = footprint(impl)
+  const meets = (p: Area, q: Area) => p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1
+  for (const span of [PAIR_SPAN, PAIR_SPAN * 1.3]) {
+    for (const turn of [0, 4, 2, 6, 1, 3, 5, 7]) {
+      const a = (turn * Math.PI) / 4
+      const x = impl.x + Math.round((span * Math.cos(a)) / CELL_W)
+      const y = impl.y + Math.round((span * Math.sin(a)) / CELL_H)
+      if (x < MIN_X || y < MIN_Y || x > MAX_XY || y > MAX_XY) continue
+      const there = { id: '', agent, x, y }
+      const f = footprint(there)
+      const ring = pairBox(impl, there)
+      if (f.x0 < 0 || f.x1 > MAX_XY + 1 || f.y1 > MAX_XY + 1 || ring.x0 < 0 || ring.y0 < 0 || ring.x1 > MAX_XY + 1 || ring.y1 > MAX_XY + 1) continue
+      if (clash(own, f) || others.some(o => clash(o, f) || meets(o, ring)) || avoid.some(o => meets(o, ring) || meets(o, f))) continue
+      return { x, y }
+    }
+  }
+  return null
 }
 
 /** What of a node is at a point: its out-port (the right of its rim), its planet, or its name and model. */

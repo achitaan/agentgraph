@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, Hook, Register, RenderChildren, RenderNode } from 'claude-code'
 
-import { applyOp, cleanGraph, isChat, CHAT_ID, CHECK_ID, isCheck, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
+import { applyOp, cleanGraph, isChat, CHAT_ID, CHECK_ID, isCheck, PAIR_ID, isPair, pairSpot, pairBox, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
 import type { Area, Cycle, GEdge, GNode, Graph, Kind, LoopCfg, Op, Path, Team, TeamKind } from './graph'
 import { CANVAS, VERSION } from './canvas-key'
 import type { LiveLoop, LiveStep, PanelUi, Pick, RunRow, Sheet, Zone } from '../types'
@@ -2297,9 +2297,42 @@ async function canvasProps($: Api, d: Doc) {
       const h = id ? helpers.get(id) : undefined
       return h && (h.twin || !planet(type)) ? subId(h) : idOfType(type)
     }
-    const got = checkLines([...checks.values()], graph, nodeOf)
+    const planetId = idOfType(VERIFIER_TYPE)
+    const got = checkLines([...checks.values()], graph, nodeOf, { model: (planetId ? graph.nodes.find(n => n.id === planetId)?.model : undefined) || 'haiku' })
     Object.assign(states, got.states)
     active.push(...got.active)
+    // The verifier of a check goes round with its implementer: a planet of its own on their ring (never saved), lit while
+    // its subagent works, and picked like a subagent (a helper's planet it takes the place of). A team's own verifier planet
+    // stays where it is, lit only when it has a subagent of its own at work.
+    if (got.nodes && got.pairs && got.nodes.length > 0) {
+      let nodes = [...graph.nodes]
+      for (const p of got.pairs) {
+        const a = p.verifierId ? agents.find(x => x.id === p.verifierId) : undefined
+        const h = p.verifierId ? (helpers.get(p.verifierId) ?? (a ? { id: a.id, label: 'verifier', type: VERIFIER_TYPE, twin: 'verifier', at: a.startTime || nowAt, busy: isAtWork(a), doneAt: 0, brief: briefs.get(a.id) || '' } : undefined)) : undefined
+        if (h) helpersShown.set(p.node, h)
+        const light = (from: string) => {
+          if (running.includes(from)) running.splice(running.indexOf(from), 1)
+          if (!running.includes(p.node)) running.push(p.node)
+          if (doing[from]) doing[p.node] = doing[from]!
+          delete doing[from]
+        }
+        if (p.was?.startsWith(SUB_ID)) {
+          nodes = nodes.filter(n => n.id !== p.was)
+          helpersShown.delete(p.was)
+          if (running.includes(p.was)) light(p.was)
+        } else if (p.was && h?.busy) {
+          // The team's own planet is lit by this verifier only when it is the one subagent of its type at work.
+          const atWork = agents.filter(x => x.status === 'running' && x.type !== 'fork' && !helpers.get(x.id)?.twin && idOfType(x.type) === p.was)
+          if (atWork.length === 1 && atWork[0]!.id === p.verifierId) light(p.was)
+          else {
+            running.push(p.node)
+            const l = lv.by[h.id]
+            if (l) doing[p.node] = l
+          }
+        }
+      }
+      graph = { ...graph, nodes: [...nodes, ...got.nodes] }
+    }
     if (got.edges.length > 0) graph = { ...graph, edges: [...graph.edges, ...got.edges] }
   }
   return {
@@ -4011,7 +4044,7 @@ async function detailsSheet($: Api, el: El, d: Doc, u: PanelUi, list: RunRow[]):
   const sel = u.sel
   if (sel.kind === 'node' && isChat({ id: sel.ids[0]! })) return chatDetails($, el, sel.ids[0]!)
   if (sel.kind === 'node' && sel.ids[0]!.startsWith(SIDE_ID)) return sideDetails($, el, sel.ids[0]!)
-  if (sel.kind === 'node' && sel.ids[0]!.startsWith(SUB_ID) && !nodeOf(d, sel.ids[0]!)) return helperDetails($, el, sel.ids[0]!)
+  if (sel.kind === 'node' && (sel.ids[0]!.startsWith(SUB_ID) || isPair({ id: sel.ids[0]! })) && !nodeOf(d, sel.ids[0]!)) return helperDetails($, el, sel.ids[0]!)
   if (sel.kind === 'node') {
     const n = nodeOf(d, sel.ids[0]!)
     if (!n)
@@ -4197,11 +4230,13 @@ function helperDetails($: Api, el: El, id: string): RenderNode {
         <Text dimColor>That subagent has finished and left the graph.</Text>
       </Box>
     )
-  const tie = hp.twin
-    ? `Another ${hp.twin} subagent of this chat, working beside the first one.`
-    : hp.type === 'fork'
-      ? 'A copy of this chat, doing one part in the background.'
-      : `A ${shortType(hp.type)} subagent this chat started.`
+  const tie = isPair({ id })
+    ? 'The verifier of a check, drawn going round with the subagent it checks.'
+    : hp.twin
+      ? `Another ${hp.twin} subagent of this chat, working beside the first one.`
+      : hp.type === 'fork'
+        ? 'A copy of this chat, doing one part in the background.'
+        : `A ${shortType(hp.type)} subagent this chat started.`
   return (
     <Box flexDirection="column" gap={1}>
       {k.head('Subagent', oneLine(hp.label, 80))}
@@ -4907,28 +4942,63 @@ const CHECK_MAX = 12
 const checks = new Map<string, Check>()
 let checkSeq = 0
 /**
+ * A running check as drawn: its verifier's own planet (`node`) on a ring with the implementer's (`impl`), the two opposite
+ * each other, the check going one way round it and the fix the other. `was` is the node the verifier would have been drawn
+ * as without the ring (a helper's planet, or the team's own), which the ring takes the place of when it is a helper's.
+ */
+export type CheckPair = { n: number; node: string; impl: string; verifierId?: string; was?: string }
+/**
  * The lines of each check on the graph the canvas is handed: the pair between the implementer's planet and its verifier's,
  * the existing lines where the graph has them and a line of its own (`chk-…`) where it does not, with each loop's word and
  * the line lit. `nodeOf` says which node an agent is drawn as; a check with a node missing is not drawn, nor a second one
  * between the same two planets.
+ *
+ * With `rings`, the verifier of a check is drawn on a ring with its implementer instead (a planet `pair-…` of its own, in
+ * the model `rings.model`), set down where the ring has room by `pairSpot`: the check and the fix are then the ring's two
+ * halves. Where there is no room the two are joined by straight lines as before. Each check has its own ring and planet.
  */
-export function checkLines(list: Check[], graph: Graph, nodeOf: (id: string | undefined, type: string) => string | undefined): { edges: GEdge[]; states: Record<string, string>; active: string[] } {
+export function checkLines(
+  list: Check[],
+  graph: Graph,
+  nodeOf: (id: string | undefined, type: string) => string | undefined,
+  rings?: { model: string },
+): { edges: GEdge[]; states: Record<string, string>; active: string[]; nodes?: GNode[]; pairs?: CheckPair[] } {
   const out = { edges: [] as GEdge[], states: {} as Record<string, string>, active: [] as string[] }
+  const drew = { nodes: [] as GNode[], pairs: [] as CheckPair[] }
   const drawn = new Set<string>()
+  const boxes: Area[] = []
   for (const c of [...list].reverse()) {
     const a = nodeOf(c.implId, c.implType)
-    const b = nodeOf(c.verifierId, VERIFIER_TYPE)
-    if (!a || !b || a === b || drawn.has(`${a}>${b}`) || !graph.nodes.some(n => n.id === a) || !graph.nodes.some(n => n.id === b)) continue
-    drawn.add(`${a}>${b}`)
+    const was = nodeOf(c.verifierId, VERIFIER_TYPE)
+    const now: Graph = { ...graph, nodes: [...graph.nodes, ...drew.nodes] }
+    const impl = a ? graph.nodes.find(n => n.id === a) : undefined
+    if (!impl || drawn.has(`${a}>${was ?? VERIFIER_TYPE}`)) continue
+    let b = was
+    if (rings) {
+      let k = 1
+      while (now.nodes.some(n => n.agent === (k === 1 ? 'verifier' : `verifier-${k}`))) k++
+      const agent = k === 1 ? 'verifier' : `verifier-${k}`
+      const at = pairSpot(now, impl, agent, boxes)
+      if (at) {
+        const node: GNode = { id: `${PAIR_ID}${c.n}`, agent, x: at.x, y: at.y, model: rings.model, kind: 'preset' }
+        drew.nodes.push(node)
+        boxes.push(pairBox(impl, node))
+        drew.pairs.push({ n: c.n, node: node.id, impl: impl.id, ...(c.verifierId ? { verifierId: c.verifierId } : {}), ...(was ? { was } : {}) })
+        b = node.id
+      }
+    }
+    if (!b || impl.id === b || (b === was && !graph.nodes.some(n => n.id === b))) continue
+    drawn.add(`${a}>${was ?? VERIFIER_TYPE}`)
     const lines = [...graph.edges, ...out.edges]
-    const go = lines.find(e => e.from === a && e.to === b) ?? { id: `${CHECK_ID}${c.n}-c`, from: a, to: b, text: 'check' }
-    const back = lines.find(e => e.from === b && e.to === a) ?? { id: `${CHECK_ID}${c.n}-f`, from: b, to: a, text: 'fix' }
+    const go = lines.find(e => e.from === impl.id && e.to === b) ?? { id: `${CHECK_ID}${c.n}-c`, from: impl.id, to: b, text: 'check' }
+    const back = lines.find(e => e.from === b && e.to === impl.id) ?? { id: `${CHECK_ID}${c.n}-f`, from: b, to: impl.id, text: 'fix' }
     for (const e of [go, back]) if (!lines.includes(e)) out.edges.push(e)
     out.states[cycleKey([go.id, back.id])] = c.phase === 'pass' ? 'passed' : c.phase === 'fail' ? 'failed' : `${c.phase} ${c.round}/${c.max}`
     if (c.phase === 'verify') out.active.push(go.id)
     if (c.phase === 'fix') out.active.push(back.id)
   }
-  return out
+  // Only a drawing with rings has planets of its own to add.
+  return rings ? { ...out, ...drew } : out
 }
 
 /** A finished check that has been drawn for its time goes. */

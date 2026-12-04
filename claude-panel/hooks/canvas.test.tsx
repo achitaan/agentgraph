@@ -2377,6 +2377,157 @@ test('the check loop: its lines and loop are drawn with their word and lit by ph
   expect(sent).not.toContain('"t":"loop"')
 })
 
+// ---- a check's pair: the implementer and its verifier together on a ring
+
+/** An implementer, its verifier on a ring beside it (as the panel draws it, never saved), and the sun, in 100 by 40. */
+const ringed = () =>
+  ({
+    ...emptyGraph('Test'),
+    nodes: [node('n1', 'implementer', 20, 12), { id: 'pair-1', agent: 'verifier', x: 36, y: 12, model: 'haiku', kind: 'preset' }, node('n2', 'planner', 70, 6), sun(60, 28)],
+    edges: [
+      { id: 'chk-1-c', from: 'n1', to: 'pair-1', text: 'check' },
+      { id: 'chk-1-f', from: 'pair-1', to: 'n1', text: 'fix' },
+    ],
+  }) as unknown as Graph
+const RING_KEY = 'chk-1-c+chk-1-f'
+const ringProps = (word: string, active: string[], extra: Record<string, unknown> = {}) => ({
+  graph: ringed(),
+  ack: { nonce: '', seq: 0 },
+  taken: [],
+  pick: { id: '', n: 0 },
+  running: [],
+  slug: 'test',
+  fine: true,
+  vector: true,
+  states: { [RING_KEY]: word },
+  active,
+  ...extra,
+})
+/** The arcs the scene draws: where each starts and ends, its radius and its stroke. */
+const arcsIn = (svg: string) =>
+  [...svg.matchAll(/<path d="M([\d.-]+) ([\d.-]+)A([\d.-]+) ([\d.-]+) 0 0 1 ([\d.-]+) ([\d.-]+)" stroke="(#[0-9a-f]{6})"/g)].map(r => ({ s: { x: Number(r[1]), y: Number(r[2]) }, r: Number(r[3]), e: { x: Number(r[5]), y: Number(r[6]) }, c: r[7] }))
+
+test('a check\'s pair: the two planets are drawn on one ring, the check one half and the fix the other, the word inside it, the lit half in the lit colour', async () => {
+  const c = canvasOn(ringProps('verify 2/3', ['chk-1-c']), 100, 40)
+  const svg = await c.scene()
+  const a = bodyIn(svg, 'implementer')
+  const b = bodyIn(svg, 'verifier')
+  const mid = { x: ((a.x + b.x) / 2) * 7.8, y: ((a.y + b.y) / 2) * 16 }
+  const R = far(a, b) / 2
+  const arcs = arcsIn(svg)
+  // Two halves, each an arc of the circle through both planets' middles, centred between them.
+  expect(arcs).toHaveLength(2)
+  for (const arc of arcs) {
+    expect(Math.abs(arc.r - R)).toBeLessThan(0.6)
+    for (const p of [arc.s, arc.e]) expect(Math.abs(Math.hypot(p.x - mid.x, p.y - mid.y) - R)).toBeLessThan(0.6)
+  }
+  // On opposite sides of the middle: the check one way, the fix back.
+  const half = (arc: (typeof arcs)[number]) => ({ x: (arc.s.x + arc.e.x) / 2 - mid.x, y: (arc.s.y + arc.e.y) / 2 - mid.y })
+  const [h0, h1] = [half(arcs[0]!), half(arcs[1]!)]
+  expect(h0.x * h1.x + h0.y * h1.y).toBeLessThan(0)
+  // The planets are opposite: equal distance from the middle, on its two sides.
+  const sides = [a, b].map(p => ({ x: p.x * 7.8 - mid.x, y: p.y * 16 - mid.y }))
+  expect(Math.abs(Math.hypot(sides[0]!.x, sides[0]!.y) - Math.hypot(sides[1]!.x, sides[1]!.y))).toBeLessThan(0.6)
+  expect(Math.abs(sides[0]!.x + sides[1]!.x)).toBeLessThan(0.6)
+  expect(Math.abs(sides[0]!.y + sides[1]!.y)).toBeLessThan(0.6)
+  // Each half has its arrowhead, and the lit one (the check, while it verifies) is in the lit colour, the other in the loop's.
+  expect(arcs.map(x => x.c).sort()).toEqual(['#b39bb8', '#dfa183'])
+  expect(countOf(svg, '<polyline')).toBeGreaterThanOrEqual(2)
+  // The word sits inside the ring, with no badge number.
+  const word = /<text class="lb" x="([\d.-]+)" y="([\d.-]+)"[^>]*>verify 2\/3/.exec(svg)
+  expect(word).not.toBeNull()
+  expect(Math.abs(Number(word![1]) - mid.x)).toBeLessThan(1)
+  expect(Math.abs(Number(word![2]) - mid.y)).toBeLessThan(16)
+  expect(svg).not.toContain('↻ 1')
+  // The fix half is the lit one in its turn; a finished check shows its word and lights neither half.
+  const fix = arcsIn(await canvasOn(ringProps('fix 2/3', ['chk-1-f']), 100, 40).scene())
+  expect(fix.map(x => x.c).sort()).toEqual(['#b39bb8', '#dfa183'])
+  expect(fix.find(x => x.c === '#dfa183')!.s.x).not.toBe(arcs.find(x => x.c === '#dfa183')!.s.x)
+  const done = await canvasOn(ringProps('passed', []), 100, 40).scene()
+  expect(arcsIn(done).map(x => x.c)).toEqual(['#b39bb8', '#b39bb8'])
+  expect(done).toContain('>passed<')
+})
+
+test('a check\'s pair follows its implementer: moved, the ring is drawn round the planets where they are now, and with no engine of pixels the two are joined by straight lines', async () => {
+  const g = ringed()
+  const moved = { ...g, nodes: g.nodes.map(n => (n.id === 'n1' ? { ...n, x: 24, y: 18 } : n.id === 'pair-1' ? { ...n, x: 40, y: 18 } : n)) } as Graph
+  const svg = await canvasOn(ringProps('verify 1/3', ['chk-1-c'], { graph: moved }), 100, 40).scene()
+  const a = bodyIn(svg, 'implementer')
+  const b = bodyIn(svg, 'verifier')
+  const arcs = arcsIn(svg)
+  expect(arcs).toHaveLength(2)
+  expect(Math.abs(arcs[0]!.r - far(a, b) / 2)).toBeLessThan(0.6)
+  // An engine of whole cells has no arcs: the pair is two straight lines, and its word is the loop's badge.
+  const rows = cellsOf(canvasOn(ringProps('verify 1/3', ['chk-1-c'], { fine: false, vector: false }), 100, 40).draw(), 100, 40)
+  expect(Array.from({ length: 40 }, (_, y) => rows.line(y)).join('\n')).toContain('↻ 1 verify 1/3')
+  expect(arcsIn(await canvasOn(ringProps('verify 1/3', ['chk-1-c'], { fine: true, vector: false }), 100, 40).scene())).toEqual([])
+})
+
+test('the verifier on a ring cannot be dragged, wired or deleted: a click picks it, and nothing of it is posted as an edit', async () => {
+  const c = canvasOn(ringProps('verify 1/3', ['chk-1-c']), 100, 40)
+  const svg = await c.scene()
+  const b = bodyIn(svg, 'verifier')
+  const spot = { x: b.x, y: b.y }
+  c.tap(spot)
+  expect(c.posted.at(-1)!.sel).toEqual({ kind: 'node', ids: ['pair-1'] })
+  // A drag by its body, a wire from its port (the Alt key) and Delete: each is refused, none posts an op of it.
+  c.pointer('down', spot)
+  c.pointer('move', { x: spot.x + 8, y: spot.y + 4 })
+  c.pointer('up', { x: spot.x + 8, y: spot.y + 4 })
+  c.pointer('down', spot, { alt: true })
+  c.pointer('move', { x: spot.x + 12, y: spot.y + 2 }, { alt: true })
+  c.pointer('up', { x: spot.x + 12, y: spot.y + 2 }, { alt: true })
+  c.tap(spot)
+  c.key('delete')
+  const sent = JSON.stringify(c.posted.map(p => p.ops))
+  expect(sent).not.toContain('pair-1')
+  expect(sent).not.toContain('"t":"del"')
+  expect(sent).not.toContain('"t":"connect"')
+  expect(sent).not.toContain('"t":"move"')
+})
+
+test('in the planets view a running pair goes round its common centre, as a team goes round its manager, and stands still where it was when the check ends', async () => {
+  const steps = async (word: string, active: string[]) => {
+    const c = canvasOn(ringProps(word, active), 100, 40)
+    c.key('d')
+    await wait(MORPH + 100)
+    const svg = await c.scene()
+    const impl = stepsOf(svg, 'implementer')
+    const veri = stepsOf(svg, 'verifier')
+    expect(veri.length).toBe(impl.length)
+    return { impl, veri, svg }
+  }
+  /** How far across the screen the verifier is from the implementer at each step of the turn. */
+  const across = (p: { impl: { x: number; y: number }[]; veri: { x: number; y: number }[] }) => p.veri.map((q, j) => q.x - p.impl[j]!.x)
+  const running = await steps('verify 1/3', ['chk-1-c'])
+  const ended = await steps('passed', [])
+  const n = running.impl.length
+  expect(n).toBeGreaterThan(8)
+  // The last step closes the loop, back where the first began.
+  expect(ended.impl.length).toBe(n)
+  expect(n % 2).toBe(1)
+  // Running: the two are a pair's width apart (not far, not on each other) at every step.
+  for (let j = 0; j < n; j++) {
+    const d = Math.hypot(running.veri[j]!.x - running.impl[j]!.x, running.veri[j]!.y - running.impl[j]!.y)
+    expect(d).toBeGreaterThan(20)
+    expect(d).toBeLessThan(170)
+  }
+  // They move between two frames of the turn.
+  expect(Math.abs(running.veri[3]!.x - running.veri[0]!.x)).toBeGreaterThan(1)
+  const live = across(running)
+  const still = across(ended)
+  const crossings = (xs: number[]) => xs.slice(1).filter((x, j) => Math.sign(x) !== Math.sign(xs[j]!)).length
+  // Seen across the screen, a verifier that stands still in the scene crosses its implementer twice in a turn, as the view
+  // goes round. One that goes round the common centre once a turn as well crosses it four times.
+  expect(crossings(still)).toBe(2)
+  expect(crossings(live)).toBeGreaterThanOrEqual(4)
+  // A pair that stopped is a fixed thing in the scene: half a turn on, it is on the other side of the view.
+  const turnSteps = n - 1
+  for (let j = 0; j < turnSteps / 2; j++) expect(Math.abs(still[j + turnSteps / 2]! + still[j]!)).toBeLessThan(0.2 * Math.abs(still[j]!) + 4)
+  // The pair has no lane of its own: the verifier is drawn once, and the implementer's lane is one of the planets'.
+  expect(countOf(running.svg, '>verifier<')).toBe(1)
+})
+
 // ---- a body drag is always a move; a line is drawn from the port, with Alt, or by the card
 
 /** The ops the canvas last posted, by kind. */

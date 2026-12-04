@@ -30,6 +30,9 @@ plugin you can still draw, save graphs and write agent files.
 - **Canvas**: nearly the whole height. The agents as planets, the sun, and the lines and paths you drew. The
   blocks under the canvas (each a word on a block: **Zoom out**, **Zoom in**, **Fit**, **3D view**, **Add agent**, **Runs**) zoom,
   fit the graph in the view, turn on **3D**, ask for the **Add** sheet and ask for the **Runs** sheet.
+  While a verifier loop runs, the canvas draws the implementer and its verifier together on a ring, the check going one way
+  round it and the fix the other, with the round written inside ("verify 2/3", "fix 2/3", "passed", "failed"). In the planets view the two go round
+  their common centre while it runs. The ring is only drawn: it is never saved, and its verifier cannot be wired, dragged or deleted.
 - **A sheet** opens under the canvas only when it is asked for, and its **Close** block closes it. Every button that does something is a block, and a block takes the colour of the kind of thing it does or makes:
   - work colour: agents and running: **Blank agent**, an agent's **Save**, **Run**, **Try without saving**, **Run blocks**, **Approve**,
     **Resume**, **Resume: do the step again**, **Add agent**, **Start it again** (**Start it now** while a retry waits);

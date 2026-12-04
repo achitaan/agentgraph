@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Mounted as Drawing } from 'claude-code/testing'
 
 import * as core from './graph'
-import { applyOp, clash, cleanGraph, cycleKey, cycles, DEFAULT_LOOP, discBoxes, emptyGraph, footprint, freeShift, freeSpot, invertOp, MODELS, PLANET_R, radiusOf, SUN_R } from './graph'
+import { applyOp, centreOf, clash, cleanGraph, cycleKey, cycles, DEFAULT_LOOP, discBoxes, emptyGraph, footprint, freeShift, freeSpot, invertOp, isPair, MODELS, PAIR_SPAN, pairBox, PLANET_R, radiusOf, SUN_R } from './graph'
 import type { Graph, Op } from './graph'
 import * as canvasModule from './canvas'
 import { chatLayer, checkLines, cleanChat, heardTurn, isCodingBrief, loopFailed, migrateImplementers, promptOf, runVerifierLoop, sameChat, verdictOf, waitHeld, waitSlice } from './register'
@@ -4116,10 +4116,13 @@ test('check loop on the canvas: while a verifier checks, two lines join the impl
   const done = r.report($)
   await w.clock.settle()
   let props = await canvasProps(ui)
+  // The verifier is drawn on a ring with its implementer: a planet of its own (the team's stays), and the two lines go to it.
   expect(props.graph.edges).toEqual([
-    { id: 'chk-1-c', from: 'n1', to: 'n2', text: 'check' },
-    { id: 'chk-1-f', from: 'n2', to: 'n1', text: 'fix' },
+    { id: 'chk-1-c', from: 'n1', to: 'pair-1', text: 'check' },
+    { id: 'chk-1-f', from: 'pair-1', to: 'n1', text: 'fix' },
   ])
+  expect(props.graph.nodes.find(n => n.id === 'n2')).toMatchObject({ x: 30, y: 3 })
+  expect(props.graph.nodes.find(n => n.id === 'pair-1')).toMatchObject({ agent: 'verifier-2', model: 'sonnet', kind: 'preset' })
   const key = cycleKey(['chk-1-c', 'chk-1-f'])
   expect(props.states).toEqual({ [key]: 'verify 1/3' })
   expect(props.active).toEqual(['chk-1-c'])
@@ -4141,39 +4144,41 @@ test('check loop on the canvas: while a verifier checks, two lines join the impl
   await w.clock.advance(10_000)
   await w.clock.settle()
   expect((await canvasProps(ui)).graph.edges).toHaveLength(2)
+  expect((await canvasProps(ui)).graph.nodes.some(n => n.id === 'pair-1')).toBe(true)
   await w.clock.advance(12_000)
   await w.clock.settle()
   props = await canvasProps(ui)
   expect(props.graph.edges).toEqual([])
+  expect(props.graph.nodes.some(n => n.id === 'pair-1')).toBe(false)
   expect(props.states).toEqual({})
   expect(props.active).toEqual([])
   expect(picked(await picture(ui))).not.toContain('↻')
   await ui.unmount()
 })
 
-test('check loop on the canvas: where the graph has the two lines already they are the ones lit, and where it has one the other is added to the drawing', async ($, on) => {
+test('check loop on the canvas: lines the graph has between the two planets stay as they are, and the check has its own two on the ring', async ($, on) => {
   const r = holdRig(on, checkFiles([{ id: 'e1', from: 'n1', to: 'n2' }, { id: 'e2', from: 'n2', to: 'n1' }]))
   const ui = await pane($, r.w)
   const done = r.report($)
   await r.w.clock.settle()
   const props = await canvasProps(ui)
-  expect(props.graph.edges.map(e => e.id)).toEqual(['e1', 'e2'])
-  expect(props.states).toEqual({ [cycleKey(['e1', 'e2'])]: 'verify 1/3' })
-  expect(props.active).toEqual(['e1'])
+  expect(props.graph.edges.map(e => e.id)).toEqual(['e1', 'e2', 'chk-1-c', 'chk-1-f'])
+  expect(props.states).toEqual({ [cycleKey(['chk-1-c', 'chk-1-f'])]: 'verify 1/3' })
+  expect(props.active).toEqual(['chk-1-c'])
   r.release()
   await done
   await ui.unmount()
 })
 
-test('check loop on the canvas: with one line of the pair drawn, the missing one is added to the drawing only', async ($, on) => {
+test('check loop on the canvas: with one line between the two planets drawn, the ring still has its own two, in the drawing only', async ($, on) => {
   const r = holdRig(on, checkFiles([{ id: 'e1', from: 'n1', to: 'n2' }]))
   const ui = await pane($, r.w)
   const done = r.report($)
   await r.w.clock.settle()
   const props = await canvasProps(ui)
-  expect(props.graph.edges.map(e => e.id)).toEqual(['e1', 'chk-1-f'])
-  expect(props.states).toEqual({ [cycleKey(['e1', 'chk-1-f'])]: 'verify 1/3' })
-  expect(props.active).toEqual(['e1'])
+  expect(props.graph.edges.map(e => e.id)).toEqual(['e1', 'chk-1-c', 'chk-1-f'])
+  expect(props.states).toEqual({ [cycleKey(['chk-1-c', 'chk-1-f'])]: 'verify 1/3' })
+  expect(props.active).toEqual(['chk-1-c'])
   expect(r.w.saved().edges.map(e => e.id)).toEqual(['e1'])
   r.release()
   await done
@@ -4186,7 +4191,7 @@ test('check loop on the canvas: its lines and its loop are read-only: no delete,
   const ui = await pane($, w)
   const done = r.report($)
   await w.clock.settle()
-  const key = cycleKey(['e1', 'chk-1-f'])
+  const key = cycleKey(['chk-1-c', 'chk-1-f'])
   let n = 0
   const post = async (ops: unknown[], sel?: unknown) => {
     await ui.post({ nonce: `chk${++n}`, ops: ops.map((op, i) => ({ seq: i + 1, op })), ...(sel ? { sel } : {}) } as never, { in: CANVAS })
@@ -4228,8 +4233,8 @@ test('check loop on the canvas: Delete on a picked check line says why and sends
   const ui = await pane($, w)
   const done = r.report($)
   await w.clock.settle()
-  // The line from the implementer to its verifier runs along row 4 of the cells.
-  await click(ui, 18, 4)
+  // The implementer's planet is at the left, its verifier's on the ring at the lower right: the line runs between them.
+  await click(ui, 12, 7)
   await w.clock.settle()
   await ui.key({ key: 'delete', in: CANVAS })
   await w.clock.settle()
@@ -4287,6 +4292,136 @@ test('check lines: nothing is drawn to a node that is not there, to itself, or t
   // The newest check of a pair is the one drawn.
   expect(twice.edges.map(e => e.id)).toEqual(['chk-2-c', 'chk-2-f'])
   expect(twice.active).toEqual(['chk-2-f'])
+})
+
+// A check's pair, from the records alone: the verifier is a planet on a ring with its implementer, set where there is room.
+/** Roomy: an implementer and a team verifier planet far apart, a second implementer and its twin below them. */
+const roomy = () =>
+  ({ ...emptyGraph('T'), nodes: [node('n1', 'implementer', 40, 12), node('n2', 'verifier', 140, 12), node('sub-a-2', 'implementer-2', 40, 50), node('sub-v-2', 'verifier-2', 140, 50), sun(90, 30)] }) as Graph
+const RING = { model: 'haiku' }
+
+test('check pairs: the verifier is a planet of its own, opposite the implementer on one ring, the check one half and the fix the other', () => {
+  const g = roomy()
+  const got = checkLines([rec({})], g, planets, RING)
+  expect(got.nodes).toHaveLength(1)
+  const v = got.nodes![0]!
+  expect(v).toMatchObject({ id: 'pair-1', agent: 'verifier-3', model: 'haiku', kind: 'preset' })
+  expect(isPair(v)).toBe(true)
+  expect(got.pairs).toEqual([{ n: 1, node: 'pair-1', impl: 'n1', was: 'n2' }])
+  // Its lines run implementer → verifier (the check) and back (the fix), lit as the phase says.
+  expect(got.edges).toEqual([{ id: 'chk-1-c', from: 'n1', to: 'pair-1', text: 'check' }, { id: 'chk-1-f', from: 'pair-1', to: 'n1', text: 'fix' }])
+  expect(got).toMatchObject({ states: { [cycleKey(['chk-1-c', 'chk-1-f'])]: 'verify 1/3' }, active: ['chk-1-c'] })
+  expect(checkLines([rec({ phase: 'fix' })], g, planets, RING).active).toEqual(['chk-1-f'])
+  // The two planets sit opposite each other on a ring PAIR_SPAN across, centred between them: equal distance from its middle.
+  const A = centreOf(g.nodes[0]!)
+  const B = centreOf(v)
+  const mid = { x: ((A.x + B.x) / 2) * 7.8, y: ((A.y + B.y) / 2) * 16 }
+  const da = Math.hypot(A.x * 7.8 - mid.x, A.y * 16 - mid.y)
+  const db = Math.hypot(B.x * 7.8 - mid.x, B.y * 16 - mid.y)
+  expect(Math.abs(da - db)).toBeLessThan(1e-6)
+  expect(Math.abs(da * 2 - PAIR_SPAN)).toBeLessThan(PAIR_SPAN * 0.2)
+  expect(Math.abs(A.x * 7.8 + B.x * 7.8 - 2 * mid.x)).toBeLessThan(1e-6)
+  expect(Math.abs(A.y * 16 + B.y * 16 - 2 * mid.y)).toBeLessThan(1e-6)
+  // It stands clear of every other planet and the ring of all of them; the graph it was given is as it was.
+  for (const n of g.nodes.slice(1)) expect(clash(footprint(n), footprint(v))).toBe(false)
+  const box = pairBox(g.nodes[0]!, v)
+  for (const n of g.nodes.slice(1)) {
+    const f = footprint(n)
+    expect(box.x0 < f.x1 && f.x0 < box.x1 && box.y0 < f.y1 && f.y0 < box.y1).toBe(false)
+  }
+  expect(g.nodes.map(n => n.id)).toEqual(['n1', 'n2', 'sub-a-2', 'sub-v-2', 'hub'])
+  // The team's own verifier planet is not moved, nor drawn again: the ring's is a node of its own.
+  expect(got.nodes!.some(n => n.id === 'n2')).toBe(false)
+  expect(g.nodes.find(n => n.id === 'n2')).toMatchObject({ x: 140, y: 12 })
+})
+
+test('check pairs: it is set where there is room, beside the planet on its right, else below, above or at a corner; it follows the implementer', () => {
+  const at = (x: number, y: number) => checkLines([rec({})], { ...emptyGraph('T'), nodes: [node('n1', 'implementer', x, y), node('n2', 'verifier', 400, 90)] } as Graph, planets, RING).nodes![0]!
+  // In the open: on the right, level with it.
+  expect(at(40, 20)).toMatchObject({ x: 56, y: 20 })
+  // The implementer moved: the pair is set down from where it is now.
+  expect(at(70, 30)).toMatchObject({ x: 86, y: 30 })
+  // Against the right edge of the canvas there is no room beside it: the left.
+  const edge = at(990, 30)
+  expect(edge.y).toBe(30)
+  expect(edge.x).toBeLessThan(990)
+  // In the top left corner: nothing to the left or above, and the ring would leave the canvas below: the corner to the lower right.
+  const corner = at(3, 1)
+  expect(corner.x).toBeGreaterThan(3)
+  expect(corner.y).toBeGreaterThanOrEqual(1)
+  // A planet in the way on the right: the ring is set where the way is clear.
+  const blocked = checkLines([rec({})], { ...emptyGraph('T'), nodes: [node('n1', 'implementer', 40, 20), node('n2', 'verifier', 400, 90), node('b', 'blocker', 56, 20)] } as Graph, planets, RING).nodes![0]!
+  expect(blocked).not.toMatchObject({ x: 56, y: 20 })
+  expect(clash(footprint(blocked), footprint(node('b', 'blocker', 56, 20)))).toBe(false)
+})
+
+test('check pairs: two checks at once are two rings, each with its own verifier, clear of each other and of every planet', () => {
+  const g = roomy()
+  const got = checkLines([rec({}), rec({ n: 2, implId: 'a-2', verifierId: 'v-2', round: 2 })], g, planets, RING)
+  expect(got.nodes!.map(n => n.id).sort()).toEqual(['pair-1', 'pair-2'])
+  expect(new Set(got.nodes!.map(n => n.agent)).size).toBe(2)
+  expect(got.pairs!.map(p => [p.node, p.impl, p.was]).sort()).toEqual([['pair-1', 'n1', 'n2'], ['pair-2', 'sub-a-2', 'sub-v-2']])
+  expect(got.edges.map(e => [e.id, e.from, e.to]).sort()).toEqual([
+    ['chk-1-c', 'n1', 'pair-1'],
+    ['chk-1-f', 'pair-1', 'n1'],
+    ['chk-2-c', 'sub-a-2', 'pair-2'],
+    ['chk-2-f', 'pair-2', 'sub-a-2'],
+  ])
+  const all = [...g.nodes, ...got.nodes!]
+  for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) expect(clash(footprint(all[i]!), footprint(all[j]!))).toBe(false)
+  const [r1, r2] = [pairBox(g.nodes[0]!, got.nodes!.find(n => n.id === 'pair-1')!), pairBox(g.nodes[2]!, got.nodes!.find(n => n.id === 'pair-2')!)]
+  expect(r1.x0 < r2.x1 && r2.x0 < r1.x1 && r1.y0 < r2.y1 && r2.y0 < r1.y1).toBe(false)
+  expect(got.states).toEqual({ [cycleKey(['chk-1-c', 'chk-1-f'])]: 'verify 1/3', [cycleKey(['chk-2-c', 'chk-2-f'])]: 'verify 2/3' })
+})
+
+test('check pairs: with no room anywhere beside the implementer the two are joined by straight lines, as before, and nothing is put on another planet', () => {
+  // The implementer in the corner, every place round it taken by planets.
+  const crowd = [] as ReturnType<typeof node>[]
+  for (let y = 1; y < 60; y += 6) for (let x = 3; x < 200; x += 12) if (x !== 3 || y !== 1) crowd.push(node(`o-${x}-${y}`, `o${x}x${y}`, x, y))
+  const g = { ...emptyGraph('T'), nodes: [node('n1', 'implementer', 3, 1), node('n2', 'verifier', 300, 90), ...crowd] } as Graph
+  const got = checkLines([rec({})], g, planets, RING)
+  expect(got.nodes).toEqual([])
+  expect(got.pairs).toEqual([])
+  expect(got.edges).toEqual([{ id: 'chk-1-c', from: 'n1', to: 'n2', text: 'check' }, { id: 'chk-1-f', from: 'n2', to: 'n1', text: 'fix' }])
+  expect(got.active).toEqual(['chk-1-c'])
+})
+
+test('check pairs: the ring and its planet are drawn only: the saved graph, the undo steps and the agent files never have them, and they cannot be moved or deleted from a post', async ($, on) => {
+  const r = holdRig(on, checkFiles())
+  const { w } = r
+  const ui = await pane($, w)
+  const done = r.report($)
+  await w.clock.settle()
+  const props = await canvasProps(ui)
+  const pairNode = props.graph.nodes.find(n => n.id === 'pair-1')
+  expect(pairNode).toMatchObject({ agent: 'verifier-2', model: 'sonnet' })
+  expect(props.graph.edges.map(e => e.id)).toEqual(['chk-1-c', 'chk-1-f'])
+  // Not saved yet, and a real edit saved while it is drawn leaves it out.
+  expect(w.saved().nodes.map(n => n.id)).toEqual(['n1', 'n2', 'hub'])
+  await ui.post({ nonce: 'p1', ops: [{ seq: 1, op: { t: 'move', to: [{ id: 'n1', x: 7, y: 3 }] } }] } as never, { in: CANVAS })
+  await w.clock.settle()
+  expect(w.saved().nodes.map(n => n.id)).toEqual(['n1', 'n2', 'hub'])
+  expect(w.saved().nodes.find(n => n.id === 'n1')).toMatchObject({ x: 7, y: 3 })
+  expect(w.saved().edges).toEqual([])
+  // The pair is drawn again beside the planet where it is now.
+  const moved = await canvasProps(ui)
+  const impl = moved.graph.nodes.find(n => n.id === 'n1')!
+  const pairNow = moved.graph.nodes.find(n => n.id === 'pair-1')!
+  expect(Math.hypot((pairNow.x - impl.x) * 7.8, (pairNow.y - impl.y) * 16)).toBeGreaterThan(PAIR_SPAN * 0.5)
+  expect(Math.hypot((pairNow.x - impl.x) * 7.8, (pairNow.y - impl.y) * 16)).toBeLessThan(PAIR_SPAN * 1.6)
+  // A post that moves or deletes it changes nothing saved; Undo takes back the real move and nothing of the pair.
+  await ui.post({ nonce: 'p2', ops: [{ seq: 1, op: { t: 'move', to: [{ id: 'pair-1', x: 2, y: 2 }] } }, { seq: 2, op: { t: 'del', nodes: ['pair-1'], edges: [] } }] } as never, { in: CANVAS })
+  await w.clock.settle()
+  expect(w.saved().nodes.map(n => n.id)).toEqual(['n1', 'n2', 'hub'])
+  await ui.key({ key: 'u', in: CANVAS })
+  await w.clock.settle()
+  expect(w.saved().nodes.find(n => n.id === 'n1')).toMatchObject({ x: 6, y: 3 })
+  expect(w.saved().nodes.map(n => n.id)).toEqual(['n1', 'n2', 'hub'])
+  // No agent file was written for it.
+  expect([...w.files.keys()].some(k => k.includes('pair'))).toBe(false)
+  r.release()
+  await done
+  await ui.unmount()
 })
 
 // [columns, surface, the engine draws in pixels, the toolbar's lines]. The zoom blocks need the desktop on a fine engine; 3D view needs a fine engine.
