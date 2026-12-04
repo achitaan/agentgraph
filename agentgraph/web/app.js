@@ -217,13 +217,14 @@
     const sorted = list.slice().sort((a, b) => (a.tier - b.tier) || ((Number(b.z) || 0) - (Number(a.z) || 0)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const placed = [], out = {};
     let pending = false;
-    const outside = box => !!bounds && (box.left < bounds.left || box.right > bounds.right || box.top < bounds.top || box.bottom > bounds.bottom); // out of the canvas
+    // out of the canvas (item.bounds: this name's own canvas, e.g. an implementer's long name in a wide view, sides only)
+    const outside = (box, item) => { const b = item && item.bounds && Number.isFinite(item.bounds.left) && Number.isFinite(item.bounds.right) ? item.bounds : bounds; return !!b && (box.left < b.left || box.right > b.right || box.top < b.top || box.bottom > b.bottom); };
     // 0 when nothing is covered; otherwise a measure of how much (for the least bad place).
     const cover = (item, box) => {
       let sum = 0;
       for (const other of placed) if (boxMeetsBox(box, other)) sum += 40 + Math.min(box.right, other.right) - Math.max(box.left, other.left);
       for (const chip of chips) if (boxMeetsBox(box, chip)) sum += 40 + Math.min(box.right, chip.right) - Math.max(box.left, chip.left);
-      if (outside(box)) sum += 400;
+      if (outside(box, item)) sum += 400;
       for (const disc of list) {
         if (disc === item || !(disc.r > 0)) continue;
         if (boxMeetsDisc(box, disc)) sum += 40 + discArea(box, disc) + (depth && (Number(disc.z) || 0) > (Number(item.z) || 0) ? 60 : 0);
@@ -249,7 +250,7 @@
           if (free(place)) shown = true;
           else {
             blockedSince = Number.isFinite(prev.blockedSince) ? prev.blockedSince : now;
-            if (now - blockedSince < hold && !outside(boxes.get(place))) { shown = true; held = true; pending = true; } // (not held when it left the canvas)
+            if (now - blockedSince < hold && !outside(boxes.get(place), item)) { shown = true; held = true; pending = true; } // (not held when it left the canvas)
             else { const at = firstFree(); if (at) { place = at; shown = true; blockedSince = null; } }
           }
         } else {
@@ -264,6 +265,8 @@
           let best = Infinity;
           order.forEach(at => { const c = cover(item, boxes.get(at)); if (c < best) { best = c; place = at; } });
           shown = true; held = false; blockedSince = null; freeSince = null;
+          // ...unless that leaves the canvas of a name that has its own (an implementer's): never clipped, hidden.
+          if (item.bounds && outside(boxes.get(place), item)) shown = false;
         }
         if (!shown) {
           // A hidden name rests at the place that covers least (inside the canvas when any is), so it never leaves the canvas unseen.
@@ -682,9 +685,12 @@
       empty.textContent = root.dataset.state === 'loading' ? 'Loading' : root.dataset.state === 'error' ? 'Unavailable' : 'No agents';
     }
 
+    // Names kept inside the canvas depend on where the camera is: when it moves they are placed again (narrow panels, implementers' names).
+    let labelsLive = false;
     function transform() {
       stage.setAttribute('transform', 'translate(' + camera.x + ' ' + camera.y + ') scale(' + camera.scale + ')');
       updatePanCue();
+      if (labelsLive && !orbit.shown && implLoops().length) labelsPlace();
     }
     // What an agent takes up round its centre: its circle, its name and its busy count (top right).
     function extentOf(p) {
@@ -1792,7 +1798,7 @@
         }
         // The name with its dim amount to its right is one box, centred where the name alone would be.
         const nameX = shift - amount / 2;
-        label.setAttribute('x', nameX); label.setAttribute('y', point.labelUp ? -point.r - 8 : point.r + 20); // the layout's own place (labelsPlace moves it after)
+        label.setAttribute('x', nameX); label.setAttribute('y', point.labelUp ? -point.r - 8 : point.r + 20 + (node.dataset.iloop ? IMPL_REACH - 24 : 0)); // the layout's own place (under an implementer's loop markers) (labelsPlace moves it after)
         costPlace(node, nameX, measured);
         low = Math.min(low, shift - (measured + amount) / 2 - 2); high = Math.max(high, shift + (measured + amount) / 2 + 2);
         // The name's height, for lines that keep clear of it.
@@ -1822,8 +1828,13 @@
       return size;
     }
     // In a panel narrower than 360 px a name or the chip never leaves the canvas (the picture is shrunk to make room for them).
+    // A panel narrower than IMPL_NAME_FROM keeps every name inside the canvas too (an implementer's name is long); an implementer's
+    // name then drops its "implementer · " prefix (its loop markers say it) and its spend (the details have it), and under IMPL_TINY_FROM also its stage and round.
+    const IMPL_NAME_FROM = 520, IMPL_TINY_FROM = 360;
+    const implNarrow = () => arrangement === 'compact' && root.clientWidth > 0 && root.clientWidth < IMPL_NAME_FROM;
+    const implTiny = () => arrangement === 'compact' && root.clientWidth > 0 && root.clientWidth < IMPL_TINY_FROM;
     function narrowBounds() {
-      if (arrangement !== 'compact' || READABLE >= READABLE_FULL || !(viewport.clientWidth > 0)) return null;
+      if (arrangement !== 'compact' || !(READABLE < READABLE_FULL || (implNarrow() && implLoops().length)) || !(viewport.clientWidth > 0)) return null;
       const k = camera.scale || 1;
       return { left: -camera.x / k - LABEL_PAD, top: -camera.y / k - LABEL_PAD, right: (viewport.clientWidth - camera.x) / k + LABEL_PAD, bottom: (viewport.clientHeight - camera.y) / k + LABEL_PAD };
     }
@@ -1867,10 +1878,12 @@
         const chosen = (selected?.type === 'agent' && selected.key === t.id) || labelHover === t.id || labelFocus === t.id;
         const seat = !!p.parent && t.id !== hubName;
         const tier = t.id === hubName ? 0 : needs ? 1 : busy ? 2 : chosen ? 3 : seat ? 5 : 4;
-        const core = ((Number(p.r) || 0) + (node.dataset.iloop ? IMPL_REACH - 24 : 0)) * s, extra = costExtra(node);
-        return { id: t.id, extra, w: (size.w + extra + 2 * LABEL_PAD) * s, h: (size.h + LABEL_PAD) * s, asc: (size.asc + LABEL_PAD / 2) * s, cx: p.x, cy: p.y, r: core + (t.id === hubName ? 0 : 4 * s), cr: core, z: t.z, tier, forced: chosen || needs, asked: chosen, claim: t.id === hubName, dx: (Number(p.labelShift) || 0) * s,
+        const core = ((Number(p.r) || 0) + (node.dataset.iloop ? IMPL_REACH - 25 : 0)) * s, extra = costExtra(node);
+        return { id: t.id, extra, w: (size.w + extra + 2 * LABEL_PAD) * s, h: (size.h + LABEL_PAD) * s, asc: (size.asc + LABEL_PAD / 2) * s, cx: p.x, cy: p.y, r: core + (t.id === hubName ? 0 : (node.dataset.iloop ? 1 : 4) * s), cr: core, z: t.z, tier, forced: chosen || needs, asked: chosen, claim: t.id === hubName, dx: (Number(p.labelShift) || 0) * s,
           // The orchestrator's name has the spot under it. A seat above its lead has its name above it first (in 2D, where that is where the layout put it).
-          places: t.id === hubName ? ['below'] : !in3d && p.labelUp ? labelOrder(['above', 'below', 'right', 'left']) : undefined, prev: labelState.get(t.id), size };
+          places: t.id === hubName ? ['below'] : !in3d && p.labelUp ? labelOrder(['above', 'below', 'right', 'left']) : node.dataset.iloop ? labelOrder(['below', 'right', 'left', 'above']) : undefined, prev: labelState.get(t.id), size,
+          // An implementer's name is long: in a view wide enough for no bounds it still stays inside the canvas sideways.
+          bounds: node.dataset.iloop && !in3d && viewport.clientWidth > 0 ? (narrowBounds() ||  { left: -camera.x / (camera.scale || 1) - LABEL_PAD, top: -Infinity, right: (viewport.clientWidth - camera.x) / (camera.scale || 1) + LABEL_PAD, bottom: Infinity }) : undefined };
       }).filter(Boolean);
       if (moon) {
         const label = moon.querySelector('.ag-side-name'), size = labelSize(label, 'side'), busy = moon.dataset.busy === '1', chosen = selected?.type === 'sidechat' || labelHover === SIDE_KEY || labelFocus === SIDE_KEY;
@@ -2039,9 +2052,9 @@
         node.classList.toggle('ag-council-lead', council);
         // A group's lead with its members round it is drawn as the council is.
         node.classList.toggle('ag-team-lead', !council && Array.from(positions.values()).some(point => point.parent === agent.name));
-        node.querySelector('.ag-agent-name').textContent = displayName(agent);
+        node.querySelector('.ag-agent-name').textContent = implNarrow() && implLoopOf(agent.name) ? displayName(agent).replace(/^implementer · /, '') : displayName(agent);
         // Beside its name a planet dims what it has spent; an implementer's loop adds its round first ("round 2 · $0.44").
-        const loopNow = implLoopOf(agent.name), spent = [loopNow ? implLoopShort(loopNow) : '', isHub ? '' : liveSpent(agent)].filter(Boolean).join(' · '), costLabel = node.querySelector(':scope > .ag-agent-cost');
+        const loopNow = implLoopOf(agent.name), spent = loopNow && implTiny() ? '' : [loopNow ? implLoopShort(loopNow) : '', isHub || (loopNow && implNarrow()) ? '' : liveSpent(agent)].filter(Boolean).join(' · '), costLabel = node.querySelector(':scope > .ag-agent-cost');
         if (costLabel.textContent !== '· ' + spent && (spent || costLabel.textContent)) costLabel.textContent = spent ? '· ' + spent : '';
         node.querySelector('title').textContent = flowErrors.get(agent.name) || fullName(agent);
         node.dataset.armed = String(!trailPending && trail.at(-1) === agent.name);
@@ -2055,6 +2068,7 @@
         labelsChanged = measureLabels(node, p) || labelsChanged;
       });
       empty.hidden = agents.length > 0;
+      labelsLive = true;
       sunFlare();
       labelsPlace();
       return labelsChanged;

@@ -11379,6 +11379,32 @@
       } finally { window.fetch = real; }
       await using(fixture(), async root => { assert(!root.querySelector('.ag-iloop') && nodeOf(root, 'impl-openai'), 'a snapshot without loops changed'); });
     });
+    await test('implementer loops 7: in a narrow panel (440, 360, 260 px) every drawn name sits inside the canvas and no two overlap; under 520 px an implementer\'s name drops "implementer · " and its spend, under 360 also its stage and round', async () => {
+      const problems = [];
+      for (const width of [560, 440, 360, 260]) {
+        await using(implFixture(), async root => {
+          await resizeTo(root, width, 900); await settled(); await settled();
+          const view = root.querySelector('.ag-viewport').getBoundingClientRect(), drawn = [];
+          root.querySelectorAll('[data-agent]').forEach(node => {
+            const name = node.querySelector(':scope > .ag-agent-name'), cost = node.querySelector(':scope > .ag-agent-cost');
+            if (!name || name.dataset.shown !== '1' || name.style.opacity === '0') return;
+            const boxes = [name, cost].filter(item => item && item.textContent && item.style.opacity !== '0').map(item => item.getBoundingClientRect());
+            drawn.push({ who: node.dataset.agent, text: name.textContent + ' ' + (cost?.textContent || ''), left: Math.min(...boxes.map(b => b.left)), right: Math.max(...boxes.map(b => b.right)), top: Math.min(...boxes.map(b => b.top)), bottom: Math.max(...boxes.map(b => b.bottom)) });
+          });
+          const loopNames = drawn.filter(item => item.who.includes('#'));
+          if (width < 560 && !loopNames.length) problems.push(width + ': no implementer name is drawn');
+          drawn.forEach(item => { if (item.left < view.left - 1 || item.right > view.right + 1 || item.top < view.top - 1 || item.bottom > view.bottom + 1) problems.push(width + ': ' + item.who + ' is outside the canvas (' + Math.round(item.left - view.left) + '..' + Math.round(item.right - view.left) + ' of ' + Math.round(view.width) + ', ' + Math.round(item.top - view.top) + '..' + Math.round(item.bottom - view.top) + ' of ' + Math.round(view.height) + ')'); });
+          for (let i = 0; i < drawn.length; i++) for (let j = i + 1; j < drawn.length; j++) { const a = drawn[i], b = drawn[j]; if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) problems.push(width + ': ' + a.who + ' and ' + b.who + ' overlap'); }
+          const texts = [...root.querySelectorAll('[data-agent*="#"]')].map(node => [node.querySelector(':scope > .ag-agent-name').textContent, node.querySelector(':scope > .ag-agent-cost').textContent]);
+          if (width >= 520 && !texts.every(([name, extra]) => name.startsWith('implementer · ') && /round|done|stuck/.test(extra) && /\$/.test(extra))) problems.push(width + ': a wide name lost its prefix or its text: ' + JSON.stringify(texts));
+          if (width < 520 && !texts.every(([name]) => !name.startsWith('implementer')) ) problems.push(width + ': a narrow name keeps its prefix: ' + JSON.stringify(texts));
+          if (width < 520 && texts.some(([, extra]) => /\$/.test(extra))) problems.push(width + ': a narrow name keeps its spend');
+          if (width < 360 && texts.some(([, extra]) => extra)) problems.push(width + ': a tiny name keeps its stage or round: ' + JSON.stringify(texts));
+          if (width >= 360 && width < 520 && !texts.every(([, extra]) => /round|done|stuck/.test(extra))) problems.push(width + ': a narrow name lost its round');
+        });
+      }
+      assert(!problems.length, problems.join('; '));
+    });
     // ==== implementer loops: end ====
 
     document.getElementById('results').textContent = results.join('\n') + '\nRESULT: ' + (results.every(r => r.startsWith('PASS ')) ? 'PASS' : 'FAIL') + ' (' + results.filter(r => r.startsWith('PASS ')).length + '/' + results.length + ')';
