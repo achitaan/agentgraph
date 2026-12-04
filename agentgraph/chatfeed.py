@@ -330,10 +330,13 @@ _USER_COUNT = "SELECT COUNT(*), MAX(seq) FROM session_message WHERE session_id =
 def _verdict_sql(parts: bool) -> str:
     """The text item (its last VERDICT_TAIL characters, nothing else) that ends the newest assistant message that
     has one, with the message's seq."""
+    # (a message whose `data` is not JSON is passed over, by CASE so that json_each is never run on it: it would raise and take
+    # every loop's verdict with it)
     has = "EXISTS (SELECT 1 FROM json_each(data, '$.content') c WHERE json_extract(c.value, '$.type') = 'text')"
     if parts:
         has += (" OR EXISTS (SELECT 1 FROM session_part p WHERE p.message_id = session_message.id AND json_valid(p.data) "
                 "AND json_extract(p.data, '$.type') = 'text')")
+    has = f"CASE WHEN json_valid(data) THEN ({has}) ELSE 0 END"
     newest = ("(SELECT id, session_id, seq, time_created, data FROM session_message WHERE session_id = ?1 "
               f"AND type = 'assistant' AND ({has}) ORDER BY seq DESC LIMIT 1) m")
     return ("SELECT i.seq, substr(json_extract(i.item, '$.text'), -?2) FROM " + _items(newest, parts) + " "

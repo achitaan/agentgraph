@@ -2525,6 +2525,29 @@ await check("chat: `first: true` reads only a session's first message (`--first`
   assert.equal(log.length, 0, "main ran Python for a bad first");
 });
 
+await check("chat: the sessions of the implementer loops the snapshot shows are readable (first message too) even when no agent lists them; the tree rule still holds", async () => {
+  const brief = { ...FEED, first: true, items: [{ kind: "user", text: "Verify: the brief.", cut: false }] };
+  const python = chatPython("fake-loop-first-python", `printf '%s\\n' '${JSON.stringify(brief)}'`);
+  const snapshot = { ...CHAT_SNAPSHOT, implementer_loops: [
+    { id: "ses_child", planet: "impl-openai#ses_child", implementer: { id: "ses_child", agent: "impl-openai" }, verifier: { id: "ses_idle_verifier", agent: "verifier", busy: false } },
+    { id: "ses_x", implementer: { id: "ses_x_impl" }, verifier: null }, { implementer: "not an object", verifier: 5 }, null, "bad",
+  ] };
+  const t = chatWindow({ python, snapshot });
+  try {
+    await t.options.fetchSnapshot();
+    const feed = await t.actions.chat("ses_idle_verifier", { limit: 1, first: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(feed)), brief);
+    assert.deepEqual(t.log[0].args, ["-P", "-m", "agentgraph.chatfeed", "--session=ses_idle_verifier", "--json", "--limit=1", "--first"]);
+    await t.actions.chat("ses_x_impl", { limit: 40 });
+    let refused = "";
+    try { await t.actions.chat("ses_unlisted", { limit: 1, first: true }); } catch (error) { refused = error.message; }
+    assert.match(refused, /not in the agent graph/);
+    assert.equal(t.log.length, 2);
+  } finally {
+    t.rendered.dispose();
+  }
+});
+
 await check("chat: a bad session id or limit never reaches Python, on either side of the bridge", async () => {
   const python = chatPython("never-chat-python", `printf '%s\\n' '${JSON.stringify(FEED)}'`);
   const t = chatWindow({ python, snapshot: CHAT_SNAPSHOT });

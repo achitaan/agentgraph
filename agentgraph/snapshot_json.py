@@ -529,8 +529,12 @@ def live_loop_reads(snapshot: Snapshot, db_path=None) -> dict[str, dict]:
     from .sources import DB_PATH
     sessions = [item for item in snapshot.sessions if item.id]
     mates = {(item.parent_id, implloops.clean_title(item.title)) for item in sessions if implloops.is_implementer(item.agent)}
-    ids = [item.id for item in sessions if item.agent == implloops.VERIFIER_AGENT
-           and (item.parent_id, implloops.verified_name(item.title)) in mates]
+    # Only the verifiers a loop can still be shown for (working, or active within the shown window), the newest first, so a long
+    # history of old loops never costs the new ones their read (chatfeed.loop_reads reads at most 60).
+    live = [item for item in sessions if item.agent == implloops.VERIFIER_AGENT
+            and (item.parent_id, implloops.verified_name(item.title)) in mates
+            and (item.busy or snapshot.now - (item.updated or 0) <= implloops.SHOWN_SECONDS)]
+    ids = [item.id for item in sorted(live, key=lambda item: (not item.busy, -(item.updated or 0)))]
     return chatfeed.loop_reads(ids, db_path=db_path if db_path is not None else DB_PATH) if ids else {}
 
 
@@ -566,7 +570,8 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
     names.update(dict.fromkeys(name for name, related in by_agent.items()
                                if name not in disabled and any(item.busy for item in related)))
     names.pop("user", None)  # Reserved even if supplied by the roster or a session.
-    loops = implloops.build([item for item in snapshot.sessions if item is not root], snapshot.now, loop_reads)
+    refused = set(snapshot.disabled_agents)  # a disabled implementer agent gets no planet either
+    loops = implloops.build([item for item in snapshot.sessions if item is not root and item.agent not in refused], snapshot.now, loop_reads)
     hidden = {n for n in names if implloops.is_implementer(n) and n != (root.agent if root is not None else None)}
     # Whoever runs the watched session is the hub. Another configured hub
     # plays no part in this session unless it is busy, so it is left out.

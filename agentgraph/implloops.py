@@ -26,8 +26,8 @@ STAGES = ("implement", "debug", "verify")
 
 _SUFFIX = re.compile(r"\s*\(@[A-Za-z0-9_.-]+ subagent\)\s*$")
 _VERIFY = re.compile(r"(?i)^\s*verify\s*:\s*(.+)$")
-_EXPLICIT = re.compile(r"(?i)\bverdict\b[\s:*_`>=-]*(PASS|FAIL)\b")
-_WORD = re.compile(r"\b(PASS|FAIL)\b")
+_EXPLICIT = re.compile(r"(?i)\bverdict[*_`]*\s*[:=]\s*[*_`]*\s*(PASS|FAIL)\b")
+_BARE = re.compile(r"(?i)^[\s*_`>#.!-]*(PASS|FAIL)[\s*_`.!]*$")
 
 
 def is_implementer(agent) -> bool:
@@ -35,9 +35,13 @@ def is_implementer(agent) -> bool:
 
 
 def clean_title(title) -> str:
-    """A session title without the host's ` (@agent subagent)` tail, on one line."""
-    text = _SUFFIX.sub("", " ".join(str(title or "").split()))
-    return text[:NAME_CAP]
+    """A session title without the host's ` (@agent subagent)` tail, on one line. Not cut: titles are compared whole
+    (`display_name` cuts what is shown)."""
+    return _SUFFIX.sub("", " ".join(str(title or "").split()))
+
+
+def display_name(title) -> str:
+    return clean_title(title)[:NAME_CAP]
 
 
 def short(title, cap: int = LABEL_CAP) -> str:
@@ -59,19 +63,17 @@ def verified_name(title) -> str | None:
 
 
 def verdict_of(text) -> str | None:
-    """`PASS` or `FAIL` from the end of a verifier's reply: the last `VERDICT: PASS|FAIL`, else the reply's final word
-    when it is PASS or FAIL, else the last PASS or FAIL word of its last 200 characters. Anything else: None."""
+    """`PASS` or `FAIL` from the end of a verifier's reply, and nothing guessed: the last `VERDICT: PASS|FAIL` (any case),
+    or a reply whose LAST LINE is just PASS or FAIL (markdown marks and a full stop allowed). Anything else (a reply that
+    only mentions the words, "3 FAIL, 0 PASS") is None."""
     if not isinstance(text, str) or not text.strip():
         return None
     found = _EXPLICIT.findall(text)
     if found:
         return found[-1].upper()
-    last = re.sub(r"[^A-Za-z]+$", "", text.strip()).rsplit(None, 1)[-1:]
-    word = re.sub(r"^[^A-Za-z]+", "", last[0]).upper() if last else ""
-    if word in ("PASS", "FAIL"):
-        return word
-    tail = _WORD.findall(text[-200:])
-    return tail[-1] if tail else None
+    last = next((line for line in reversed(text.splitlines()) if line.strip()), "")
+    match = _BARE.match(last)
+    return match.group(1).upper() if match else None
 
 
 def planet_name(agent: str, session_id: str) -> str:
@@ -80,12 +82,13 @@ def planet_name(agent: str, session_id: str) -> str:
 
 
 def _ref(session) -> dict:
-    return {"id": session.id, "agent": session.agent, "title": clean_title(session.title), "busy": bool(session.busy),
+    return {"id": session.id, "agent": session.agent, "title": display_name(session.title), "busy": bool(session.busy),
             "model": session.model, "effort": session.effort, "cost": session.cost, "updated": session.updated}
 
 
 def _stage(implementer, verifier, passes: int, verdict, now: float, updated: float) -> tuple[str, str, int]:
-    """(stage, state, round) of one loop. round: verifier passes so far, one more while a session works."""
+    """(stage, state, round) of one loop. round: verifier passes so far, one more while a session works. A debug round that
+    has finished (the implementer was last to act after a FAIL) waits for the next check: verify, waiting, not stalled."""
     if verifier is not None and verifier.busy:
         return "verify", "working", passes + 1
     if implementer.busy:
@@ -94,6 +97,8 @@ def _stage(implementer, verifier, passes: int, verdict, now: float, updated: flo
         return "done", "done", max(1, passes)
     if passes >= MAX_ROUNDS and verdict == "FAIL":
         return "stuck", "stuck", passes
+    if verifier is not None and passes >= 1 and verdict == "FAIL" and (implementer.updated or 0) > (verifier.updated or 0):
+        return "verify", "waiting", passes + 1
     stalled = now - updated > STALL_SECONDS
     if verifier is None or passes == 0:
         stage, number = "verify", max(1, passes)
@@ -134,7 +139,7 @@ def build(sessions, now: float, reads: dict | None = None) -> list[dict]:
             continue
         stage, state, number = _stage(implementer, verifier, passes, verdict, now, updated)
         found.append({
-            "id": implementer.id, "name": clean_title(implementer.title) or implementer.id,
+            "id": implementer.id, "name": display_name(implementer.title) or implementer.id,
             "label": label_of(implementer.title), "planet": planet_name(implementer.agent, implementer.id),
             "implementer": _ref(implementer), "verifier": _ref(verifier) if verifier is not None else None,
             "stage": stage, "round": number, "verdict": verdict, "state": state, "updated": updated,

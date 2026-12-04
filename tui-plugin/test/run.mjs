@@ -7400,6 +7400,70 @@ test("implementer loops panel: i shows the main chat's instructions (its first p
   }
 });
 
+// A back end whose first-message reads can fail for chosen sessions (a file `fail-<session>` in the chat folder), counting them.
+const failFirstPython = fakePython("fail-first-python", `
+const all = args.join(" ");
+const dir = ${JSON.stringify(chatDir)};
+if (all.includes("agentgraph.chatfeed")) {
+  const at = args.indexOf("--session");
+  const sid = at >= 0 ? args[at + 1] : "";
+  if (args.includes("--first")) {
+    append(path.join(dir, "first-calls.log"), sid + "\\n");
+    if (fs.existsSync(path.join(dir, "fail-" + sid))) { process.exitCode = 1; return; }
+    say(JSON.stringify({ session: sid, agent: null, busy: false, items: [{ kind: "user", text: "brief of " + sid, time: 1 }], truncated: false, more: false, warning: null }) + "\\n");
+  } else say(JSON.stringify({ session: sid, agent: null, busy: false, items: [], truncated: false, more: false, warning: null }) + "\\n");
+} else say(fs.readFileSync(${JSON.stringify(chatSnap)}, "utf8"));`);
+const firstCalls = () => { const file = path.join(chatDir, "first-calls.log"); return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : []; };
+
+test("implementer loops panel: a failed instructions read is not repeated on every render: once for a selection, again only after five seconds, and a new selection reads at once", async () => {
+  const c = await chatPanel({ size: [100, 40], doc: loopsDoc(), python: failFirstPython });
+  fs.writeFileSync(path.join(chatDir, "fail-ses_k"), ""); // (chatPanel clears the folder first)
+  try {
+    await waitFor(() => c.lines().some((l) => l.includes("implementer · Rate limit docs")), 5000, "the loop rows");
+    c.key("down").run();
+    await waitFor(() => c.lines().some((l) => l.startsWith("›") && l.includes("Rate limit docs")), 2000, "the loop row selected");
+    c.key("i").run();
+    await waitFor(() => firstCalls().length === 1, 5000, "the first read");
+    await waitFor(() => c.lines().some((l) => /could not|exited|failed/i.test(l)), 5000, "the failure said in a line");
+    // many layouts later (polls, ticks, a redraw), still one read
+    for (let n = 0; n < 6; n++) { c.tick(); c.view && sizePanel(c.view, 100, 40 + (n % 2)); await sleep(150); }
+    await sleep(1500);
+    assert.deepEqual(firstCalls(), ["ses_k"], "a failing read was repeated: " + firstCalls().join(" "));
+    // after the retry time it is tried again (once), not before
+    c.clockRef.t += 6000;
+    sizePanel(c.view, 100, 40);
+    await waitFor(() => firstCalls().length === 2, 5000, "the retry");
+    await sleep(800);
+    assert.equal(firstCalls().length, 2, "the retry was repeated: " + firstCalls().join(" "));
+    // another row is a new selection: read at once (down scrolls while the instructions are open: back to the list first)
+    c.key("i").run();
+    c.key("down").run();
+    c.key("i").run();
+    await waitFor(() => firstCalls().length >= 3 && firstCalls().at(-1) !== "ses_k", 5000, "the new selection's read");
+  } finally {
+    c.done();
+  }
+});
+
+test("implementer loops panel: when one of a loop's two reads fails, that session shows its own error, not `no first message`", async () => {
+  const c = await chatPanel({ size: [100, 40], doc: loopsDoc(), python: failFirstPython });
+  fs.writeFileSync(path.join(chatDir, "fail-ses_vl"), "");
+  try {
+    await waitFor(() => c.lines().some((l) => l.includes("implementer · Redis script tests")), 5000, "the loop rows");
+    c.key("down").run();
+    c.key("down").run();
+    await waitFor(() => c.lines().some((l) => l.startsWith("›") && l.includes("Redis script tests")), 2000, "the Redis row selected");
+    c.key("i").run();
+    await waitFor(() => c.lines().some((l) => l.includes("— verifier —")), 5000, "the verifier's part");
+    const text = c.lines().join("\n");
+    assert.match(text, /— implementer —\s*\n[^]*brief of ses_l/);
+    assert.match(text, /— verifier —\s*\n\s*The chat command exited with status 1/);
+    assert.ok(!text.includes("no first message"), text);
+  } finally {
+    c.done();
+  }
+});
+
 let failed = 0;
 let passed = 0;
 const only = process.env.TEST_ONLY ? new RegExp(process.env.TEST_ONLY) : null; // TEST_ONLY=regex runs only the tests whose name matches

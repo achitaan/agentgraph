@@ -838,6 +838,8 @@ def make_server(
                                                  structure=load_structure(structure_dir))
                     tree = {document["root"]["id"]} if document["root"] else set()
                     tree.update(item["id"] for agent in document["agents"] for item in agent["sessions"])
+                    # the sessions of the loops the snapshot shows (an idle verifier may be listed under no agent) are in the tree too
+                    tree.update(ref["id"] for loop in document.get("implementer_loops", []) for ref in (loop["implementer"], loop["verifier"]) if ref)
                     side = sidechat.side_session(cwd or Path.cwd(), document["root"]["id"]) if document["root"] else None
                     db = sessions_db if sessions_db is not None else DB_PATH
                     feed = (chatfeed.read_first(wanted, db_path=db) if first else chatfeed.read_chat(wanted, limit=limit, db_path=db)) \

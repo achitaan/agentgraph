@@ -10037,6 +10037,10 @@ function renderPanel(ctx, solid, props) {
     for (const agent of Array.isArray(doc.agents) ? doc.agents : []) {
       if (isPlainObject(agent) && Array.isArray(agent.sessions)) for (const item of agent.sessions) add(isPlainObject(item) ? item.id : undefined);
     }
+    // The sessions of the implementer loops the snapshot shows (an idle verifier may be listed under no agent) are in the tree too.
+    for (const loop of Array.isArray(doc.implementer_loops) ? doc.implementer_loops : []) {
+      if (isPlainObject(loop)) for (const ref of [loop.implementer, loop.verifier]) add(isPlainObject(ref) ? ref.id : undefined);
+    }
     // The side chat's own session (the snapshot's sidechat.session) is readable too, and nothing else besides the tree.
     const side = isPlainObject(doc.sidechat) && typeof doc.sidechat.session === "string" && SESSION_ID.test(doc.sidechat.session) && !ids.has(doc.sidechat.session) ? doc.sidechat.session : "";
     known = { key: sessionKey(), ids, root: isPlainObject(doc.root) && typeof doc.root.id === "string" && SESSION_ID.test(doc.root.id) ? doc.root.id : "", side };

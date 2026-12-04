@@ -555,8 +555,10 @@ export function createPlugin(host) {
     function instrWant(item) {
       if (disposed || !item || !item.open) return;
       const key = item.key;
-      if (instrReading.key === key) return;
+      // The same row is read once; after a failure again no sooner than INSTR_RETRY_MS (the layout runs far more often than that).
+      if (instrReading.key === key && (instrReading.failedAt === null || clock() - instrReading.failedAt < INSTR_RETRY_MS)) return;
       instrReading.key = key;
+      instrReading.failedAt = null;
       const token = (instrReading.token += 1);
       const briefs = Array.isArray(item.briefs) && item.briefs.length ? item.briefs : [{ role: "", id: item.open }];
       setInstr(Object.assign({}, instr(), { key, items: null, error: null }));
@@ -565,14 +567,15 @@ export function createPlugin(host) {
           if (disposed || token !== instrReading.token) return;
           const bad = results.find((r) => !r || !r.feed);
           if (bad && results.every((r) => !r || !r.feed)) {
-            instrReading.key = ""; // read again on the next layout
+            instrReading.failedAt = clock(); // kept: the row is read again once INSTR_RETRY_MS have passed, not on the next layout
             setInstr(Object.assign({}, instr(), { key, items: null, error: (bad && bad.error) || "The instructions could not be read." }));
           } else {
             const items = [];
             results.forEach((r, i) => {
               const first = r && r.feed && Array.isArray(r.feed.items) ? r.feed.items.find((it) => it && it.kind === "user" && typeof it.text === "string") : null;
               const role = briefs[i].role;
-              const text = first ? first.text : "This session has no first message.";
+              const failed = !r || !r.feed;
+              const text = first ? first.text : failed ? oneLine((r && r.error) || "The instructions could not be read.") : "This session has no first message.";
               items.push({ kind: "text", time: 0, text: (briefs.length > 1 || role ? `— ${role || "session"} —\n` : "") + text + (first && first.cut === true ? "\n… (cut at 4,000 characters)" : "") });
             });
             setInstr(Object.assign({}, instr(), { key, items, error: null }));
@@ -882,7 +885,8 @@ export function createPlugin(host) {
     // sessions of a loop (implementer, verifier), read once through `agentgraph chat --first` and shown in the same place as the
     // chat: `key` is the row it was read for, `items` the feed's items (one text for each session), `error` one line.
     const [instr, setInstr] = host.createSignal({ on: false, key: "", items: null, error: null });
-    const instrReading = { key: "", token: 0 };
+    const instrReading = { key: "", token: 0, failedAt: null };
+    const INSTR_RETRY_MS = 5000;
     // Native Windows hosts can retain panel key layers after input returns to
     // the prompt. Until panel-scoped bindings are verified there, never
     // register those layers: even disabled bindings can consume typing.
