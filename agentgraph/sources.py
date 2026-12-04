@@ -814,6 +814,9 @@ def top_level_session(sessions: list[Session], session_id: str | None) -> Sessio
     return current
 
 
+SIDE_CHAT_AGENT = "side-chat"
+
+
 def _select(
     sessions: list[Session], root_id, directory
 ) -> tuple[Session | None, list[Session], list[str]]:
@@ -828,7 +831,8 @@ def _select(
             return None, [], [f"sessions: session {root_id} has no top-level session in the database"]
     else:
         dirs = _dirs(directory)
-        pool = roots
+        # The side chat's own session is a top-level one too (OpenCode no longer hides it); it is never the main chat.
+        pool = roots = [s for s in roots if s.agent != SIDE_CHAT_AGENT] or roots
         if dirs:
             same = [s for s in roots if s.directory in dirs]
             if same:

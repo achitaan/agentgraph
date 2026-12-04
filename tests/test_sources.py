@@ -479,6 +479,19 @@ class Sessions(unittest.TestCase):
         self.assertEqual([k.id for k in kids], ["x1"])
         self.assertEqual(w, [])
 
+    def test_a_side_chat_is_never_the_main_chat(self):
+        db = Path(self.tmp.name) / "side.db"
+        make_db(db, [row("r1", directory="/a", updated=3000),
+                     row("s1", directory="/a", agent="side-chat", updated=9000),
+                     row("s2", directory="/b", agent="side-chat", updated=9500)])
+        self.assertEqual(load_sessions(db)[0].id, "r1")
+        self.assertEqual(load_sessions(db, directory="/a")[0].id, "r1")
+        self.assertEqual(load_sessions(db, directory="/b")[0].id, "r1")
+        self.assertEqual(load_sessions(db, root_id="s1")[0].id, "s1")
+        only = Path(self.tmp.name) / "only.db"
+        make_db(only, [row("s3", directory="/a", agent="side-chat", updated=1)])
+        self.assertEqual(load_sessions(only)[0].id, "s3")
+
     def test_directory(self):
         root, kids, _ = load_sessions(self.db, directory="/a")
         self.assertEqual(root.id, "r3")
