@@ -9,7 +9,7 @@ var AGENTGRAPH_ASSETS = (function () {
   'use strict';
   const NS = 'http://www.w3.org/2000/svg';
   const LIST_LIMIT = 200;
-  const SEAT_NEAR = 54, COMPACT_SLOT = 66, COMPACT_IMPL_SLOT = 100, COMPACT_GROUP_GAP = 6, COMPACT_POWERS = [2, 2.6, 3.2, 3.8, 4.4, 5.2], COMPACT_TOP = 90;
+  const SEAT_NEAR = 54, COMPACT_SLOT = 66, COMPACT_IMPL_SLOT = 100, COMPACT_GROUP_GAP = 6, COMPACT_POWERS = [2, 2.6, 3.2, 3.8, 4.4, 5.2], COMPACT_TOP = 100, COMPACT_IMPL_ROW = 98, COMPACT_IMPL_FIRST = 162, COMPACT_GRID_FROM = 4;
   const EDGE = 12, SLOT = 104, GROUP_GAP = 34, SEAT_DISTANCE = 68, MEMBER_DISTANCE = 96, MEMBER_REACH = 40;
   // A full loop's agents sit on a circle of their own: neighbours RING_GAP apart, the circle never under RING_MIN.
   // A narrow canvas has little room beside the picture: there a loop of two or three is a smaller circle (n114).
@@ -994,6 +994,13 @@ var AGENTGRAPH_ASSETS = (function () {
     // working (live while one of its sessions works), done is closed, stuck is stuck.
     // How wide an implementer's name is, about (layout runs before the names are drawn).
     const implLabelWidth = agent => 6.3 * implName(agent).length + 6;
+    // The same, measured (a hidden text of the names' own style): 0 when the canvas shows nothing to measure on.
+    const nameProbe = svg('text', { class: 'ag-agent-name', 'aria-hidden': 'true', visibility: 'hidden' });
+    function implLabelMeasured(agent) {
+      let width = 0;
+      try { nodeLayer.append(nameProbe); nameProbe.textContent = implName(agent); width = nameProbe.getBBox().width; } catch (_) { width = 0; } finally { nameProbe.remove(); }
+      return width > 0 ? width + 2 * LABEL_PAD + 2 : 0;
+    }
     const implRingState = loop => loop.stage === 'done' ? 'closed' : loop.stage === 'stuck' ? 'stuck' : 'working';
     function implRings() {
       return implLoops().filter(loop => shownAgents.has(loop.planet)).map(loop => ({ agent: loop.planet, iloop: loop, state: implRingState(loop), rounds: Number(loop.round) || 1,
@@ -1551,6 +1558,23 @@ var AGENTGRAPH_ASSETS = (function () {
         });
         return { key, units, width: units.reduce((sum, unit) => sum + unit.width, 0) };
       });
+      // Four or more implementers on a narrow canvas go into a grid under the sun (3 columns when their names fit side by side, else 2) in
+      // the place the oval keeps for them: two rows instead of three, so the picture is shorter and stays clear of the controls below and
+      // the figures on top (and the lower right corner is free).
+      const gridUnits = tight ? groups.flatMap(group => group.units.filter(unit => unit.looped)) : [], gridded = gridUnits.length >= COMPACT_GRID_FROM;
+      let gridCols = 2, gridPitch = 0, gridRows = 0;
+      if (gridded) {
+        // (their names as measured: the estimate runs long)
+        gridUnits.forEach(unit => { const measured = implLabelMeasured(unit.agent); if (measured > 0) unit.labelW = Math.min(unit.labelW, measured); });
+        const widest = Math.max(...gridUnits.map(unit => unit.labelW)), edge = rect.width / 2 / READABLE - widest / 2 - 6;
+        gridCols = gridUnits.length >= 5 && edge >= widest + 10 ? 3 : 2;
+        gridPitch = gridCols === 3 ? widest + 10 : 2 * Math.min(edge, widest / 2 + 10);
+        gridRows = Math.ceil(gridUnits.length / gridCols);
+        // (they keep the oval's bottom as one row's width, not a slot each: the oval is no longer than it needs to be)
+        gridUnits.forEach(unit => { unit.width = slot; });
+        groups.forEach(group => { group.width = group.units.reduce((sum, unit) => sum + unit.width, 0); });
+      }
+      const gridBottom = gridded ? COMPACT_IMPL_FIRST + (gridRows - 1) * COMPACT_IMPL_ROW + IMPL_REACH + 24 : 0;
       // With nothing to sit between them at the top, keep a gap there so the
       // first and last groups do not close up.
       if (!lead.length && groups.length > 2) groups.unshift({ key: '', units: [], width: slot });
@@ -1577,7 +1601,7 @@ var AGENTGRAPH_ASSETS = (function () {
           const sweep = clamp((track.length - groups.length * gapBetween) / (filled || 1), 1, 1.25), between = groups.length ? (track.length - filled * sweep) / groups.length : 0;
           let top = 0, bottom = 0, along = groups.length ? -groups[0].width * sweep / 2 : 0;
           groups.forEach(group => { group.units.forEach(unit => { const width = unit.width * sweep, y = track.at(along + width / 2).y; along += width; top = Math.min(top, y - reachUp(unit)); bottom = Math.max(bottom, y + reachDown(unit)); }); along += between; });
-          return Math.max(bottom, 60) - Math.min(top, -60);
+          return Math.max(bottom, 60, gridBottom) - Math.min(top, -60);
         };
         const room = (full - COMPACT_TOP - 8) / READABLE;
         for (const next of tight ? COMPACT_POWERS : [2]) {
@@ -1586,7 +1610,8 @@ var AGENTGRAPH_ASSETS = (function () {
           if (spanOf(ellipse(rx, ry, power)) <= room) break;
         }
         // A tall panel is used, not left empty: the oval grows into spare height above the sheet.
-        ry = Math.max(ry, Math.min(rx * 2.2 * narrowness * narrowness, canvasHeight / 2 * narrowness - Math.max(depth + 34, 96)));
+        // (with a grid under the sun: as tall as leaves the picture clear of the figures on top and the controls below, its bottom no lower than the grid's last row)
+        ry = Math.max(ry, Math.min(rx * 2.2 * narrowness * narrowness, gridded ? Math.min((full - COMPACT_TOP - 8) / READABLE - Math.max(depth + 34, 96) - gridBottom, COMPACT_IMPL_FIRST + (gridRows - 1) * COMPACT_IMPL_ROW) : canvasHeight / 2 * narrowness - Math.max(depth + 34, 96)));
       } else {
         const oval = a => perimeter(a * least, least) < needed ? grow(value => perimeter(a * value, value) >= needed) : least;
         let shape = aspect;
@@ -1619,6 +1644,11 @@ var AGENTGRAPH_ASSETS = (function () {
         });
         cursor += gap;
       });
+      gridUnits.forEach((unit, i) => {
+        if (!gridded) return;
+        const column = i % gridCols, row = Math.floor(i / gridCols);
+        seeds.set(unit.agent.name, { x: (column - (gridCols - 1) / 2) * gridPitch, y: COMPACT_IMPL_FIRST + row * COMPACT_IMPL_ROW, r: 23, reach: unit.reach, looped: true, labelW: unit.labelW, group: unit.agent.group, parent: '', dx: 0, dy: 0 });
+      });
       const hub = byAgent.get(hubName);
       if (hub) seeds.set(hub.name, { x: 0, y: 0, r: 38, reach: 38, group: hub.group, parent: '', dx: 0, dy: 0 });
       agents.filter(dropped).forEach(a => seeds.set(a.name, { x: 0, y: 0, r: 23, reach: 23, group: a.group, parent: '', dx: 0, dy: 0 }));
@@ -1636,13 +1666,13 @@ var AGENTGRAPH_ASSETS = (function () {
         if (body.box) return body.box;
         if (body.name === hubName) return { left: body.x - 124, right: body.x + 124, top: body.y - 46, bottom: body.y + 122 }; // (the sun, its name and its chip under it)
         if (!body.looped) return { left: body.x - Math.max(body.reach, 46), right: body.x + Math.max(body.reach, 46), top: body.y - body.reach - 4, bottom: body.y + body.reach + 22 };
-        const half = body.labelW / 2 + 3, room = Math.max(0, sideRoom() - half - 6), shift = compact ? clamp(body.x, -room, room) - body.x : 0, cx = body.x + shift;
+        const half = body.labelW / 2 + (gridded ? 0 : 3), room = Math.max(0, sideRoom() - half - 6), shift = compact ? clamp(body.x, -room, room) - body.x : 0, cx = body.x + shift;
         return { left: Math.min(body.x - body.reach - 2, cx - half), right: Math.max(body.x + body.reach + 2, cx + half), top: body.y - body.reach - 2, bottom: body.y + body.reach + 24 };
       };
       // The controls (fit, 3D, menu) lie over the canvas's lower right corner and the figures over its top: with implementer loops on a
       // narrow canvas the corner is kept clear, as a still box the planets are pushed away from (about where the picture's own
       // corner is: the track's bottom).
-      const corner = tight ? { name: '', x: 0, y: 0, reach: 0, looped: true, still: true, box: { left: rect.width / 2 / READABLE - 150 / READABLE, right: rect.width / 2 / READABLE + 6, top: ry + IMPL_REACH + 26 - 56 / READABLE, bottom: ry + IMPL_REACH + 60 } } : null;
+      const corner = tight && !gridded ? { name: '', x: 0, y: 0, reach: 0, looped: true, still: true, box: { left: rect.width / 2 / READABLE - 150 / READABLE, right: rect.width / 2 / READABLE + 6, top: ry + IMPL_REACH + 26 - 56 / READABLE, bottom: ry + IMPL_REACH + 60 } } : null;
       const crowd = corner ? [...bodies, corner] : bodies;
       const settle = () => {
         for (let iteration = 0; iteration < 200; iteration++) {
@@ -1871,7 +1901,8 @@ var AGENTGRAPH_ASSETS = (function () {
         const label = node.querySelector(selector), amount = costExtra(node);
         let measured = label.getBBox().width, shift = 0;
         if (arrangement === 'compact' && viewport.clientWidth > 0) {
-          const half = viewport.clientWidth / 2, limit = Math.max(24, viewport.clientWidth - 12 - amount), original = label.textContent;
+          // (under 360 px the picture is drawn at the width's floor: the canvas is wider in the drawing's units than in pixels)
+          const half = viewport.clientWidth / 2 / (READABLE < READABLE_FULL ? READABLE : 1), limit = Math.max(24, viewport.clientWidth - 12 - amount), original = label.textContent;
           let count = original.length;
           while (measured > limit && count > 1) {
             count = Math.max(1, Math.floor(count * limit / measured) - 1);
@@ -7349,13 +7380,13 @@ var AGENTGRAPH_ASSETS = (function () {
     // screen scale (one radius for both axes, the rings fitted to the free canvas), the field's density (one star per
     // 9,000 px², a cell taken as 8 x 16 px, over a sky a quarter taller than the view above and below instead of
     // wrapping rows), the depth mix (continuous in depth, not six steps) and the streak (a line, not characters).
-    const ORBIT_TURN_MS = 40000, ORBIT_CHANGE_MS = 700, ORBIT_ELEVATION = .5, ORBIT_PERSPECTIVE = 4, ORBIT_RESUME_MS = 3000, ORBIT_SKY_RATE = 1 / 3;
+    const ORBIT_TURN_MS = 40000, ORBIT_CHANGE_MS = 700, ORBIT_ELEVATION = .5, ORBIT_ELEVATION_NARROW = 1.05, ORBIT_STRETCH_MAX = 2.4, ORBIT_PERSPECTIVE = 4, ORBIT_RESUME_MS = 3000, ORBIT_SKY_RATE = 1 / 3;
     const SKY_SEED = 0x5ca1ab1e, SKY_DENSITY = 9000, SKY_FIELD_MAX = 400, SKY_RUNS_MAX = 200, SKY_MARGIN = .25, SKY_STREAK_MS = 900, SKY_STREAK_GAP = 700, SKY_STREAKS_MAX = 8;
     const ORBIT_INCLINATIONS = [.9, -1.05, .7, -.8, 1.15, -.6, 1, -.9], ORBIT_DEPTH_MIX = [.72, .6, .45, .3, .15, 0];
     const ORBIT_LOW = 0, ORBIT_HIGH = Math.PI / 2, ORBIT_TURN_PX = .008, ORBIT_TILT_PX = .006, ORBIT_KEY_TURN = Math.PI / 12, ORBIT_KEY_TILT = Math.PI / 24;
     const ORBIT_KEY = POSITIONS_KEY + ':view';
     const ORBIT_LOOK_SAID = '3D is for looking: press D to change things in 2D.';
-    const orbit = { want: '2d', shown: false, k: 0, change: null, turn: 0, moon: 0, elevation: ORBIT_ELEVATION, base: null, saved: null, from3d: null, figure: null, depth: new Map(), order: '', raf: 0, last: 0, pausedUntil: 0, resume: null, waiting: false, holding: false, grab: null, fixed: false, frames: 0, frameMs: [] };
+    const orbit = { want: '2d', shown: false, k: 0, change: null, turn: 0, moon: 0, elevation: ORBIT_ELEVATION, home: ORBIT_ELEVATION, tuned: null, base: null, saved: null, from3d: null, figure: null, depth: new Map(), order: '', raf: 0, last: 0, pausedUntil: 0, resume: null, waiting: false, holding: false, grab: null, fixed: false, frames: 0, frameMs: [] };
     const orbitLayer = svg('g', { class: 'ag-orbits', 'aria-hidden': 'true' });
     stage.insertBefore(orbitLayer, edgeLayer);
     // An <svg> of its own (not a <g>, which would read as the camera's stage), turned by the one layer inside it.
@@ -7461,7 +7492,7 @@ var AGENTGRAPH_ASSETS = (function () {
       const front = orbitFigure().radius * (camera.scale || 1), V = Math.max(W, 2 * Math.PI * front * ORBIT_SKY_RATE);
       skyBuild(V, W, H);
       const full = 2 * Math.PI, turn = ((orbit.view.turn % full) + full) % full;
-      const lift = clamp(-(orbit.view.elevation - ORBIT_ELEVATION) * front * ORBIT_SKY_RATE, -SKY_MARGIN * H, SKY_MARGIN * H);
+      const lift = clamp(-(orbit.view.elevation - orbitHome()) * front * ORBIT_SKY_RATE, -SKY_MARGIN * H, SKY_MARGIN * H);
       sky.tx = (turn / full * sky.V) % sky.V;
       orbitSky.setAttribute('transform', 'translate(' + sky.tx.toFixed(2) + ' ' + lift.toFixed(2) + ')');
       orbitSkyBox.style.opacity = orbit.k < .999 ? orbit.k.toFixed(3) : '';
@@ -7559,16 +7590,19 @@ var AGENTGRAPH_ASSETS = (function () {
         return { key, members, node, along: along > 2 * Math.PI - .6 ? along - 2 * Math.PI : along };
       }).sort((a, b) => a.along - b.along);
       // figure3D(L, k): the rings' tilt scaled by k (the morph's rise); at 1 the full tilt (the points kept here).
+      const narrowFigure = orbitNarrow();
+      if (!narrowFigure) orbit.tuned = null;
+      // (`tune`: a narrow panel's spread (orbitSpread): the ring's radius as a share of the unit, and how far each member has moved round it.)
       const rings = groups.map((group, gi) => {
-        const tilt = ORBIT_INCLINATIONS[gi % ORBIT_INCLINATIONS.length], node = group.node;
+        const tilt = ORBIT_INCLINATIONS[gi % ORBIT_INCLINATIONS.length], node = group.node, saved = narrowFigure ? orbit.tuned?.get(group.key) : null, tune = saved ? { scale: saved.scale, turn: saved.turn, shift: new Map(saved.shift) } : { scale: 1, turn: 0, shift: new Map() };
         const ring = k => {
-          const inc = tilt * k, n = [Math.sin(node), Math.cos(node), 0], m = [Math.cos(node) * Math.cos(inc), -Math.sin(node) * Math.cos(inc), Math.sin(inc)];
-          const at = u => [Math.cos(u) * n[0] + Math.sin(u) * m[0], Math.cos(u) * n[1] + Math.sin(u) * m[1], Math.sin(u) * m[2]];
-          const place = new Map(group.members.map(member => { const beta = member.azimuth - node; return [member.name, at(Math.atan2(Math.sin(beta), Math.cos(beta) * Math.cos(inc)))]; }));
+          const inc = tilt * k, n = [Math.sin(node), Math.cos(node), 0], m = [Math.cos(node) * Math.cos(inc), -Math.sin(node) * Math.cos(inc), Math.sin(inc)], z = tune.scale;
+          const at = u => { const x = Math.cos(u) * n[0] + Math.sin(u) * m[0], y = Math.cos(u) * n[1] + Math.sin(u) * m[1], c = Math.cos(tune.turn), s = Math.sin(tune.turn); return [z * (x * c + y * s), z * (-x * s + y * c), z * Math.sin(u) * m[2]]; };
+          const place = new Map(group.members.map(member => { const beta = member.azimuth - node; return [member.name, at(Math.atan2(Math.sin(beta), Math.cos(beta) * Math.cos(inc)) + (tune.shift.get(member.name) || 0))]; }));
           return { at, place };
         };
         ring(1).place.forEach((point, name) => points.set(name, point));
-        return { key: group.key, ring };
+        return { key: group.key, ring, group, tune, tilt, node };
       });
       // The moons (n119, n118 ruling 4): the agents under another agent (agents[].parent) round their planet, each on
       // an orbit of its own: moons ordered by name, i = 0 .. n-1; the plane the single ring had, turned about the vertical axis
@@ -7596,10 +7630,153 @@ var AGENTGRAPH_ASSETS = (function () {
       // narrower where anything drawn round an agent would leave that canvas at some turn or elevation (orbitFit).
       const frame = orbit.frame || { x: hub.x, y: hub.y, room: null }, wide = count ? total / count * 1.08 : 180;
       points.set(hubName, [0, 0, 0]);
-      const { radius, moonScale } = frame.room ? orbitFit(frame.room, wide, points, moons) : { radius: wide, moonScale: 1 };
+      const fitNow = probe => { moons.forEach(ring => { ring.radius = ring.rest; }); return frame.room ? orbitFit(frame.room, wide, points, moons, probe) : { radius: wide, moonScale: 1, fits: true }; };
+      let fitted = fitNow();
+      // A narrow panel: the planets are spread round their rings so no two discs (nor an implementer's name) meet at the home view. The
+      // spread is made for the size the figure was fitted to and kept when the figure still fits with the planets where it put them; when
+      // not, the figure is fitted again (smaller) and the planets spread again, a few times at most.
+      if (narrowFigure && frame.room) {
+        for (let round = 0; round < 6; round++) {
+          moons.forEach(ring => { ring.radius = ring.rest * fitted.moonScale; });
+          orbitSpread({ rings, points, moons, frame, radius: fitted.radius, stretch: fitted.stretch || 1, wide });
+          rings.forEach(item => item.ring(1).place.forEach((point, name) => points.set(name, point)));
+          if (fitNow(fitted).fits) break;
+          fitted = fitNow();
+        }
+      }
+      const { radius, moonScale } = fitted;
       moons.forEach(ring => { ring.radius *= moonScale; });
-      orbit.figure = { rings, points, moons, hub: { x: frame.x, y: frame.y }, radius, shrink: Math.max(.6, radius / wide) };
+      orbit.figure = { rings, points, moons, hub: { x: frame.x, y: frame.y }, radius, stretch: fitted.stretch || 1, shrink: Math.max(.6, radius / wide) };
       return orbit.figure;
+    }
+    // The spread of a narrow panel's 3D figure (n120): at the home view (turn 0, ORBIT_ELEVATION_NARROW) no two planet discs meet, an
+    // implementer's name under its planet meets no disc or other name, and nothing is under the figures on top or the controls or outside the
+    // canvas. Each planet can only move along its own ring (`tune.shift`, in radians) and each ring can be smaller (`tune.scale`): the
+    // planets are tried at 48 places round their rings, the worst-placed first, then the rings at smaller radii, a few times over. A
+    // planet turning away from the home view may pass behind another; its name then waits to be free again (placeLabels' hold) or hides.
+    function orbitSpread({ rings, moons, frame, radius: R, stretch: S }) {
+      const elevation = orbitHome(), ce = Math.cos(elevation), se = Math.sin(elevation), room = frame.room, k = camera.scale || 1, flat = READABLE < READABLE_FULL;
+      const view = q => { const up = q[1] * se + q[2] * ce, d = -q[1] * ce + q[2] * se, pk = ORBIT_PERSPECTIVE / (ORBIT_PERSPECTIVE - d); return { x: q[0] * pk * R, y: -up * pk * R * S, s: 1 + .3 * (d + 1) / 2 }; };
+      const covers = viewport.clientWidth > 0 ? coverRects().map(c => ({ left: (c.left - 4 - camera.x) / k - frame.x, right: (c.right + 4 - camera.x) / k - frame.x, top: (c.top - 4 - camera.y) / k - frame.y, bottom: (c.bottom + 4 - camera.y) / k - frame.y })) : [];
+      const sizeOf = (name, kind) => { const node = nodes.get(name), label = node?.querySelector(':scope > .ag-agent-name'), size = label && labelSize(label, kind); return size ? { w: size.w + costExtra(node) + 2 * LABEL_PAD, h: size.h + LABEL_PAD } : { w: 90, h: 16 }; };
+      const hubP = positions.get(hubName), hubR = (Number(hubP?.r) || 40) * 1.15, hubSize = sizeOf(hubName, 'hub');
+      const fixed = [{ discs: [{ x: 0, y: 0, r: hubR + 2 }], box: { left: -hubSize.w / 2, right: hubSize.w / 2, top: hubR + LABEL_GAP, bottom: hubR + LABEL_GAP + hubSize.h } }];
+      const discGap = (a, b) => Math.max(0, a.r + b.r + 6 - Math.hypot(a.x - b.x, a.y - b.y));
+      const boxDisc = (box, d) => Math.max(0, d.r + 6 - Math.hypot(d.x - Math.max(box.left, Math.min(d.x, box.right)), d.y - Math.max(box.top, Math.min(d.y, box.bottom))));
+      const boxBox = (a, b) => { const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left) + 6, oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) + 6; return ox > 0 && oy > 0 ? Math.min(ox, oy) : 0; };
+      const between = (a, b) => {
+        let sum = 0;
+        a.discs.forEach(x => b.discs.forEach(y => { sum += discGap(x, y); }));
+        if (a.box) b.discs.forEach(y => { sum += boxDisc(a.box, y); });
+        if (b.box) a.discs.forEach(x => { sum += boxDisc(b.box, x); });
+        if (a.box && b.box) sum += boxBox(a.box, b.box);
+        return sum;
+      };
+      const alone = a => {
+        let sum = 0;
+        a.discs.forEach(d => {
+          sum += Math.max(0, d.x + d.r - room.right) + Math.max(0, -room.left - (d.x - d.r)) + Math.max(0, -room.top - (d.y - d.r)) + Math.max(0, d.y + d.r - room.bottom);
+          covers.forEach(c => { sum += boxDisc(c, d); });
+        });
+        if (a.box) {
+          sum += Math.max(0, a.box.right - room.right) + Math.max(0, -room.left - a.box.left) + Math.max(0, -room.top - a.box.top) + Math.max(0, a.box.bottom - room.bottom);
+          covers.forEach(c => { sum += boxBox(c, a.box); });
+        }
+        return sum;
+      };
+      const bodies = [];
+      rings.forEach(item => item.group.members.forEach(member => {
+        const p = positions.get(member.name), node = nodes.get(member.name), impl = !!node?.dataset.iloop, beta = member.azimuth - item.node;
+        if (!p) return;
+        bodies.push({ name: member.name, item, p, impl, base: Math.atan2(Math.sin(beta), Math.cos(beta) * Math.cos(item.tilt)), size: sizeOf(member.name, node?.classList.contains('ag-council-lead') || node?.classList.contains('ag-team-lead') ? 'lead' : ''), moons: moons.get(member.name) || null, shift: item.tune.shift.get(member.name) || 0, parts: null });
+      }));
+      let named = true;
+      const partsAt = (body, shift) => {
+        const v = view(body.item.ring(1).at(body.base + shift)), discs = [{ x: v.x, y: v.y, r: (body.p.r + (body.impl ? 11 : 4)) * v.s }];
+        let box = null;
+        // (its name under it: an implementer's always, the others' when `named`: so the other names, first in line, leave the implementers' places free)
+        if (body.impl || named) { const ls = flat ? 1 : v.s, w = body.size.w * ls, top = v.y + (body.p.r + (body.impl ? 9 : 3)) * v.s + 1 + LABEL_GAP; box = { left: v.x - w / 2, right: v.x + w / 2, top, bottom: top + body.size.h * ls }; }
+        // (its moons, where they are at the home view with the moons' lap at its start)
+        if (body.moons) body.moons.orbits.forEach(orb => { const o = orbitAim(orbitMoonAt(orb, 0), 0, elevation), reach = body.moons.radius * orb.grow; discs.push({ x: v.x + o.x * reach * v.s, y: v.y - o.up * reach * v.s, r: orbitDisc(orb.name) * v.s + 4 }); });
+        return { discs, box };
+      };
+      const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+      const cost = (body, parts) => {
+        let sum = 0;
+        fixed.forEach(other => { const v = between(parts, other); sum += v * v; });
+        bodies.forEach(other => { if (other !== body) { const v = between(parts, other.parts); sum += v * v; } });
+        const v = alone(parts);
+        return sum + v * v;
+      };
+      const refresh = () => bodies.forEach(body => { body.parts = partsAt(body, body.shift); });
+      const solve = () => {
+      refresh();
+      const STEPS = 96;
+      const descend = () => { for (let pass = 0; pass < 40; pass++) {
+        let moved = false;
+        bodies.map(body => ({ body, load: cost(body, body.parts) })).sort((a, b) => b.load - a.load || (a.body.name < b.body.name ? -1 : 1)).forEach(({ body }) => {
+          const prior = shift => .6 * Math.abs(wrap(shift));
+          let best = cost(body, body.parts) + prior(body.shift), bestShift = body.shift, bestParts = body.parts;
+          const tries = [];
+          for (let i = 0; i < STEPS; i++) tries.push(wrap(i * 2 * Math.PI / STEPS));
+          [-.12, -.06, -.03, .03, .06, .12].forEach(by => tries.push(body.shift + by));
+          tries.forEach(shift => { const parts = partsAt(body, shift), c = cost(body, parts) + prior(shift); if (c < best - 1e-6) { best = c; bestShift = shift; bestParts = parts; } });
+          if (bestShift !== body.shift) { body.shift = bestShift; body.parts = bestParts; moved = true; }
+        });
+        rings.forEach(item => {
+          const mine = bodies.filter(body => body.item === item), total = () => mine.reduce((sum, body) => sum + cost(body, body.parts), 0) + 3 * (1 - item.tune.scale) + 2 * Math.abs(wrap(item.tune.turn));
+          const before = [item.tune.scale, item.tune.turn];
+          let best = total(), bestAt = before;
+          [0, .26, -.26, .52, -.52, .79, -.79, 1.05, -1.05, 1.57, -1.57, 2.09, -2.09, 3.14].forEach(turn => [1, .92, .84, .76, .68, .6].forEach(scale => {
+            item.tune.scale = scale; item.tune.turn = turn; mine.forEach(body => { body.parts = partsAt(body, body.shift); });
+            const c = total();
+            if (c < best - 1e-6) { best = c; bestAt = [scale, turn]; }
+          }));
+          [item.tune.scale, item.tune.turn] = bestAt; mine.forEach(body => { body.parts = partsAt(body, body.shift); });
+          if (bestAt[0] !== before[0] || bestAt[1] !== before[1]) moved = true;
+        });
+        if (!moved) break;
+      } };
+      const energy = () => bodies.reduce((sum, body) => sum + cost(body, body.parts), 0);
+      const save = () => ({ shifts: bodies.map(body => body.shift), rings: rings.map(item => [item.tune.scale, item.tune.turn]), energy: energy() });
+      const restore = state => { bodies.forEach((body, i) => { body.shift = state.shifts[i]; }); rings.forEach((item, i) => { [item.tune.scale, item.tune.turn] = state.rings[i]; }); refresh(); };
+      descend();
+      // Still some meeting (the planets can only move along their rings, one at a time): a cooling random search from there (the same
+      // seed every time, so a figure is the same whenever it is drawn), kept only when it ends better.
+      let best = save(), seed = 1234567;
+      const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+      for (let round = 0; round < 4 && best.energy > 1; round++) {
+        const N = 5000, hot = 60, cold = .3;
+        for (let i = 0; i < N; i++) {
+          const heat = hot * Math.pow(cold / hot, i / N), reach = Math.PI * (.08 + .92 * heat / hot);
+          if (random() < .85) {
+            const body = bodies[Math.floor(random() * bodies.length)], shift = wrap(body.shift + (random() - .5) * 2 * reach), was = cost(body, body.parts), parts = partsAt(body, shift), now = cost(body, parts);
+            if (now <= was || random() < Math.exp((was - now) / heat)) { body.shift = shift; body.parts = parts; }
+          } else {
+            const item = rings[Math.floor(random() * rings.length)], mine = bodies.filter(body => body.item === item), was = mine.reduce((sum, body) => sum + cost(body, body.parts), 0), at = [item.tune.scale, item.tune.turn];
+            item.tune.scale = clamp(at[0] + (random() - .5) * .3, .6, 1); item.tune.turn = wrap(at[1] + (random() - .5) * reach);
+            mine.forEach(body => { body.parts = partsAt(body, body.shift); });
+            const now = mine.reduce((sum, body) => sum + cost(body, body.parts), 0);
+            if (!(now <= was || random() < Math.exp((was - now) / heat))) { [item.tune.scale, item.tune.turn] = at; mine.forEach(body => { body.parts = partsAt(body, body.shift); }); }
+          }
+        }
+        descend();
+        const now = save();
+        if (now.energy < best.energy) best = now;
+        else restore(best);
+      }
+      restore(best);
+      return best.energy;
+      };
+      // Every name first; when no spread has room for all of them, the implementers' alone.
+      if (solve() > 1) {
+        named = false;
+        bodies.forEach(body => { body.shift = 0; }); rings.forEach(item => { item.tune.scale = 1; item.tune.turn = 0; });
+        solve();
+      }
+      bodies.forEach(body => { body.item.tune.shift.set(body.name, body.shift); });
+      // (kept for the next time the figure is made, at another size: it starts from this spread)
+      orbit.tuned = new Map(rings.map(item => [item.key, { scale: item.tune.scale, turn: item.tune.turn, shift: new Map(item.tune.shift) }]));
     }
     // A moon: an agent whose snapshot names a parent (not the hub) drawn round it (a seat, not a group's member).
     function orbitIsMoon(name, p) { return !!p.parent && p.parent !== hubName && name !== hubName && !!orbit.base?.has(p.parent) && orbit.base.has(name) && shownAgents.get(name)?.parent === p.parent; }
@@ -7621,6 +7798,11 @@ var AGENTGRAPH_ASSETS = (function () {
       const x = v[0] * ct + v[1] * st, y = -v[0] * st + v[1] * ct;
       return { x, up: y * se + v[2] * ce, depth: -y * ce + v[2] * se };
     }
+    // A panel under 520 px wide (the tall, narrow canvas): its 3D figure is seen from higher up (ORBIT_ELEVATION_NARROW) and spread
+    // (orbitSpread), the camera's home tilt following the width; a camera the user has tilted is left as it is.
+    function orbitNarrow() { return root.clientWidth > 0 && root.clientWidth < 520; }
+    function orbitHome() { return orbitNarrow() ? ORBIT_ELEVATION_NARROW : ORBIT_ELEVATION; }
+    function orbitHomeTake() { const home = orbitHome(); if (Math.abs(orbit.elevation - orbit.home) < 1e-9) orbit.elevation = home; orbit.home = home; }
     // The canvas the details leave, as the 3D figure has it: the sun at its middle (below the top band) and the room
     // from there to each side, in the drawing's units at the camera's scale. Taken again when the canvas changes size.
     function orbitFrame() {
@@ -7633,7 +7815,7 @@ var AGENTGRAPH_ASSETS = (function () {
     // agent's point seen by that camera, and its reach (its circle, name and count, and its seats or members with
     // theirs, those offsets scaled by the figure's shrink) drawn at 1 + .3 (d + 1)/2 of its size at depth d; the sun
     // (depth 0) with its glow.
-    function orbitFit(room, wide, points, moons) {
+    function orbitFit(room, wide, points, moons, probe) {
       const base = orbit.base, seatsOf = new Map(), leads = [];
       positions.forEach((p, name) => {
         if (!base.has(name)) return;
@@ -7671,6 +7853,7 @@ var AGENTGRAPH_ASSETS = (function () {
           return { x: x * k, up: up * k, size: 1 + .3 * (d + 1) / 2, reaches };
         })];
       }));
+      let stretch = 1; // (a narrow panel's figure is taller than it is wide: the up axis times `stretch`)
       const fits = (R, mu = 1) => {
         const shrink = Math.max(.6, R / wide);
         return leads.every(name => {
@@ -7678,10 +7861,12 @@ var AGENTGRAPH_ASSETS = (function () {
           return seen.get(name).every(({ x, up, size, reaches }) => {
             let { left, right, top, bottom } = b;
             if (o) reaches.forEach(({ across, high }) => { const w = o.radius * mu * across, h = o.radius * mu * high; left = Math.min(left, -w + o.left); right = Math.max(right, w + o.right); top = Math.min(top, -h + o.top); bottom = Math.max(bottom, h + o.bottom); });
-            return R * x + size * right <= room.right && R * x + size * left >= -room.left && -R * up + size * top >= -room.top && -R * up + size * bottom <= room.bottom;
+            return R * x + size * right <= room.right && R * x + size * left >= -room.left && -R * stretch * up + size * top >= -room.top && -R * stretch * up + size * bottom <= room.bottom;
           });
         });
       };
+      // (`probe`: only whether the figure as it was fitted before still fits with these points)
+      if (probe) { stretch = probe.stretch || 1; return { ...probe, fits: fits(probe.radius, probe.moonScale) }; }
       const largest = mu => {
         if (fits(wide, mu)) return wide;
         let low = 0, high = wide;
@@ -7690,15 +7875,25 @@ var AGENTGRAPH_ASSETS = (function () {
       };
       // The moons' orbits at rest size (n119) unless that leaves the figure under MOON_ROOM of the size it has with its
       // moons drawn at their planets: then their rings are as much smaller as that size needs (the moons may touch).
+      // A narrow panel: the figure is as tall as the canvas lets it be (at most ORBIT_STRETCH_MAX times its width), once its size is settled.
+      const taller = result => {
+        if (!narrow3d) return result;
+        const was = fits(result.radius, result.moonScale);
+        if (!was) return result;
+        let low = 1, high = ORBIT_STRETCH_MAX;
+        stretch = high;
+        if (!fits(result.radius, result.moonScale)) { stretch = 1; for (let i = 0; i < 16; i++) { const mid = (low + high) / 2; stretch = mid; if (fits(result.radius, result.moonScale)) low = mid; else high = mid; } stretch = low; }
+        return { ...result, stretch };
+      };
       const free = largest(1);
-      if (!moons?.size) return { radius: Math.max(free, wide * .1), moonScale: 1 };
+      if (!moons?.size) return taller({ radius: Math.max(free, wide * .1), moonScale: 1 });
       const least = largest(0) * MOON_ROOM;
-      if (free >= least) return { radius: Math.max(free, wide * .1), moonScale: 1 };
+      if (free >= least) return taller({ radius: Math.max(free, wide * .1), moonScale: 1 });
       let low = 0, high = 1;
       for (let i = 0; i < 16; i++) { const mid = (low + high) / 2; if (fits(least, mid)) low = mid; else high = mid; }
       // (never under MOON_FLOOR of the rest radius: the figure takes what is left, so the orbits stay readable)
       const scale = Math.max(low, narrow3d ? MOON_FLOOR_NARROW : MOON_FLOOR);
-      return { radius: Math.max(largest(scale), wide * .1), moonScale: scale };
+      return taller({ radius: Math.max(largest(scale), wide * .1), moonScale: scale });
     }
     // The canvas changed size while 3D is shown (the details opened or closed, the pane resized): the figure is fitted
     // again into the new canvas (scheduleResize's part, after the 2D camera has been placed).
@@ -7706,7 +7901,7 @@ var AGENTGRAPH_ASSETS = (function () {
       if (!orbit.shown || !orbit.frame || orbit.frame.size === viewport.clientWidth + 'x' + viewport.clientHeight) return;
       // The figure is fitted for the camera as it is now (the canvas may have moved under the figures and the camera
       // with it): the drawing shows that camera, not the one from before (n119: moons reach the canvas' edges).
-      orbit.frame = orbitFrame(); orbit.figure = null; orbitProject(); transform(); orbit.dirty = true; orbitRequest();
+      orbit.frame = orbitFrame(); orbit.figure = null; orbitHomeTake(); orbitProject(); transform(); orbit.dirty = true; orbitRequest();
     }
     // The figure k of the way up (figure3D(L, k)): each ring's line and its agents' points, the hub at the middle.
     function orbitRise(figure, k) {
@@ -7717,11 +7912,11 @@ var AGENTGRAPH_ASSETS = (function () {
     // The camera: the figure turned by `turn` round its upright axis, seen from `elevation` above its plane (PI/2:
     // straight above, as the 2D view). -> stage point and depth (+1 nearest, -1 farthest).
     function orbitCamera(figure, turn, elevation) {
-      const ct = Math.cos(turn), st = Math.sin(turn), ce = Math.cos(elevation), se = Math.sin(elevation), R = figure.radius;
+      const ct = Math.cos(turn), st = Math.sin(turn), ce = Math.cos(elevation), se = Math.sin(elevation), R = figure.radius, S = figure.stretch || 1;
       return p => {
         const x = p[0] * ct + p[1] * st, y = -p[0] * st + p[1] * ct, up = y * se + p[2] * ce, depth = -y * ce + p[2] * se;
         const s = ORBIT_PERSPECTIVE / (ORBIT_PERSPECTIVE - depth);
-        return { x: figure.hub.x + x * s * R, y: figure.hub.y - up * s * R, depth };
+        return { x: figure.hub.x + x * s * R, y: figure.hub.y - up * s * R * S, depth };
       };
     }
     // Where everything is now (no drawing): `positions` gets each agent's place on screen, `orbit.depth` its depth.
@@ -7991,6 +8186,7 @@ var AGENTGRAPH_ASSETS = (function () {
         labelState.clear();
         if (trail.length) announce();
         orbit.frame = orbitFrame();
+        orbitHomeTake();
       }
       orbit.from3d = null; orbit.dirty = true;
       if (animate && !reducedMotion()) orbit.change = { from: orbit.k, to: 1, at: performance.now() };
@@ -8029,7 +8225,7 @@ var AGENTGRAPH_ASSETS = (function () {
       orbit.resume = later(() => { orbit.resume = null; orbitRequest(); }, ORBIT_RESUME_MS + 20);
       orbitRequest();
     }
-    function orbitReset() { orbit.turn = 0; orbit.elevation = ORBIT_ELEVATION; orbitTurned(); }
+    function orbitReset() { orbit.turn = 0; orbit.home = orbit.elevation = orbitHome(); orbitTurned(); }
     // moveNode's guard: an agent is moved in 2D only.
     function orbitRefuseMove() { if (!orbit.shown) return false; orbitSay(ORBIT_LOOK_SAID); return true; }
     // 3D is for looking, and so is either morph: anything but the flat 2D view (a click there still picks).
@@ -8156,7 +8352,7 @@ var AGENTGRAPH_ASSETS = (function () {
       const deg = Number(root.dataset.lookTurn), tilt = Number(root.dataset.lookTilt);
       orbit.fixed = true; orbit.want = '3d';
       if (root.dataset.lookTurn !== undefined && root.dataset.lookTurn !== '' && Number.isFinite(deg)) orbit.turn = deg * Math.PI / 180;
-      if (root.dataset.lookTilt !== undefined && root.dataset.lookTilt !== '' && Number.isFinite(tilt)) orbit.elevation = clamp(tilt * Math.PI / 180, ORBIT_LOW, ORBIT_HIGH);
+      if (root.dataset.lookTilt !== undefined && root.dataset.lookTilt !== '' && Number.isFinite(tilt)) { orbit.elevation = clamp(tilt * Math.PI / 180, ORBIT_LOW, ORBIT_HIGH); orbit.home = NaN; }
       orbitWait();
     } else if (orbitStore() === '3d') { orbit.want = '3d'; orbitWait(); }
     orbitMark();
