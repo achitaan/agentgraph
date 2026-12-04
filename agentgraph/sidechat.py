@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date
 import hashlib
 import json
@@ -1181,7 +1181,7 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="op", required=True)
 
     def common(p, main: str = "none"):
-        p.add_argument("--dir", type=Path, metavar="PROJECT", help="the project folder (default: here)")
+        p.add_argument("--dir", type=Path, metavar="PROJECT", help="the project folder (default: the main session's own folder, else here)")
         if main != "none":
             p.add_argument("--main", metavar="SESSION", required=main == "required", help="the main session (ses_...)")
         p.add_argument("--json", action="store_true", help="the result as one line of JSON")
@@ -1236,9 +1236,31 @@ def _text(op: str, result: dict) -> str:
     return str(result.get("message") or json.dumps(result))
 
 
+def main_directory(main: str | None, db_path=None) -> Path | None:
+    """The folder the main session runs in, as the host records it, or None (no such session, no database, not a
+    folder). The side chat's project defaults to it, so the Desktop panel and the terminal share one side session per
+    main chat (and one brief) wherever they start the command from."""
+    if not main or not chatfeed.valid_session(main):
+        return None
+    try:
+        with closing(sources._connect(Path(db_path) if db_path is not None else sources.DB_PATH)) as conn:
+            for table in ("session_v2", "session"):
+                try:
+                    row = conn.execute(f"SELECT directory FROM {table} WHERE id = ?", (main,)).fetchone()
+                except sqlite3.Error:
+                    continue
+                if row and isinstance(row[0], str) and row[0] and os.path.isdir(row[0]):
+                    return Path(row[0])
+    except (OSError, sqlite3.Error):
+        return None
+    return None
+
+
 def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.op in ("ask", "status", "brief") and getattr(args, "dir", None) is None and not args.demo:
+            args.dir = main_directory(getattr(args, "main", None), args.db)
         if args.demo and args.op in ("ask", "status", "brief"):
             from . import demo
             result = {"ask": demo.demo_side_answer, "status": demo.demo_sidechat, "brief": demo.demo_side_brief}[args.op]()

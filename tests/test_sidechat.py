@@ -1,6 +1,7 @@
 """agentgraph.sidechat: the read-only side chat. Every test runs on scratch folders and a fake `opencode-cli`
 (a script that records how it was called and prints the host's JSON events); nothing starts the real host, and the
 real agents, skills and backups folders are never named."""
+import contextlib
 import http.client
 import io
 import json
@@ -663,6 +664,28 @@ class ServiceLookupTests(unittest.TestCase):
                 with mock.patch.object(sidechat, "binary", return_value="/default"), \
                         mock.patch.object(sidechat, "service_executables", return_value=found):
                     self.assertEqual(sidechat.run_binary(environ={}, found=found if found is not None else None), "/default")
+
+class MainDirectoryTests(unittest.TestCase):
+    """The project defaults to the main session's own folder, so every caller shares one side session per main chat."""
+
+    def test_the_main_sessions_folder_from_the_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "opencode.db")
+            with sqlite3.connect(db) as conn:
+                conn.execute("CREATE TABLE session_v2 (id TEXT, directory TEXT)")
+                conn.execute("INSERT INTO session_v2 VALUES (?, ?)", ("ses_mainAAAA1111", tmp))
+                conn.execute("INSERT INTO session_v2 VALUES (?, ?)", ("ses_goneBBBB2222", os.path.join(tmp, "missing")))
+            conn.close()
+            self.assertEqual(sidechat.main_directory("ses_mainAAAA1111", db), Path(tmp))
+            self.assertIsNone(sidechat.main_directory("ses_goneBBBB2222", db))
+            self.assertIsNone(sidechat.main_directory("ses_noneCCCC3333", db))
+            self.assertIsNone(sidechat.main_directory("not a session", db))
+            self.assertIsNone(sidechat.main_directory("ses_mainAAAA1111", os.path.join(tmp, "no.db")))
+            seen = {}
+            with mock.patch.object(sidechat, "status", side_effect=lambda **kw: seen.update(kw) or {}):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sidechat.main(["status", "--main", "ses_mainAAAA1111", "--db", db, "--json"])
+            self.assertEqual(seen.get("project"), Path(tmp))
 
 class StatusTests(Case):
     def test_status_and_snapshot_field(self):
