@@ -299,8 +299,10 @@ function snapshotIpc(pluginId) {
         // as the command printed it, or {"error": "..."}.
         // `side` (optional) reads the side chat's own session, as `agentgraph chat --side`: each question cut before its
         // brief, no reasoning (what GET /api/chat does for it).
+        // `first` (optional) reads only the session's FIRST message, the brief it was given (`--first`, at most 4000 characters):
+        // the "Instructions" of the details.
         chat: {
-          input: Schema.Struct({ session: Schema.String, limit: Schema.Number, side: (Schema.optionalKey || Schema.optional)(Schema.Boolean) }),
+          input: Schema.Struct({ session: Schema.String, limit: Schema.Number, side: (Schema.optionalKey || Schema.optional)(Schema.Boolean), first: (Schema.optionalKey || Schema.optional)(Schema.Boolean) }),
           output: Schema.String,
         },
         // Ask the side chat one question (`agentgraph sidechat ask --main ID --text-file - --json`). Input: the main
@@ -1046,13 +1048,15 @@ function createChatRunner(deps) {
   const fail = (message) => ({ error: oneLine(message) });
   function command(input) {
     if (!isPlainObject(input)) return fail("Bad chat request.");
-    const { session, limit, side } = input;
+    const { session, limit, side, first } = input;
     if (typeof session !== "string" || !SESSION_ID.test(session)) return fail("The session id is not valid.");
     if (!Number.isInteger(limit) || limit < 1 || limit > CHAT_LIMIT_MAX) return fail("The number of messages is not valid.");
     if (side !== undefined && typeof side !== "boolean") return fail("Bad chat request.");
+    if (first !== undefined && typeof first !== "boolean") return fail("Bad chat request.");
     const args = ["-P", "-m", "agentgraph.chatfeed", "--session=" + session, "--json", "--limit=" + limit];
     if (deps.demo) args.push("--demo");
     if (side === true) args.push("--side");
+    if (first === true) args.push("--first");
     return { args, stdin: "" };
   }
   const accept = (doc) => (typeof doc.session === "string" && Array.isArray(doc.items) ? doc : null);
@@ -1624,7 +1628,8 @@ function renderPanel(ctx, solid, props) {
     const demo = ctx.options && ctx.options.demo === true;
     const side = !demo && !isKnownSession(sessionID) && isSideSession(sessionID);
     if (!demo && !side && !isKnownSession(sessionID)) throw new Error("That session is not in the agent graph.");
-    const input = side ? { session: sessionID, limit, side: true } : { session: sessionID, limit };
+    const first = isPlainObject(request) && request.first === true;
+    const input = Object.assign({ session: sessionID, limit }, side ? { side: true } : {}, first ? { first: true } : {});
     const text = await ctx.main(snapshotIpc(ctx.id)).chat(input, { signal: ctx.signal });
     let doc;
     try {

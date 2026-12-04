@@ -549,7 +549,7 @@ await check("main registers exactly one Ipc (<id>.snapshot) with snapshot, flow,
   assert.ok(Object.entries(token.spec.methods.setup.input.fields).every(([key, field]) => key === "expect" ? field._tag === "optionalKey" && field.schema._tag === "String" : field._tag === "String"), "setup: strings and an optional expect");
   assert.ok(Object.values(token.spec.methods.spend.input.fields).every((field) => field._tag === "String"), "spend: strings only");
   assert.ok(typeof impl.setup === "function" && typeof impl.spend === "function");
-  assert.deepEqual(Object.keys(token.spec.methods.chat.input.fields), ["session", "limit", "side"]);
+  assert.deepEqual(Object.keys(token.spec.methods.chat.input.fields), ["session", "limit", "side", "first"]);
   assert.equal(token.spec.methods.chat.input.fields.session._tag, "String");
   assert.equal(token.spec.methods.chat.input.fields.limit._tag, "Number");
   assert.equal(token.spec.methods.chat.output._tag, "String");
@@ -2493,6 +2493,36 @@ await check("chat: main runs `python3 -P -m agentgraph.chatfeed --session=ID --j
   } finally {
     t.rendered.dispose();
   }
+});
+
+await check("chat: `first: true` reads only a session's first message (`--first`, the Instructions of the details), for a session of the tree only, and a bad `first` never reaches Python", async () => {
+  const brief = { ...FEED, first: true, items: [{ kind: "user", time: 1, text: "Goal: the brief.", cut: false }] };
+  const python = chatPython("fake-first-python", `printf '%s\\n' '${JSON.stringify(brief)}'`);
+  const t = chatWindow({ python, snapshot: CHAT_SNAPSHOT });
+  try {
+    await t.options.fetchSnapshot();
+    const feed = await t.actions.chat("ses_child", { limit: 1, first: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(feed)), brief);
+    assert.deepEqual(t.log[0].args, ["-P", "-m", "agentgraph.chatfeed", "--session=ses_child", "--json", "--limit=1", "--first"]);
+    await t.actions.chat("ses_child", { limit: 5, first: false });
+    assert.equal(t.log[1].args.includes("--first"), false, "first: false is the chat");
+    const asked0 = t.log.length;
+    let refused = "";
+    try { await t.actions.chat("ses_not_in_the_tree", { limit: 1, first: true }); } catch (error) { refused = error.message; }
+    assert.match(refused, /not in the agent graph/, "a session outside the tree is refused for its first message too");
+    assert.equal(t.log.length, asked0);
+  } finally {
+    t.rendered.dispose();
+  }
+  const m = mainContext({ home: ORCHESTRATION, python });
+  const log = [];
+  resolveDefault(loadMain(CODE, log).module.exports).main(m.ctx);
+  const chat = m.provided[0].impl.chat;
+  for (const first of ["yes", 1, null, {}, []]) {
+    const answer = JSON.parse(await chat({ session: "ses_a", limit: 1, first }));
+    assert.deepEqual(Object.keys(answer), ["error"], JSON.stringify(first));
+  }
+  assert.equal(log.length, 0, "main ran Python for a bad first");
 });
 
 await check("chat: a bad session id or limit never reaches Python, on either side of the bridge", async () => {
