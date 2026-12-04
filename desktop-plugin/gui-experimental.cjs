@@ -7380,13 +7380,13 @@ var AGENTGRAPH_ASSETS = (function () {
     // screen scale (one radius for both axes, the rings fitted to the free canvas), the field's density (one star per
     // 9,000 px², a cell taken as 8 x 16 px, over a sky a quarter taller than the view above and below instead of
     // wrapping rows), the depth mix (continuous in depth, not six steps) and the streak (a line, not characters).
-    const ORBIT_TURN_MS = 40000, ORBIT_CHANGE_MS = 700, ORBIT_ELEVATION = .5, ORBIT_ELEVATION_NARROW = 1.05, ORBIT_STRETCH_MAX = 2.4, ORBIT_PERSPECTIVE = 4, ORBIT_RESUME_MS = 3000, ORBIT_SKY_RATE = 1 / 3;
+    const ORBIT_TURN_MS = 40000, ORBIT_CHANGE_MS = 700, ORBIT_ELEVATION = .5, ORBIT_ELEVATION_NARROW = 1.05, ORBIT_STRETCH_MAX = 2.4, ORBIT_PERSPECTIVE = 4, ORBIT_RESUME_MS = 3000, ORBIT_POLISH_MS = 400, ORBIT_SKY_RATE = 1 / 3;
     const SKY_SEED = 0x5ca1ab1e, SKY_DENSITY = 9000, SKY_FIELD_MAX = 400, SKY_RUNS_MAX = 200, SKY_MARGIN = .25, SKY_STREAK_MS = 900, SKY_STREAK_GAP = 700, SKY_STREAKS_MAX = 8;
     const ORBIT_INCLINATIONS = [.9, -1.05, .7, -.8, 1.15, -.6, 1, -.9], ORBIT_DEPTH_MIX = [.72, .6, .45, .3, .15, 0];
     const ORBIT_LOW = 0, ORBIT_HIGH = Math.PI / 2, ORBIT_TURN_PX = .008, ORBIT_TILT_PX = .006, ORBIT_KEY_TURN = Math.PI / 12, ORBIT_KEY_TILT = Math.PI / 24;
     const ORBIT_KEY = POSITIONS_KEY + ':view';
     const ORBIT_LOOK_SAID = '3D is for looking: press D to change things in 2D.';
-    const orbit = { want: '2d', shown: false, k: 0, change: null, turn: 0, moon: 0, elevation: ORBIT_ELEVATION, home: ORBIT_ELEVATION, tuned: null, base: null, saved: null, from3d: null, figure: null, depth: new Map(), order: '', raf: 0, last: 0, pausedUntil: 0, resume: null, waiting: false, holding: false, grab: null, fixed: false, frames: 0, frameMs: [] };
+    const orbit = { want: '2d', shown: false, k: 0, change: null, turn: 0, moon: 0, elevation: ORBIT_ELEVATION, home: ORBIT_ELEVATION, tuned: null, fast: false, polish: null, base: null, saved: null, from3d: null, figure: null, depth: new Map(), order: '', raf: 0, last: 0, pausedUntil: 0, resume: null, waiting: false, holding: false, grab: null, fixed: false, frames: 0, frameMs: [] };
     const orbitLayer = svg('g', { class: 'ag-orbits', 'aria-hidden': 'true' });
     stage.insertBefore(orbitLayer, edgeLayer);
     // An <svg> of its own (not a <g>, which would read as the camera's stage), turned by the one layer inside it.
@@ -7592,6 +7592,8 @@ var AGENTGRAPH_ASSETS = (function () {
       // figure3D(L, k): the rings' tilt scaled by k (the morph's rise); at 1 the full tilt (the points kept here).
       const narrowFigure = orbitNarrow();
       if (!narrowFigure) orbit.tuned = null;
+      // (`fast`: the canvas is being resized and there is a spread from the size before to start from: see orbitSpread)
+      const fast = narrowFigure && orbit.fast && !!orbit.tuned;
       // (`tune`: a narrow panel's spread (orbitSpread): the ring's radius as a share of the unit, and how far each member has moved round it.)
       const rings = groups.map((group, gi) => {
         const tilt = ORBIT_INCLINATIONS[gi % ORBIT_INCLINATIONS.length], node = group.node, saved = narrowFigure ? orbit.tuned?.get(group.key) : null, tune = saved ? { scale: saved.scale, turn: saved.turn, shift: new Map(saved.shift) } : { scale: 1, turn: 0, shift: new Map() };
@@ -7638,7 +7640,7 @@ var AGENTGRAPH_ASSETS = (function () {
       if (narrowFigure && frame.room) {
         for (let round = 0; round < 6; round++) {
           moons.forEach(ring => { ring.radius = ring.rest * fitted.moonScale; });
-          orbitSpread({ rings, points, moons, frame, radius: fitted.radius, stretch: fitted.stretch || 1, wide });
+          orbitSpread({ rings, points, moons, frame, radius: fitted.radius, stretch: fitted.stretch || 1, wide, fast });
           rings.forEach(item => item.ring(1).place.forEach((point, name) => points.set(name, point)));
           if (fitNow(fitted).fits) break;
           fitted = fitNow();
@@ -7646,7 +7648,7 @@ var AGENTGRAPH_ASSETS = (function () {
       }
       const { radius, moonScale } = fitted;
       moons.forEach(ring => { ring.radius *= moonScale; });
-      orbit.figure = { rings, points, moons, hub: { x: frame.x, y: frame.y }, radius, stretch: fitted.stretch || 1, shrink: Math.max(.6, radius / wide) };
+      orbit.figure = { rings, points, moons, hub: { x: frame.x, y: frame.y }, radius, stretch: fitted.stretch || 1, shrink: Math.max(.6, radius / wide), fast };
       return orbit.figure;
     }
     // The spread of a narrow panel's 3D figure (n120): at the home view (turn 0, ORBIT_ELEVATION_NARROW) no two planet discs meet, an
@@ -7654,7 +7656,10 @@ var AGENTGRAPH_ASSETS = (function () {
     // canvas. Each planet can only move along its own ring (`tune.shift`, in radians) and each ring can be smaller (`tune.scale`): the
     // planets are tried at 48 places round their rings, the worst-placed first, then the rings at smaller radii, a few times over. A
     // planet turning away from the home view may pass behind another; its name then waits to be free again (placeLabels' hold) or hides.
-    function orbitSpread({ rings, moons, frame, radius: R, stretch: S }) {
+    // While the canvas is being resized (`fast`, from orbitQuick) the spread starts from the one made for the size before and only descends
+    // (no cooling search, which takes a fifth of a second or more; the other names are left out at once when the size before had none),
+    // so a drag of the pane's edge does not wait on every step; the full spread is made once, ORBIT_POLISH_MS after the last change.
+    function orbitSpread({ rings, moons, frame, radius: R, stretch: S, fast }) {
       const elevation = orbitHome(), ce = Math.cos(elevation), se = Math.sin(elevation), room = frame.room, k = camera.scale || 1, flat = READABLE < READABLE_FULL;
       const view = q => { const up = q[1] * se + q[2] * ce, d = -q[1] * ce + q[2] * se, pk = ORBIT_PERSPECTIVE / (ORBIT_PERSPECTIVE - d); return { x: q[0] * pk * R, y: -up * pk * R * S, s: 1 + .3 * (d + 1) / 2 }; };
       const covers = viewport.clientWidth > 0 ? coverRects().map(c => ({ left: (c.left - 4 - camera.x) / k - frame.x, right: (c.right + 4 - camera.x) / k - frame.x, top: (c.top - 4 - camera.y) / k - frame.y, bottom: (c.bottom + 4 - camera.y) / k - frame.y })) : [];
@@ -7745,7 +7750,7 @@ var AGENTGRAPH_ASSETS = (function () {
       // seed every time, so a figure is the same whenever it is drawn), kept only when it ends better.
       let best = save(), seed = 1234567;
       const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
-      for (let round = 0; round < 4 && best.energy > 1; round++) {
+      for (let round = 0; round < (fast ? 0 : 4) && best.energy > 1; round++) {
         const N = 5000, hot = 60, cold = .3;
         for (let i = 0; i < N; i++) {
           const heat = hot * Math.pow(cold / hot, i / N), reach = Math.PI * (.08 + .92 * heat / hot);
@@ -7769,14 +7774,19 @@ var AGENTGRAPH_ASSETS = (function () {
       return best.energy;
       };
       // Every name first; when no spread has room for all of them, the implementers' alone.
-      if (solve() > 1) {
+      const restart = () => { bodies.forEach(body => { body.shift = 0; }); rings.forEach(item => { item.tune.scale = 1; item.tune.turn = 0; }); };
+      named = !(fast && orbit.tuned.named === false);
+      let energy = solve();
+      if (energy > 1 && named) {
         named = false;
-        bodies.forEach(body => { body.shift = 0; }); rings.forEach(item => { item.tune.scale = 1; item.tune.turn = 0; });
-        solve();
+        if (!fast) restart();
+        energy = solve();
       }
+      if (energy > 1 && fast) { restart(); solve(); }
       bodies.forEach(body => { body.item.tune.shift.set(body.name, body.shift); });
       // (kept for the next time the figure is made, at another size: it starts from this spread)
       orbit.tuned = new Map(rings.map(item => [item.key, { scale: item.tune.scale, turn: item.tune.turn, shift: new Map(item.tune.shift) }]));
+      orbit.tuned.named = named;
     }
     // A moon: an agent whose snapshot names a parent (not the hub) drawn round it (a seat, not a group's member).
     function orbitIsMoon(name, p) { return !!p.parent && p.parent !== hubName && name !== hubName && !!orbit.base?.has(p.parent) && orbit.base.has(name) && shownAgents.get(name)?.parent === p.parent; }
@@ -7901,7 +7911,22 @@ var AGENTGRAPH_ASSETS = (function () {
       if (!orbit.shown || !orbit.frame || orbit.frame.size === viewport.clientWidth + 'x' + viewport.clientHeight) return;
       // The figure is fitted for the camera as it is now (the canvas may have moved under the figures and the camera
       // with it): the drawing shows that camera, not the one from before (n119: moons reach the canvas' edges).
-      orbit.frame = orbitFrame(); orbit.figure = null; orbitHomeTake(); orbitProject(); transform(); orbit.dirty = true; orbitRequest();
+      orbitQuick(); orbit.frame = orbitFrame(); orbit.figure = null; orbitHomeTake(); orbitProject(); transform(); orbit.dirty = true; orbitRequest();
+    }
+    // The canvas is changing size (the layout it makes in 2D too): spreads are searched for briefly (orbitSpread's `fast`) until the size
+    // has not changed for ORBIT_POLISH_MS, when the full spread is made once.
+    function orbitQuick() {
+      if (!orbit.shown) return;
+      orbit.fast = true;
+      if (orbit.polish) { clearTimeout(orbit.polish); timers.delete(orbit.polish); }
+      orbit.polish = later(() => {
+        orbit.polish = null;
+        // (a resize still waiting, or a canvas the figure was not fitted to yet: not now)
+        if (orbit.shown && (resizeFrame !== null || (orbit.frame && orbit.frame.size !== viewport.clientWidth + 'x' + viewport.clientHeight))) { orbitQuick(); return; }
+        orbit.fast = false;
+        if (!orbit.shown || !orbit.figure?.fast) return;
+        orbit.figure = null; orbitProject(); transform(); orbit.dirty = true; orbitRequest();
+      }, ORBIT_POLISH_MS);
     }
     // The figure k of the way up (figure3D(L, k)): each ring's line and its agents' points, the hub at the middle.
     function orbitRise(figure, k) {
@@ -8929,6 +8954,7 @@ var AGENTGRAPH_ASSETS = (function () {
       resizeFrame = requestAnimationFrame(() => {
         resizeFrame = null;
         if (!alive || root.clientWidth <= 0 || root.clientHeight <= 0) return;
+        orbitQuick();
         root.classList.toggle('ag-compact', root.clientWidth <= 650);
         READABLE = readableFor(root.clientWidth);
         updateDetailSpace();
