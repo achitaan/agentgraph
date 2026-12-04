@@ -503,6 +503,11 @@
       marker.append(svg('polyline', { class: 'ag-arrow ag-arrow-' + kind, points: '-6,-3 0,0 -6,3' }));
       defs.append(marker);
     });
+    { // The arrowhead at the sun's end of a finished implementer loop's line (pointing along the line, back to the sun).
+      const back = svg('marker', { id: uid + '-back', viewBox: '-7 -5 9 10', refX: 0, refY: 0, markerWidth: 9, markerHeight: 10, markerUnits: 'userSpaceOnUse', orient: 'auto-start-reverse' });
+      back.append(svg('polyline', { class: 'ag-arrow ag-arrow-back', points: '-6,-3 0,0 -6,3' }));
+      defs.append(back);
+    }
     const stage = svg('g');
     const edgeLayer = svg('g', { class: 'ag-edges', 'aria-hidden': 'true' });
     const spokeLayer = svg('g'), escalationLayer = svg('g'), flowLayer = svg('g');
@@ -656,6 +661,7 @@
         if (owner && shownAgents.has(owner) && !found.has(owner)) found.set(owner, node.stalled ? 'Stuck' : state(node.status));
       });
       canvasWorkLoops().forEach(loop => { if (loop.state === 'stuck' && !found.has(loop.agent)) found.set(loop.agent, 'Stuck'); });
+      implLoops().forEach(loop => { if (loop.state === 'stuck' && shownAgents.has(loop.planet) && !found.has(loop.planet)) found.set(loop.planet, 'Stuck'); });
       canvasLoops().forEach(loop => { if (loop.state === 'sent_back' && !found.has(loop.worker)) found.set(loop.worker, 'Sent back'); });
       return found;
     }
@@ -944,6 +950,16 @@
     function flows() { return snapshot?.graph?.flows || []; }
     function loops() { return snapshot?.graph?.loops || []; }
     function workLoops() { return snapshot?.graph?.work_loops || []; }
+    // The implementer loops (snapshot.implementer_loops, WEB_API.md): an implementer session with its verifier and where it stands. Each
+    // is drawn on its implementer's own planet: three stage markers (implement, debug, verify) with the current one lit.
+    const IMPL_REACH = 46, IMPL_SLOT = 132, IMPL_STAGES = ['implement', 'debug', 'verify'], IMPL_STATES = { working: 'Working', waiting: 'Waiting for the main chat', done: 'Done: the result went to the main chat', stuck: 'Stuck' };
+    function implLoops() { return (Array.isArray(snapshot?.implementer_loops) ? snapshot.implementer_loops : []).filter(loop => loop && typeof loop === 'object' && typeof loop.planet === 'string' && loop.planet && IMPL_STAGES.concat('done', 'stuck').includes(loop.stage)); }
+    function implLoopOf(name) { return implLoops().find(loop => loop.planet === name) || null; }
+    function implLoopShort(loop) { return loop.stage === 'done' ? 'done' : (loop.stage === 'stuck' ? 'stuck · ' : '') + 'round ' + (Number(loop.round) || 1); }
+    function implLoopLine(loop) {
+      const word = loop.stage === 'done' ? 'done' : loop.stage === 'stuck' ? 'stuck' : loop.stage;
+      return word + ' · round ' + (Number(loop.round) || 1) + (loop.verdict && loop.stage !== 'done' ? ' · last ' + loop.verdict : '');
+    }
     function canvasLoops() { return loops().filter(loop => allowedConnection(loop.worker, loop.evaluator)); }
     function canvasWorkLoops() {
       return workLoops().filter(loop => {
@@ -998,12 +1014,12 @@
       if (teamChoice !== null && !teams.includes(teamChoice)) teamChoice = null;
       activeTeam = teamChoice !== null ? teamChoice : teams.includes(rootTeam) ? rootTeam : teams[0] || rootTeam;
       teamChoices = teams.map(team => {
-        const roster = agents.filter(a => a.team === team);
+        const roster = agents.filter(a => a.team === team && !a.hidden);
         const hub = roster.find(a => a.group === 'hub' && a.name === data.root?.agent) || roster.find(a => a.group === 'hub');
         return { team, label: (hub?.name || team) + ' · ' + roster.length };
       });
       root.dataset.team = activeTeam;
-      visibleAgents = agents.filter(a => a.team === activeTeam);
+      visibleAgents = agents.filter(a => a.team === activeTeam && !a.hidden);
       shownAgents = new Map(visibleAgents.map(a => [a.name, a]));
       hubName = (visibleAgents.find(a => a.group === 'hub' && a.name === data.root?.agent) || visibleAgents.find(a => a.group === 'hub'))?.name || '';
       return agents;
@@ -1056,7 +1072,10 @@
       const loopPairs = new Set(canvasLoops().map(loop => connectionKey(loop.worker, loop.evaluator)));
       return flows().filter(f => f.from !== hubName && f.to !== hubName && allowedConnection(f.from, f.to) && !(['data', 'feedback'].includes(f.kind) && loopPairs.has(connectionKey(f.from, f.to))));
     }
-    function displayName(agent) { return agent.parent ? agent.name.replace(/^councillor-/, '') : agent.name; }
+    // An implementer session's planet carries its own label ("implementer · Limiter core": snapshot agents[].label); a council seat
+    // drops its prefix; every other agent is its name.
+    function displayName(agent) { return typeof agent.label === 'string' && agent.label ? agent.label : agent.parent ? agent.name.replace(/^councillor-/, '') : agent.name; }
+    function fullName(agent) { return typeof agent.label === 'string' && agent.label ? agent.label : agent.name; }
     // Groups from the structure folder (structure.teams): a lead and the agents that report to it.
     function structureTeams() {
       return (snapshot?.structure?.teams || []).filter(team => team && typeof team.id === 'string' && typeof team.lead === 'string' && Array.isArray(team.members))
@@ -1480,8 +1499,10 @@
       const groups = [...lead, ...order.filter(key => keys.includes(key)), ...(listed ? keys.filter(key => !listed.includes(key)).sort() : [])].map(key => {
         const units = ring.filter(a => a.group === key).sort((a, b) => a.name.localeCompare(b.name)).map(agent => {
           const seats = seatsOf.get(agent.name) || [], members = seats.some(seat => orbit.has(seat.name)), offsets = seatOffsets(seats.length, members);
-          const reach = seats.length ? offsets[0].distance + (members ? MEMBER_REACH : 19) : 23;
-          return { agent, seats, members, offsets, reach, width: seats.length ? Math.max(slot, 2 * reach + 34) : slot };
+          // An implementer's planet carries its loop's markers (IMPL_REACH round its centre) and a long name: it takes a wider slot,
+          // so two never overlap or stand on one another.
+          const looped = !seats.length && !!implLoopOf(agent.name), reach = seats.length ? offsets[0].distance + (members ? MEMBER_REACH : 19) : looped ? IMPL_REACH : 23;
+          return { agent, seats, members, offsets, reach, width: seats.length ? Math.max(slot, 2 * reach + 34) : looped ? Math.max(slot, IMPL_SLOT) : slot };
         });
         return { key, units, width: units.reduce((sum, unit) => sum + unit.width, 0) };
       });
@@ -1846,7 +1867,7 @@
         const chosen = (selected?.type === 'agent' && selected.key === t.id) || labelHover === t.id || labelFocus === t.id;
         const seat = !!p.parent && t.id !== hubName;
         const tier = t.id === hubName ? 0 : needs ? 1 : busy ? 2 : chosen ? 3 : seat ? 5 : 4;
-        const core = (Number(p.r) || 0) * s, extra = costExtra(node);
+        const core = ((Number(p.r) || 0) + (node.dataset.iloop ? IMPL_REACH - 24 : 0)) * s, extra = costExtra(node);
         return { id: t.id, extra, w: (size.w + extra + 2 * LABEL_PAD) * s, h: (size.h + LABEL_PAD) * s, asc: (size.asc + LABEL_PAD / 2) * s, cx: p.x, cy: p.y, r: core + (t.id === hubName ? 0 : 4 * s), cr: core, z: t.z, tier, forced: chosen || needs, asked: chosen, claim: t.id === hubName, dx: (Number(p.labelShift) || 0) * s,
           // The orchestrator's name has the spot under it. A seat above its lead has its name above it first (in 2D, where that is where the layout put it).
           places: t.id === hubName ? ['below'] : !in3d && p.labelUp ? labelOrder(['above', 'below', 'right', 'left']) : undefined, prev: labelState.get(t.id), size };
@@ -2019,15 +2040,17 @@
         // A group's lead with its members round it is drawn as the council is.
         node.classList.toggle('ag-team-lead', !council && Array.from(positions.values()).some(point => point.parent === agent.name));
         node.querySelector('.ag-agent-name').textContent = displayName(agent);
-        const spent = isHub ? '' : liveSpent(agent), costLabel = node.querySelector(':scope > .ag-agent-cost');
+        // Beside its name a planet dims what it has spent; an implementer's loop adds its round first ("round 2 · $0.44").
+        const loopNow = implLoopOf(agent.name), spent = [loopNow ? implLoopShort(loopNow) : '', isHub ? '' : liveSpent(agent)].filter(Boolean).join(' · '), costLabel = node.querySelector(':scope > .ag-agent-cost');
         if (costLabel.textContent !== '· ' + spent && (spent || costLabel.textContent)) costLabel.textContent = spent ? '· ' + spent : '';
-        node.querySelector('title').textContent = flowErrors.get(agent.name) || agent.name;
+        node.querySelector('title').textContent = flowErrors.get(agent.name) || fullName(agent);
         node.dataset.armed = String(!trailPending && trail.at(-1) === agent.name);
         node.dataset.trail = String(trail.includes(agent.name));
         const writes = (rosterAction ? (canAddAgent() ? ' N' : '') + (removableOf(agent.name).ok ? ' Delete' : '') : '');
         if (flowAction) node.setAttribute('aria-keyshortcuts', 'Enter Shift+Enter I Shift+F10 ContextMenu C L R Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight Backspace Escape' + writes);
         else if (writes) node.setAttribute('aria-keyshortcuts', writes.trim()); else node.removeAttribute('aria-keyshortcuts');
-        node.setAttribute('aria-label', agent.name + (busy ? ', working' + (work ? ', ' + work : '') + (live ? ', ' + (isHub ? live.line : liveNow(live)) : '') : ', idle') + (alerts.has(agent.name) ? ', ' + alerts.get(agent.name) : ''));
+        node.setAttribute('aria-label', fullName(agent) + (busy ? ', working' + (work ? ', ' + work : '') + (live ? ', ' + (isHub ? live.line : liveNow(live)) : '') : ', idle') + (alerts.has(agent.name) ? ', ' + alerts.get(agent.name) : ''));
+        paintImplLoop(node, agent, p);
         positionNode(agent.name);
         labelsChanged = measureLabels(node, p) || labelsChanged;
       });
@@ -2035,6 +2058,32 @@
       sunFlare();
       labelsPlace();
       return labelsChanged;
+    }
+    // An implementer's loop on its own planet: a small cycle of three stage markers round it (implement, debug, verify; clockwise
+    // from the lower left) joined by short arcs, the stage it is in lit, and one line under its name: the stage, the round and
+    // the last verdict. A finished loop (stage done) shows a tick on its last marker, and the line from the sun gets an arrowhead
+    // at the sun's end (updateEdges): the result went back to the main chat. A stuck loop is drawn in the attention colour.
+    // Every marker is a right-click target (infoTarget: the loop's details).
+    function paintImplLoop(node, agent, p) {
+      const loop = implLoopOf(agent.name);
+      let group = node.querySelector(':scope > .ag-iloop');
+      if (!loop) { group?.remove(); delete node.dataset.iloop; delete node.dataset.iloopState; return; }
+      node.dataset.iloop = loop.stage; node.dataset.iloopState = text(loop.state);
+      const stamp = JSON.stringify([loop.stage, loop.state, loop.round, loop.verdict, p.r]);
+      if (group && group.dataset.stamp === stamp) return;
+      const next = svg('g', { class: 'ag-iloop', 'data-stamp': stamp, 'data-stage': loop.stage, 'data-state': text(loop.state), 'data-iloop-planet': agent.name });
+      const R = p.r + 15, at = deg => [R * Math.cos(deg * Math.PI / 180), R * Math.sin(deg * Math.PI / 180)];
+      const lit = loop.stage === 'done' ? 'verify' : loop.stage === 'stuck' ? (loop.verdict === 'FAIL' ? 'debug' : 'verify') : loop.stage;
+      IMPL_STAGES.forEach((stageName, i) => {
+        const start = 150 + 120 * i, [x1, y1] = at(start + 17), [x2, y2] = at(start + 103);
+        next.append(svg('path', { class: 'ag-iloop-arc', d: 'M ' + x1.toFixed(2) + ' ' + y1.toFixed(2) + ' A ' + R + ' ' + R + ' 0 0 1 ' + x2.toFixed(2) + ' ' + y2.toFixed(2), 'marker-end': 'url(#' + uid + '-loop)' }));
+      });
+      IMPL_STAGES.forEach((stageName, i) => {
+        const [x, y] = at(150 + 120 * i), mark = svg('g', { class: 'ag-iloop-stage', 'data-iloop-stage': stageName, 'data-iloop-planet': agent.name, 'data-on': String(stageName === lit), transform: 'translate(' + x.toFixed(2) + ' ' + y.toFixed(2) + ')' });
+        mark.append(svg('circle', { r: 6.5 }), svg('text', { class: 'ag-iloop-letter', y: .5, 'text-anchor': 'middle', 'dominant-baseline': 'central' }, stageName[0].toUpperCase()), svg('title', {}, stageName + (stageName === lit ? ' (now)' : '')));
+        next.append(mark);
+      });
+      if (group) group.replaceWith(next); else node.append(next);
     }
     // The sun fired up (n119): while the hub itself works, flame spikes round its rim shoot out and draw back, each at its
     // own seeded time (0.6 to 1.6 s; 7 to 12 by its size; at most 0.6 of its radius beyond the rim), and a warm glow
@@ -2107,6 +2156,7 @@
         }
         pair.edge = edge;
         pair.line.dataset.relation = edge.relation || '';
+        { const done = edge.kind === 'handoff' && implLoopOf(edge.to)?.stage === 'done'; if (done) { pair.line.dataset.loop = 'done'; pair.line.setAttribute('marker-start', 'url(#' + uid + '-back)'); } else if (pair.line.dataset.loop) { delete pair.line.dataset.loop; pair.line.removeAttribute('marker-start'); } }
         pair.line.dataset.local = String(visibleAgents.some(a => a.name === edge.from && a.group === 'build') && visibleAgents.some(a => a.name === edge.to && a.group === 'build'));
         const distance = Math.hypot(b.x - a.x, b.y - a.y) || 1;
         const ux = (b.x - a.x) / distance, uy = (b.y - a.y) / distance;
@@ -2114,7 +2164,8 @@
         if (work) pair.line.setAttribute('marker-end', 'url(#' + uid + '-' + edge.kind + (edge.active ? '-live' : '') + ')');
         const reverse = directions.has(JSON.stringify([edge.to, edge.from]));
         const shift = work && (reverse || edge.from === hubName || edge.to === hubName) ? 5 : 0;
-        const coordinates = { x1: a.x + ux * (a.r + 5) - uy * shift, y1: a.y + uy * (a.r + 5) + ux * shift, x2: b.x - ux * (b.r + 6) - uy * shift, y2: b.y - uy * (b.r + 6) + ux * shift };
+        const lead = pair.line.dataset.loop === 'done' ? 16 : 0; // a finished loop's arrowhead stands clear of the sun's flames
+        const coordinates = { x1: a.x + ux * (a.r + 5 + lead) - uy * shift, y1: a.y + uy * (a.r + 5 + lead) + ux * shift, x2: b.x - ux * (b.r + 6) - uy * shift, y2: b.y - uy * (b.r + 6) + ux * shift };
         pair.line.dataset.active = String(!!edge.active);
         // A line moves only while work is travelling along it to an agent that is working.
         const moving = edge.active && edge.kind !== 'escalation' && (edge.kind !== 'feedback' || shownAgents.get(edge.to)?.busy > 0);
@@ -5769,6 +5820,59 @@
       if (view?.error) { const error = el('p', 'ag-form-error', view.error); error.setAttribute('role', 'alert'); form.append(error); }
       detailScroll.append(form);
     }
+    // ---- Instructions: the first message a session was given (the brief the main chat wrote), read on demand ----
+    // A right-click on any node (the sun, a planet, a loop's stage marker, the side chat) shows the first message of its session next
+    // to what the details already say. It is not in the snapshot: it is read when the details open, through actions.chat(id,
+    // { limit: 1, first: true }) where the host gives it, else from options.chatUrl (?first=1), once for each session (a session's first
+    // message never changes), at most INSTR_CAP characters, shown as plain text in a box that scrolls. Reading changes nothing, so it
+    // works in 3D too.
+    const INSTR_CAP = 4000, instr = new Map(), instrBusy = new Set();
+    function instrFetch(id) {
+      if (action('chat')) return action('chat')(id, { limit: 1, first: true });
+      return fetch((typeof options.chatUrl === 'string' && options.chatUrl ? options.chatUrl : '/api/chat') + '?session=' + encodeURIComponent(id) + '&first=1' + (options.chatDemo ? '&demo=1' : ''), { cache: 'no-store' })
+        .then(response => { if (!response.ok) throw new Error('The instructions could not be read (' + response.status + ')'); return response.json(); });
+    }
+    function instrPaint(body, id) {
+      const got = instr.get(id);
+      let words = '';
+      if (!id) words = 'This node has no session yet.';
+      else if (!got) { words = 'Reading…'; instrLoad(id); }
+      else if (got.error) words = got.error;
+      else words = got.text ? got.text + (got.cut ? '\n… (cut at ' + INSTR_CAP.toLocaleString('en-US') + ' characters)' : '') : 'This session has no first message.';
+      if (body.textContent !== words) body.textContent = words;
+      body.dataset.state = !id || !got ? 'wait' : got.error ? 'error' : 'ready';
+    }
+    function instrLoad(id) {
+      if ((typeof fetch !== 'function' && !action('chat')) || instrBusy.has(id)) return;
+      instrBusy.add(id);
+      let work;
+      try { work = within(instrFetch(id)); } catch (error) { work = Promise.reject(error); }
+      work.then(feed => {
+        const item = feed && Array.isArray(feed.items) ? feed.items.find(entry => entry && entry.kind === 'user' && typeof entry.text === 'string') : null, body = item ? item.text : '';
+        if (instr.size > 64) instr.delete(instr.keys().next().value);
+        instr.set(id, { text: body.slice(0, INSTR_CAP), cut: !!item && (item.cut === true || body.length > INSTR_CAP) });
+      }).catch(() => { instr.set(id, { error: 'The instructions could not be read.' }); setTimeout(() => instr.get(id)?.error && instr.delete(id), 4000); })
+        .finally(() => {
+          instrBusy.delete(id);
+          if (alive) detailScroll.querySelectorAll('.ag-instr').forEach(box => { if (box.dataset.instr === id) instrPaint(box.querySelector('.ag-instr-text'), id); });
+        });
+    }
+    function instrSection(parent, id, heading, live) {
+      const box = el('section', 'ag-detail-section ag-instr'), body = el('div', 'ag-instr-text');
+      box.dataset.instr = id || ''; if (live) box.dataset.live = '1';
+      body.tabIndex = 0; body.setAttribute('role', 'region'); body.setAttribute('aria-label', heading);
+      box.append(el('h3', '', heading), body); parent.append(box);
+      instrPaint(body, id || '');
+      return box;
+    }
+    // The chat's own session choice (older, newer) moves the instructions of the details with it.
+    function instrSync(target) {
+      const box = detailScroll.querySelector('.ag-instr[data-live]');
+      if (!box) return;
+      const id = target?.session?.id || '';
+      if (box.dataset.instr === id) return;
+      box.dataset.instr = id; instrPaint(box.querySelector('.ag-instr-text'), id);
+    }
     // ---- A chat on every agent (loop n5): what it is thinking, a way to steer and stop it, a transcript otherwise ----
     // An agent's details hold its chat: the newest session's feed (agentgraph.chatfeed, WEB_API.md), read through
     // actions.chat(sessionID, { limit }) where the host gives it, else (the page itself) from options.chatUrl (default /api/chat). Only the
@@ -5859,6 +5963,7 @@
     function chatSync() {
       const target = chatTarget(), id = target?.session?.id || '';
       if (id !== chat.session) chatReset(id);
+      instrSync(target);
       if (!target) return;
       chat.busy = !!target.session?.busy || (!!target.side && side.sending);
       chatPaint();
@@ -6291,6 +6396,32 @@
           section(detailScroll, 'Step pairs', loop.pairs, false, pair => pair[0] + ' → ' + pair[1] + ' → ' + pair[0]);
           section(detailScroll, 'Artifacts sent back', loop.artifacts.length ? loop.artifacts : 'None');
         }
+      } else if (selected.type === 'iloop') {
+        // An implementer's loop: implement, debug (the same implementer session sent the verifier's findings), verify (the verifier
+        // session), up to three rounds; the result goes to the main chat after a PASS. Both sessions' briefs are read on demand.
+        const planet = agentsByName.get(selected.key), loop = implLoopOf(selected.key);
+        eyebrow.textContent = 'Loop';
+        detailScroll.append(el('h2', 'ag-detail-title', planet ? fullName(planet) : 'Unavailable'));
+        if (planet && loop) {
+          const flow = el('p', 'ag-detail-activity ag-iloop-line', IMPL_STAGES.map(name => name === (loop.stage === 'done' || loop.stage === 'stuck' ? '' : loop.stage) ? '[' + name + ']' : name).join(' → ') + (loop.stage === 'done' ? ' → main chat' : loop.stage === 'stuck' ? ' · stuck' : ''));
+          flow.dataset.stage = loop.stage; detailScroll.append(flow);
+          detailScroll.append(el('p', 'ag-detail-intro', named(IMPL_STATES, loop.state) + ' · ' + implLoopLine(loop)));
+          const both = [loop.implementer, loop.verifier].filter(Boolean), spent = both.reduce((sum, item) => sum + (Number(item.cost) || 0), 0);
+          cells(detailScroll, [['Stage', loop.stage], ['Round', text(loop.round)], ['Verdict', loop.verdict || '—'], ['Spent', cost(spent)]]);
+          detailScroll.append(el('p', 'ag-detail-intro', [loop.implementer?.agent, loop.implementer?.model, loop.implementer?.effort ? loop.implementer.effort + ' effort' : ''].filter(Boolean).join(' · ')));
+          const sessionRow = (parent, session, role) => {
+            const row = el('div', 'ag-session');
+            row.append(el('div', 'ag-session-title', (session.busy ? '● Active · ' : '') + role + ' · ' + text(session.agent)));
+            row.append(el('div', 'ag-session-meta', [text(session.title), cost(session.cost)].filter(Boolean).join(' · ')), el('div', 'ag-session-meta', text(session.id)));
+            parent.append(row);
+          };
+          const sessions = section(detailScroll, 'Sessions');
+          sessionRow(sessions, loop.implementer, 'Implementer');
+          if (loop.verifier) sessionRow(sessions, loop.verifier, 'Verifier'); else sessions.append(el('p', '', 'No verifier pass yet'));
+          instrSection(detailScroll, loop.implementer.id, 'Instructions · implementer');
+          if (loop.verifier) instrSection(detailScroll, loop.verifier.id, 'Instructions · verifier');
+          if (sessionToOpen(planet)) { const opener = el('button', 'ag-open-session', 'Open session'); opener.type = 'button'; opener.dataset.openSession = planet.name; detailScroll.append(opener); }
+        }
       } else if (selected.type === 'sidechat') {
         eyebrow.textContent = 'Side chat';
         detailScroll.append(el('h2', 'ag-detail-title', 'side chat'));
@@ -6300,13 +6431,15 @@
           detailScroll.append(el('p', 'ag-detail-intro ag-side-about', 'Reads the main chat and task graph and answers only you. It changes nothing.'));
           const line = [info.model, info.spent === null ? '' : sideSpend(info.spent)].filter(Boolean).join(' · ');
           if (line) detailScroll.append(el('p', 'ag-detail-activity ag-side-model', line));
+          instrSection(detailScroll, info.session || '', 'Instructions', true);
           detailScroll.append(chat.el);
           if (sideAction) { sidePanel(); detailScroll.append(side.el); }
         }
       } else if (selected.type === 'agent') {
         eyebrow.textContent = 'Agent';
         if (!agent) { detailScroll.append(el('h2', 'ag-detail-title', 'Unavailable')); return; }
-        detailScroll.append(el('h2', 'ag-detail-title', agent.name));
+        detailScroll.append(el('h2', 'ag-detail-title', fullName(agent)));
+        const planet = typeof agent.role === 'string' && agent.role !== '', planetLoop = planet ? implLoopOf(agent.name) : null;
         const recent = liveOf(agent), words = agent.busy ? liveNow(recent) : '';
         if (words) {
           // "Now: reading a file · 3 s ago", then what it is working on (its cleaned target) on a line of its own, dim and cut short.
@@ -6319,7 +6452,8 @@
         }
         if (recent && recent.recent.length) detailScroll.append(liveList(recent));
         if (agent.about) detailScroll.append(el('p', 'ag-detail-about', text(agent.about)));
-        detailScroll.append(el('p', 'ag-detail-intro', agent.model || '—'));
+        detailScroll.append(el('p', 'ag-detail-intro', (planet ? agent.role + ' · ' : '') + (agent.model || '—')));
+        if (planetLoop) detailScroll.append(el('p', 'ag-detail-activity ag-iloop-line', 'Loop: ' + implLoopLine(planetLoop) + ' · implement → debug → verify'));
         const badges = el('div', 'ag-detail-badges');
         badges.append(el('span', 'ag-badge', agent.busy ? agent.busy + ' active' : 'Idle'));
         if (agent.effort) badges.append(el('span', 'ag-badge', agent.effort + ' effort'));
@@ -6329,14 +6463,11 @@
         // The red dot on its circle (and the "! N" above the graph): what it means for this agent.
         const trouble = attentionAgents().get(agent.name);
         if (trouble) { const line = el('p', 'ag-agent-note ag-attention-note', 'Needs attention: ' + trouble + '. This is the red dot on its circle, counted in the “! N” above the graph.'); line.dataset.kind = 'error'; detailScroll.append(line); }
+        instrSection(detailScroll, chatTarget()?.session?.id || '', 'Instructions', true);
         detailScroll.append(chat.el);
-        agentActions(agent);
-        agentTextSection(agent);
-        skillSection(agent);
-        mcpSection(agent);
-        teamSection(agent);
+        if (!planet) { agentActions(agent); agentTextSection(agent); skillSection(agent); mcpSection(agent); teamSection(agent); }
         if (sessionToOpen(agent)) { const opener = el('button', 'ag-open-session', 'Open session'); opener.type = 'button'; opener.dataset.openSession = agent.name; detailScroll.append(opener); }
-        const record = snapshot.learning?.agents && Object.hasOwn(snapshot.learning.agents, agent.name) ? snapshot.learning.agents[agent.name] : null;
+        const record = !planet && snapshot.learning?.agents && Object.hasOwn(snapshot.learning.agents, agent.name) ? snapshot.learning.agents[agent.name] : null;
         if (record) {
           const past = section(detailScroll, 'Track record');
           cells(past, [['Steps', text(record.steps)], ['First pass', record.first_pass_rate == null ? '—' : Math.round(record.first_pass_rate * 100) + '%'], ['Rounds', record.mean_attempts == null ? '—' : Number(record.mean_attempts).toFixed(1)]]);
@@ -6482,6 +6613,9 @@
     function infoTarget(element) {
       if (!element?.closest || !viewport.contains(element)) return null;
       if (element.closest('[data-learning]')) return { type: 'learning', key: '', origin: element.closest('[data-learning]') };
+      // A stage marker of an implementer's loop (drawn inside its planet's node) opens the loop's details; the planet itself, the agent's.
+      const stageMark = element.closest('[data-iloop-stage]');
+      if (stageMark && nodeLayer.contains(stageMark) && agentsByName.has(stageMark.dataset.iloopPlanet) && implLoopOf(stageMark.dataset.iloopPlanet)) return { type: 'iloop', key: stageMark.dataset.iloopPlanet, origin: stageMark.closest('[data-agent]') || stageMark };
       const node = element.closest('[data-agent]');
       if (node && nodeLayer.contains(node)) return { type: 'agent', key: node.dataset.agent, origin: node };
       const moon = element.closest('[data-sidechat]');

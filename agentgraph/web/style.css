@@ -1053,3 +1053,30 @@
 .agentgraph .ag-bk-step.ag-bk-fail { color: var(--ag-danger); }
 .agentgraph .ag-bk-run .ag-text-button { white-space: normal; text-align: left; overflow-wrap: anywhere; max-width: 100%; }
 .agentgraph .ag-bk .ag-loop-runrow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+/* An implementer's loop on its planet (app.js paintImplLoop): three stage markers (implement, debug, verify), the current one lit,
+   and one line under the name. A finished loop's line to the sun has an arrowhead at the sun's end; a stuck loop is in the attention colour. */
+.agentgraph .ag-iloop-arc { fill: none; stroke: var(--ag-edge); stroke-width: 1.2; opacity: .75; pointer-events: none; }
+.agentgraph .ag-iloop-stage { pointer-events: all; cursor: pointer; }
+.agentgraph .ag-iloop-stage circle { fill: var(--ag-bg); stroke: var(--ag-edge); stroke-width: 1.4; }
+.agentgraph .ag-iloop-stage[data-on="true"] circle { fill: var(--ag-busy-fill); stroke: var(--ag-busy-stroke); stroke-width: 1.6; }
+.agentgraph .ag-iloop[data-stage="done"] .ag-iloop-stage[data-on="true"] circle { fill: var(--ag-flow); stroke: var(--ag-busy-stroke); }
+.agentgraph .ag-iloop[data-stage="stuck"] .ag-iloop-stage[data-on="true"] circle { fill: var(--ag-danger); stroke: var(--ag-danger); }
+.agentgraph .ag-iloop[data-stage="stuck"] .ag-iloop-arc { stroke: var(--ag-danger); }
+.agentgraph .ag-iloop-letter { fill: var(--ag-muted); font-size: 8px; font-weight: 700; pointer-events: none; }
+.agentgraph .ag-iloop-stage[data-on="true"] .ag-iloop-letter, .agentgraph .ag-iloop[data-stage="stuck"] .ag-iloop-stage[data-on="true"] .ag-iloop-letter { fill: var(--ag-busy-ink); }
+.agentgraph .ag-iloop[data-state="waiting"] .ag-iloop-stage[data-on="true"] .ag-iloop-letter { fill: var(--ag-busy-stroke); }
+.agentgraph .ag-iloop[data-state="waiting"] .ag-iloop-stage[data-on="true"] circle { fill: var(--ag-bg); stroke: var(--ag-busy-stroke); stroke-width: 2.2; }
+.agentgraph .ag-edge[data-loop="done"] { stroke: var(--ag-flow); stroke-width: 1.8; opacity: .95; stroke-dasharray: 6 4; }
+.agentgraph .ag-arrow-back { stroke: var(--ag-flow); fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Instructions: the first message a session was given, plain text in a box that scrolls (app.js instrSection). */
+.agentgraph .ag-instr-text { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.45; padding: 8px 10px; border: 1px solid var(--ag-node-stroke); border-radius: 6px; background: var(--ag-paper); color: var(--ag-ink); }
+.agentgraph .ag-instr-text[data-state="wait"] { color: var(--ag-muted); }
+.agentgraph .ag-instr-text[data-state="error"] { color: var(--ag-danger); }
+.agentgraph .ag-iloop-line[data-stage="stuck"] { color: var(--ag-danger); }
+/* The dashes of a finished loop's line run toward the sun (the path starts at the sun: a growing offset moves them back to its start). */
+.agentgraph .ag-edge[data-loop="done"] { animation: ag-iloop-back 1.1s linear infinite; }
+@keyframes ag-iloop-back { to { stroke-dashoffset: 10; } }
+@media (prefers-reduced-motion: reduce) { .agentgraph .ag-edge[data-loop="done"] { animation: none; } }
+.agentgraph[data-ag-motion="none"] .ag-edge[data-loop="done"] { animation: none; }
