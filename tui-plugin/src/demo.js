@@ -149,8 +149,8 @@ export function loopsDocument(base, elapsedMs, nowMs) {
   for (const agent of agents) if (isObject(agent) && /^impl-/.test(agent.name)) Object.assign(agent, { hidden: true, busy: 0, sessions: [] });
   doc.implementer_loops = [];
   LOOP_SAMPLES.forEach(([id, role, task, stage, state, round, verdict, busy], i) => {
-    const short = task.length > 24 ? task.slice(0, 23).trimEnd() + "…" : task;
-    const label = "implementer · " + short;
+    const short = task.length > 20 ? task.slice(0, 19).trimEnd() + "…" : task;
+    const label = "impl · " + short;
     const planet = role + "#" + id;
     const ref = (sid, agentName, title, working) => ({ id: sid, agent: agentName, title, busy: working, model: "Demo model", effort: "high", cost: 0.2, updated: nowSec - 30 });
     const implementer = ref(id, role, task, busy);

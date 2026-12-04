@@ -573,20 +573,27 @@ function roundsOf(graph, name) {
 
 function displayName(agent) {
   const label = typeof agent.label === "string" ? clean(agent.label) : "";
-  if (label) return label; // an implementer session's planet: "implementer · Limiter core"
+  if (label) return label; // an implementer session's planet: "impl · Limiter core"
   const name = clean(agent.name) || "?";
   return agent.group === "council" ? seatName(name) : name;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Implementer loops (`implementer_loops`, WEB_API.md): one row each, "implementer · Limiter core  implement → debug → verify  round 2",
-// the stage it is in highlighted; a loop that is done ends "→ main" (the result went to the main chat), a stuck one is in the danger tone.
+// Implementer loops (`implementer_loops`, WEB_API.md): one row each, as a work loop's row: "impl · Limiter core ↻2  debug" (the ↻ and the
+// round from the second round on, then the stage it is in); a loop that is done has the ✓ mark and "done" (closed), a stuck one the ! mark
+// and "stuck", in the danger tone.
 export const LOOP_STAGES = Object.freeze(["implement", "debug", "verify"]);
-export const STAGE_ARROW = "→";
 export const IMPL_LOOPS_MAX = 6;
 
 function sessionRef(value) {
   return isObject(value) && typeof value.id === "string" && value.id ? { id: value.id, busy: value.busy === true, agent: clean(value.agent) } : null;
+}
+
+// An implementer's name everywhere: `impl · <task>`, the task cut to 20 characters with … (an older back end sends a longer label).
+export const IMPL_TASK = 20;
+export function implName(label, name) {
+  const task = clean(label).replace(/^(implementer|impl)( · )?/, "").trim() || clean(name) || "?";
+  return "impl · " + (task.length > IMPL_TASK ? task.slice(0, IMPL_TASK - 1).trimEnd() + "…" : task);
 }
 
 // The loops of a document, newest first: { planet, name, stage, state, round, verdict, implementer, verifier }.
@@ -596,9 +603,8 @@ export function implLoopsOf(doc) {
     if (!isObject(loop) || typeof loop.planet !== "string" || !loop.planet) continue;
     const implementer = sessionRef(loop.implementer);
     if (!implementer || ![...LOOP_STAGES, "done", "stuck"].includes(loop.stage)) continue;
-    const label = typeof loop.label === "string" ? clean(loop.label) : "";
     out.push({
-      planet: loop.planet, name: label || "implementer · " + (clean(loop.name) || "?"), stage: loop.stage, state: typeof loop.state === "string" ? loop.state : "",
+      planet: loop.planet, name: implName(typeof loop.label === "string" ? loop.label : "", loop.name), stage: loop.stage, state: typeof loop.state === "string" ? loop.state : "",
       round: Math.max(1, Math.floor(Number(loop.round) || 1)), verdict: loop.verdict === "PASS" || loop.verdict === "FAIL" ? loop.verdict : null, implementer, verifier: sessionRef(loop.verifier),
     });
   }
@@ -613,46 +619,26 @@ function loopItem(loop) {
   return { key: `agent:${loop.planet}`, kind: "loop", agent: loop.planet, name: loop.name, hub: false, open: loop.implementer.id, busy: working, briefs };
 }
 
-// The lit stage: done sits on verify (the last one), stuck on the stage it stopped at.
-function litStage(loop) {
-  if (loop.stage === "done") return "verify";
-  if (loop.stage === "stuck") return loop.verdict === "FAIL" ? "debug" : "verify";
-  return loop.stage;
-}
-
-// The stages and the round as spans, in the longest form that fits `room` columns: words, initials, then the lit stage alone.
-// `make(text, role)` makes a span: role "cur" (the lit stage), "dim" (the others, the arrows), "round", "done", "stuck".
+// The loop's tail as spans, in the longest form that fits `room` columns: the loop glyph and round (from the second round, as a
+// work loop's row has it), then the state in a word (the stage while it works, "done", "stuck"); the glyph alone; then nothing.
+// `make(text, role)` makes a span: role "loop" (the glyph and the round), "dim" (the word), "done", "stuck".
 function loopTail(loop, room, make, force = false) {
-  const lit = litStage(loop);
-  const stuck = loop.stage === "stuck";
-  const round = (loop.stage === "done" ? "done" : (stuck ? "stuck · " : "") + "round " + loop.round) + (loop.verdict && loop.stage !== "done" ? " · " + loop.verdict : "");
-  const forms = [
-    () => LOOP_STAGES.map((stage) => stage),
-    () => LOOP_STAGES.map((stage) => stage[0].toUpperCase()),
-    () => [lit],
-  ];
+  const stuck = loop.stage === "stuck", done = loop.stage === "done";
+  const word = done ? "done" : stuck ? "stuck" : loop.stage;
+  const glyph = loop.round >= 2 ? [make(` ${LOOP_MARK}${loop.round}`, "loop")] : [];
+  const forms = [() => [...glyph, make(`  ${word}`, done ? "done" : stuck ? "stuck" : "dim")], () => glyph, () => []];
   for (const form of forms) {
-    const words = form();
-    const spans = [];
-    words.forEach((word, i) => {
-      if (i) spans.push(make(` ${STAGE_ARROW} `, "dim"));
-      spans.push(make(word, LOOP_STAGES[words.length === 1 ? LOOP_STAGES.indexOf(lit) : i] === lit ? (stuck ? "stuck" : "cur") : "dim"));
-    });
-    if (loop.stage === "done") spans.push(make(` ${STAGE_ARROW} main`, "done"));
-    spans.push(make(`  ${round}`, stuck ? "stuck" : "round"));
+    const spans = form();
     if (lineWidth(spans) <= room) return spans;
   }
-  return force ? [make(truncate(round, Math.max(1, room)), stuck ? "stuck" : "round")] : null;
+  return force ? [] : null;
 }
 
 // One loop's lines: one row when it all fits, else the name's row and the stages' row under it (indented).
 // `head` is the row's mark and space; `make(text, role)` as loopTail's, with the roles "name" for the name.
-function loopLines(loop, width, head, make, indent = "  ") {
-  const headW = lineWidth(head);
-  const name = truncate(loop.name, Math.max(4, width - headW));
-  const tail = loopTail(loop, width - headW - displayWidth(loop.name) - 2, make);
-  if (tail) return [[...head, make(loop.name, "name"), make("  ", "dim"), ...tail]];
-  return [[...head, make(name, "name")], [make(indent, "dim"), ...loopTail(loop, width - indent.length, make, true)]];
+function loopLines(loop, width, head, make) {
+  const name = truncate(loop.name, Math.max(4, width - lineWidth(head)));
+  return [[...head, make(name, "name"), ...loopTail(loop, width - lineWidth(head) - displayWidth(name), make, true)]];
 }
 
 // What an agent is on: its busy step's goal, else the title of its busy session.
@@ -1458,7 +1444,7 @@ function calmLayout(snapshot, agents, options, width, now) {
     const mark = live ? MARK_DOT : loop.stage === "done" ? "✓" : stuck ? ATTENTION : MARK_IDLE;
     const markColor = stuck ? CALM.coral : live || loop.stage === "done" ? CALM.peach : CALM.idle;
     const head = [ssp(mark, stuck ? "danger" : live || loop.stage === "done" ? "accent" : "muted", k(markColor)), ssp(" ", "plain")];
-    const make = (text, role) => role === "cur" || role === "done" ? ssp(text, "accent", k(CALM.peach), role === "cur")
+    const make = (text, role) => role === "cur" || role === "done" || role === "loop" ? ssp(text, "accent", k(CALM.peach), role === "cur")
       : role === "stuck" ? ssp(text, "danger", k(CALM.coral), true) : role === "name" ? ssp(text, "plain", k(CALM.ink), true) : ssp(text, "muted", k(CALM.idle));
     loopLines(loop, inner, head, make).forEach((line, n) => rows.push(n ? { line, kind: "misc" } : { line, item: loopItem(loop), kind: "work", extra: "" }));
   });
@@ -1660,7 +1646,7 @@ export function layout(snapshot, options = {}) {
   shownLoops.forEach((loop, i) => {
     const working = loop.state === "working";
     const head = [sp(working ? spinnerGlyph(frame, i + 1) : loop.stage === "done" ? "✓" : loop.stage === "stuck" ? ATTENTION : MARK_IDLE, loop.stage === "stuck" ? "danger" : working || loop.stage === "done" ? "accent" : "muted"), sp(" ", "plain")];
-    const make = (text, role) => sp(text, role === "cur" || role === "done" ? "accent" : role === "stuck" ? "danger" : role === "name" ? "plain" : "muted");
+    const make = (text, role) => sp(text, role === "cur" || role === "done" || role === "loop" ? "accent" : role === "stuck" ? "danger" : role === "name" ? "plain" : "muted");
     loopLines(loop, inner, head, make).forEach((line, n) => rows.push(n ? { line } : { line, item: loopItem(loop) }));
   });
   if (implLoopsOf(snapshot).length > shownLoops.length) rows.push({ line: [sp(`+${implLoopsOf(snapshot).length - shownLoops.length} more loops`, "muted")] });

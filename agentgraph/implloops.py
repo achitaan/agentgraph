@@ -20,8 +20,9 @@ VERIFIER_AGENT = "verifier"
 MAX_ROUNDS = 3          # FAIL rounds before a loop is stuck
 STALL_SECONDS = 600     # a loop between steps this long (neither session working) is stuck
 SHOWN_SECONDS = 1800    # a loop with nothing working is listed this long after its last activity
-LABEL_CAP = 24          # characters of a session's title in a label
+LABEL_CAP = 20          # characters of a session's title in a label
 NAME_CAP = 160
+LABEL_PREFIX = "impl · "
 STAGES = ("implement", "debug", "verify")
 
 _SUFFIX = re.compile(r"\s*\(@[A-Za-z0-9_.-]+ subagent\)\s*$")
@@ -51,9 +52,10 @@ def short(title, cap: int = LABEL_CAP) -> str:
 
 
 def label_of(title) -> str:
-    """How an implementer is named in every view: `implementer · Limiter core`."""
+    """How an implementer is named in every view: `impl · Limiter core` (the task cut to LABEL_CAP characters with `…`; the
+    stage, the round and the spend are in the details only)."""
     name = short(title)
-    return "implementer · " + name if name else "implementer"
+    return LABEL_PREFIX + name if name else "impl"
 
 
 def verified_name(title) -> str | None:

@@ -88,7 +88,7 @@ const REST_MIX = 0.5; // an agent at rest: its group colour half way to the mute
 const DEPTH_MIX = [0.72, 0.6, 0.45, 0.3, 0.15, 0]; // 3D: far to near, toward the muted colour
 const NEEDS_MAX = 3;
 export const NAME_MAX = 12;
-export const LABEL_MAX = 28; // an implementer session's planet: "implementer · Limiter core" (WEB_API.md agents[].label)
+export const LABEL_MAX = 28; // an implementer session's planet: "impl · Limiter core" (WEB_API.md agents[].label)
 const nameOf = (a, max = NAME_MAX) => (typeof a.label === "string" && clean(a.label) ? truncate(clean(a.label), LABEL_MAX) : truncate(clean(a.group === "council" ? seatName(a.name) : a.name) || "?", max));
 const DRAW_MAX_WIDTH = 400; // larger sizes are drawn at this size and padded with blank cells
 const DRAW_MAX_HEIGHT = 200;
@@ -538,6 +538,12 @@ function agentStates(doc, agents) {
     if (loop.state === "stuck") stuck.add(loop.agent);
     if (loop.state === "waiting" || loop.state === "closed") done.add(loop.agent);
   }
+  // An implementer's loop is a work loop on its planet: done is closed, stuck is stuck.
+  for (const loop of list(doc.implementer_loops)) {
+    if (!isObject(loop) || typeof loop.planet !== "string") continue;
+    if (loop.stage === "stuck") stuck.add(loop.planet);
+    if (loop.stage === "done") done.add(loop.planet);
+  }
   for (const n of nodes) {
     if (n.status === "failed" || n.status === "blocked" || n.stalled === true) stuck.add(n.agent);
     if (n.status === "returned" || n.status === "passed") done.add(n.agent);
@@ -558,6 +564,7 @@ function workRounds(doc, name) {
   const graph = isObject(doc.graph) ? doc.graph : null;
   let best = 0;
   for (const loop of list(graph && graph.work_loops)) if (isObject(loop) && loop.agent === name) best = Math.max(best, rounds(loop));
+  for (const loop of list(doc.implementer_loops)) if (isObject(loop) && loop.planet === name) best = Math.max(best, Math.max(1, Math.floor(Number(loop.round) || 1)));
   return best;
 }
 

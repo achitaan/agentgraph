@@ -2,6 +2,7 @@
   'use strict';
   const NS = 'http://www.w3.org/2000/svg';
   const LIST_LIMIT = 200;
+  const SEAT_NEAR = 54, COMPACT_SLOT = 66, COMPACT_IMPL_SLOT = 100, COMPACT_GROUP_GAP = 6, COMPACT_POWERS = [2, 2.6, 3.2, 3.8, 4.4, 5.2], COMPACT_TOP = 90;
   const EDGE = 12, SLOT = 104, GROUP_GAP = 34, SEAT_DISTANCE = 68, MEMBER_DISTANCE = 96, MEMBER_REACH = 40;
   // A full loop's agents sit on a circle of their own: neighbours RING_GAP apart, the circle never under RING_MIN.
   // A narrow canvas has little room beside the picture: there a loop of two or three is a smaller circle (n114).
@@ -20,7 +21,7 @@
   // for its moons' orbits at rest size (n118 ruling 4: .5 with one ring, .75 with each moon's own orbit, the outer ones wider and
   // turned about the vertical: a canvas too small for both gets smaller orbits); the flare's glow (its outer edge in hub radii;
   // swelling to 1.03 it stays inside the spikes' 1.6) and how long the flare takes to die down.
-  const MOON_LAP_MS = 24000, MOON_TILT = 1.1, MOON_GROW = .14, MOON_CLEAR = 8, MOON_DISC = .55, MOON_PICK = 12, MOON_LABEL = 13, MOON_DEPTH = .1, MOON_ROOM = .97, MOON_FLOOR = .86, FLARE_GLOW = 1.5, FLARE_DYING_MS = 700;
+  const MOON_LAP_MS = 24000, MOON_TILT = 1.1, MOON_GROW = .14, MOON_CLEAR = 8, MOON_DISC = .55, MOON_PICK = 12, MOON_LABEL = 13, MOON_DEPTH = .1, MOON_ROOM = .97, MOON_FLOOR = .86, MOON_FLOOR_NARROW = .4, FLARE_GLOW = 1.5, FLARE_DYING_MS = 700;
   let instance = 0;
   // The bottom sheet's height the user dragged to, per positions key, while the page is open (n103 item 7).
   const sheetShares = new Map();
@@ -174,7 +175,12 @@
     return near.concat(near.map(place => place + '+'));
   }
   const LABEL_ALL = labelOrder();
+  // An implementer's name stays under its planet; when the place right under it is not free it may slide along that side (the name's
+  // length times 0.17 to 0.43 either way: "below@-.26") before it is hidden.
+  const LABEL_SLIDES = [.17, .26, .34, .43].flatMap(share => [-share, share].map(by => 'below@' + by));
   function labelBoxAt(item, place, gap, wide) {
+    const slide = /^below@(-?[\d.]+)$/.exec(place);
+    if (slide) { const at = labelBoxAt(item, 'below', gap, wide); return { left: at.left + Number(slide[1]) * item.w, top: at.top }; }
     const dx = Number(item.dx) || 0, far = place.endsWith('+'), name = far ? place.slice(0, -1) : place, g = far ? wide : gap, d = item.r * Math.SQRT1_2;
     if (name === 'above') return { left: item.cx + dx - item.w / 2, top: item.cy - item.r - g - item.h };
     if (name === 'right') return { left: item.cx + item.r + g, top: item.cy - item.h / 2 };
@@ -224,6 +230,7 @@
       let sum = 0;
       for (const other of placed) if (boxMeetsBox(box, other)) sum += 40 + Math.min(box.right, other.right) - Math.max(box.left, other.left);
       for (const chip of chips) if (boxMeetsBox(box, chip)) sum += 40 + Math.min(box.right, chip.right) - Math.max(box.left, chip.left);
+      if (item && item.avoid) for (const chip of item.avoid) if (boxMeetsBox(box, chip)) sum += 40 + Math.min(box.right, chip.right) - Math.max(box.left, chip.left);
       if (outside(box, item)) sum += 400;
       for (const disc of list) {
         if (disc === item || !(disc.r > 0)) continue;
@@ -298,7 +305,7 @@
     const covers = {};
     const bounds = opts.bounds && Number.isFinite(opts.bounds.left) && Number.isFinite(opts.bounds.right) ? opts.bounds : null;
     // A narrow panel: a side that leaves the canvas counts against it like a planet it covers (twice over).
-    CHIP_SIDES.forEach(side => { const box = boxFor(side); covers[side] = planets.reduce((sum, p) => sum + (boxMeetsDisc(box, p) ? 1 : 0), 0) + (bounds && (box.left < bounds.left || box.right > bounds.right || box.top < bounds.top || box.bottom > bounds.bottom) ? 2 : 0); });
+    CHIP_SIDES.forEach(side => { const box = boxFor(side); covers[side] = planets.reduce((sum, p) => sum + (boxMeetsDisc(box, p) ? 1 : 0), 0) + (opts.boxes || []).reduce((sum, other) => sum + (boxMeetsBox(box, other) ? 1 : 0), 0) + (bounds && (box.left < bounds.left || box.right > bounds.right || box.top < bounds.top || box.bottom > bounds.bottom) ? 2 : 0); });
     // Under the sun is where it belongs: another side only while below covers a planet that the other side does not, and back
     // under the sun as soon as that is no worse than where it is (a tie is not a reason to stay away).
     const better = CHIP_SIDES.reduce((best, side) => covers[side] < covers[best] ? side : best, 'below');
@@ -694,7 +701,9 @@
     }
     // What an agent takes up round its centre: its circle, its name and its busy count (top right).
     function extentOf(p) {
-      return { left: Math.min(-p.r - 14, p.labelMin ?? -40), right: Math.max(p.r + 14, p.labelMax ?? 40), top: -p.r - (p.labelUp ? 26 : 16), bottom: p.r + (p.labelUp ? 16 : 28) };
+      // An implementer's planet carries its loop's ring round it and its name under it.
+      const loop = p.looped ? p.r + 13 : 0;
+      return { left: Math.min(-p.r - 14, p.labelMin ?? -40, -loop), right: Math.max(p.r + 14, p.labelMax ?? 40, loop), top: Math.min(-p.r - (p.labelUp ? 26 : 16), -loop), bottom: Math.max(p.r + (p.labelUp ? 16 : 28), loop, loop ? (p.labelBottom ?? 0) + 5 : 0) };
     }
     // What the hub's drawn chip (with its trail) takes up round the hub's centre, on the side it is on now; null when there is none
     // (and in 3D, where it is not drawn).
@@ -958,10 +967,30 @@
     function workLoops() { return snapshot?.graph?.work_loops || []; }
     // The implementer loops (snapshot.implementer_loops, WEB_API.md): an implementer session with its verifier and where it stands. Each
     // is drawn on its implementer's own planet: three stage markers (implement, debug, verify) with the current one lit.
-    const IMPL_REACH = 46, IMPL_SLOT = 132, IMPL_STAGES = ['implement', 'debug', 'verify'], IMPL_STATES = { working: 'Working', waiting: 'Waiting for the main chat', done: 'Done: the result went to the main chat', stuck: 'Stuck' };
+    const IMPL_REACH = 34, IMPL_SLOT = 170, IMPL_STAGES = ['implement', 'debug', 'verify'], IMPL_STATES = { working: 'Working', waiting: 'Waiting for the main chat', done: 'Done: the result went to the main chat', stuck: 'Stuck' };
     function implLoops() { return (Array.isArray(snapshot?.implementer_loops) ? snapshot.implementer_loops : []).filter(loop => loop && typeof loop === 'object' && typeof loop.planet === 'string' && loop.planet && IMPL_STAGES.concat('done', 'stuck').includes(loop.stage)); }
     function implLoopOf(name) { return implLoops().find(loop => loop.planet === name) || null; }
-    function implLoopShort(loop) { return loop.stage === 'done' ? 'done' : (loop.stage === 'stuck' ? 'stuck · ' : '') + 'round ' + (Number(loop.round) || 1); }
+    // An implementer's name everywhere: `impl · <task>`, the task cut to IMPL_TASK characters with … (an older back end sends the longer
+    // label); its stage, round and spend are in the details only.
+    const IMPL_TASK = 20, IMPL_TASK_NARROW = 12, IMPL_SHORT_BELOW = 400;
+    function implName(agent) {
+      const label = typeof agent.label === 'string' ? agent.label : '', task = label.replace(/^(implementer|impl)( · )?/, '').trim() || label;
+      // Under IMPL_SHORT_BELOW px of panel the task is cut to about 12 characters, at a word when there is one ("Middleware…").
+      const narrow = root.clientWidth > 0 && root.clientWidth < IMPL_SHORT_BELOW, cap = narrow ? IMPL_TASK_NARROW : IMPL_TASK;
+      if (task.length <= cap) return 'impl · ' + task;
+      let cut = task.slice(0, cap - 1);
+      if (narrow && task[cap - 1] !== ' ' && cut.includes(' ') && cut.lastIndexOf(' ') >= 4) cut = cut.slice(0, cut.lastIndexOf(' '));
+      return 'impl · ' + cut.trimEnd() + '…';
+    }
+    // An implementer's loop is drawn as a work loop (the ring round its planet, updateWorkLoops): implement, debug and verify are
+    // working (live while one of its sessions works), done is closed, stuck is stuck.
+    // How wide an implementer's name is, about (layout runs before the names are drawn).
+    const implLabelWidth = agent => 6.3 * implName(agent).length + 6;
+    const implRingState = loop => loop.stage === 'done' ? 'closed' : loop.stage === 'stuck' ? 'stuck' : 'working';
+    function implRings() {
+      return implLoops().filter(loop => shownAgents.has(loop.planet)).map(loop => ({ agent: loop.planet, iloop: loop, state: implRingState(loop), rounds: Number(loop.round) || 1,
+        active: implRingState(loop) === 'working' && !!(loop.implementer?.busy || loop.verifier?.busy) }));
+    }
     function implLoopLine(loop) {
       const word = loop.stage === 'done' ? 'done' : loop.stage === 'stuck' ? 'stuck' : loop.stage;
       return word + ' · round ' + (Number(loop.round) || 1) + (loop.verdict && loop.stage !== 'done' ? ' · last ' + loop.verdict : '');
@@ -1080,8 +1109,8 @@
     }
     // An implementer session's planet carries its own label ("implementer · Limiter core": snapshot agents[].label); a council seat
     // drops its prefix; every other agent is its name.
-    function displayName(agent) { return typeof agent.label === 'string' && agent.label ? agent.label : agent.parent ? agent.name.replace(/^councillor-/, '') : agent.name; }
-    function fullName(agent) { return typeof agent.label === 'string' && agent.label ? agent.label : agent.name; }
+    function displayName(agent) { return typeof agent.label === 'string' && agent.label ? (agent.loop && implLoopOf(agent.name) ? implName(agent) : agent.label) : agent.parent ? agent.name.replace(/^councillor-/, '') : agent.name; }
+    function fullName(agent) { return typeof agent.label === 'string' && agent.label ? (agent.loop && implLoopOf(agent.name) ? implName(agent) : agent.label) : agent.name; }
     // Groups from the structure folder (structure.teams): a lead and the agents that report to it.
     function structureTeams() {
       return (snapshot?.structure?.teams || []).filter(team => team && typeof team.id === 'string' && typeof team.lead === 'string' && Array.isArray(team.members))
@@ -1429,11 +1458,11 @@
     }
     function perimeter(a, b) { return Math.PI * (3 * (a + b) - Math.sqrt((3 * a + b) * (a + 3 * b))); }
     // Points by distance travelled round an ellipse, clockwise from the top.
-    function ellipse(rx, ry) {
-      const steps = 360, points = [{ s: 0, x: 0, y: -ry }];
+    function ellipse(rx, ry, power = 2) {
+      const steps = 360, points = [{ s: 0, x: 0, y: -ry }], across = power === 2 ? Math.cos : t => Math.sign(Math.cos(t)) * Math.abs(Math.cos(t)) ** (2 / power), down = power === 2 ? Math.sin : t => Math.sign(Math.sin(t)) * Math.abs(Math.sin(t)) ** (2 / power);
       let length = 0;
       for (let i = 1; i <= steps; i++) {
-        const t = -Math.PI / 2 + i * Math.PI * 2 / steps, x = rx * Math.cos(t), y = ry * Math.sin(t), last = points[i - 1];
+        const t = -Math.PI / 2 + i * Math.PI * 2 / steps, x = rx * across(t), y = ry * down(t), last = points[i - 1];
         length += Math.hypot(x - last.x, y - last.y);
         points.push({ s: length, x, y });
       }
@@ -1448,9 +1477,9 @@
     // Seats sit evenly on a circle round their lead; no seat lands on the
     // lead's own label, which is straight below it.
     // A group's members (full-size agents with names) sit further out, on the same kind of circle.
-    function seatOffsets(count, members = false) {
+    function seatOffsets(count, members = false, near = false) {
       const distance = members ? (count > 1 ? Math.max(MEMBER_DISTANCE, 46 / Math.sin(Math.PI / count)) : MEMBER_DISTANCE)
-        : count > 1 ? Math.max(SEAT_DISTANCE, 31 / Math.sin(Math.PI / count)) : SEAT_DISTANCE;
+        : count > 1 ? Math.max(near ? SEAT_NEAR : SEAT_DISTANCE, 31 / Math.sin(Math.PI / count)) : (near ? SEAT_NEAR : SEAT_DISTANCE);
       const start = -Math.PI / 2 + (count % 2 ? 0 : Math.PI / count);
       return Array.from({ length: count }, (_, i) => ({ dx: Math.cos(start + i * Math.PI * 2 / count) * distance, dy: Math.sin(start + i * Math.PI * 2 / count) * distance, distance }));
     }
@@ -1501,14 +1530,16 @@
       const listed = snapshot?.structure?.source === 'folder' ? (snapshot.groups || []).map(group => group.id).filter(id => keys.includes(id)) : null;
       const order = listed ? listed.slice(1) : ['decide', 'build', 'verify', 'understand'];
       const lead = listed ? listed.slice(0, 1) : keys.filter(key => !order.includes(key)).sort((a, b) => Number(b === 'council') - Number(a === 'council') || String(a).localeCompare(String(b)));
-      const slot = compact ? 100 : SLOT;
+      // With implementer loops on a canvas narrower than IMPL_NAME_FROM the picture is packed tighter, so that it fits the canvas (see `power` below).
+      const tight = compact && root.clientWidth < IMPL_NAME_FROM && agents.some(a => implLoopOf(a.name));
+      const slot = compact ? (tight ? COMPACT_SLOT : 100) : SLOT, gapBetween = tight ? COMPACT_GROUP_GAP : GROUP_GAP;
       const groups = [...lead, ...order.filter(key => keys.includes(key)), ...(listed ? keys.filter(key => !listed.includes(key)).sort() : [])].map(key => {
         const units = ring.filter(a => a.group === key).sort((a, b) => a.name.localeCompare(b.name)).map(agent => {
-          const seats = seatsOf.get(agent.name) || [], members = seats.some(seat => orbit.has(seat.name)), offsets = seatOffsets(seats.length, members);
+          const seats = seatsOf.get(agent.name) || [], members = seats.some(seat => orbit.has(seat.name)), offsets = seatOffsets(seats.length, members, tight);
           // An implementer's planet carries its loop's markers (IMPL_REACH round its centre) and a long name: it takes a wider slot,
           // so two never overlap or stand on one another.
-          const looped = !seats.length && !!implLoopOf(agent.name), reach = seats.length ? offsets[0].distance + (members ? MEMBER_REACH : 19) : looped ? IMPL_REACH : 23;
-          return { agent, seats, members, offsets, reach, width: seats.length ? Math.max(slot, 2 * reach + 34) : looped ? Math.max(slot, IMPL_SLOT) : slot };
+          const looped = !seats.length && !!implLoopOf(agent.name), reach = seats.length ? offsets[0].distance + (members ? MEMBER_REACH : 19) : looped ? IMPL_REACH : 23, labelW = looped ? implLabelWidth(agent) : 0;
+          return { agent, seats, members, offsets, reach, looped, labelW, width: seats.length ? Math.max(slot, 2 * reach + (tight ? COMPACT_GROUP_GAP : 34)) : looped ? Math.max(slot, compact ? COMPACT_IMPL_SLOT : IMPL_SLOT) : slot };
         });
         return { key, units, width: units.reduce((sum, unit) => sum + unit.width, 0) };
       });
@@ -1516,9 +1547,11 @@
       // first and last groups do not close up.
       if (!lead.length && groups.length > 2) groups.unshift({ key: '', units: [], width: slot });
       const depth = Math.max(0, ...groups.flatMap(group => group.units.map(unit => unit.seats.length ? unit.reach : 0)));
-      const filled = groups.reduce((sum, group) => sum + group.width, 0), needed = filled + groups.length * GROUP_GAP;
+      const filled = groups.reduce((sum, group) => sum + group.width, 0), needed = filled + groups.length * gapBetween;
       // A narrow canvas is short above its sheet: the oval is as flat as the council's seats allow (n103).
       const least = 38 + (depth ? depth + (compact ? 24 : 64) : (compact ? 64 : 104));
+      let power = 2;
+      const lengthOf = (a, b) => tight ? ellipse(a, b, power).length : perimeter(a, b);
       const grow = fits => { let low = least, high = least + needed; for (let i = 0; i < 32; i++) { const middle = (low + high) / 2; if (fits(middle)) high = middle; else low = middle; } return high; };
       let rx, ry;
       if (compact) {
@@ -1526,8 +1559,24 @@
         // size (names either side) and is as flat as that allows.
         const narrowness = READABLE_FULL / READABLE; // 1 from 360 px up, more as the panel gets narrower
         rx = Math.max(60, (rect.width - 4) / READABLE / 2 - 50 - 80 * (1 - 1 / narrowness));
-        ry = least;
-        if (perimeter(rx, ry) < needed) ry = grow(value => perimeter(rx, value) >= needed);
+        // The oval is as round as the canvas's height allows: when the whole picture would be taller than the closed
+        // canvas at the smallest readable size, the track squares off (a rounder-cornered box: more length for the
+        // same width and height) step by step instead of the picture growing taller (the first that fits, else the
+        // squarest). Each unit's reach up and down (its circle, its loop's markers and its name) is measured at the places
+        // it would have on the track.
+        const reachUp = unit => unit.looped ? IMPL_REACH + 4 : (unit.seats.length ? unit.reach : Math.max(unit.reach, 39)) + 6, reachDown = unit => unit.looped ? IMPL_REACH + 26 : (unit.seats.length ? unit.reach : Math.max(unit.reach, 51)) + 6;
+        const spanOf = track => {
+          const sweep = clamp((track.length - groups.length * gapBetween) / (filled || 1), 1, 1.25), between = groups.length ? (track.length - filled * sweep) / groups.length : 0;
+          let top = 0, bottom = 0, along = groups.length ? -groups[0].width * sweep / 2 : 0;
+          groups.forEach(group => { group.units.forEach(unit => { const width = unit.width * sweep, y = track.at(along + width / 2).y; along += width; top = Math.min(top, y - reachUp(unit)); bottom = Math.max(bottom, y + reachDown(unit)); }); along += between; });
+          return Math.max(bottom, 60) - Math.min(top, -60);
+        };
+        const room = (full - COMPACT_TOP - 8) / READABLE;
+        for (const next of tight ? COMPACT_POWERS : [2]) {
+          power = next; ry = least;
+          if (lengthOf(rx, ry) < needed) ry = grow(value => lengthOf(rx, value) >= needed);
+          if (spanOf(ellipse(rx, ry, power)) <= room) break;
+        }
         // A tall panel is used, not left empty: the oval grows into spare height above the sheet.
         ry = Math.max(ry, Math.min(rx * 2.2 * narrowness * narrowness, canvasHeight / 2 * narrowness - Math.max(depth + 34, 96)));
       } else {
@@ -1548,7 +1597,7 @@
         ry = oval(shape);
         rx = shape * ry;
       }
-      const path = ellipse(rx, ry), spread = clamp((path.length - groups.length * GROUP_GAP) / (filled || 1), 1, 1.25);
+      const path = ellipse(rx, ry, tight ? power : 2), spread = clamp((path.length - groups.length * gapBetween) / (filled || 1), 1, 1.25);
       groups.forEach(group => { group.units.forEach(unit => { unit.width *= spread; }); group.width *= spread; });
       const gap = groups.length ? (path.length - filled * spread) / groups.length : 0;
       const seeds = new Map();
@@ -1557,7 +1606,7 @@
         group.units.forEach(unit => {
           const point = path.at(cursor + unit.width / 2);
           cursor += unit.width;
-          seeds.set(unit.agent.name, { x: point.x, y: point.y, r: unit.seats.length ? 29 : 23, reach: unit.reach, group: unit.agent.group, parent: '', dx: 0, dy: 0 });
+          seeds.set(unit.agent.name, { x: point.x, y: point.y, r: unit.seats.length ? 29 : 23, reach: unit.reach, looped: unit.looped, labelW: unit.labelW, group: unit.agent.group, parent: '', dx: 0, dy: 0 });
           unit.seats.forEach((seat, i) => seeds.set(seat.name, { x: 0, y: 0, r: unit.members ? 23 : 19, reach: unit.members ? 23 : 19, group: seat.group, parent: unit.agent.name, dx: unit.offsets[i].dx, dy: unit.offsets[i].dy }));
         });
         cursor += gap;
@@ -1571,13 +1620,41 @@
         const seat = !!seed.parent && !!saved && Number.isFinite(saved.dx) ? { dx: saved.dx, dy: saved.dy } : {};
         return { name, ...seed, ...seat, ...(pinned ? { x: saved.x, y: saved.y } : {}), pinned, still: pinned || name === hubName };
       });
-      const bodies = targets.filter(target => !target.parent), limit = body => Math.max(0, rect.width / 2 * READABLE_FULL / READABLE - body.reach - EDGE);
+      const bodies = targets.filter(target => !target.parent), limit = body => Math.max(0, rect.width / 2 * READABLE_FULL / READABLE - (body.looped ? Math.max(body.reach + EDGE, body.labelW / 2 + 6) : body.reach + EDGE));
+      // What a planet takes up with its name: its ring and its name under it (an implementer's name is long, and shifted inward by
+      // measureLabels when the planet is near a side of the canvas); the others as a circle with their name's width.
+      const sideRoom = () => rect.width / 2 / (compact ? READABLE : 1);
+      const footprint = body => {
+        if (body.box) return body.box;
+        if (body.name === hubName) return { left: body.x - 124, right: body.x + 124, top: body.y - 46, bottom: body.y + 122 }; // (the sun, its name and its chip under it)
+        if (!body.looped) return { left: body.x - Math.max(body.reach, 46), right: body.x + Math.max(body.reach, 46), top: body.y - body.reach - 4, bottom: body.y + body.reach + 22 };
+        const half = body.labelW / 2 + 3, room = Math.max(0, sideRoom() - half - 6), shift = compact ? clamp(body.x, -room, room) - body.x : 0, cx = body.x + shift;
+        return { left: Math.min(body.x - body.reach - 2, cx - half), right: Math.max(body.x + body.reach + 2, cx + half), top: body.y - body.reach - 2, bottom: body.y + body.reach + 24 };
+      };
+      // The controls (fit, 3D, menu) lie over the canvas's lower right corner and the figures over its top: with implementer loops on a
+      // narrow canvas the corner is kept clear, as a still box the planets are pushed away from (about where the picture's own
+      // corner is: the track's bottom).
+      const corner = tight ? { name: '', x: 0, y: 0, reach: 0, looped: true, still: true, box: { left: rect.width / 2 / READABLE - 150 / READABLE, right: rect.width / 2 / READABLE + 6, top: ry + IMPL_REACH + 26 - 56 / READABLE, bottom: ry + IMPL_REACH + 60 } } : null;
+      const crowd = corner ? [...bodies, corner] : bodies;
       const settle = () => {
-        for (let iteration = 0; iteration < 80; iteration++) {
+        for (let iteration = 0; iteration < 200; iteration++) {
           let moved = false;
-          for (let i = 0; i < bodies.length; i++) for (let j = i + 1; j < bodies.length; j++) {
-            const a = bodies[i], b = bodies[j], room = a.reach + b.reach + 18;
+          for (let i = 0; i < crowd.length; i++) for (let j = i + 1; j < crowd.length; j++) {
+            const a = crowd[i], b = crowd[j], room = a.reach + b.reach + (tight ? 10 : 18);
             if (a.still && b.still) continue;
+            // An implementer's planet keeps the room for its name under it: the box of its ring and its name stays clear of every other planet's.
+            if (a.looped || b.looped) {
+              const fa = footprint(a), fb = footprint(b), ox = Math.min(fa.right, fb.right) - Math.max(fa.left, fb.left) + 4, oy = Math.min(fa.bottom, fb.bottom) - Math.max(fa.top, fb.top) + 4;
+              if (ox <= 0 || oy <= 0) continue;
+              // Along the axis it overlaps least, unless the canvas leaves no room for the one that moves that way.
+              const side = Math.sign(b.x - a.x) || 1, share = !a.still && !b.still ? .5 : 1;
+              const roomX = compact && ((!a.still && Math.abs(a.x - side * ox * share) > limit(a) + .5) || (!b.still && Math.abs(b.x + side * ox * share) > limit(b) + .5));
+              const alongY = (oy <= ox || roomX) && !a.box && !b.box, sign = alongY ? Math.sign(b.y - a.y) || 1 : side, push = (alongY ? oy : ox) * share;
+              if (!a.still) { if (alongY) a.y -= sign * push; else a.x -= sign * push; }
+              if (!b.still) { if (alongY) b.y += sign * push; else b.x += sign * push; }
+              moved = true;
+              continue;
+            }
             let dx = b.x - a.x, dy = b.y - a.y, distance = Math.hypot(dx, dy);
             if (distance >= room) continue;
             if (distance < .001) { dx = 0; dy = 1; distance = 1; }
@@ -1804,6 +1881,7 @@
         // The name's height, for lines that keep clear of it.
         const box = label.getBBox(); Object.assign(point, { labelLeft: box.x, labelRight: box.x + box.width + amount, labelTop: box.y, labelBottom: box.y + box.height, labelShift: shift });
       });
+      point.looped = !!node.dataset.iloop;
       const changed = Math.abs((point.labelMin ?? 0) - low) > .1 || Math.abs((point.labelMax ?? 0) - high) > .1;
       point.labelMin = low; point.labelMax = high; point.labelWidth = Math.max(-low, high);
       return changed;
@@ -1814,7 +1892,18 @@
     // lines (obstaclesFor) the places the names really have (p.placedBox). Run with each drawing of the lines (updateEdges).
     const LABEL_PAD = 3, LABEL_HOLD = 300, LABEL_GAP = 2, SIDE_KEY = '\u0000side';
     const labelSizes = new Map(), labelState = new Map();
-    let labelChip = null, labelTimer = null, labelHover = '', labelFocus = '';
+    let labelChip = null, labelTimer = null, labelHover = '', labelFocus = '', chipMoved = false, chipRefitting = false;
+    // The chip moved to another side of the sun: the picture's bounds changed (chipReach), so the narrow view's fit and pan
+    // limits are taken again: an automatic view is fitted again, a view the user placed is only brought back when none of the
+    // picture is left in view (n114).
+    function chipRefit() {
+      chipMoved = false;
+      if (chipRefitting || arrangement !== 'compact' || orbit.shown || !camera.initialized || !positions.size) return;
+      chipRefitting = true;
+      try {
+        if (camera.own) { holdPan(); transform(); } else { fitView(false); reveal(); }
+      } finally { chipRefitting = false; }
+    }
     function labelSize(label, kind) {
       const key = kind + '\n' + label.textContent;
       let size = labelSizes.get(key);
@@ -1841,6 +1930,9 @@
     function labelsPlace() {
       if (!snapshot || !nodes.size) return;
       const now = performance.now(), in3d = !!(orbit.shown && orbit.view), calm = reducedMotion();
+      // In a panel narrower than 360 px the 3D names are drawn at the size they have in 2D (the camera's scale, never under the width's
+      // floor): they do not grow with the depth of their planet (`s`), which would crowd the planets of the small figure.
+      const flat3d = in3d && READABLE < READABLE_FULL;
       const things = [];
       nodes.forEach((node, name) => {
         const p = positions.get(name), label = node.querySelector(':scope > .ag-agent-name');
@@ -1862,12 +1954,18 @@
         const s = hubThing.s, top = Number(chipGroup.dataset.boxTop), bottom = Number(chipGroup.dataset.boxBottom);
         const discs = things.filter(t => t !== hubThing).map(t => ({ cx: t.p.x, cy: t.p.y, r: (t.p.r + 3) * t.s }));
         if (moon) discs.push({ cx: pose.x, cy: pose.y, r: (SIDE_R + 3) * pose.scale });
-        const chip = placeChip({ cx: hub.x, cy: hub.y, r: hub.r, s, top, bottom, width: Number(chipGroup.dataset.boxW) }, discs, { now, hold: LABEL_HOLD, prev: labelChip, bounds: narrowBounds() });
+        // The names of the implementers' planets (under their planets) count against a side of the sun as a planet does.
+        const names = things.filter(t => t.node.dataset.iloop).flatMap(t => {
+          const size = labelSize(t.label, t.kind); if (!size) return [];
+          const w = (size.w + 2 * LABEL_PAD) * (flat3d ? 1 : t.s), h = (size.h + LABEL_PAD) * (flat3d ? 1 : t.s), left = t.p.x + (Number(t.p.labelShift) || 0) * (flat3d ? 1 : t.s) - w / 2, top = t.p.y + ((t.p.r + 9) * t.s + 1) + LABEL_GAP;
+          return [{ left, right: left + w, top, bottom: top + h }];
+        });
+        const chip = placeChip({ cx: hub.x, cy: hub.y, r: hub.r, s, top, bottom, width: Number(chipGroup.dataset.boxW) }, discs, { now, hold: LABEL_HOLD, prev: labelChip, bounds: narrowBounds(), boxes: names });
         labelChip = chip;
         chipWaits = chip.since !== null;
         const want = chip.dx || chip.dy ? 'translate(' + chip.dx.toFixed(2) + ' ' + chip.dy.toFixed(2) + ')' : '';
         if ((chipGroup.getAttribute('transform') || '') !== want) { if (want) chipGroup.setAttribute('transform', want); else chipGroup.removeAttribute('transform'); }
-        chipGroup.dataset.side = chip.side;
+        if (chipGroup.dataset.side !== chip.side) { chipGroup.dataset.side = chip.side; chipMoved = true; }
         chips.push({ left: chip.box.left, right: chip.box.right, top: chip.box.top, bottom: chip.box.bottom });
         chipLayer.querySelector(':scope > .ag-live')?.remove();
       } else { labelChip = null; chipLayer.querySelector(':scope > .ag-live')?.remove(); }
@@ -1877,11 +1975,12 @@
         const { node, p, s } = t, busy = node.dataset.busy !== '0' && node.dataset.busy !== undefined, needs = node.dataset.attention === 'true';
         const chosen = (selected?.type === 'agent' && selected.key === t.id) || labelHover === t.id || labelFocus === t.id;
         const seat = !!p.parent && t.id !== hubName;
-        const tier = t.id === hubName ? 0 : needs ? 1 : busy ? 2 : chosen ? 3 : seat ? 5 : 4;
+        const tier = t.id === hubName ? 0 : needs ? 1 : node.dataset.iloop ? 1.5 : busy ? 2 : chosen ? 3 : seat ? 5 : 4;
         const core = ((Number(p.r) || 0) + (node.dataset.iloop ? IMPL_REACH - 25 : 0)) * s, extra = costExtra(node);
-        return { id: t.id, extra, w: (size.w + extra + 2 * LABEL_PAD) * s, h: (size.h + LABEL_PAD) * s, asc: (size.asc + LABEL_PAD / 2) * s, cx: p.x, cy: p.y, r: core + (t.id === hubName ? 0 : (node.dataset.iloop ? 1 : 4) * s), cr: core, z: t.z, tier, forced: chosen || needs, asked: chosen, claim: t.id === hubName, dx: (Number(p.labelShift) || 0) * s,
+        const ls = flat3d ? 1 : s;
+        return { id: t.id, extra, w: (size.w + extra + 2 * LABEL_PAD) * ls, h: (size.h + LABEL_PAD) * ls, asc: (size.asc + LABEL_PAD / 2) * ls, cx: p.x, cy: p.y, r: core + (t.id === hubName ? 0 : (node.dataset.iloop ? 1 : 4) * s), cr: core, z: t.z, tier, forced: chosen || (needs && !node.dataset.iloop && !(in3d && root.clientWidth < 520)), asked: chosen, claim: t.id === hubName, dx: (Number(p.labelShift) || 0) * ls,
           // The orchestrator's name has the spot under it. A seat above its lead has its name above it first (in 2D, where that is where the layout put it).
-          places: t.id === hubName ? ['below'] : !in3d && p.labelUp ? labelOrder(['above', 'below', 'right', 'left']) : node.dataset.iloop ? labelOrder(['below', 'right', 'left', 'above']) : undefined, prev: labelState.get(t.id), size,
+          places: t.id === hubName ? ['below'] : !in3d && p.labelUp ? labelOrder(['above', 'below', 'right', 'left']) : node.dataset.iloop ? ['below', ...LABEL_SLIDES] : undefined, prev: labelState.get(t.id), size,
           // An implementer's name is long: in a view wide enough for no bounds it still stays inside the canvas sideways.
           bounds: node.dataset.iloop && !in3d && viewport.clientWidth > 0 ? (narrowBounds() ||  { left: -camera.x / (camera.scale || 1) - LABEL_PAD, top: -Infinity, right: (viewport.clientWidth - camera.x) / (camera.scale || 1) + LABEL_PAD, bottom: Infinity }) : undefined };
       }).filter(Boolean);
@@ -1893,6 +1992,9 @@
       }
       // In 3D a name stays inside the canvas (the fit leaves room for it below its planet, not beside it).
       const k = camera.scale || 1, bounds = (in3d || narrowBounds()) && viewport.clientWidth > 0 ? { left: -camera.x / k - LABEL_PAD, top: -camera.y / k - LABEL_PAD, right: (viewport.clientWidth - camera.x) / k + LABEL_PAD, bottom: (viewport.clientHeight - camera.y) / k + LABEL_PAD } : null;
+      // What lies over the canvas (the figures on top, the controls) is an obstacle to an implementer's name as the chip is.
+      const kk = camera.scale || 1, over = viewport.clientWidth > 0 ? coverRects().map(c => ({ left: (c.left - 4 - camera.x) / kk, right: (c.right + 4 - camera.x) / kk, top: (c.top - 4 - camera.y) / kk, bottom: (c.bottom + 4 - camera.y) / kk })) : [];
+      items.forEach(item => { if (things.find(t => t.id === item.id)?.node.dataset.iloop) item.avoid = over; });
       const result = placeLabels(items, { now, hold: LABEL_HOLD, gap: LABEL_GAP, depth: in3d, chips, bounds });
       const seen = new Set();
       items.forEach(item => {
@@ -1902,12 +2004,15 @@
         labelState.set(item.id, found);
         const thing = item.id === SIDE_KEY ? { node: moon, p: { x: pose.x, y: pose.y }, label: moon.querySelector('.ag-side-name'), s: pose.scale } : things.find(t => t.id === item.id);
         const { p, label, s } = thing;
-        const extra = item.extra || 0, x = ((found.x + found.w / 2) - p.x) / s - extra / 2, y = (found.baseline - p.y) / s;
+        // (The 3D names of a narrow panel are drawn at their 2D size: undone from their planet's depth size, `flat`.)
+        const flat = flat3d && item.id !== SIDE_KEY && s > 1.0005, ls = flat ? 1 : s;
+        const extra = item.extra || 0, x = ((found.x + found.w / 2) - p.x) / ls - extra / 2, y = (found.baseline - p.y) / ls;
         const fx = x.toFixed(2), fy = y.toFixed(2);
         if (label.getAttribute('x') !== fx) label.setAttribute('x', fx);
         if (label.getAttribute('y') !== fy) label.setAttribute('y', fy);
         if (extra) costPlace(thing.node, x, item.size.w);
-        if (label.hasAttribute('transform')) label.removeAttribute('transform');
+        const counter = flat ? 'scale(' + (1 / s).toFixed(4) + ')' : '';
+        if (counter) { if (label.getAttribute('transform') !== counter) label.setAttribute('transform', counter); label.dataset.flat = '1'; } else if (label.hasAttribute('transform')) { label.removeAttribute('transform'); delete label.dataset.flat; }
         const shown = found.shown;
         if (calm) label.style.transition = 'none'; else if (label.style.transition) label.style.transition = '';
         // The orchestrator's name is drawn again in the top layer in 3D (nothing, a planet or the side chat's ball, is ever over it).
@@ -1916,7 +2021,7 @@
         if (raise) {
           if (!nameTop) { nameTop = label.cloneNode(true); nameTop.removeAttribute('style'); nameTop.dataset.copy = '1'; chipLayer.append(nameTop); }
           if (nameTop.textContent !== label.textContent) nameTop.textContent = label.textContent;
-          const at = 'translate(' + p.x.toFixed(2) + ' ' + p.y.toFixed(2) + ')' + (s > 1.0005 ? ' scale(' + s.toFixed(4) + ')' : '');
+          const at = 'translate(' + p.x.toFixed(2) + ' ' + p.y.toFixed(2) + ')' + (ls > 1.0005 ? ' scale(' + ls.toFixed(4) + ')' : '');
           if (nameTop.getAttribute('transform') !== at) nameTop.setAttribute('transform', at);
           nameTop.setAttribute('x', fx); nameTop.setAttribute('y', fy);
         } else nameTop?.remove();
@@ -1928,14 +2033,15 @@
         if (shown && !raise) { if (label.style.opacity) label.style.opacity = ''; } else if (label.style.opacity !== '0') label.style.opacity = '0';
         label.dataset.place = found.place; label.dataset.shown = shown ? '1' : '0'; label.dataset.held = found.held ? '1' : '0';
         const costText = thing.node?.querySelector?.(':scope > .ag-agent-cost');
-        if (costText) { const quiet = label.style.opacity === '0' ? '0' : ''; if (costText.style.opacity !== quiet) costText.style.opacity = quiet; if (costText.style.transition !== label.style.transition) costText.style.transition = label.style.transition; }
-        if (item.id !== SIDE_KEY) p.placedBox = shown ? { left: found.x + LABEL_PAD * s - p.x, right: found.x + found.w - LABEL_PAD * s - p.x, top: found.y + LABEL_PAD / 2 * s - p.y, bottom: found.y + found.h - LABEL_PAD / 2 * s - p.y } : null; // (the name's own box: the backing's margin is not an obstacle)
+        if (costText) { if (counter) { if (costText.getAttribute('transform') !== counter) costText.setAttribute('transform', counter); } else if (costText.hasAttribute('transform')) costText.removeAttribute('transform'); const quiet = label.style.opacity === '0' ? '0' : ''; if (costText.style.opacity !== quiet) costText.style.opacity = quiet; if (costText.style.transition !== label.style.transition) costText.style.transition = label.style.transition; }
+        if (item.id !== SIDE_KEY) p.placedBox = shown ? { left: found.x + LABEL_PAD * ls - p.x, right: found.x + found.w - LABEL_PAD * ls - p.x, top: found.y + LABEL_PAD / 2 * ls - p.y, bottom: found.y + found.h - LABEL_PAD / 2 * ls - p.y } : null; // (the name's own box: the backing's margin is not an obstacle)
         else side.placedBox = shown ? { left: found.x, right: found.x + found.w, top: found.y, bottom: found.y + found.h } : null;
       });
       side.disc = moon ? { x: pose.x, y: pose.y, r: (SIDE_R + 3) * pose.scale } : null;
       if (!moon) side.placedBox = null;
       side.chipBox = chips[0] || null;
       labelState.forEach((_, id) => { if (!seen.has(id)) labelState.delete(id); });
+      if (chipMoved) chipRefit();
       if ((result.pending || chipWaits) && !labelTimer) labelTimer = later(() => { labelTimer = null; labelsPlace(); }, LABEL_HOLD + 20);
     }
     // A name asked for (the pointer over a planet, or the focus on it) is shown whatever the room.
@@ -2052,9 +2158,9 @@
         node.classList.toggle('ag-council-lead', council);
         // A group's lead with its members round it is drawn as the council is.
         node.classList.toggle('ag-team-lead', !council && Array.from(positions.values()).some(point => point.parent === agent.name));
-        node.querySelector('.ag-agent-name').textContent = implNarrow() && implLoopOf(agent.name) ? displayName(agent).replace(/^implementer · /, '') : displayName(agent);
-        // Beside its name a planet dims what it has spent; an implementer's loop adds its round first ("round 2 · $0.44").
-        const loopNow = implLoopOf(agent.name), spent = loopNow && implTiny() ? '' : [loopNow ? implLoopShort(loopNow) : '', isHub || (loopNow && implNarrow()) ? '' : liveSpent(agent)].filter(Boolean).join(' · '), costLabel = node.querySelector(':scope > .ag-agent-cost');
+        node.querySelector('.ag-agent-name').textContent = displayName(agent);
+        // Beside its name a planet dims what it has spent (an implementer's stage, round and spend are in its details only).
+        const loopNow = implLoopOf(agent.name), spent = loopNow || isHub ? '' : liveSpent(agent), costLabel = node.querySelector(':scope > .ag-agent-cost');
         if (costLabel.textContent !== '· ' + spent && (spent || costLabel.textContent)) costLabel.textContent = spent ? '· ' + spent : '';
         node.querySelector('title').textContent = flowErrors.get(agent.name) || fullName(agent);
         node.dataset.armed = String(!trailPending && trail.at(-1) === agent.name);
@@ -2063,7 +2169,7 @@
         if (flowAction) node.setAttribute('aria-keyshortcuts', 'Enter Shift+Enter I Shift+F10 ContextMenu C L R Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight Backspace Escape' + writes);
         else if (writes) node.setAttribute('aria-keyshortcuts', writes.trim()); else node.removeAttribute('aria-keyshortcuts');
         node.setAttribute('aria-label', fullName(agent) + (busy ? ', working' + (work ? ', ' + work : '') + (live ? ', ' + (isHub ? live.line : liveNow(live)) : '') : ', idle') + (alerts.has(agent.name) ? ', ' + alerts.get(agent.name) : ''));
-        paintImplLoop(node, agent, p);
+        paintImplLoop(node, agent);
         positionNode(agent.name);
         labelsChanged = measureLabels(node, p) || labelsChanged;
       });
@@ -2073,31 +2179,14 @@
       labelsPlace();
       return labelsChanged;
     }
-    // An implementer's loop on its own planet: a small cycle of three stage markers round it (implement, debug, verify; clockwise
-    // from the lower left) joined by short arcs, the stage it is in lit, and one line under its name: the stage, the round and
-    // the last verdict. A finished loop (stage done) shows a tick on its last marker, and the line from the sun gets an arrowhead
-    // at the sun's end (updateEdges): the result went back to the main chat. A stuck loop is drawn in the attention colour.
-    // Every marker is a right-click target (infoTarget: the loop's details).
-    function paintImplLoop(node, agent, p) {
+    // An implementer's loop: the planet is marked as having one (its stage and state); the loop itself is the work-loop ring round it
+    // (updateWorkLoops). A finished loop (stage done) also gets an arrowhead at the sun's end of the line from the sun (updateEdges):
+    // the result went back to the main chat.
+    function paintImplLoop(node, agent) {
       const loop = implLoopOf(agent.name);
-      let group = node.querySelector(':scope > .ag-iloop');
-      if (!loop) { group?.remove(); delete node.dataset.iloop; delete node.dataset.iloopState; return; }
+      node.querySelector(':scope > .ag-iloop')?.remove();
+      if (!loop) { delete node.dataset.iloop; delete node.dataset.iloopState; return; }
       node.dataset.iloop = loop.stage; node.dataset.iloopState = text(loop.state);
-      const stamp = JSON.stringify([loop.stage, loop.state, loop.round, loop.verdict, p.r]);
-      if (group && group.dataset.stamp === stamp) return;
-      const next = svg('g', { class: 'ag-iloop', 'data-stamp': stamp, 'data-stage': loop.stage, 'data-state': text(loop.state), 'data-iloop-planet': agent.name });
-      const R = p.r + 15, at = deg => [R * Math.cos(deg * Math.PI / 180), R * Math.sin(deg * Math.PI / 180)];
-      const lit = loop.stage === 'done' ? 'verify' : loop.stage === 'stuck' ? (loop.verdict === 'FAIL' ? 'debug' : 'verify') : loop.stage;
-      IMPL_STAGES.forEach((stageName, i) => {
-        const start = 150 + 120 * i, [x1, y1] = at(start + 17), [x2, y2] = at(start + 103);
-        next.append(svg('path', { class: 'ag-iloop-arc', d: 'M ' + x1.toFixed(2) + ' ' + y1.toFixed(2) + ' A ' + R + ' ' + R + ' 0 0 1 ' + x2.toFixed(2) + ' ' + y2.toFixed(2), 'marker-end': 'url(#' + uid + '-loop)' }));
-      });
-      IMPL_STAGES.forEach((stageName, i) => {
-        const [x, y] = at(150 + 120 * i), mark = svg('g', { class: 'ag-iloop-stage', 'data-iloop-stage': stageName, 'data-iloop-planet': agent.name, 'data-on': String(stageName === lit), transform: 'translate(' + x.toFixed(2) + ' ' + y.toFixed(2) + ')' });
-        mark.append(svg('circle', { r: 6.5 }), svg('text', { class: 'ag-iloop-letter', y: .5, 'text-anchor': 'middle', 'dominant-baseline': 'central' }, stageName[0].toUpperCase()), svg('title', {}, stageName + (stageName === lit ? ' (now)' : '')));
-        next.append(mark);
-      });
-      if (group) group.replaceWith(next); else node.append(next);
     }
     // The sun fired up (n119): while the hub itself works, flame spikes round its rim shoot out and draw back, each at its
     // own seeded time (0.6 to 1.6 s; 7 to 12 by its size; at most 0.6 of its radius beyond the rim), and a warm glow
@@ -2519,28 +2608,35 @@
     }
     function updateWorkLoops() {
       const shown = new Set();
-      canvasWorkLoops().forEach(loop => {
+      [...canvasWorkLoops(), ...implRings()].forEach(loop => {
         const p = positions.get(loop.agent);
         if (!p) return;
         shown.add(loop.agent);
+        const mine = loop.iloop || null;
         let view = workLoopViews.get(loop.agent);
-        if (!view) {
-          const group = svg('g', { class: 'ag-work-loop', 'data-work-loop-id': loop.agent, role: 'button', tabindex: 0 });
+        if (!view || !!view.mine !== !!mine) {
+          view?.group.remove();
+          const group = svg('g', { class: 'ag-work-loop', role: 'button', tabindex: 0 });
+          if (mine) group.dataset.iloopRing = loop.agent; else group.dataset.workLoopId = loop.agent;
           const ring = svg('path', { class: 'ag-work-loop-edge', 'data-work-loop': loop.agent }), hit = svg('path', { class: 'ag-line-hit' });
           const title = svg('title'); group.append(hit, ring, title); loopLayer.append(group);
-          view = { group, ring, hit, title, loop }; workLoopViews.set(loop.agent, view);
+          view = { group, ring, hit, title, loop, mine: !!mine }; workLoopViews.set(loop.agent, view);
         }
         view.loop = loop;
+        const planet = shownAgents.get(loop.agent), busy = Number(planet?.busy) || 0, moving = !!loop.active && (!!mine || busy > 0);
         view.group.dataset.loopState = loop.state; view.group.dataset.active = String(!!loop.active);
-        view.group.dataset.moving = String(!!loop.active && shownAgents.get(loop.agent)?.busy > 0);
-        view.group.dataset.quiet = String(['closed', 'idle'].includes(loop.state) && !shownAgents.get(loop.agent)?.busy);
+        view.group.dataset.moving = String(moving);
+        view.group.dataset.quiet = String(['closed', 'idle'].includes(loop.state) && !busy);
+        if (mine) view.group.dataset.stage = mine.stage;
         view.ring.dataset.loopState = loop.state; view.ring.dataset.active = String(!!loop.active);
-        const radius = p.r + 9, open = (Number(shownAgents.get(loop.agent)?.busy) || 0) >= 2 ? .46 : .17, start = -Math.PI / 4 + open, end = -Math.PI / 4 - open;
+        // (In 3D the ring follows its planet's size at its depth.)
+        const depth = orbit.shown && orbit.depth.get(loop.agent)?.s > 1 ? orbit.depth.get(loop.agent).s : 1;
+        const radius = (p.r + 9) * depth, open = busy >= 2 ? .46 : .17, start = -Math.PI / 4 + open, end = -Math.PI / 4 - open;
         view.ring.setAttribute('d', 'M ' + (p.x + radius * Math.cos(start)) + ' ' + (p.y + radius * Math.sin(start)) + ' A ' + radius + ' ' + radius + ' 0 1 1 ' + (p.x + radius * Math.cos(end)) + ' ' + (p.y + radius * Math.sin(end)));
         view.hit.setAttribute('d', view.ring.getAttribute('d'));
         view.ring.setAttribute('marker-end', 'url(#' + uid + (loop.state === 'stuck' ? '-work-stuck' : loop.state === 'closed' ? '-work-closed' : loop.state === 'working' && loop.active ? '-work-live' : '-work') + ')');
-        view.group.setAttribute('aria-label', loop.agent + ', work loop, ' + loop.rounds + (loop.rounds === 1 ? ' round, ' : ' rounds, ') + named(WORK_LOOP_STATES, loop.state));
-        view.title.textContent = loop.agent;
+        view.group.setAttribute('aria-label', (mine && planet ? fullName(planet) : loop.agent) + ', work loop, ' + loop.rounds + (loop.rounds === 1 ? ' round, ' : ' rounds, ') + named(WORK_LOOP_STATES, loop.state) + (mine ? ', ' + mine.stage : ''));
+        view.title.textContent = mine && planet ? fullName(planet) : loop.agent;
       });
       workLoopViews.forEach((view, agent) => { if (!shown.has(agent)) { view.group.remove(); workLoopViews.delete(agent); } });
     }
@@ -2575,8 +2671,8 @@
       });
       workLoopViews.forEach((view, agent) => {
         const review = selected?.type === 'loop' ? loopViews.get(selected.key)?.loop : null;
-        const related = selecting ? selected.key === agent : !!review && [review.worker, review.evaluator].includes(agent);
-        view.group.dataset.related = String(related); view.group.setAttribute('aria-pressed', String(selected?.type === 'work-loop' && selected.key === agent));
+        const related = selecting ? selected.key === agent : selected?.type === 'iloop' ? selected.key === agent : !!review && [review.worker, review.evaluator].includes(agent);
+        view.group.dataset.related = String(related); view.group.setAttribute('aria-pressed', String(selected?.type === (view.mine ? 'iloop' : 'work-loop') && selected.key === agent));
       });
     }
 
@@ -6419,7 +6515,7 @@
         if (planet && loop) {
           const flow = el('p', 'ag-detail-activity ag-iloop-line', IMPL_STAGES.map(name => name === (loop.stage === 'done' || loop.stage === 'stuck' ? '' : loop.stage) ? '[' + name + ']' : name).join(' → ') + (loop.stage === 'done' ? ' → main chat' : loop.stage === 'stuck' ? ' · stuck' : ''));
           flow.dataset.stage = loop.stage; detailScroll.append(flow);
-          detailScroll.append(el('p', 'ag-detail-intro', named(IMPL_STATES, loop.state) + ' · ' + implLoopLine(loop)));
+          detailScroll.append(el('p', 'ag-detail-intro', named(WORK_LOOP_STATES, implRingState(loop)) + ' · ' + (Number(loop.round) || 1) + ((Number(loop.round) || 1) === 1 ? ' round' : ' rounds') + ' · ' + loop.stage + (loop.verdict && loop.stage !== 'done' ? ' · last ' + loop.verdict : '')));
           const both = [loop.implementer, loop.verifier].filter(Boolean), spent = both.reduce((sum, item) => sum + (Number(item.cost) || 0), 0);
           cells(detailScroll, [['Stage', loop.stage], ['Round', text(loop.round)], ['Verdict', loop.verdict || '—'], ['Spent', cost(spent)]]);
           detailScroll.append(el('p', 'ag-detail-intro', [loop.implementer?.agent, loop.implementer?.model, loop.implementer?.effort ? loop.implementer.effort + ' effort' : ''].filter(Boolean).join(' · ')));
@@ -6627,9 +6723,9 @@
     function infoTarget(element) {
       if (!element?.closest || !viewport.contains(element)) return null;
       if (element.closest('[data-learning]')) return { type: 'learning', key: '', origin: element.closest('[data-learning]') };
-      // A stage marker of an implementer's loop (drawn inside its planet's node) opens the loop's details; the planet itself, the agent's.
-      const stageMark = element.closest('[data-iloop-stage]');
-      if (stageMark && nodeLayer.contains(stageMark) && agentsByName.has(stageMark.dataset.iloopPlanet) && implLoopOf(stageMark.dataset.iloopPlanet)) return { type: 'iloop', key: stageMark.dataset.iloopPlanet, origin: stageMark.closest('[data-agent]') || stageMark };
+      // An implementer's loop ring opens the loop's details; the planet itself, the agent's.
+      const iring = element.closest('[data-iloop-ring]');
+      if (iring && loopLayer.contains(iring) && agentsByName.has(iring.dataset.iloopRing) && implLoopOf(iring.dataset.iloopRing)) return { type: 'iloop', key: iring.dataset.iloopRing, origin: iring };
       const node = element.closest('[data-agent]');
       if (node && nodeLayer.contains(node)) return { type: 'agent', key: node.dataset.agent, origin: node };
       const moon = element.closest('[data-sidechat]');
@@ -7537,11 +7633,14 @@
         if (name !== hubName && p.parent && base.has(p.parent)) { if (!orbitIsMoon(name, p)) { if (!seatsOf.has(p.parent)) seatsOf.set(p.parent, []); seatsOf.get(p.parent).push(name); } }
         else leads.push(name);
       });
+      // In a panel under 520 px the figure is fitted by the planets (circle, ring, the name's height under it), not by the width of their
+      // names: it fills the canvas as the 2D fit does, and a name with no room beside the others is hidden (labelsPlace).
+      const narrow3d = root.clientWidth > 0 && root.clientWidth < 520, extent = p => { const e = extentOf(p); return narrow3d ? { ...e, left: -(p.r + 14), right: p.r + 14 } : e; };
       const reach = (name, shrink) => {
-        const p = positions.get(name), l = base.get(name), b = { ...extentOf(p) };
+        const p = positions.get(name), l = base.get(name), b = { ...extent(p) };
         if (name === hubName) { const glow = (Number(p.r) || 0) * 2.4; b.left = Math.min(b.left, -glow); b.right = Math.max(b.right, glow); b.top = Math.min(b.top, -glow); b.bottom = Math.max(b.bottom, glow); }
         (seatsOf.get(name) || []).forEach(seat => {
-          const o = base.get(seat), e = extentOf(positions.get(seat)), dx = (o.x - l.x) * shrink, dy = (o.y - l.y) * shrink;
+          const o = base.get(seat), e = extent(positions.get(seat)), dx = (o.x - l.x) * shrink, dy = (o.y - l.y) * shrink;
           b.left = Math.min(b.left, dx + e.left); b.right = Math.max(b.right, dx + e.right); b.top = Math.min(b.top, dy + e.top); b.bottom = Math.max(b.bottom, dy + e.bottom);
         });
         return b;
@@ -7553,7 +7652,7 @@
       const moonReach = new Map();
       moons?.forEach((ring, lead) => {
         const m = 1 + .15 * MOON_DEPTH, b = { left: 0, right: 0, top: 0, bottom: 0 };
-        ring.names.forEach(moon => { const q0 = positions.get(moon), d0 = orbitDisc(moon), e = { left: Math.min(-d0 - 10, q0.labelMin ?? -40), right: Math.max(d0 + 10, q0.labelMax ?? 40), top: -d0 - 10, bottom: d0 + MOON_LABEL + 5 }; b.left = Math.min(b.left, m * e.left); b.right = Math.max(b.right, m * e.right); b.top = Math.min(b.top, m * e.top); b.bottom = Math.max(b.bottom, m * e.bottom); });
+        ring.names.forEach(moon => { const q0 = positions.get(moon), d0 = orbitDisc(moon), e = { left: narrow3d ? -d0 - 10 : Math.min(-d0 - 10, q0.labelMin ?? -40), right: narrow3d ? d0 + 10 : Math.max(d0 + 10, q0.labelMax ?? 40), top: -d0 - 10, bottom: d0 + MOON_LABEL + 5 }; b.left = Math.min(b.left, m * e.left); b.right = Math.max(b.right, m * e.right); b.top = Math.min(b.top, m * e.top); b.bottom = Math.max(b.bottom, m * e.bottom); });
         moonReach.set(lead, { ...b, radius: ring.radius, orbits: ring.orbits });
       });
       const seen = new Map(leads.map(name => {
@@ -7591,7 +7690,7 @@
       let low = 0, high = 1;
       for (let i = 0; i < 16; i++) { const mid = (low + high) / 2; if (fits(least, mid)) low = mid; else high = mid; }
       // (never under MOON_FLOOR of the rest radius: the figure takes what is left, so the orbits stay readable)
-      const scale = Math.max(low, MOON_FLOOR);
+      const scale = Math.max(low, narrow3d ? MOON_FLOOR_NARROW : MOON_FLOOR);
       return { radius: Math.max(largest(scale), wide * .1), moonScale: scale };
     }
     // The canvas changed size while 3D is shown (the details opened or closed, the pane resized): the figure is fitted
@@ -7671,7 +7770,7 @@
     function orbitNode(node, name) {
       const d = orbit.shown && orbit.depth.get(name), label = node.querySelector(':scope > .ag-agent-name');
       if (d && orbit.moonOf?.has(name)) orbitMoonBody(node, positions.get(name), d);
-      if (label?.hasAttribute('transform')) label.removeAttribute('transform'); // (labelsPlace puts every name where it is free)
+      if (label?.hasAttribute('transform') && label.dataset.flat !== '1') label.removeAttribute('transform'); // (labelsPlace puts every name where it is free)
       if (!d) { if (node.style.opacity) node.style.opacity = ''; return ''; }
       const core = node.querySelector(':scope > .ag-core');
       if (core && name !== hubName) {
@@ -8381,6 +8480,8 @@
       if (ring && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); select('learning', '', ring); return; }
       const moon = event.target.closest('[data-sidechat]');
       if (moon && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); select('sidechat', '', moon); return; }
+      const iring = event.target.closest('[data-iloop-ring]');
+      if (iring && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); select('iloop', iring.dataset.iloopRing, iring); return; }
       const work = event.target.closest('[data-work-loop-id]');
       if (work && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); select('work-loop', work.dataset.workLoopId, work); return; }
       const loop = event.target.closest('[data-loop-id]');

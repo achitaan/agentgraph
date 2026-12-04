@@ -55,12 +55,12 @@ class Words(unittest.TestCase):
         # the match of the `verify:` prefix is not case-sensitive (the name after it is compared as written)
         self.assertEqual(implloops.verified_name("VERIFY: Core"), "Core")
         self.assertEqual(implloops.verified_name("  Verify :Core  "), "Core")
-        self.assertEqual(implloops.label_of("Limiter core"), "implementer · Limiter core")
-        self.assertEqual(implloops.label_of(""), "implementer")
+        self.assertEqual(implloops.label_of("Limiter core"), "impl · Limiter core")
+        self.assertEqual(implloops.label_of(""), "impl")
         long = implloops.label_of("Middleware integration (escalated) for everything")
-        self.assertEqual(long, "implementer · Middleware integration…")
+        self.assertEqual(long, "impl · Middleware integrat…")
         self.assertLessEqual(len(long.split(" · ", 1)[1]), implloops.LABEL_CAP)
-        self.assertEqual(implloops.short("x" * 40), "x" * 23 + "…")
+        self.assertEqual(implloops.short("x" * 40), "x" * 19 + "…")
         self.assertTrue(implloops.is_implementer("impl-hard") and not implloops.is_implementer("verifier"))
 
 
@@ -173,7 +173,7 @@ class Stages(unittest.TestCase):
         self.assertTrue(any(item["state"] == "waiting" for item in loops))
         for item in loops:
             self.assertEqual(set(item), {"id", "name", "label", "planet", "implementer", "verifier", "stage", "round", "verdict", "state", "updated"})
-            self.assertTrue(item["label"].startswith("implementer · "))
+            self.assertTrue(item["label"].startswith("impl · "))
 
 
 class InSnapshot(unittest.TestCase):
@@ -190,7 +190,7 @@ class InSnapshot(unittest.TestCase):
         agents = {a["name"]: a for a in doc["agents"]}
         planets = {name: a for name, a in agents.items() if a.get("role")}
         self.assertEqual(set(planets), {"impl-openai#ses_a", "impl-openai#ses_b"})  # never merged onto one planet
-        self.assertEqual(planets["impl-openai#ses_a"]["label"], "implementer · Limiter core module")
+        self.assertEqual(planets["impl-openai#ses_a"]["label"], "impl · Limiter core module")
         self.assertEqual((planets["impl-openai#ses_a"]["role"], planets["impl-openai#ses_a"]["group"], planets["impl-openai#ses_a"]["busy"],
                           planets["impl-openai#ses_a"]["configured"]), ("impl-openai", "build", 1, False))
         self.assertEqual([s["id"] for s in planets["impl-openai#ses_a"]["sessions"]], ["ses_a"])
