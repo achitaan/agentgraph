@@ -89,7 +89,7 @@ function makeSeatReader(file) {
 
 // the one line for the council: its seats' names, then how to use them
 function seatsText(seats) {
-  return SEATS_PREFIX + " " + seats.join(", ") + ". Probe ONLY these seat names in round 1 and assign them fixed letters Seat A, Seat B, ... for all " + seats.length + " seats.";
+  return SEATS_PREFIX + " " + seats.join(", ") + ". Probe ONLY these seat names in round 1 and assign them fixed letters Seat A, Seat B, ... for all " + seats.length + " seats. If more seats are requested, reuse these seat agents round-robin for more sessions.";
 }
 
 // the hook, for the council: one line last in event.system (unless an entry like it is already there); other agents get nothing

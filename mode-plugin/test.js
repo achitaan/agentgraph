@@ -154,7 +154,7 @@ const cases = {
         other: { haiku: { model: "a/haiku" } } } } }));
     const system = parts(); const event = { agent: "council", system }; h.hook()(event);
     assert.equal(event.system, system); assert.equal(system.length, 3); assert.deepEqual(system.slice(0, 2), parts());
-    assert.deepEqual(system[2], { type: "text", text: "Active council seats: councillor-fable, councillor-neon, councillor-opus-2. Probe ONLY these seat names in round 1 and assign them fixed letters Seat A, Seat B, ... for all 3 seats." });
+    assert.deepEqual(system[2], { type: "text", text: "Active council seats: councillor-fable, councillor-neon, councillor-opus-2. Probe ONLY these seat names in round 1 and assign them fixed letters Seat A, Seat B, ... for all 3 seats. If more seats are requested, reuse these seat agents round-robin for more sessions." });
     for (const word of ["TOPSECRET", "PROMPT-X", "PROMPT-Y", "a/fable", "haiku"]) assert.ok(!JSON.stringify(system).includes(word), word);
     h.hook()(event); assert.equal(system.length, 3, "never twice");
   },
@@ -163,9 +163,9 @@ const cases = {
     const write = (keys) => { fs.writeFileSync(cfg, JSON.stringify({ council: { default_preset: "d", presets: { d: Object.fromEntries(keys.map((k) => [k, { model: "a/b" }])) } } })); bump(cfg); };
     const last = () => { const e = { agent: "council", system: parts() }; h.hook()(e); return e.system.length > 2 ? e.system[2].text : null; };
     assert.equal(last(), null, "no config file: nothing added");
-    write(["fable", "astra"]); assert.match(last(), /^Active council seats: councillor-fable, councillor-astra\. .*for all 2 seats\.$/);
+    write(["fable", "astra"]); assert.match(last(), /^Active council seats: councillor-fable, councillor-astra\. .*for all 2 seats\. If more seats are requested, reuse .* more sessions\.$/);
     write(["fable", "astra", "neon", "opus-2"]); assert.match(last(), /councillor-fable, councillor-astra, councillor-neon, councillor-opus-2\. .*for all 4 seats\./);
-    write(["neon"]); assert.match(last(), /^Active council seats: councillor-neon\. .*for all 1 seats\.$/);
+    write(["neon"]); assert.match(last(), /^Active council seats: councillor-neon\. .*for all 1 seats\. If more seats are requested, reuse .* more sessions\.$/);
     fs.rmSync(cfg); assert.equal(last(), null);
   },
   async "the seat file is read only when its modification time or size changes"() {
@@ -194,7 +194,7 @@ const cases = {
       { council: { default_preset: "d", presets: { d: [] } } }, { council: { default_preset: "d", presets: { d: {} } } }, { council: { default_preset: "__proto__", presets: {} } },
       { council: { default_preset: 5, presets: { d: { a: {} } } } }]) { put(v); assert.equal(last().length, 2, JSON.stringify(v)); }
     put({ council: { default_preset: "d", presets: { d: { "Bad Key": {}, "../x": {}, "-a": {}, UP: {}, "a b": {}, ["k".repeat(65)]: {}, ok: {}, "9-z": {} } } } });
-    assert.equal(last()[2].text, "Active council seats: councillor-ok, councillor-9-z. Probe ONLY these seat names in round 1 and assign them fixed letters Seat A, Seat B, ... for all 2 seats.");
+    assert.equal(last()[2].text, "Active council seats: councillor-ok, councillor-9-z. Probe ONLY these seat names in round 1 and assign them fixed letters Seat A, Seat B, ... for all 2 seats. If more seats are requested, reuse these seat agents round-robin for more sessions.");
     fs.rmSync(cfg); fs.mkdirSync(cfg); assert.equal(last().length, 2);
   },
   async "the seat line and the auto entry go together for the council, and the off switch removes both"() {
@@ -212,6 +212,13 @@ const cases = {
     const h = await harness({ mode: "ask" }); fs.copyFileSync(config, path.join(h.dir, "oh-my-opencode-slim.json"));
     const e = { agent: "council", system: parts() }; h.hook()(e);
     assert.ok(e.system[2].text.startsWith("Active council seats: " + keys.map((k) => "councillor-" + k).join(", ") + "."));
+  },
+  async "the seat line says seat agents may be reused for more sessions, and the council prompt agrees"() {
+    const line = plugin.seatsText(["councillor-a", "councillor-b"]);
+    assert.ok(line.endsWith("If more seats are requested, reuse these seat agents round-robin for more sessions."));
+    assert.ok(line.length < 400);
+    const prompt = fs.readFileSync(path.resolve(__dirname, "..", "config", "oh-my-opencode-slim", "council.md"), "utf8");
+    for (const word of ["A seat is a session, not an agent", "Seats requested: N", "round-robin", "batches of up to 8", "Seat AA", "Design mode", "**Candidates:**", "never shrink it silently"]) assert.ok(prompt.includes(word), word);
   },
   async "the entry is short and says what it must"() {
     assert.ok(AUTO.length < 500); assert.ok(AUTO.includes("AUTO")); assert.ok(AUTO.includes("question tool")); assert.ok(AUTO.includes("destructive/irreversible"));

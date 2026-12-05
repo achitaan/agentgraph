@@ -17,7 +17,7 @@ mode switch in the page). On every turn the plugin's `context` hook reads it:
 ONLY the key names of the active council preset (`council.presets[council.default_preset]` in `oh-my-opencode-slim.json`, beside the mode file;
 names that are not plain ids `^[a-z0-9][a-z0-9-]{0,63}$` are dropped) and adds ONE more entry at the END of `event.system`:
 *Active council seats: councillor-fable, councillor-astra. Probe ONLY these seat names in round 1 and assign them fixed letters Seat A, Seat B,
-... for all 2 seats.* Prompts, models, keys and every other setting are never read out or exposed; the file is checked by modification time and
+... for all 2 seats. If more seats are requested, reuse these seat agents round-robin for more sessions.* (A seat is a session: the council starts N sessions of these agents when N seats are asked for.) Prompts, models, keys and every other setting are never read out or exposed; the file is checked by modification time and
 size like the mode file, and only for the council (other agents cost nothing). No config file, no seats or a damaged file: nothing is added, and
 `council.md` falls back to probing the known seat names.
 
