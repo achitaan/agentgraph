@@ -181,12 +181,6 @@ const byKey = async (ui: Mounted, key: string) => (await elements(ui)).find(e =>
 /** The keys of the buttons and selects the pane shows, in the order drawn. */
 const controls = async (ui: Mounted) => (await elements(ui)).filter(e => e.type === 'Button' || e.type === 'Select').map(e => String(e.props?.key))
 const optionsOf = async (ui: Mounted, key: string) => (((await ui.find({ type: 'Select', key }))?.props.options ?? []) as { value: string; label: string }[]).map(o => [o.value, o.label])
-/** The model buttons of an editable agent's card, in order, and the one marked ● (the card's model). */
-const modelKeys = async (ui: Mounted) => (await elements(ui)).filter(e => e.type === 'Button' && String(e.props?.key).startsWith('model-')).map(e => String(e.props?.key).slice(6))
-const modelNow = async (ui: Mounted) => {
-  const on = (await elements(ui)).find(e => e.type === 'Button' && String(e.props?.key).startsWith('model-') && String(e.props?.label).startsWith('● '))
-  return on ? String(on.props?.label).slice(2) : undefined
-}
 const canvasProps = async (ui: Mounted) => (await ui.find({ type: 'Client', key: CANVAS }))!.props.props as Record<string, unknown>
 
 // ---------------------------------------------------------------- the pane
@@ -281,7 +275,7 @@ test('add: the sheet offers a blank agent, a verifier, a copy of each agent, you
   await w.clock.settle()
   expect(await ui.find({ type: 'Button', key: 'add-blank' })).toBeUndefined()
   expect(await value(ui, 'name')).toBe('agent-1')
-  expect(await modelNow(ui)).toBe('sonnet')
+  expect(await value(ui, 'model')).toBe('sonnet')
   expect(w.saved().nodes.find(n => n.agent === 'agent-1')?.kind).toBe('draft')
   await ui.unmount()
 })
@@ -294,7 +288,7 @@ test('add: the verifier draft has the verifier body and may not write; Save writ
   await w.clock.settle()
   // verifier is the preset's name, so the draft is verifier-2.
   expect(await value(ui, 'name')).toBe('verifier-2')
-  expect(await modelNow(ui)).toBe('opus')
+  expect(await value(ui, 'model')).toBe('opus')
   expect(await value(ui, 'description')).toBe('Checks work against a goal and reports pass or fail, with the evidence for each.')
   expect(String(await value(ui, 'prompt'))).toMatch(/^You are given a goal and the work done for it\./)
   await ui.press({ key: 'save' })
@@ -323,7 +317,7 @@ test('add: a copy of an agent on the canvas, and of one of your agent files, sta
   await ui.select({ key: 'add-copy', value: 'file:reviewer' })
   await w.clock.settle()
   expect(await value(ui, 'name')).toBe('reviewer-2')
-  expect(await modelNow(ui)).toBe('opus')
+  expect(await value(ui, 'model')).toBe('opus')
   await ui.unmount()
 })
 
@@ -343,8 +337,8 @@ test('details: asked for, the picked agent shows in sections; a hand-off picks t
   await isPlain(ui)
   for (const head of ['In the team', 'Build', 'Receives from', 'Spent', 'History']) expect(await ui.find({ type: 'Text', text: head })).toBeUndefined()
   for (const none of ['None', 'Nothing yet', 'No runs yet']) expect(await ui.find({ type: 'Text', text: none })).toBeUndefined()
-  expect(await modelKeys(ui)).toEqual(['haiku', 'sonnet', 'opus', 'fable', 'inherit'])
-  expect(await ui.find({ type: 'Select', key: 'model' })).toBeUndefined()
+  const models = (await ui.find({ type: 'Select', key: 'model' }))!.props.options as { value: string }[]
+  expect(models.map(o => o.value)).toEqual(['opus', 'sonnet', 'haiku', 'fable', 'inherit'])
   expect((await ui.find({ type: 'Button', key: 'out-e1' }))?.props.label).toBe('coder')
   await ui.press({ key: 'out-e1' })
   await w.clock.settle()
@@ -480,12 +474,6 @@ const fieldOf = async (ui: Mounted, key: string) => {
 /** The label above a field: the Input or Select itself straight under it, with its own key and no label of its own. */
 const labelOf = async (ui: Mounted, key: string) => {
   const { label, under } = await fieldOf(ui, key)
-  // The model is a row of Buttons, one for each model, the one in use marked.
-  if (key === 'model') {
-    expect(under[0]?.type).toBe('Box')
-    expect(elementsIn(kidsOf(under[0]!)).every(b => b.type === 'Button' && String(b.props?.key).startsWith('model-'))).toBe(true)
-    return label
-  }
   expect(['Input', 'Select']).toContain(under[0]?.type)
   expect(under[0]?.props?.key).toBe(key)
   expect(under[0]?.props?.label).toBeUndefined()
@@ -527,7 +515,7 @@ test('agent sheet: an agent of yours reads as a settings form: its name, a muted
   expect((kidsOf((await byKey(ui, 'head'))!) as El[]).map(e => e.props?.key)).toEqual(['head-text', 'close'])
   expect((await ui.find({ type: 'Button', key: 'close' }))?.props).toMatchObject({ label: 'Close', role: 'dismiss' })
   expect(await value(ui, 'name')).toBe('planner')
-  expect(await modelNow(ui)).toBe('sonnet')
+  expect(await value(ui, 'model')).toBe('sonnet')
   expect(await value(ui, 'description')).toBe('Plans.')
   expect(await value(ui, 'prompt')).toBe('You are planner.')
   // Each setting, top to bottom, with its label above it in sentence case: no blocks, no slots, no colours.
@@ -543,7 +531,7 @@ test('agent sheet: an agent of yours reads as a settings form: its name, a muted
   expect((await ui.find({ type: 'Button', key: 'loop-self' }))?.props.label).toBe('Repeat until checked')
   expect(await labelOf(ui, 'loop-with')).toBe('Review loop with')
   // The controls in the order of the form.
-  expect((await controls(ui)).filter(k => k.startsWith('model-') || ['group', 'pool', 'up'].includes(k))).toEqual(['model-haiku', 'model-sonnet', 'model-opus', 'model-fable', 'model-inherit', 'group', 'pool', 'up'])
+  expect((await controls(ui)).filter(k => ['model', 'group', 'pool', 'up'].includes(k))).toEqual(['model', 'group', 'pool', 'up'])
   await isPlain(ui)
   // The actions row: Save, Remove and Delete file, the app's own Buttons; no team button (it is in none), no copy.
   const keys = await controls(ui)
@@ -626,10 +614,10 @@ test("agent sheet: a team agent follows its file as it is now: a model changed t
   expect(w.saved().nodes.find(n => n.id === 'n3')?.model).toBe('sonnet')
   // An agent of yours is not changed under you: its model is what you set on its card until you save.
   await detailsOf(ui, w, 'n1')
-  await ui.press({ key: 'model-haiku' })
+  await ui.select({ key: 'model', value: 'haiku' })
   await detailsOf(ui, w, 'n2')
   await detailsOf(ui, w, 'n1')
-  expect(await modelNow(ui)).toBe('haiku')
+  expect(await value(ui, 'model')).toBe('haiku')
   await ui.unmount()
 })
 
@@ -1716,7 +1704,7 @@ test("the desktop's agent card: the plain header and the labels above its fields
   // Each setting under its label, in sentence case.
   for (const [key, words] of [['name', 'Name'], ['model', 'Model'], ['when-n1', 'Pick it when'], ['description', 'Description'], ['prompt', 'Instructions'], ['group', 'Team'], ['pool', 'Run at once'], ['up', 'If stuck, hand to'], ['loop-with', 'Review loop with']]) {
     const [label, field] = elementsIn(kidsOf((await byKey(ui, `${key}-field`))!))
-    expect([textOf(label), label!.props?.color, key === 'model' ? (field!.type === 'Box' ? 'model' : undefined) : field!.props?.key], key).toEqual([words, AG.muted, key])
+    expect([textOf(label), label!.props?.color, field!.props?.key], key).toEqual([words, AG.muted, key])
   }
   await isPlain(ui)
   await inkOnGround(ui)
@@ -1871,16 +1859,15 @@ test('≡ presets: collapsed at first; Balanced, Fast and Max Opus set the model
   await ui.unmount()
 })
 
-test('agent card: the model is a row of Buttons, the one in use marked; a press changes it at once and Save writes it', async ($, on) => {
+test('agent card: the model is a dropdown (only the current model shows until opened); selecting another changes it and Save writes it', async ($, on) => {
   const w = world(on, twoAgents())
   const ui = await pane($, w)
   await detailsOf(ui, w, 'n1')
-  expect(await modelKeys(ui)).toEqual(['haiku', 'sonnet', 'opus', 'fable', 'inherit'])
-  expect(await modelNow(ui)).toBe('sonnet')
-  expect(await labelOfKey(ui, 'model-haiku')).toBe('haiku')
-  await ui.press({ key: 'model-opus' })
+  expect(((await ui.find({ type: 'Select', key: 'model' }))?.props.options as { value: string }[]).map(o => o.value)).toEqual(['opus', 'sonnet', 'haiku', 'fable', 'inherit'])
+  expect(await value(ui, 'model')).toBe('sonnet')
+  await ui.select({ key: 'model', value: 'opus' })
   await w.clock.settle()
-  expect(await modelNow(ui)).toBe('opus')
+  expect(await value(ui, 'model')).toBe('opus')
   await ui.press({ key: 'save' })
   await w.clock.settle()
   expect(w.files.get(`${CONFIG}/agents/planner.md`)).toMatch(/\nmodel: opus\n/)

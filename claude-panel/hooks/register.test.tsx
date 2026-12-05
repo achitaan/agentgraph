@@ -396,13 +396,10 @@ test('2. a double-click adds agent-1 where it was; naming it planner on opus and
   const pic = await picture(ui)
   expect(pic.line(7).slice(7, 14)).toBe('agent-1')
 
-  // The model is a row of Buttons, one for each model, not a dropdown.
-  expect(await ui.find({ type: 'Select', key: 'model' })).toBeUndefined()
-  for (const m of MODELS) expect(await ui.find({ type: 'Button', key: `model-${m}` })).toBeDefined()
+  expect(((await ui.find({ type: 'Select', key: 'model' }))?.props.options as { value: string }[]).map(o => o.value)).toEqual([...MODELS])
   expect([...MODELS]).toEqual(['opus', 'sonnet', 'haiku', 'fable', 'inherit'])
   await ui.input({ key: 'name', text: 'planner' })
-  await ui.press({ key: 'model-opus' })
-  expect((await ui.find({ type: 'Button', key: 'model-opus' }))?.props.label).toBe('● opus')
+  await ui.select({ key: 'model', value: 'opus' })
   await ui.input({ key: 'description', text: 'Plans the work.' })
   await ui.input({ key: 'prompt', text: 'Break the task into steps.' })
   await ui.press({ key: 'save' })

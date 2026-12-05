@@ -2956,7 +2956,7 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
       {isReadOnly ? (
         k.field('model', 'Model', k.value(f.model!, 'model-value', true))
       ) : (
-        k.field('model', 'Model', k.row(...MODEL_ORDER.map(m => k.button(f.model === m ? `● ${m}` : m, () => void ((f.model = m), bump($)), `model-${m}`))))
+        <Select key="model" label="Model" value={f.model} options={MODELS.map(m => ({ value: m, label: m }))} onSelect={v => void ((f.model = v), bump($))} />
       )}
       <Input key={`when-${n.id}`} label="Pick it when" rows={2} value={n.when ?? ''} placeholder="The work Claude Code sends this agent" onSubmit={v => edit($, { t: 'node', id: n.id, when: v.trim().slice(0, WHEN_MAX) })} />
       {!isReadOnly && <Input key="description" label="Description" rows={2} value={f.description} placeholder="What it does, when to use it" onInput={set('description')} onSubmit={set('description')} />}
@@ -4259,9 +4259,6 @@ function chatDetails($: Api, el: El, id: string): RenderNode {
     </Box>
   )
 }
-
-/** The model buttons of an agent's card, and of a preset, in the order a person thinks of them: small to large. */
-const MODEL_ORDER: readonly Model[] = ['haiku', 'sonnet', 'opus', 'fable', 'inherit']
 
 /** What each way of running says it does, under its buttons. */
 const MODE_HINT: Record<ExecMode, string> = {

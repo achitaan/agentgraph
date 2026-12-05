@@ -65,7 +65,7 @@ Maintainers: after editing `hooks/graph.ts`, run `python3 bin/inline-core.py` (a
     **Bring in a team agent** (one of the team's other agents); and under **Add several**, **Your whole setup**, **Your
     agents** (yours and the project's) and **The default team** (the starting team, if you removed some of it).
   - **Details** (asked for on the canvas, or opened by a new draft): the settings of what is picked. For an agent: its
-    name, and under it a muted line with its kind, model and file. Then **Name**, **Model** (a row of buttons, one per model, the one in use marked **●**; Save writes it to the file), **Pick it when**,
+    name, and under it a muted line with its kind, model and file. Then **Name**, **Model** (a dropdown, showing only the current model until opened; Save writes it to the file), **Pick it when**,
     **Description**, **Instructions**, **Team**, **Run at once** and **If stuck, hand to**. Under **Loops**, each loop it
     is in is one line, "Repeat until" a checker "passes, up to" some rounds, with who does the work and who checks under
     it and a button that opens it; **Repeat until checked** and **Review loop with** make new ones. Under **Hands result
