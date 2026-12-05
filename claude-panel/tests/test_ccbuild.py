@@ -549,6 +549,46 @@ def test_an_agent_file_is_not_written_through_a_link_that_leaves_the_structure_f
     assert list(outside.iterdir()) == []
 
 
+def test_a_group_folder_that_is_a_link_to_outside_files_never_has_them_moved_in(fake, tmp):
+    outside = tmp / "outside"
+    outside.mkdir()
+    keep = "outside planner, not the panel's\n"
+    (outside / "planner.md").write_text(keep)
+    folder = ccbuild.structure(fake["req"])
+    try:
+        (folder / "30-build").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("this machine cannot make links")
+    assert ccbuild.placed(folder) == {}
+    graph = {"nodes": [{"id": "n1", "agent": "planner", "kind": "mine", "group": "verify"}], "edges": []}
+    ccbuild.ensure_placed(fake["req"], folder, ["planner"], graph)
+    assert (outside / "planner.md").read_text() == keep
+    assert (folder / "40-verify" / "planner.md").is_file()
+    # A file that is itself a link out of its own group is not moved or replaced through either.
+    (folder / "40-verify" / "coder.md").symlink_to(outside / "planner.md")
+    assert "coder" not in ccbuild.placed(folder)
+    ccbuild.ensure_placed(fake["req"], folder, ["coder"], None)
+    assert (outside / "planner.md").read_text() == keep
+
+
+def test_on_windows_the_cmd_command_is_run_when_it_lies_inside_the_plugin(tmp):
+    root = tmp / "plug"
+    (root / "bin").mkdir(parents=True)
+    (root / "bin" / "agentgraph").write_text("#!/usr/bin/env python3\n")
+    assert ccbuild.command_of(root, windows=True) == root / "bin" / "agentgraph"
+    (root / "bin" / "agentgraph.cmd").write_text("@echo off\n")
+    assert ccbuild.command_of(root, windows=True) == root / "bin" / "agentgraph.cmd"
+    assert ccbuild.command_of(root, windows=False) == root / "bin" / "agentgraph"
+    outside = tmp / "elsewhere.cmd"
+    outside.write_text("@echo off\n")
+    (root / "bin" / "agentgraph.cmd").unlink()
+    try:
+        (root / "bin" / "agentgraph.cmd").symlink_to(outside)
+    except OSError:
+        return
+    assert ccbuild.command_of(root, windows=True) == root / "bin" / "agentgraph"
+
+
 def test_removing_and_restoring_an_agent_never_leaves_the_config_agents_folder_and_its_removed_folder(fake, tmp):
     for bad in ["../x", "a/b", "", "Up", "x" * 80]:
         with pytest.raises(ccbuild.Refused):

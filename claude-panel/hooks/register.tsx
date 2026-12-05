@@ -1457,7 +1457,7 @@ async function redraw($: Api, tries = 4): Promise<void> {
  * a desktop app starts with can lack Homebrew's folder, so its usual places are tried after `python3`.
  */
 export function pythonCandidates(platform: string, env: { AGENTGRAPH_PYTHON?: string } = {}): string[][] {
-  const chosen = (env.AGENTGRAPH_PYTHON ?? '').trim().replace(/^"(.*)"$/, '$1')
+  const chosen = (env.AGENTGRAPH_PYTHON ?? '').trim().replace(/^"(.*)"$/, '$1').trim()
   if (chosen) return [[chosen]]
   if (platform === 'win32') return [['py', '-3'], ['python'], ['python3']]
   return [['python3'], ['/opt/homebrew/bin/python3'], ['/usr/local/bin/python3'], ['python']]
@@ -1465,6 +1465,9 @@ export function pythonCandidates(platform: string, env: { AGENTGRAPH_PYTHON?: st
 
 /** Windows when the environment says so (`OS=Windows_NT`) or the plugin sits at a drive letter; anything else is POSIX. */
 export const platformOf = (os: string | undefined, root: string): string => (os === 'Windows_NT' || /^[A-Za-z]:[\\/]/.test(root) ? 'win32' : 'posix')
+
+/** Whether a failed run is the engine stopping it at its time limit: that process may still be going, so no other Python is started on the same request. */
+const timedOut = (e: unknown) => /time(?:d)?[ -]?out|ETIMEDOUT/i.test(e instanceof Error ? e.message : String(e))
 
 /** Runs bin/ccbuild.py with one request; its answer, or `{ error }`. */
 export async function builder($: Api, request: Record<string, unknown>, timeoutMs = 60000): Promise<Answer> {
@@ -1476,6 +1479,7 @@ export async function builder($: Api, request: Record<string, unknown>, timeoutM
   for (const python of pythonCandidates(platformOf(os, $.plugin.root), { AGENTGRAPH_PYTHON: given })) {
     try {
       const ran = await $.process.run([...python, `${$.plugin.root}/bin/ccbuild.py`], { stdin, timeoutMs })
+      if ((ran as { isTimedOut?: boolean; timedOut?: boolean }).isTimedOut === true || (ran as { timedOut?: boolean }).timedOut === true) throw new Error(`timed out after ${timeoutMs} ms`)
       let doc: Answer | undefined
       try {
         doc = JSON.parse(ran.stdout || '{}') as Answer
@@ -1491,7 +1495,14 @@ export async function builder($: Api, request: Record<string, unknown>, timeoutM
       }
       reasons.push(`${python.join(' ')}: ${ran.stderr.trim().split('\n').pop() || `exited ${ran.exitCode} with no answer`}`)
     } catch (e) {
-      reasons.push(`${python.join(' ')}: ${e instanceof Error ? e.message : String(e)}`)
+      const said = e instanceof Error ? e.message : String(e)
+      if (timedOut(e)) {
+        // It may still be running (a loop start, a sync): asking another Python would do the work twice.
+        const error = `ccbuild ${str(request.op)} took longer than the time allowed (${said})`
+        await log($, [error])
+        return { error }
+      }
+      reasons.push(`${python.join(' ')}: ${said}`)
     }
   }
   const why = given.trim() ? `AGENTGRAPH_PYTHON did not run ccbuild (${reasons.join('; ')})` : `Python 3 was not found (${reasons.join('; ')})`

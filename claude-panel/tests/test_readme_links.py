@@ -1,4 +1,4 @@
-"""The relative links in README.md point at files and folders that exist.
+"""The relative links in README.md (read from the README's own folder) point at files and folders that exist, inside this repository.
 
     uv run --quiet --with pytest python -m pytest -q tests/test_readme_links.py
 """

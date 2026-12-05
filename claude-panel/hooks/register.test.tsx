@@ -5225,6 +5225,8 @@ test('python launcher: AGENTGRAPH_PYTHON is the only candidate when set; on Wind
   expect(pythonCandidates('darwin', { AGENTGRAPH_PYTHON: '' })[0]).toEqual(['python3'])
   expect(pythonCandidates('linux', { AGENTGRAPH_PYTHON: '   ' })[0]).toEqual(['python3'])
   expect(pythonCandidates('win32', { AGENTGRAPH_PYTHON: '  /opt/py/bin/python3  ' })).toEqual([['/opt/py/bin/python3']])
+  expect(pythonCandidates('posix', { AGENTGRAPH_PYTHON: '"  "' })[0]).toEqual(['python3'])
+  expect(pythonCandidates('win32', { AGENTGRAPH_PYTHON: ' " " ' })[0]).toEqual(['py', '-3'])
   expect(pythonCandidates('posix', { AGENTGRAPH_PYTHON: '"C:\\Python 3\\python.exe"' })).toEqual([['C:\\Python 3\\python.exe']])
   expect(platformOf('Windows_NT', '/x')).toBe('win32')
   expect(platformOf(undefined, 'C:\\Users\\x\\plugin')).toBe('win32')
@@ -5304,4 +5306,24 @@ test('python launcher: on Windows the first command is py -3, then python, then 
   })
   expect(await builder(api, { op: 'sync' })).toEqual({ ok: true })
   expect(tried).toEqual([['py', '-3'], ['python'], ['python3']])
+})
+
+test('python launcher: a run that times out is final: no other Python is asked to do the same work again', async () => {
+  const tried: string[] = []
+  const api = launcherApi({}, argv => {
+    tried.push(argv[0]!)
+    throw new Error('process timed out after 60000ms')
+  })
+  const got = await builder(api, { op: 'loop-start' })
+  expect(tried).toEqual(['python3'])
+  expect(got.error).toContain('loop-start')
+  expect(got.error).toContain('took longer')
+  // A result that says it timed out is the same.
+  const flagged: string[] = []
+  const second = launcherApi({}, argv => {
+    flagged.push(argv[0]!)
+    return { exitCode: 143, stdout: '', stderr: '', isTimedOut: true } as never
+  })
+  expect((await builder(second, { op: 'sync' })).error).toContain('took longer')
+  expect(flagged).toEqual(['python3'])
 })

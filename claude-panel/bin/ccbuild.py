@@ -119,6 +119,16 @@ def genuine(root: Path) -> bool:
         return False
 
 
+def command_of(root: Path, windows: bool | None = None) -> Path:
+    """The agentgraph command to run: on Windows `bin/agentgraph.cmd` when the plugin has one (and it lies inside the
+    plugin), else `bin/agentgraph`, which is what every other system runs."""
+    if os.name == "nt" if windows is None else windows:
+        cmd = root / "bin" / "agentgraph.cmd"
+        if cmd.is_file() and within(root, cmd):
+            return cmd
+    return root / "bin" / "agentgraph"
+
+
 def within(root: Path, path: Path) -> bool:
     """Whether `path`, with every link in it followed, lies inside `root`."""
     try:
@@ -161,7 +171,7 @@ def agentgraph(req: dict, args: list[str], *, cwd: str | None = None, timeout: i
     env["AGENTGRAPH_PANEL_RUN"] = "1"
     try:
         done = subprocess.run(
-            [str(root / "bin" / "agentgraph"), *args, "--structure", str(structure(req))],
+            [str(command_of(root)), *args, "--structure", str(structure(req))],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -432,9 +442,11 @@ def placed(folder: Path) -> dict[str, Path]:
     """Each agent the structure folder has, by name: its file."""
     out: dict[str, Path] = {}
     for group in sorted(folder.iterdir()):
-        if group.is_dir() and re.fullmatch(r"\d+-[a-z0-9-]+", group.name):
+        # A group that is a link, or leads out of the folder, holds nobody's files but its own owner's.
+        if group.is_dir() and not group.is_symlink() and within(folder, group) and re.fullmatch(r"\d+-[a-z0-9-]+", group.name):
             for f in sorted(group.glob("*.md")):
-                out.setdefault(f.stem, f)
+                if not f.is_symlink() and within(folder, f):
+                    out.setdefault(f.stem, f)
     return out
 
 
@@ -501,6 +513,8 @@ def ensure_placed(req: dict, folder: Path, names: list[str], graph: dict | None 
     for name in want:
         seat = team.get(name) or {"group": "", "pool": 0, "up": "", "when": ""}
         old = have.get(name)
+        if old is not None and (old.is_symlink() or not within(folder, old)):
+            old = None  # never moved: it is not this folder's own file
         if old is not None and not any(seat.values()) and (old.parent.name == YOURS or name not in team):
             continue
         f = claude_file(req, name)
