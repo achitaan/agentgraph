@@ -124,6 +124,12 @@ class Rendering(unittest.TestCase):
         self.assertIn("`councillor-*`", council)
         self.assertIn("./claude/agents/council.md", claudeexport.manifest_agents(files))
 
+    def test_the_council_runs_n_seat_sessions_and_has_a_design_mode(self):
+        council = claudeexport.render()["agents/council.md"]
+        for text in ("A seat is a session, not an agent", "Seats requested: N", "round-robin", "batches of up to 8",
+                     "Seat AA", "never shrink it silently", "## Design mode", "**Candidates:**", "Active council seats:"):
+            self.assertIn(text, council)
+
     def test_export_to_another_folder_and_check(self):
         target = Path(tempfile.mkdtemp())
         self.assertEqual(claudeexport.main(["export", "--to", str(target), "--check"]), 1)

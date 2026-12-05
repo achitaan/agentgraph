@@ -755,7 +755,8 @@ class Route(Served):
         self.assertEqual(document["setup"], {"preset": "normal", "presets": ["normal", "fast", "cheap"],
                                              "override": None, "saved": [], "undo": None,
                                              "models": ["a/one", "a/two#high", "a/three"],
-                                             "agent_models": {"orchestrator": "a/one"}})
+                                             "agent_models": {"orchestrator": "a/one"},
+                                             "council": {"preset": None, "seats": []}})
         saved = self.ok({"op": "save", "name": "a"})
         switched = self.ok({"op": "preset-switch", "name": "fast"})
         with patch.dict(os.environ, {"OH_MY_OPENCODE_SLIM_PRESET": "cheap"}):
@@ -765,7 +766,8 @@ class Route(Served):
         self.assertEqual([(item["name"], item["preset"]) for item in setup["saved"]], [("a", "normal")])
         self.assertTrue(saved["record"])
         self.assertIn(document["mode"]["mode"], ("ask", "auto"))
-        self.assertEqual(set(setup), {"preset", "presets", "override", "saved", "undo", "models", "agent_models"})
+        self.assertEqual(set(setup), {"preset", "presets", "override", "saved", "undo", "models", "agent_models",
+                                      "council"})
         self.assertTrue({"name", "saved", "preset"} <= set(setup["saved"][0]))
 
     def test_the_snapshot_survives_an_unreadable_preset_file(self):
@@ -780,9 +782,13 @@ class Route(Served):
         _, document, _ = self.call({}, method="GET", port=demo_server.server_port, path="/api/snapshot")
         self.assertEqual(document["setup"], demo.demo_setup())
         self.assertEqual(set(document["setup"]), {"preset", "presets", "override", "saved", "undo", "models",
-                                                  "agent_models"})
+                                                  "agent_models", "council"})
         self.assertEqual(document["mode"], demo.demo_mode())
         self.assertTrue(set(document["setup"]["agent_models"].values()) <= set(document["setup"]["models"]))
+        seats = document["setup"]["council"]["seats"]
+        self.assertGreaterEqual(len(seats), 3)
+        self.assertTrue({seat["model"] for seat in seats} <= set(document["setup"]["models"]))
+        self.assertTrue(all(seat["name"] == "councillor-" + seat["key"] for seat in seats))
         self.assertFalse(self.setups.exists())
 
 
@@ -987,6 +993,284 @@ class PresetEditRoutes(Served):
         demo_server = self.serve(demo=True)
         for body in ({"op": "preset-add", "name": "x", "base": "fast"}, {"op": "preset-remove", "name": "fast"},
                      {"op": "model-set", "agent": "orchestrator", "model": "a/b"}):
+            code, _, _ = self.call(body, port=demo_server.server_port)
+            self.assertEqual(code, 403)
+
+
+COUNCIL = {"preset": "normal",
+           "presets": {"normal": {"orchestrator": {"model": "a/one"}}},
+           "council": {"default_preset": "ideas",
+                       "presets": {"ideas": {"fable": {"model": "anthropic/claude-fable-5-2", "variant": "high",
+                                                       "prompt": "Pragmatic."},
+                                             "astra": {"model": "openai/gpt-6.2-astra", "variant": "high",
+                                                       "prompt": "Rigorous."}},
+                                   "fast": {"sonnet": {"model": "anthropic/claude-sonnet-5-5", "prompt": "Quick."}}}}}
+
+
+class SeatSlug(unittest.TestCase):
+    def test_known_families_come_first(self):
+        for spec, slug in (("anthropic/claude-sonnet-5-5#high", "sonnet"), ("anthropic/claude-opus-5-5", "opus"),
+                           ("anthropic/claude-haiku-5-5", "haiku"), ("openai/gpt-6.2-astra-fast", "astra"),
+                           ("openai/gpt-6.1-sol-ultrafast", "sol"), ("google/gemini-4-carbon", "carbon"),
+                           ("google/gemini-4-neon#max", "neon"), ("google/gemini-4-hydrogen", "hydrogen"),
+                           ("google/gemini-2.5-pro", "gemini"), ("anthropic/claude-3", "claude"),
+                           ("openai/gpt-5.1", "gpt"), ("x/llama3-70b", "llama"), ("x/Qwen3.5-72B", "qwen"),
+                           ("x/deepseek-r1", "deepseek"), ("x/mistral-large", "mistral")):
+            with self.subTest(spec=spec):
+                self.assertEqual(setups.seat_slug(spec, []), slug)
+
+    def test_other_models_get_their_cleanest_word(self):
+        self.assertEqual(setups.seat_slug("x/grok-4", []), "grok")
+        self.assertEqual(setups.seat_slug("x/Kimi-K2-Instruct#high", []), "kimi")
+        self.assertEqual(setups.seat_slug("x/11", []), "seat")
+        for spec in ("x/grok-4", "x/" + "z" * 80, "x/a", "x/---", "x/Ünï-code"):
+            self.assertRegex(setups.seat_slug(spec, []), r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+    def test_numbers_make_a_name_free(self):
+        spec = "anthropic/claude-sonnet-5-5"
+        self.assertEqual(setups.seat_slug(spec, ["sonnet"]), "sonnet-2")
+        self.assertEqual(setups.seat_slug(spec, ["sonnet", "sonnet-2"]), "sonnet-3")
+        self.assertEqual(setups.seat_slug(spec, ["opus"]), "sonnet")
+        self.assertRegex(setups.seat_slug("x/" + "q" * 60, ["q" * 28]), r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+    def test_a_current_name_of_that_family_stays(self):
+        spec = "anthropic/claude-sonnet-5-5"
+        self.assertEqual(setups.seat_slug(spec, ["opus"], "sonnet-2"), "sonnet-2")
+        self.assertEqual(setups.seat_slug(spec, ["sonnet"], "sonnet"), "sonnet")
+        self.assertEqual(setups.seat_slug(spec, ["astra", "sonnet-2"], "sonnet"), "sonnet")
+        self.assertEqual(setups.seat_slug(spec, ["sonnet"], "opus"), "sonnet-2")
+        self.assertEqual(setups.seat_slug(spec, [], "sonnet-x"), "sonnet")
+        self.assertEqual(setups.seat_slug(spec, [], "fable"), "sonnet")
+
+
+class CouncilSeats(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.config.write_text(json.dumps(COUNCIL, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    def doc(self):
+        return json.loads(self.config.read_bytes())
+
+    def seats(self, preset="ideas"):
+        return self.doc()["council"]["presets"][preset]
+
+    def test_set_model_renames_the_seat_in_place_and_keeps_its_prompt(self):
+        before = self.config.read_bytes()
+        result = setups.set_model("councillor-fable", "google/gemini-4-neon#max", **self.paths)
+        self.assertEqual((result["ok"], result["agent"], result["new_agent"], result["renamed"], result["changed"],
+                          result["preset"], result["model"]),
+                         (True, "councillor-fable", "councillor-neon", True, True, "ideas", "google/gemini-4-neon#max"))
+        self.assertEqual(list(self.seats()), ["neon", "astra"])
+        self.assertEqual(self.seats()["neon"], {"model": "google/gemini-4-neon", "variant": "max",
+                                                "prompt": "Pragmatic."})
+        self.assertEqual(self.doc()["presets"], COUNCIL["presets"])
+        self.assertEqual(self.seats("fast"), COUNCIL["council"]["presets"]["fast"])
+        self.assertIn("councillor-neon", result["message"])
+        setups.restore_preset(result["record"], **self.paths)
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_set_model_keeps_the_name_for_the_same_family_and_clears_a_variant(self):
+        result = setups.set_model("councillor-astra", "openai/gpt-6.3-astra", **self.paths)
+        self.assertEqual((result["new_agent"], result["renamed"], result["changed"]),
+                         ("councillor-astra", False, True))
+        self.assertEqual(self.seats()["astra"], {"model": "openai/gpt-6.3-astra", "prompt": "Rigorous."})
+        again = setups.set_model("councillor-astra", "openai/gpt-6.3-astra", **self.paths)
+        self.assertEqual((again["changed"], again["renamed"], again["new_agent"], "record" in again),
+                         (False, False, "councillor-astra", False))
+
+    def test_set_model_avoids_a_name_in_use(self):
+        result = setups.set_model("councillor-fable", "openai/gpt-6.2-astra-fast", **self.paths)
+        self.assertEqual(result["new_agent"], "councillor-astra-2")
+        self.assertEqual(list(self.seats()), ["astra-2", "astra"])
+        again = setups.set_model("councillor-astra-2", "openai/gpt-6.4-astra", **self.paths)
+        self.assertEqual((again["new_agent"], again["renamed"]), ("councillor-astra-2", False))
+
+    def test_set_model_takes_the_council_preset_asked_for(self):
+        result = setups.set_model("councillor-sonnet", "anthropic/claude-opus-5-5#high", preset="fast", **self.paths)
+        self.assertEqual((result["preset"], result["new_agent"]), ("fast", "councillor-opus"))
+        self.assertEqual(self.seats("fast"), {"opus": {"model": "anthropic/claude-opus-5-5", "prompt": "Quick.",
+                                                         "variant": "high"}})
+        self.assertEqual(list(self.seats()), ["fable", "astra"])
+        with self.assertRaisesRegex(setups.SetupError, "has no entry"):
+            setups.set_model("councillor-sonnet", "a/b", **self.paths)  # not a seat of the default council preset
+
+    def test_set_model_refuses_an_unknown_seat_and_a_model_list_and_writes_nothing(self):
+        before = self.config.read_bytes()
+        with self.assertRaisesRegex(setups.SetupError, "has no entry"):
+            setups.set_model("councillor-ghost", "a/b", **self.paths)
+        document = self.doc()
+        document["council"]["presets"]["ideas"]["fable"]["model"] = ["a/one", "a/two"]
+        self.config.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(setups.SetupError, "several models"):
+            setups.set_model("councillor-fable", "a/b", **self.paths)
+        self.config.write_bytes(before)
+        self.assertFalse(self.backups.exists())
+
+    def test_set_model_keeps_a_one_line_file_valid(self):
+        self.config.write_text(json.dumps(COUNCIL), encoding="utf-8")
+        setups.set_model("councillor-fable", "google/gemini-4-neon", **self.paths)
+        self.assertEqual(list(self.seats()), ["neon", "astra"])
+        self.assertNotIn("\n", self.config.read_text(encoding="utf-8").strip())
+
+    def test_add_names_the_seat_after_the_model(self):
+        before = self.config.read_bytes()
+        result = setups.council_seat_add("anthropic/claude-opus-5-5#high", **self.paths)
+        self.assertEqual((result["ok"], result["seat"], result["key"], result["preset"], result["model"]),
+                         (True, "councillor-opus", "opus", "ideas", "anthropic/claude-opus-5-5#high"))
+        self.assertEqual(result["seats"], ["councillor-fable", "councillor-astra", "councillor-opus"])
+        self.assertEqual(result["message"], "Added councillor-opus (anthropic/claude-opus-5-5#high). "
+                         + setups.PRESET_MESSAGE)
+        seat = self.seats()["opus"]
+        self.assertEqual((seat["model"], seat["variant"]), ("anthropic/claude-opus-5-5", "high"))
+        self.assertIn("independent critical angle", seat["prompt"])
+        self.assertEqual(list(self.seats()), ["fable", "astra", "opus"])
+        self.assertIn('        "opus": {\n          "model"', self.config.read_text(encoding="utf-8"))
+        second = setups.council_seat_add("anthropic/claude-opus-5-5", prompt="  Think about cost.  ", **self.paths)
+        self.assertEqual(second["key"], "opus-2")
+        self.assertEqual(self.seats()["opus-2"], {"model": "anthropic/claude-opus-5-5", "prompt": "Think about cost."})
+        setups.restore_preset(second["record"], **self.paths)
+        setups.restore_preset(result["record"], **self.paths)
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_add_takes_a_named_council_preset(self):
+        result = setups.council_seat_add("openai/gpt-6.2-sol", preset="fast", **self.paths)
+        self.assertEqual((result["preset"], result["seats"]), ("fast", ["councillor-sonnet", "councillor-sol"]))
+        self.assertEqual(list(self.seats()), ["fable", "astra"])
+
+    def test_add_refusals_write_nothing(self):
+        before = self.config.read_bytes()
+        for model, kwargs, message in (("nomodel", {}, "provider/model"), ("a/b#", {}, "variant"),
+                                       ("bad model/x", {}, "spaces"), (None, {}, "provider/model"),
+                                       ("a/b", {"preset": "nope"}, "unknown council preset"),
+                                       ("a/b", {"preset": "normal"}, "unknown council preset"),
+                                       ("a/b", {"prompt": 5}, "angle"), ("a/b", {"prompt": "x" * 2001}, "angle"),
+                                       ("a/b", {"prompt": "a\x00b"}, "angle")):
+            with self.subTest(model=model, kwargs=kwargs):
+                with self.assertRaises(setups.SetupError) as caught:
+                    setups.council_seat_add(model, **kwargs, **self.paths)
+                self.assertIn(message, str(caught.exception))
+        self.config.write_text(json.dumps({**COUNCIL, "council": {}}), encoding="utf-8")
+        with self.assertRaisesRegex(setups.SetupError, "no council preset"):
+            setups.council_seat_add("a/b", **self.paths)
+        self.config.write_bytes(before)
+        self.assertFalse(self.backups.exists())
+
+    def test_remove_drops_a_seat_by_either_name_and_is_undoable(self):
+        before = self.config.read_bytes()
+        result = setups.council_seat_remove("councillor-fable", **self.paths)
+        self.assertEqual((result["ok"], result["removed"], result["preset"], result["seats"]),
+                         (True, "councillor-fable", "ideas", ["councillor-astra"]))
+        self.assertEqual(result["message"], "Removed councillor-fable. " + setups.PRESET_MESSAGE)
+        self.assertEqual(self.doc()["council"]["presets"]["fast"], COUNCIL["council"]["presets"]["fast"])
+        setups.restore_preset(result["record"], **self.paths)
+        self.assertEqual(self.config.read_bytes(), before)
+        result = setups.council_seat_remove("astra", **self.paths)
+        self.assertEqual(result["removed"], "councillor-astra")
+        self.assertEqual(list(self.seats()), ["fable"])
+
+    def test_remove_refusals_write_nothing(self):
+        before = self.config.read_bytes()
+        for seat, kwargs, message in (("councillor-ghost", {}, "unknown seat"), ("ghost", {}, "unknown seat"),
+                                      ("", {}, "name the seat"), (None, {}, "name the seat"),
+                                      ("councillor-sonnet", {}, "unknown seat"),
+                                      ("councillor-sonnet", {"preset": "fast"}, "last seat"),
+                                      ("councillor-fable", {"preset": "nope"}, "unknown council preset")):
+            with self.subTest(seat=seat, kwargs=kwargs):
+                with self.assertRaises(setups.SetupError) as caught:
+                    setups.council_seat_remove(seat, **kwargs, **self.paths)
+                self.assertIn(message, str(caught.exception))
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse(self.backups.exists())
+
+    def test_annotate_lists_the_seats_and_their_models(self):
+        shown = setups.annotate({}, **self.calls())["setup"]
+        self.assertEqual(shown["council"], {"preset": "ideas", "seats": [
+            {"name": "councillor-fable", "key": "fable", "model": "anthropic/claude-fable-5-2#high"},
+            {"name": "councillor-astra", "key": "astra", "model": "openai/gpt-6.2-astra#high"}]})
+        self.assertEqual(shown["models"], ["a/one", "anthropic/claude-fable-5-2#high", "openai/gpt-6.2-astra#high"])
+        self.assertEqual(shown["agent_models"], {"orchestrator": "a/one"})
+        self.assertNotIn("prompt", json.dumps(shown))
+        setups.council_seat_add("a/one", **self.paths)
+        again = setups.annotate({}, **self.calls())["setup"]
+        self.assertEqual(again["models"].count("a/one"), 1)
+        self.assertEqual(again["council"]["seats"][-1]["name"], "councillor-one")
+
+    def test_annotate_follows_the_active_preset_when_the_council_has_no_default(self):
+        document = self.doc()
+        del document["council"]["default_preset"]
+        document["preset"] = "fast"
+        document["presets"]["fast"] = document["presets"]["normal"]
+        self.config.write_text(json.dumps(document), encoding="utf-8")
+        shown = setups.annotate({}, **self.calls())["setup"]
+        self.assertEqual((shown["council"]["preset"], [s["key"] for s in shown["council"]["seats"]]),
+                         ("fast", ["sonnet"]))
+
+    def test_the_commands(self):
+        def run(*argv):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                code = setups.main([*argv, "--config", str(self.config), "--backups", str(self.backups), "--json"])
+            return code, json.loads(out.getvalue())
+        code, answer = run("council", "add", "anthropic/claude-opus-5-5", "--prompt", "Cost.", "--preset", "fast")
+        self.assertEqual((code, answer["seat"], answer["preset"]), (0, "councillor-opus", "fast"))
+        self.assertEqual(self.seats("fast")["opus"]["prompt"], "Cost.")
+        code, answer = run("council", "remove", "councillor-opus", "--preset", "fast")
+        self.assertEqual((code, answer["removed"], answer["seats"]), (0, "councillor-opus", ["councillor-sonnet"]))
+        code, answer = run("council", "remove", "sonnet", "--preset", "fast")
+        self.assertEqual(code, 1)
+        self.assertIn("last seat", answer["error"])
+        code, answer = run("model", "set", "councillor-astra", "x/y#hi")
+        self.assertEqual((code, answer["new_agent"], answer["renamed"]), (0, "councillor-y", True))
+        code, _ = run("council", "add", "bad model")
+        self.assertEqual(code, 1)
+
+
+class CouncilSeatRoutes(Served):
+    def setUp(self):
+        super().setUp()
+        self.config.write_text(json.dumps(COUNCIL, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    def seats(self):
+        return list(json.loads(self.config.read_bytes())["council"]["presets"]["ideas"])
+
+    def test_ops(self):
+        added = self.ok({"op": "seat-add", "model": "anthropic/claude-opus-5-5#high", "prompt": "Cost."})
+        self.assertEqual((added["seat"], added["preset"]), ("councillor-opus", "ideas"))
+        self.assertEqual(self.seats(), ["fable", "astra", "opus"])
+        _, document, _ = self.call({}, method="GET", path="/api/snapshot")
+        self.assertEqual([s["name"] for s in document["setup"]["council"]["seats"]],
+                         ["councillor-fable", "councillor-astra", "councillor-opus"])
+        self.assertIn("anthropic/claude-opus-5-5#high", document["setup"]["models"])
+        renamed = self.ok({"op": "model-set", "agent": "councillor-opus", "model": "google/gemini-4-neon"})
+        self.assertEqual((renamed["new_agent"], renamed["renamed"]), ("councillor-neon", True))
+        self.assertEqual(self.seats(), ["fable", "astra", "neon"])
+        self.ok({"op": "preset-restore", "record": renamed["record"]})
+        self.assertEqual(self.seats(), ["fable", "astra", "opus"])
+        removed = self.ok({"op": "seat-remove", "agent": "councillor-opus"})
+        self.assertEqual((removed["removed"], removed["seats"]), ("councillor-opus", ["councillor-fable",
+                                                                                       "councillor-astra"]))
+        self.ok({"op": "preset-restore", "record": removed["record"]})
+        self.assertEqual(self.seats(), ["fable", "astra", "opus"])
+        self.ok({"op": "seat-remove", "agent": "opus", "preset": "ideas"})
+        self.assertEqual(self.seats(), ["fable", "astra"])
+
+    def test_refusals_write_nothing(self):
+        before = self.config.read_bytes()
+        for body, message in (({"op": "seat-add", "model": "nomodel"}, "provider/model"),
+                              ({"op": "seat-add", "model": "a/b", "preset": "nope"}, "unknown council preset"),
+                              ({"op": "seat-remove", "agent": "councillor-ghost"}, "unknown seat"),
+                              ({"op": "seat-remove", "agent": "councillor-sonnet", "preset": "fast"}, "last seat"),
+                              ({"op": "seat-add"}, "expected"), ({"op": "seat-remove"}, "expected"),
+                              ({"op": "seat-add", "model": 5}, "expected"),
+                              ({"op": "seat-add", "model": "a/b", "extra": "x"}, "expected"),
+                              ({"op": "seat-remove", "agent": ["a"]}, "expected")):
+            with self.subTest(body=body):
+                self.refused(body, message)
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_the_demo_cannot_edit_seats(self):
+        demo_server = self.serve(demo=True)
+        for body in ({"op": "seat-add", "model": "a/b"}, {"op": "seat-remove", "agent": "councillor-fable"}):
             code, _, _ = self.call(body, port=demo_server.server_port)
             self.assertEqual(code, 403)
 

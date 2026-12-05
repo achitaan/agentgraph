@@ -320,11 +320,13 @@ function snapshotIpc(pluginId) {
         // command's answer or {"error": "...", "rev"?}.
         // Also (all optional strings, "" or left out when not used): `base` (the preset a new one copies; "preset-add"),
         // `agent`, `model` ("provider/model" or "provider/model#variant") and `preset` ("model-set": the preset to change,
-        // default the active one). Ops "preset-add" (name, base), "preset-remove" (name), "model-set" (agent, model, preset?).
+        // default the active one). Ops "preset-add" (name, base), "preset-remove" (name), "model-set" (agent, model, preset?; a council seat
+        // `councillor-KEY` is renamed after its new model), "seat-add" (model, prompt?, preset?: a council seat named after its model) and
+        // "seat-remove" (agent, preset?); `prompt` is the new seat's angle.
         setup: {
           input: Schema.Struct({
             op: Schema.String, directory: Schema.String, name: Schema.String, record: Schema.String, replace: Schema.String, expect,
-            base: optionalString, agent: optionalString, model: optionalString, preset: optionalString,
+            base: optionalString, agent: optionalString, model: optionalString, preset: optionalString, prompt: optionalString,
           }),
           output: Schema.String,
         },
@@ -912,6 +914,7 @@ function createOutputRunner(deps) {
 const PRESET_NAME = /^[^\s\0-][^\s\0]{0,63}$/; // a preset's name is the preset file's own; the command checks it against the file
 const PRESET_ID = /^[a-z0-9][a-z0-9-]{0,63}$/; // a new preset's name
 const MODEL_SPEC = /^[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,127}\/[A-Za-z0-9_][A-Za-z0-9_.:@+\/-]{0,199}(#[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,63})?$/;
+const SEAT_PROMPT_TEXT = /^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]{0,2000}$/; // a new council seat's angle
 const MONEY_TEXT = /^\d{1,7}(\.\d{1,2})?$/;
 function sessionDirectory(deps, directory) {
   if (typeof directory !== "string" || !directory || directory.length > 4096 || directory.includes("\0") || !deps.path.isAbsolute(directory)) return "";
@@ -920,16 +923,17 @@ function sessionDirectory(deps, directory) {
 function createSetupRunner(deps) {
   const fail = (message) => ({ error: oneLine(message) });
   const KEYS = ["op", "directory", "name", "record", "replace"];
-  const EXTRA = ["base", "agent", "model", "preset"]; // optional: a call without them (the five keys) is as it always was
+  const EXTRA = ["base", "agent", "model", "preset", "prompt"]; // optional: a call without them (the five keys) is as it always was
   function command(input) {
     if (!isPlainObject(input) || !KEYS.every((key) => typeof input[key] === "string")) return fail("Bad setup request.");
     if (!EXTRA.every((key) => input[key] === undefined || typeof input[key] === "string")) return fail("Bad setup request.");
     const { op, name, record, replace } = input;
-    const [base, agent, model, presetName] = EXTRA.map((key) => input[key] || "");
+    const [base, agent, model, presetName, prompt] = EXTRA.map((key) => input[key] || "");
     const dir = sessionDirectory(deps, input.directory);
     if (!dir) return fail("The session has no usable directory.");
     const tail = ["--dir", dir, "--json"];
     if (replace && (replace !== "true" || op !== "save")) return fail("Bad setup request.");
+    if (prompt && op !== "seat-add") return fail("Bad setup request.");
     if (op === "preset-add") {
       if (record || replace || agent || model || presetName) return fail("Bad setup request.");
       if (!PRESET_ID.test(name)) return fail("The new preset needs a name of lowercase letters, digits and '-'.");
@@ -947,6 +951,19 @@ function createSetupRunner(deps) {
       if (!MODEL_SPEC.test(model)) return fail("The model must be provider/model or provider/model#variant.");
       if (presetName && !PRESET_NAME.test(presetName)) return fail("The preset needs a valid name.");
       return { args: ["-P", "-m", "agentgraph.setups", "model", "set", agent, model].concat(presetName ? ["--preset", presetName] : [], tail), stdin: "" };
+    }
+    if (op === "seat-add") {
+      if (record || replace || name || base || agent) return fail("Bad setup request.");
+      if (!MODEL_SPEC.test(model)) return fail("The model must be provider/model or provider/model#variant.");
+      if (!SEAT_PROMPT_TEXT.test(prompt)) return fail("The seat's angle is text of at most 2000 characters.");
+      if (presetName && !PRESET_NAME.test(presetName)) return fail("The preset needs a valid name.");
+      return { args: ["-P", "-m", "agentgraph.setups", "council", "add", model].concat(prompt ? ["--prompt=" + prompt] : [], presetName ? ["--preset", presetName] : [], tail), stdin: "" };
+    }
+    if (op === "seat-remove") {
+      if (record || replace || name || base || model) return fail("Bad setup request.");
+      if (!AGENT_NAME.test(agent)) return fail("The seat needs a valid name.");
+      if (presetName && !PRESET_NAME.test(presetName)) return fail("The preset needs a valid name.");
+      return { args: ["-P", "-m", "agentgraph.setups", "council", "remove", agent].concat(presetName ? ["--preset", presetName] : [], tail), stdin: "" };
     }
     if (base || agent || model || presetName) return fail("Bad setup request.");
     if (op === "preset-switch") {
@@ -1669,15 +1686,23 @@ function renderPanel(ctx, solid, props) {
   // its limit file.
   const setup = async (request) => {
     if (!alive) throw new Error("The panel is closed.");
-    const ops = ["preset-switch", "preset-restore", "save", "restore", "remove", "undo", "preset-add", "preset-remove", "model-set"];
+    const ops = ["preset-switch", "preset-restore", "save", "restore", "remove", "undo", "preset-add", "preset-remove", "model-set", "seat-add", "seat-remove"];
     if (!isPlainObject(request) || !ops.includes(request.op)) throw new Error("Bad setup request.");
     const where = sessionRequest();
     if (!where || !where.directory) throw new Error("No session is open.");
     const input = { op: request.op, directory: where.directory, name: "", record: "", replace: "" };
-    // preset-add {name, base}, preset-remove {name}, model-set {agent, model, preset?}: the new fields go only with these.
-    if (request.op === "preset-add" || request.op === "preset-remove" || request.op === "model-set") {
+    // preset-add {name, base}, preset-remove {name}, model-set {agent, model, preset?}, seat-add {model, prompt?, preset?},
+    // seat-remove {agent, preset?}: the new fields go only with these.
+    if (request.op === "preset-add" || request.op === "preset-remove" || request.op === "model-set" || request.op === "seat-add" || request.op === "seat-remove") {
       const text = (value) => typeof value === "string" && value !== "" && !/\s/.test(value) && !value.startsWith("-");
-      if (request.op === "model-set") {
+      const presetOk = request.preset === undefined || (typeof request.preset === "string" && PRESET_NAME.test(request.preset));
+      if (request.op === "seat-add") {
+        if (!MODEL_SPEC.test(request.model) || !presetOk || (request.prompt !== undefined && !(typeof request.prompt === "string" && SEAT_PROMPT_TEXT.test(request.prompt)))) throw new Error("Bad setup request.");
+        Object.assign(input, { model: request.model, prompt: request.prompt || "", preset: request.preset || "" });
+      } else if (request.op === "seat-remove") {
+        if (!text(request.agent) || !presetOk) throw new Error("Bad setup request.");
+        Object.assign(input, { agent: request.agent, preset: request.preset || "" });
+      } else if (request.op === "model-set") {
         if (!text(request.agent) || !MODEL_SPEC.test(request.model) || (request.preset !== undefined && !(typeof request.preset === "string" && PRESET_NAME.test(request.preset)))) throw new Error("Bad setup request.");
         Object.assign(input, { agent: request.agent, model: request.model, preset: request.preset || "" });
       } else {

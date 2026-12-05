@@ -35,6 +35,7 @@ COMMANDS: dict[str, tuple[str, bool, tuple[str, ...]]] = {
     "preset": ("agentgraph.setups", False, ()),
     "setup": ("agentgraph.setups", False, ()),
     "model": ("agentgraph.setups", False, ()),
+    "council": ("agentgraph.setups", False, ()),
     "mode": ("agentgraph.mode", True, ()),
     "files": ("agentgraph.filesview", True, ()),
     "spend": ("agentgraph.spend", True, ()),

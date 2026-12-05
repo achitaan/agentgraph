@@ -556,13 +556,16 @@ def make_server(
                 "preset-add": ({"op", "name", "base"}, {"op", "name", "base"}, {}),
                 "preset-remove": ({"op", "name"}, {"op", "name"}, {}),
                 "model-set": ({"op", "agent", "model"}, {"op", "agent", "model", "preset"}, {}),
+                "seat-add": ({"op", "model"}, {"op", "model", "prompt", "preset"}, {}),
+                "seat-remove": ({"op", "agent"}, {"op", "agent", "preset"}, {}),
                 "save": ({"op", "name"}, {"op", "name", "replace"}, {"replace": bool}, EXPECT),
                 "restore": ({"op", "name"}, {"op", "name"}, {}, EXPECT),
                 "undo": ({"op", "record"}, {"op", "record"}, {}),
                 "remove": ({"op", "name"}, {"op", "name"}, {}, EXPECT)},
                 '{"op": "preset-switch"|"restore"|"remove", "name"}, {"op": "save", "name"} (with an optional '
                 '"replace": true), {"op": "preset-restore"|"undo", "record"}, {"op": "preset-add", "name", "base"}, '
-                '{"op": "preset-remove", "name"}, {"op": "model-set", "agent", "model"} (with an optional "preset"); save, restore and remove with an '
+                '{"op": "preset-remove", "name"}, {"op": "model-set", "agent", "model"} (with an optional "preset"), '
+                '{"op": "seat-add", "model"} (with an optional "prompt" and "preset"), {"op": "seat-remove", "agent"} (with an optional "preset"); save, restore and remove with an '
                 'optional "expect": rev')
             if request is None:
                 return
@@ -583,6 +586,11 @@ def make_server(
                 if op == "model-set":
                     return setups.set_model(request["agent"], request["model"], preset=request.get("preset"),
                                             **where)
+                if op == "seat-add":
+                    return setups.council_seat_add(request["model"], prompt=request.get("prompt", ""),
+                                                   preset=request.get("preset"), **where)
+                if op == "seat-remove":
+                    return setups.council_seat_remove(request["agent"], preset=request.get("preset"), **where)
                 if op == "save":
                     return setups.save(request["name"], replace=request.get("replace", False),
                                        expect=request.get("expect"), **where)

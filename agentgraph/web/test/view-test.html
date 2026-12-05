@@ -9241,6 +9241,14 @@
       const gate = async () => { if (options.gate) await options.gate(); if (options.refuse) throw Object.assign(new Error(options.refuse), { status: options.status || 400 }); };
       const stale = (item, request) => { if (request.expect !== undefined && request.expect !== item.rev) throw Object.assign(new Error('changed since it was shown'), { status: 409 }); };
       const record = value => { const id = 'undo-' + (++made) + '.json'; records.set(id, value); return id; };
+      const MODEL_SPEC_TEST = /^[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,127}\/[A-Za-z0-9_][A-Za-z0-9_.:@+\/-]{0,199}(#[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,63})?$/;
+      // As setups.seat_slug: a known family word of the model, with -2, -3 ... when taken; the seat's own name stays for its family.
+      const fakeSeatKey = (spec, taken, current) => {
+        const words = spec.split('#')[0].split('/').pop().toLowerCase().split(/[^a-z0-9]+/), base = ['sonnet', 'opus', 'haiku', 'fable', 'sol', 'astra', 'carbon', 'neon'].find(word => words.includes(word)) || words.find(word => /^[a-z]{3,}$/.test(word)) || 'seat';
+        if (current && new RegExp('^' + base + '(-[0-9]+)?$').test(current) && !taken.includes(current)) return current;
+        let key = base, at = 1; while (taken.includes(key)) key = base + '-' + (++at); return key;
+      };
+      const syncSeats = () => { data.agents = data.agents.filter(item => !item.name.startsWith('councillor-')).concat(data.setup.council.seats.map(seat => agent(seat.name, 'council', { parent: 'council', model: seat.model }))); };
       const setup = async request => {
         calls.push({ api: 'setup', ...request }); await gate();
         const s = data.setup, saved = name => s.saved.find(item => item.name === name);
@@ -9249,6 +9257,7 @@
           const old = records.get(request.record); if (!old) throw new Error('no such undo record');
           if (old.presetAdd) s.presets = s.presets.filter(name => name !== old.presetAdd);
           else if (old.presetRemoved) s.presets.push(old.presetRemoved);
+          else if (old.seats) { s.council.seats = JSON.parse(JSON.stringify(old.seats)); syncSeats(); }
           else if (old.model) { if (old.model.was === undefined) delete s.agent_models[old.model.agent]; else s.agent_models[old.model.agent] = old.model.was; }
           else s.preset = old.preset;
           return { changed: true, message: 'back' };
@@ -9260,6 +9269,26 @@
         if (request.op === 'preset-remove') {
           if (!s.presets.includes(request.name) || request.name === s.preset || s.presets.length < 2) throw new Error("cannot remove '" + request.name + "'");
           s.presets = s.presets.filter(name => name !== request.name); return { ok: true, preset: s.preset, presets: [...s.presets], record: record({ presetRemoved: request.name }), message: 'removed' };
+        }
+        if (request.op === 'model-set' && String(request.agent).startsWith('councillor-')) {
+          const seat = s.council?.seats.find(item => item.name === request.agent); if (!seat) throw new Error("'" + request.agent + "' has no entry in preset");
+          const before = JSON.parse(JSON.stringify(s.council.seats));
+          if (seat.model === request.model) return { ok: true, agent: request.agent, new_agent: request.agent, renamed: false, preset: s.council.preset, model: request.model, changed: false, message: 'No change needed.' };
+          const key = fakeSeatKey(request.model, s.council.seats.filter(item => item !== seat).map(item => item.key), seat.key);
+          Object.assign(seat, { name: 'councillor-' + key, key, model: request.model }); if (!s.models.includes(request.model)) s.models.push(request.model); syncSeats();
+          return { ok: true, agent: request.agent, new_agent: seat.name, renamed: seat.name !== request.agent, preset: s.council.preset, model: request.model, changed: true, record: record({ seats: before }), message: 'set' };
+        }
+        if (request.op === 'seat-add') {
+          if (!MODEL_SPEC_TEST.test(request.model)) throw new Error('name the model as provider/model or provider/model#variant');
+          const before = JSON.parse(JSON.stringify(s.council.seats)), key = fakeSeatKey(request.model, s.council.seats.map(item => item.key), '');
+          s.council.seats.push({ name: 'councillor-' + key, key, model: request.model }); syncSeats();
+          return { ok: true, seat: 'councillor-' + key, key, preset: s.council.preset, model: request.model, seats: s.council.seats.map(item => item.name), record: record({ seats: before }), message: 'added' };
+        }
+        if (request.op === 'seat-remove') {
+          const at = s.council.seats.findIndex(item => item.name === request.agent); if (at < 0) throw new Error('unknown seat ' + request.agent);
+          if (s.council.seats.length < 2) throw new Error('it is the last seat; the council keeps at least one');
+          const before = JSON.parse(JSON.stringify(s.council.seats)); s.council.seats.splice(at, 1); syncSeats();
+          return { ok: true, removed: request.agent, preset: s.council.preset, seats: s.council.seats.map(item => item.name), record: record({ seats: before }), message: 'removed' };
         }
         if (request.op === 'model-set') {
           if (!s.agent_models || !request.agent || !request.model) throw new Error('bad model-set'); const was = s.agent_models[request.agent];
@@ -9831,7 +9860,7 @@
         await n10Click(root, '[data-mode-pick="auto"]'); assert(!fakes.mode.calls.length, 'a write was asked in 3D');
       });
     });
-    await test('controls files 5: Copy path in the file viewer copies the relative path, shows a quiet "Copied" and then Copy path again, and is no error without a clipboard or when it refuses; in 3D too', async () => {
+    await test('controls files 5: Copy path in the file viewer copies the relative path and shows a quiet "Copied" only once the clipboard has taken it, then Copy path again; with no clipboard, a refusing one or one that throws it says "Copy failed" quietly, never "Copied" and never an alert; in 3D too', async () => {
       const own = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
       const setClipboard = value => Object.defineProperty(navigator, 'clipboard', { configurable: true, value });
       try {
@@ -9850,15 +9879,116 @@
             await n10Click(root, '[data-file-back]'); assert(n10Q(root, '.ag-file-tree') && !n10Q(root, '[data-file-copy]'), 'Back did not return');
             setClipboard(undefined);
             await n10Click(root, '[data-file-open="agents/nested/deep.txt"]'); await n10Click(root, '[data-file-copy]');
-            assert(copy().textContent === 'Copied' && !n10Q(root, '.ag-files [role="alert"]') && n10Q(root, 'pre.ag-file-view'), 'no clipboard was an error: ' + uiLabel(root, '.ag-files'));
+            assert(copy().textContent === 'Copy failed' && !n10Q(root, '.ag-files [role="alert"]') && n10Q(root, 'pre.ag-file-view'), 'no clipboard was said as copied or was an error: ' + uiLabel(root, '.ag-files'));
             await n10Click(root, '[data-file-back]'); setClipboard({ writeText: () => Promise.reject(new Error('refused')) });
             await n10Click(root, '[data-file-open="agents/nested/deep.txt"]'); await n10Click(root, '[data-file-copy]'); await settled();
-            assert(!n10Q(root, '.ag-files [role="alert"]') && n10Q(root, 'pre.ag-file-view'), 'a refused clipboard was an error');
+            assert(copy().textContent === 'Copy failed' && !n10Q(root, '.ag-files [role="alert"]') && n10Q(root, 'pre.ag-file-view'), 'a refused clipboard was said as copied or was an error: ' + copy()?.textContent);
             setClipboard({ writeText: () => { throw new Error('throws'); } });
-            await n10Click(root, '[data-file-copy]'); assert(n10Q(root, 'pre.ag-file-view') && !n10Q(root, '.ag-files [role="alert"]'), 'a throwing clipboard was an error');
+            await n10Click(root, '[data-file-copy]'); assert(copy().textContent === 'Copy failed' && n10Q(root, 'pre.ag-file-view') && !n10Q(root, '.ag-files [role="alert"]'), 'a throwing clipboard was said as copied or was an error');
           });
         }
       } finally { if (own) Object.defineProperty(navigator, 'clipboard', own); else delete navigator.clipboard; }
+    });
+
+    // ---- council seats: a model dropdown on every seat (renames it), Remove seat, + Add seat on the council ----
+    const SEAT_SPECS = ['anthropic/claude-sonnet-5-5#high', 'openai/gpt-6.2-astra#high'];
+    function councilFixture(seats = [['sonnet', SEAT_SPECS[0]], ['astra', SEAT_SPECS[1]]]) {
+      const data = uiFixture();
+      data.agents = data.agents.filter(item => item.name !== 'councillor-claude').concat(seats.map(([key, model]) => agent('councillor-' + key, 'council', { parent: 'council', model })));
+      data.setup.council = { preset: 'ideas', seats: seats.map(([key, model]) => ({ name: 'councillor-' + key, key, model })) };
+      data.setup.models = [...new Set([...data.setup.models, ...seats.map(([, model]) => model)])];
+      return data;
+    }
+    const seatNames = data => data.setup.council.seats.map(seat => seat.name).join();
+
+    await test('controls council 1: a council seat\'s details show the Model dropdown with its current model; picking another asks model-set, the seat is renamed after the model (councillor-sonnet to councillor-opus), its card follows the new name, and Undo (preset-restore) gives it back', async () => {
+      const data = councilFixture();
+      await uiMount(data, async (root, fakes) => {
+        open(root, 'councillor-sonnet'); await settled();
+        const trigger = n10Q(root, '[data-model-toggle="councillor-sonnet"]');
+        assert(trigger && trigger.dataset.modelCurrent === SEAT_SPECS[0] && uiLabel(root, '[data-model-toggle="councillor-sonnet"] .ag-model-trigger-label') === 'Sonnet 5.5 · high' && !n10Q(root, '[data-model-pick]'), 'no closed dropdown on the seat');
+        await n10Click(root, '[data-model-toggle="councillor-sonnet"]');
+        assert(uiAll(root, '[data-agent-models="councillor-sonnet"] [data-model-pick]').map(item => item.dataset.modelPick).includes(MODEL_SPECS[1]) && n10Q(root, '[data-model-active="true"]').dataset.modelPick === SEAT_SPECS[0], 'the seat\'s choices');
+        await n10Click(root, '[data-model-pick="' + MODEL_SPECS[1] + '"]');
+        assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'model-set', agent: 'councillor-sonnet', model: MODEL_SPECS[1] }]), 'asked ' + JSON.stringify(fakes.setup.calls));
+        assert(seatNames(data) === 'councillor-opus,councillor-astra' && n10Q(root, '[data-agent-models="councillor-opus"]') && !n10Q(root, '[data-agent-models="councillor-sonnet"]'), 'the card did not follow the rename: ' + uiLabel(root, '.ag-detail-title'));
+        assert(/councillor-sonnet is now councillor-opus, on Opus 5\.5 · high/.test(n10Said(root)) && n10Q(root, '[data-model-toggle="councillor-opus"]').dataset.modelCurrent === MODEL_SPECS[1], 'not said: ' + n10Said(root));
+        await n10Click(root, '[data-setup-undo]');
+        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && seatNames(data) === 'councillor-sonnet,councillor-astra' && n10Q(root, '[data-model-toggle="councillor-sonnet"]') && /councillor-opus is back as councillor-sonnet/.test(n10Said(root)), 'undo: ' + n10Said(root));
+        // the same family keeps its name; the custom box works on a seat too
+        await n10Click(root, '[data-model-toggle="councillor-sonnet"]'); await n10Click(root, '[data-model-custom]');
+        uiType(root, '[data-model-field]', 'anthropic/claude-sonnet-6#max'); await n10Click(root, '[data-model-set]');
+        assert(fakes.setup.calls[2].agent === 'councillor-sonnet' && fakes.setup.calls[2].model === 'anthropic/claude-sonnet-6#max' && seatNames(data) === 'councillor-sonnet,councillor-astra' && n10Q(root, '[data-agent-models="councillor-sonnet"]') && /now uses Sonnet 6 · max/.test(n10Said(root)), 'same family: ' + n10Said(root));
+      });
+    });
+
+    await test('controls council 2: a seat of another council preset or a view with no action shows no Model dropdown and no seat controls; a refusal is said and nothing changes', async () => {
+      const data = councilFixture(); data.agents.push(agent('councillor-ghost', 'council', { parent: 'council' }));
+      await uiMount(data, async root => { open(root, 'councillor-ghost'); await settled(); assert(!n10Q(root, '[data-agent-models]') && !n10Q(root, '[data-seat-remove]'), 'controls on a seat that is not in the active council preset'); });
+      await uiMount(councilFixture(), async root => { open(root, 'councillor-astra'); await settled(); assert(!n10Q(root, '[data-agent-models]') && !n10Q(root, '[data-seat-remove]'), 'seat controls without the action'); open(root, 'council'); await settled(); assert(!n10Q(root, '[data-seat-add]') && uiAll(root, '.ag-family-model').length === 2, 'Add seat without the action, or the seats\' models not read'); }, { setup: false });
+      const refused = councilFixture();
+      await uiMount(refused, async (root, fakes) => {
+        open(root, 'councillor-sonnet'); await settled(); await n10Click(root, '[data-model-toggle="councillor-sonnet"]'); await n10Click(root, '[data-model-pick="' + MODEL_SPECS[1] + '"]');
+        assert(fakes.setup.calls.length === 1 && seatNames(refused) === 'councillor-sonnet,councillor-astra' && n10Q(root, '[data-setup-line]').dataset.setupLine === 'error' && /not allowed here/.test(n10Said(root)) && n10Q(root, '[data-agent-models="councillor-sonnet"]'), 'a refusal changed or was not said: ' + n10Said(root));
+      }, { refuse: 'not allowed here' });
+    });
+
+    await test('controls council 3: Remove seat is on each seat while more than one is left; it asks once (Keep cancels), asks seat-remove, lands on the council, says it with Undo (preset-restore) that brings the seat back; the last seat has none', async () => {
+      const data = councilFixture();
+      await uiMount(data, async (root, fakes) => {
+        open(root, 'councillor-astra'); await settled();
+        const button = () => n10Q(root, '[data-seat-remove="councillor-astra"]');
+        assert(button() && button().textContent === 'Remove seat', 'no Remove seat button');
+        await n10Click(root, '[data-seat-remove]');
+        assert(!fakes.setup.calls.length && /Remove councillor-astra from the council\?/.test(uiLabel(root, '[data-seat-section]')) && button().textContent === 'Yes, remove it', 'it did not ask first');
+        await n10Click(root, '[data-seat-keep]'); assert(!fakes.setup.calls.length && button().textContent === 'Remove seat' && !n10Q(root, '[data-seat-keep]'), 'Keep wrote or kept the question');
+        await n10Click(root, '[data-seat-remove]'); await n10Click(root, '[data-seat-remove]');
+        assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'seat-remove', agent: 'councillor-astra' }]), 'asked ' + JSON.stringify(fakes.setup.calls));
+        assert(seatNames(data) === 'councillor-sonnet' && n10Detail(root).querySelector('.ag-detail-title').textContent.toLowerCase().includes('council') && !n10Q(root, '[data-flow-peer="councillor-astra"]') && /Removed councillor-astra\./.test(n10Said(root)), 'not removed or not said: ' + n10Said(root));
+        await n10Click(root, '[data-setup-undo]');
+        assert(fakes.setup.calls[1].op === 'preset-restore' && seatNames(data) === 'councillor-sonnet,councillor-astra' && /councillor-astra is back\./.test(n10Said(root)) && n10Q(root, '[data-seat-remove="councillor-astra"]'), 'undo: ' + n10Said(root));
+        open(root, 'councillor-sonnet'); await settled(); await n10Click(root, '[data-seat-remove]'); await n10Click(root, '[data-seat-remove]');
+        assert(seatNames(data) === 'councillor-astra' && fakes.setup.calls.length === 3 && fakes.setup.calls[2].agent === 'councillor-sonnet' && !n10Q(root, '[data-seat-remove]'), 'the other seat did not go: ' + seatNames(data));
+      });
+      const lone = councilFixture([['sonnet', SEAT_SPECS[0]]]);
+      await uiMount(lone, async root => { open(root, 'councillor-sonnet'); await settled(); assert(n10Q(root, '[data-agent-models="councillor-sonnet"]') && !n10Q(root, '[data-seat-remove]'), 'the last seat can be removed'); });
+    });
+
+    await test('controls council 4: the council\'s details list each seat with its short model and a + Add seat button under them; it opens a compact form (model pills, Custom…, an optional angle), a bad or missing model is said before asking, Add seat asks seat-add with the model and the angle and says it with Undo; Cancel writes nothing', async () => {
+      const data = councilFixture();
+      await uiMount(data, async (root, fakes) => {
+        open(root, 'council'); await settled();
+        assert(uiAll(root, '.ag-family-link').map(item => item.firstChild.textContent + '|' + item.querySelector('.ag-family-model').textContent).join() === 'councillor-sonnet|Sonnet 5.5 · high,councillor-astra|GPT-6.2 Astra · high', 'the seats: ' + uiLabel(root, '.ag-detail'));
+        const add = n10Q(root, '[data-seat-add]'); assert(add && add.textContent === '+ Add seat' && add.getAttribute('aria-expanded') === 'false' && !n10Q(root, '[data-seat-form]'), 'no + Add seat button');
+        assert(add.previousElementSibling === null || add.closest('.ag-seat-add-block').previousElementSibling.classList.contains('ag-family-link'), 'Add seat is not below the seats');
+        await n10Click(root, '[data-seat-add]');
+        const form = () => n10Q(root, '[data-seat-form]'); assert(form() && n10Q(root, '[data-seat-add]').getAttribute('aria-expanded') === 'true', 'the form is not open');
+        assert(uiAll(root, '[data-seat-pick]').map(item => item.dataset.seatPick).join() === data.setup.models.join() && n10Q(root, '[data-seat-prompt]').placeholder === 'Angle or focus (optional)' && n10Q(root, '[data-seat-create]') && n10Q(root, '[data-seat-cancel]') && !n10Q(root, '[data-seat-model]'), 'the form fields');
+        await n10Click(root, '[data-seat-create]');
+        assert(!fakes.setup.calls.length && n10Q(root, '[data-setup-line]')?.dataset.setupLine === 'error' && form(), 'a missing model asked or was not said');
+        await n10Click(root, '[data-seat-custom]'); assert(n10Q(root, '[data-seat-model]') && n10Q(root, '[data-seat-model]').placeholder === 'provider/model#variant', 'no custom box');
+        for (const bad of ['', 'justaname', 'two words/here', 'a/b#']) { uiType(root, '[data-seat-model]', bad); await n10Click(root, '[data-seat-create]'); assert(!fakes.setup.calls.length && n10Q(root, '[data-setup-line]')?.dataset.setupLine === 'error', 'asked or not said for ' + JSON.stringify(bad)); }
+        await n10Click(root, '[data-seat-cancel]'); assert(!form() && !fakes.setup.calls.length, 'Cancel wrote or kept the form');
+        await n10Click(root, '[data-seat-add]'); await n10Click(root, '[data-seat-pick="' + MODEL_SPECS[1] + '"]');
+        assert(uiPressed(root, '[data-seat-pick]').join() === 'Opus 5.5 · high', 'the picked model is not pressed');
+        uiType(root, '[data-seat-prompt]', '  Think about cost.  '); await n10Click(root, '[data-seat-create]');
+        assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'seat-add', model: MODEL_SPECS[1], prompt: 'Think about cost.' }]), 'asked ' + JSON.stringify(fakes.setup.calls));
+        assert(seatNames(data) === 'councillor-sonnet,councillor-astra,councillor-opus' && !form() && uiAll(root, '.ag-family-link').length === 3 && /Added councillor-opus \(Opus 5\.5 · high\)\./.test(n10Said(root)), 'not added or not said: ' + n10Said(root));
+        await n10Click(root, '[data-setup-undo]');
+        assert(fakes.setup.calls[1].op === 'preset-restore' && seatNames(data) === 'councillor-sonnet,councillor-astra' && uiAll(root, '.ag-family-link').length === 2 && /is gone again/.test(n10Said(root)), 'undo: ' + n10Said(root));
+        await n10Click(root, '[data-seat-add]'); await n10Click(root, '[data-seat-custom]'); uiType(root, '[data-seat-model]', 'acme/new-model#max'); await n10Click(root, '[data-seat-create]');
+        assert(JSON.stringify(fakes.setup.calls[2]) === JSON.stringify({ api: 'setup', op: 'seat-add', model: 'acme/new-model#max' }) && seatNames(data) === 'councillor-sonnet,councillor-astra,councillor-new', 'custom: ' + JSON.stringify(fakes.setup.calls[2]));
+      });
+    });
+
+    await test('controls council 5: in 3D the seat controls are refused (nothing asked, the look-only sentence); an older back end with no council field shows no seat models and no Add seat', async () => {
+      await uiMount(councilFixture(), async (root, fakes) => {
+        open(root, 'council'); await settled(); await uiTo3d(root);
+        await n10Click(root, '[data-seat-add]'); if (n10Q(root, '[data-seat-create]')) await n10Click(root, '[data-seat-create]');
+        assert(!fakes.setup.calls.length, 'a seat was asked in 3D: ' + JSON.stringify(fakes.setup.calls));
+      });
+      const old = councilFixture(); delete old.setup.council;
+      await uiMount(old, async root => { open(root, 'council'); await settled(); assert(!n10Q(root, '[data-seat-add]') && !n10Q(root, '.ag-family-model') && uiAll(root, '.ag-family-link').length === 2, 'seat controls without the council field'); });
     });
 
     await test('controls wiring: index.html passes actions.mode (/api/mode) and actions.files (/api/files), each posting its body to its own URL, a refusal carrying its message and status; the demo passes none', async () => {

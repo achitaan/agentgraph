@@ -195,9 +195,14 @@ def demo_setup() -> dict:
                        "rev": "fedcba9876543210"}],
             "undo": None,
             "models": ["anthropic/claude-sonnet-4-5#high", "anthropic/claude-haiku-4-5", "openai/gpt-5.1#medium",
-                       "google/gemini-2.5-pro"],
+                       "google/gemini-2.5-pro", "anthropic/claude-fable-5-2#high", "openai/gpt-6.2-astra#high",
+                       "google/gemini-4-carbon#high"],
             "agent_models": {"orchestrator": "anthropic/claude-sonnet-4-5#high", "explorer": "anthropic/claude-haiku-4-5",
-                             "fixer": "openai/gpt-5.1#medium", "oracle": "google/gemini-2.5-pro"}}
+                             "fixer": "openai/gpt-5.1#medium", "oracle": "google/gemini-2.5-pro"},
+            "council": {"preset": "ideas", "seats": [
+                {"name": "councillor-fable", "key": "fable", "model": "anthropic/claude-fable-5-2#high"},
+                {"name": "councillor-astra", "key": "astra", "model": "openai/gpt-6.2-astra#high"},
+                {"name": "councillor-carbon", "key": "carbon", "model": "google/gemini-4-carbon#high"}]}}
 
 
 def demo_mode() -> dict:
