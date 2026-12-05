@@ -2509,10 +2509,11 @@ test('routing text: the Chief of Staff dispatches on return, hands a VP the whol
   const ui = await pane($, w)
   const prompt = (await teamSection($))!.text
   expect(prompt).toContain('- A VP that manages a team owns it: hand the VP the whole question or goal, never the pieces for its members, and do not start its members yourself.')
-  expect(prompt).toContain('- Dispatch on return: every time a VP or subagent returns, evaluate its result at once and give out the next tasks in the same turn: start every step the result unblocks, send failed work back for rework, and dispatch new tasks for gaps or follow-up work it uncovered. Keep driving the graph until every objective has passed its final check; do not stop after one return while objectives remain.')
+  expect(prompt).toContain('- Dispatch on return, always: every time a VP or subagent returns, evaluate its result at once and give out the next tasks in the same turn. While a loop (an implement, verify and debug loop, a drawn review or work loop, or a path) or any objective is still open, you MUST dispatch the next step of the loop or the next unlocked task right then: start every step the result unblocks, send failed work back for rework, and dispatch new tasks for gaps or follow-up work it uncovered. Never stop or only report after one return while a loop or objective is open; keep driving the graph until every objective has passed its final check.')
+  expect(prompt).toContain('- Delegating is essential for larger work. Never take a large, multi-file or test-and-fix task on in this chat yourself: delegate it, and run its independent lanes in parallel at once.')
   // The rule is a part of how to run work, after the briefing and before the check on a returned pass.
-  expect(prompt.indexOf('Dispatch on return')).toBeGreaterThan(prompt.indexOf('Brief each agent so it can work alone'))
-  expect(prompt.indexOf('Dispatch on return')).toBeLessThan(prompt.indexOf('A returned pass is a claim'))
+  expect(prompt.indexOf('Dispatch on return, always')).toBeGreaterThan(prompt.indexOf('Brief each agent so it can work alone'))
+  expect(prompt.indexOf('Dispatch on return, always')).toBeLessThan(prompt.indexOf('A returned pass is a claim'))
   // With no VP that manages a team, there is no VP rule to follow.
   await callGraph($, w, { action: 'remove', agent: 'council' })
   const none = (await teamSection($))!.text
@@ -2540,7 +2541,9 @@ test('routing text for a VP: only its own team, the rules the Chief of Staff run
   expect(text).toContain('- Workforce crew: explorer, researcher (Look and read in parallel.). Plan the split, start a member on each part at the same time, then check and combine the results.')
   // The same rules, scoped to the team: fan out, dispatch on return, a pass is a claim, one settled result up.
   expect(text).toContain('- Fan out: run independent pieces at the same time')
-  expect(text).toContain('- Dispatch on return: when a member returns, evaluate the result at once and give out the next tasks in the same turn: start every step it unblocks, send failed work back for rework (SendMessage to the same member), and dispatch new tasks for gaps or follow-up work the result uncovered. Keep driving the team until your brief is met and its final check has passed; do not stop after one return while anything is open.')
+  expect(text).toContain('- Dispatch on return, always: when a member returns, evaluate the result at once and give out the next tasks in the same turn. While a loop (an implement, verify and debug loop, a drawn review or work loop, or a path) or any part of your brief is still open, you MUST dispatch the next step of the loop or the next unlocked task right then')
+  expect(text).toContain('Never stop or only report after one return while anything is open; keep driving the team until your brief is met and its final check has passed.')
+  expect(text).toContain('Delegating is essential for larger work: never take a large, multi-file or test-and-fix piece on alone')
   expect(text).toContain('A returned pass is a claim.')
   expect(text).toContain('- Return one settled, verified result to whoever started you')
   expect(text).toContain('never start an agent that is not listed above')
@@ -3238,6 +3241,37 @@ test("the person's wheel over the canvas zooms it about the pointer and the pane
 })
 
 // ---------------------------------------------------------------- a manager's agents circle it and follow it
+
+test('nested VPs: a sub-VP circles its VP and its own members circle it, and the pane draws and moves the whole chain as one', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  // oracle manages explorer and the council, which manages its three seats.
+  const made = await callGraph($, w, { action: 'team', name: 'board', kind: 'workforce', manager: 'oracle', agents: ['explorer', 'council'] })
+  expect(made.isError).toBeUndefined()
+  const g = w.saved()
+  const board = g.teams.find(t => t.name === 'board')!
+  const council = g.teams.find(t => t.id === 'team-council')!
+  // Both rings hold: the sub-VP on the ring of the VP, and the seats round the sub-VP where it now sits (a ring squeezed by the
+  // edge of the view may be uneven, but its seats stay within reach of their manager).
+  expect(core.isInOrbit(g, board)).toBe(true)
+  const seats = core.orbitOf(g, council)!
+  expect(seats.min).toBeGreaterThan(core.orbitR(3) * 0.6)
+  expect(seats.max).toBeLessThan(core.orbitR(3) * 1.8)
+  expect(new Set(g.nodes.map(n => `${n.x},${n.y}`)).size).toBe(g.nodes.length)
+  // The canvas is given the same graph, and the VP moves with everyone under it, down the line.
+  const drawn = (await canvasProps(ui)).graph
+  expect(core.isInOrbit(drawn, drawn.teams.find(t => t.id === board.id)!)).toBe(true)
+  expect(core.orbitOf(drawn, drawn.teams.find(t => t.id === council.id)!)!.max).toBeLessThan(core.orbitR(3) * 1.8)
+  expect(core.withTeams(drawn, ['t-oracle']).sort()).toEqual(['t-council', 't-councillor-fable', 't-councillor-opus', 't-councillor-sonnet', 't-explorer', 't-oracle'])
+  // The sun's moves bring no one; the sub-VP brings its seats and not the VP above.
+  expect(core.withTeams(drawn, ['hub'])).toEqual(['hub'])
+  expect(core.withTeams(drawn, ['t-council']).sort()).toEqual(['t-council', 't-councillor-fable', 't-councillor-opus', 't-councillor-sonnet'])
+  // One undo takes the team back, and the council is still whole.
+  await ui.post({ nonce: 'u1', ops: [{ seq: 1, op: { t: 'undo' } }] }, { in: CANVAS })
+  await w.clock.settle()
+  expect(w.saved().teams.map(t => t.id)).toEqual(['team-council'])
+  await ui.unmount()
+})
 
 test("orbits: a planet that manages a team has its members round it, put there as one undo step with the team; the main chat's team moves no one", async ($, on) => {
   const w = world(on, teamFiles())

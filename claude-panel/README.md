@@ -212,6 +212,15 @@ you make the team, in the sheet or with the `graph` tool.
   (a team's or the project's, which are not edited here) still denies it.
 - Claude Code allows three layers of subagents below the main chat, so keep chains short.
 
+Two rules are told to the Chief of Staff, and to each VP for its own team, in the prompt section and the `graph` tool's
+text:
+
+- **Delegating is essential for larger work.** Claude does not take a large, multi-file or test-and-fix task on in the
+  main chat itself. It delegates it and runs the independent lanes in parallel. Small work it can check itself stays its own.
+- **It always loops on return.** Each time a VP or subagent returns while a loop (an implement, verify and debug loop, a
+  drawn review or work loop, or a path) or any objective is still open, Claude must dispatch the next step of the loop or
+  the next unlocked task in the same turn. It never stops, or only reports, after one return while something is open.
+
 When an agent manages a team, the members are its moons. They sit on a ring round it, and the ring is drawn faintly in
 the team's colour. Drag the manager and they all move with it. Make an agent the manager, or change who is in the team,
 and the members go to the ring in the same step, so one undo takes both back. A team the main chat manages has the sun
@@ -226,7 +235,7 @@ A subagent started by a VP is drawn as its planet like any other, so a team at w
 Claude in the chat has a `graph` tool. `show` answers with the agents, what each is for (VPs and the teams they own are
 marked), what is drawn between them, and how to run work through them. `show` with `agent` set to a VP answers with only
 that VP's team, as the VP reads it; a VP that calls `show` with no agent gets its own team. The Chief of Staff is told to
-**dispatch on return**: each time a VP or subagent returns, it evaluates the result and gives out the next tasks at once
+**dispatch on return, always**: each time a VP or subagent returns, it evaluates the result and gives out the next tasks at once
 (steps the result unblocks, rework for a failure, new tasks for gaps and follow-up work) until every objective passes its
 final check. A VP follows the same rule inside its own team. The same tool adds agents, lines, loops, paths and teams when you ask Claude to
 change the graph. The agents also appear in Claude's list of subagents, each with its description.

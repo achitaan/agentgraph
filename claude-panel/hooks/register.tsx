@@ -1207,8 +1207,25 @@ function teamOp(g: Graph, team: Team): Op {
   const op: Op = { t: 'team', team }
   const old = g.teams.find(t => t.id === team.id)
   if (old && old.lead === team.lead && old.members.length === team.members.length && old.members.every(m => team.members.includes(m))) return op
-  const to = orbitSpots(applyOp(g, op), team).filter(at => g.nodes.some(n => n.id === at.id && (n.x !== at.x || n.y !== at.y)))
-  return to.length > 0 ? { t: 'batch', ops: [op, { t: 'move', to }] } : op
+  let at = applyOp(g, op)
+  const ops: Op[] = [op]
+  // A member that manages a team of its own (a sub-VP) takes that team round it again where it now sits, and so on down.
+  const todo = [team]
+  const seen = new Set<string>()
+  while (todo.length) {
+    const t = todo.shift()!
+    if (seen.has(t.id)) continue
+    seen.add(t.id)
+    const cur = at.teams.find(u => u.id === t.id) ?? t
+    const to = orbitSpots(at, cur).filter(spot => at.nodes.some(n => n.id === spot.id && (n.x !== spot.x || n.y !== spot.y)))
+    if (to.length > 0) {
+      const move: Op = { t: 'move', to }
+      ops.push(move)
+      at = applyOp(at, move)
+    }
+    for (const m of cur.members) for (const u of at.teams) if (u.lead === m && !seen.has(u.id)) todo.push(u)
+  }
+  return ops.length > 1 ? { t: 'batch', ops } : op
 }
 
 /** A graph with every team's members round their manager: one drawn before they circled it, or left with a member far off, is put right as it is read. */
@@ -4493,10 +4510,10 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
       '## How to run your team',
       '',
       `Run it by the same rules the Chief of Staff runs the whole graph by, scoped to ${label}.`,
-      '- Do bounded work yourself when you can check it yourself, unless you only coordinate. Hand larger pieces and anything a member is better at to the cheapest member whose use fits.',
+      '- Do bounded work yourself when you can check it yourself, unless you only coordinate. Delegating is essential for larger work: never take a large, multi-file or test-and-fix piece on alone, hand it and anything a member is better at to the cheapest member whose use fits, and run independent lanes in parallel.',
       '- Fan out: run independent pieces at the same time, several Agent calls in one message, each with its own write scope, no two writing the same files. A member marked "up to N at once" can run as that many copies.',
       '- Brief each member so it can work alone, as it has none of your conversation: the goal, the scope and what is out of scope, the paths and facts it needs, what done looks like and a check it can run itself.',
-      '- Dispatch on return: when a member returns, evaluate the result at once and give out the next tasks in the same turn: start every step it unblocks, send failed work back for rework (SendMessage to the same member), and dispatch new tasks for gaps or follow-up work the result uncovered. Keep driving the team until your brief is met and its final check has passed; do not stop after one return while anything is open.',
+      '- Dispatch on return, always: when a member returns, evaluate the result at once and give out the next tasks in the same turn. While a loop (an implement, verify and debug loop, a drawn review or work loop, or a path) or any part of your brief is still open, you MUST dispatch the next step of the loop or the next unlocked task right then: start every step it unblocks, send failed work back for rework (SendMessage to the same member), and dispatch new tasks for gaps or follow-up work the result uncovered. Never stop or only report after one return while anything is open; keep driving the team until your brief is met and its final check has passed.',
       `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${checker ? ` When a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once.` : ''}${autoCheck ? " Coding work sent to implementer is checked by the panel's verifier on its own, and its report comes back with the verdict under it." : ''}`,
       '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong, then change the approach or the member.',
       `- Stay inside your team: never start an agent that is not listed above, never a member of a sub-VP's team (call the sub-VP), and never the VP above you. Claude Code allows three layers of subagents below the main chat, so keep the chain short.`,
@@ -4542,11 +4559,12 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
     '',
     "Aim for the best result at the least cost and wait. The person's own instructions come first.",
     '- Small work is yours. Do it directly when the whole change fits in context you already hold and you can check it yourself: a quick fix, a question, up to about 150 changed lines in a few files. Sending work that small to an agent costs about twice as much and takes longer for the same result.',
+    '- Delegating is essential for larger work. Never take a large, multi-file or test-and-fix task on in this chat yourself: delegate it, and run its independent lanes in parallel at once. Working it alone fills your context and is slower and worse than a team.',
     '- Dispatch what is larger than that, what an agent here is better at, and searches or research that would fill your context. Choose the cheapest agent whose use fits. When unsure how big a piece is, start with the agent for bounded work and move up only when it fails its check.',
     ...(owned.size > 0 ? ['- A VP that manages a team owns it: hand the VP the whole question or goal, never the pieces for its members, and do not start its members yourself. It splits, fans out, checks and settles inside its own team, and returns one verified result.'] : []),
     '- Run independent pieces at the same time: several Agent calls in one message, each with its own write scope, no two writing the same files. An agent marked "up to N at once" can run as that many copies. Do not split one piece of work to use more agents.',
     '- Brief each agent so it can work alone, as it has none of this conversation: the goal, the scope and what is out of scope, the paths and facts it needs, what done looks like, and a check it can run itself.',
-    '- Dispatch on return: every time a VP or subagent returns, evaluate its result at once and give out the next tasks in the same turn: start every step the result unblocks, send failed work back for rework, and dispatch new tasks for gaps or follow-up work it uncovered. Keep driving the graph until every objective has passed its final check; do not stop after one return while objectives remain.',
+    '- Dispatch on return, always: every time a VP or subagent returns, evaluate its result at once and give out the next tasks in the same turn. While a loop (an implement, verify and debug loop, a drawn review or work loop, or a path) or any objective is still open, you MUST dispatch the next step of the loop or the next unlocked task right then: start every step the result unblocks, send failed work back for rework, and dispatch new tasks for gaps or follow-up work it uncovered. Never stop or only report after one return while a loop or objective is open; keep driving the graph until every objective has passed its final check.',
     `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${autoCheck ? ` Coding work sent to ${mode.defaultImplementer ? 'implementer, or as a plain Agent call that asks for a change to code or files (which runs as implementer),' : 'implementer'} is checked by the panel's verifier on its own (it starts the verifier after each report, up to ${mode.verifierRounds} round${mode.verifierRounds === 1 ? '' : 's'}, a FAIL going back to the implementer), and its report comes back with the verdict under it: do not start \`verifier\` for that work yourself, and read the verdict before you accept the report. A plain Agent call for research or a question is no coding work: it is not checked.` : ''}${checker ? ` ${autoCheck ? 'For any other worker, when' : 'When'} a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass, and send its findings back to the same worker (SendMessage) until it passes.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once: give it the goal and the changed files, not your conclusions.` : ''}`,
     ...(has('implementer') || mode.defaultImplementer ? ['- Coding work goes to `implementer`. For big, cross-module or subtle work (a hard bug, numerics, performance, a large refactor) pass model "opus" on the Agent call; for the rest leave the model unset.'] : []),
     '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong. Otherwise hand the work up to the agent named for it above, with the failure evidence.',

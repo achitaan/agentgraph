@@ -876,6 +876,25 @@ test('team sheet: the head says Council or Workforce, the name, the kind and the
   await ui.unmount()
 })
 
+test('team sheet: a manager whose file denies the Agent tool is warned about', async ($, on) => {
+  const blocked = { ...council, lead: 'n1', members: ['n2'] }
+  const files = plus(twoAgents(), { teams: [blocked] })
+  files.set(`${CONFIG}/agents/planner.md`, '---\nname: planner\ndescription: "Plans."\nmodel: sonnet\ndisallowedTools: Edit, Agent\n---\n\nYou are planner.\n')
+  const w = world(on, files)
+  const ui = await pane($, w)
+  await openTeam(ui, w)
+  expect(await ui.find({ type: 'Text', text: /^planner's file keeps it from starting agents.*Save it again from its card/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('team sheet: a manager whose file denies nothing gets no warning', async ($, on) => {
+  const w = world(on, plus(twoAgents(), { teams: [{ ...council, lead: 'n2', members: ['n1'] }] }))
+  const ui = await pane($, w)
+  await openTeam(ui, w)
+  expect(await ui.find({ type: 'Text', text: /keeps it from starting agents/ })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('team sheet: choosing a member as manager takes it out of the members; choosing the main chat makes the old manager a member', async ($, on) => {
   const w = world(on, plus(twoAgents(), { teams: [council] }))
   const ui = await pane($, w)
