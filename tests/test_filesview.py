@@ -30,6 +30,7 @@ class FilesViewTests(unittest.TestCase):
             self.toolkit / "config" / "task-profiles.md": "profiles\n",
             self.toolkit / "config" / "oh-my-opencode-slim.json": '{"key": "sk-live"}\n',
             self.toolkit / "config" / "oh-my-opencode-slim.json.bak": "{}\n",
+            self.toolkit / "config" / "opencode.json": '{"mcp": {}}\n', self.toolkit / "config" / "opencode.jsonc": "{}\n",
             self.toolkit / "config" / "server.pem": "-----BEGIN-----\n", self.toolkit / "config" / "my.key": "k\n",
             self.toolkit / "skills" / "one" / "SKILL.md": "skill\n",
             self.project / "README.md": "project\n", self.project / "src" / "app.py": "print(1)\n",
@@ -77,9 +78,9 @@ class FilesViewTests(unittest.TestCase):
                 self.refused(lambda: self.read("toolkit", path) if "." in path else self.list("toolkit", path), 403)
 
     def test_toolkit_secrets_are_hidden_in_listings_and_refused_to_read(self):
-        self.assertEqual(self.names("toolkit", "config"), ["task-profiles.md"])
+        self.assertEqual(self.names("toolkit", "config"), ["task-profiles.md"])  # no opencode.json*, no preset file
         self.assertEqual(self.names("toolkit", "docs"), ["a.md"])
-        for path in ("config/oh-my-opencode-slim.json", "config/oh-my-opencode-slim.json.bak", "config/server.pem",
+        for path in ("config/oh-my-opencode-slim.json", "config/oh-my-opencode-slim.json.bak", "config/opencode.json", "config/opencode.jsonc", "config/server.pem",
                      "config/my.key", "docs/api_token.md", "docs/.env"):
             with self.subTest(path=path):
                 self.refused(lambda: self.read("toolkit", path), 403)

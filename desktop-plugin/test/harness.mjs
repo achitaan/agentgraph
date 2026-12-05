@@ -3410,6 +3410,7 @@ printf '{"ok": true, "args": "%s"}\\n' "$*"
   assert.equal((await demoFiles({ root: "project", path: "src", directory: dir })).entries[0].path, "src/api.py");
   assert.match((await demoFiles({ op: "read", root: "project", path: "src/api.py", directory: dir })).text, /Sample file/);
   assert.equal(typeof (await demoFiles({ path: "nope" })).error, "string");
+  assert.equal((await demoFiles({ root: "project", directory: "" })).entries[0].name, "src", "the demo's project tree needs no session folder");
   assert.equal(log.length, spawned, "the demo spawned something");
 });
 
@@ -3471,6 +3472,12 @@ await check("panel: the view gets actions.mode and actions.files (the demo gets 
   assert.equal(actions.mode, undefined, "the demo cannot change the mode");
   assert.equal(typeof actions.files, "function");
   r2.dispose();
+
+  const bare = windowContext(definition, { session: { key: "srv\nses_a", id: "ses_a", directory: "" }, options: { demo: true } });
+  definition.setup(bare.ctx);
+  const r3 = windowLoad.solid.runWithOwner(() => value(bare.added[1].item).render({ get session() { return { key: "srv\nses_a", id: "ses_a", directory: "" }; }, screen: {} }));
+  assert.equal((await mountCalls[mountCalls.length - 1].options.actions.files({ op: "list", root: "project" })).ok, true, "the demo lists its project without a session folder");
+  r3.dispose();
 });
 
 await check("panel: a session with no folder cannot read the project files; the toolkit files need none", async () => {

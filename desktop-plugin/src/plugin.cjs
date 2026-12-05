@@ -1034,7 +1034,7 @@ function createFilesRunner(deps) {
     if (rel.length > 1024 || rel.includes("\0")) return fail("The path is not valid.");
     if (op === "read" && !rel) return fail("Name a file to read.");
     const args = ["-P", "-m", "agentgraph.filesview", op, "--root", root, "--path=" + rel];
-    if (root === "project") {
+    if (root === "project" && !deps.demo) { // the demo reads no folder, so it needs no session's
       const dir = sessionDirectory(deps, input.directory);
       if (!dir) return fail("The session has no usable directory.");
       args.push("--dir", dir);
@@ -1757,7 +1757,7 @@ function renderPanel(ctx, solid, props) {
       || (request.path !== undefined && (typeof request.path !== "string" || request.path.length > 1024 || request.path.includes("\0")))) throw new Error("Bad files request.");
     const where = sessionRequest();
     const directory = where && where.directory ? where.directory : "";
-    if (request.root === "project" && !directory) throw new Error("No session is open.");
+    if (request.root === "project" && !directory && !(ctx.options && ctx.options.demo === true)) throw new Error("No session is open.");
     return askMain("files", { op: request.op, root: request.root, path: request.path || "", directory }, "files", (doc) => doc.ok === true);
   };
   // The chat of an agent's session: read through main (`agentgraph chat`), the page asks for one at a time.

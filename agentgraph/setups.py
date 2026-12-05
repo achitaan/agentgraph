@@ -987,7 +987,6 @@ def restore(name, *, expect=None, **paths) -> dict:
 # --- presets added and removed, an agent's model changed ----------------------------------------------------------
 
 _PRESET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-_MODEL_PART = re.compile(r"[^\s\x00-\x1f\x7f/#]+")
 _MODEL_BAD = re.compile(r"[\s\x00-\x1f\x7f]")
 
 

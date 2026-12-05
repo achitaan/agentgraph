@@ -44,8 +44,8 @@ _NOISE_NAMES = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"
                           ".ruff_cache", "dist", "build", ".ds_store"})
 _SECRET_GLOBS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.sqlite*", "*.db", "*credentials*",
                  "*secret*", "id_rsa*", "id_ed25519*", ".npmrc", ".netrc", ".pypirc", "*.keystore", "*.p8")
-_CONFIG_NAMES = ("opencode.json", "opencode.jsonc", "oh-my-opencode-slim.json*")
-_TOOLKIT_GLOBS = _SECRET_GLOBS + ("*token*", "oh-my-opencode-slim.json*")
+_CONFIG_NAMES = ("opencode.json*", "oh-my-opencode-slim.json*")
+_TOOLKIT_GLOBS = _SECRET_GLOBS + ("*token*",) + _CONFIG_NAMES
 _PROJECT_GLOBS = _SECRET_GLOBS + _CONFIG_NAMES
 _DRIVE = re.compile(r"^[A-Za-z]:")
 
