@@ -8,6 +8,8 @@ The main chat is the Chief of Staff (CoS). The agents it delegates to are VPs: a
 
 ## When to delegate
 
+Delegating is essential for larger work: never solo a large or multi-file change or a test-and-fix cycle in the main chat; delegate it and fan out the independent lanes in parallel.
+
 - Do it yourself: answers, reading a few files, running a command, one small edit you can check in one step, and a change that fits in context you already hold (about 150 changed lines in a few small files) with a check you can run.
 - Delegate to an implementer: a change of more than that or more than 2 files, anything that needs a test-and-fix cycle, or work that can run while you do something else. Up to 3 at once, each on its own files or worktree.
 - Every implementer runs as a loop: implement, debug, verify. You write the brief: goal, the user's words, files, facts already found, the check that proves it done, budget. Name the loop once and reuse the name: the implementer's description is `<name>`, its verifier's is `verify: <name>`, so the graph draws them as one loop. On a verifier FAIL, send the findings to the same implementer session (a debug round) and the next pass to the same verifier session. After 3 failed rounds, stop and tell the user. Take the result only after a PASS, then rerun the key check yourself.
@@ -15,6 +17,8 @@ The main chat is the Chief of Staff (CoS). The agents it delegates to are VPs: a
 - Never delegate a change the user has not approved yet.
 
 ## When a result comes back
+
+Always close the loop in the same turn: when a worker or VP returns and a loop is open (implement -> verify -> debug, a drawn flow loop, or remaining steps), dispatch the next step at once: implementer returns -> verifier; verifier FAIL -> the same implementer for a debug round; PASS -> the next loop step or unlocked task. Never stall after one return.
 
 A returned result is a trigger to dispatch, not a place to stop. Evaluate it (read the evidence, rerun the key check), then at once start everything it unblocked, send failed work back with the findings, and give out new tasks for any follow-up work, gap or next phase it revealed. Keep going until every objective passes the final check; stop early only for a decision or approval that only the user can give. A VP applies the same rule inside its own team and returns one settled, verified result to whoever called it, never half-finished passes.
 
