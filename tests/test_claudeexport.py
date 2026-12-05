@@ -49,6 +49,22 @@ class Rendering(unittest.TestCase):
         self.assertIn("`git diff*`", note)
         self.assertEqual(claudeexport.disallowed({"bash": "deny"})[0], ["Bash"])
 
+    def test_a_task_allowlist_is_a_sentence_not_a_denied_agent_tool(self):
+        tools, note = claudeexport.disallowed({"edit": "deny", "task": {"*": "deny", "councillor-*": "allow"}})
+        self.assertEqual(tools, ["Edit", "Write", "NotebookEdit"])
+        self.assertIn("`councillor-*`", note)
+        self.assertEqual(claudeexport.disallowed({"task": {"*": "deny"}})[0], ["Agent"])
+        self.assertEqual(claudeexport.disallowed({"task": "deny"})[0], ["Agent"])
+
+    def test_the_council_is_exported_as_a_vp_that_may_start_only_its_seats(self):
+        files = claudeexport.render()
+        council = files["agents/council.md"]
+        head = council.split("\n---\n", 1)[0]
+        self.assertNotIn("Agent", head)
+        self.assertIn("## Council Response", council)
+        self.assertIn("`councillor-*`", council)
+        self.assertIn("./claude/agents/council.md", claudeexport.manifest_agents(files))
+
     def test_export_to_another_folder_and_check(self):
         target = Path(tempfile.mkdtemp())
         self.assertEqual(claudeexport.main(["export", "--to", str(target), "--check"]), 1)
