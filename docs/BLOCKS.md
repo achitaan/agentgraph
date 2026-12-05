@@ -50,7 +50,8 @@ cannot be named. Note that a failing block with `keep_going` still makes its lan
 
 The engine is host-neutral: it reaches agents only through the executor interface `agentgraph.looprun` already uses
 (`attempt(...)`, `env(workdir)`, `spec()`), so the blocks run on any host that supplies an executor. Today that is OpenCode
-(`OpenCodeExecutor`); a Claude Code, Codex or Pi executor plugs in the same way without changes here.
+(`OpenCodeExecutor`) and Claude Code (`ClaudeCodeExecutor`), chosen with `--host` (see `agentgraph/hosts.py`); a Codex or Pi executor
+plugs in through the same interface without changes here.
 
 ## Commands and the page
 

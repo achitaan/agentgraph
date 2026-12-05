@@ -12,10 +12,23 @@ From inside Claude Code:
 /plugin install agentgraph@agentgraph
 ```
 
-or from a checkout, for one session: `claude --plugin-dir /path/to/agentgraph`. It needs Python 3.11 or newer as `python3`: the MCP
-server is started as `python3 -P -m agentgraph.mcpserver`. On stock macOS `python3` may be 3.9, which has no `-P`; on Windows
-`python3` is often the Microsoft Store stub. Install Python from python.org (or Homebrew) so that `python3 --version` says 3.11 or newer
-before you enable the plugin; without it the agents, skill and commands still load but the MCP tools do not start.
+or from a checkout, for one session: `claude --plugin-dir /path/to/agentgraph`. It needs Node (Claude Code ships with it) and Python 3.11 or
+newer. The MCP server is started by `claude/bin/mcp-launch.mjs`, which looks for a Python 3.11+ (`python3`, then Homebrew's and the usual
+`python3.N` names on macOS and Linux; `py -3`, `python`, `python3` on Windows) and skips a stock macOS 3.9 or a Microsoft Store stub on its own,
+then runs `python -P -m agentgraph.mcpserver`. Set `AGENTGRAPH_PYTHON` to a Python executable to choose one yourself. With no Python 3.11+
+the agents, skill and commands still load but the MCP tools do not start (the launcher says so on stderr).
+
+## Read-only mode and a pinned root
+
+The plugin runs the server in full mode: the trusted Claude Code session may start and cancel runs and run any command. For a new or less
+trusted MCP client (Codex, a shared setup), start `agentgraph mcp --read-only --root DIR` instead:
+
+- `--read-only` serves only `graph_check` (always `check --no-history`, so it writes nothing), `task_status`, `run_status` and `route`.
+  `tools/list` shows only those and `tools/call` refuses `agentgraph`, `loop_start`, `blocks_start` and `run_cancel` with error -32602.
+- `--root DIR` (or `AGENTGRAPH_MCP_ROOT`) pins the project folder: an omitted `project` means DIR, and a `project` or `workdir` that resolves
+  outside DIR (by `..`, a sibling folder or a symlink) is refused. A missing DIR ends the server with exit 2.
+
+Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`) so a client can ask before the mutating ones.
 
 ## What you get
 
@@ -24,7 +37,7 @@ before you enable the plugin; without it the agents, skill and commands still lo
 | Agents | `claude/agents/` | The roster as Claude Code subagents: `agentgraph:impl-openai`, `impl-claude`, `impl-hard`, `verifier`, `reviewer`, `explorer`, `oracle`, `oracle-lite`, `researcher`, `designer`, `orchestrator`. |
 | Orchestrator | `claude/skills/orchestrate/` and `claude/agents/orchestrator.md` | The orchestrator's rules as a skill (`/agentgraph:orchestrate`), loaded only when used, or as the main agent for a whole session: `claude --agent agentgraph:orchestrator`. |
 | Commands | `claude/commands/` | `/agentgraph:flow`, `/agentgraph:flows`, `/agentgraph:graph-check`. |
-| MCP server | `agentgraph mcp` (`agentgraph/mcpserver.py`) | The commands as tools: `agentgraph` (any command), `graph_check`, `task_status`, `loop_start`, `blocks_start`, `run_status`, `run_cancel`. The same server works for any host that speaks MCP. |
+| MCP server | `agentgraph mcp` (`agentgraph/mcpserver.py`) | The commands as tools: `agentgraph` (any command), `graph_check`, `task_status`, `loop_start`, `blocks_start`, `run_status`, `run_cancel`. `route` (read only) is added. The same server works for any host that speaks MCP. |
 | Session hook | `claude/hooks/session-start.sh` | Sets `AGENTGRAPH_ROOT` (the plugin folder), `AGENTGRAPH_HOST=claude` and puts `bin/` on PATH, so `agentgraph ...` works in Bash. Installed from a marketplace, the ledger goes to the plugin's data folder (`AGENTGRAPH_HOME`), which updates keep. |
 | Skills | `skills/` | The toolkit's skills, as on OpenCode. |
 

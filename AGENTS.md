@@ -2,6 +2,15 @@
 
 Only what is not obvious from the code. This repository is public: never write home paths, usernames, company or internal service names, or tokens into a file, a commit message or a test.
 
+## Where the docs live
+
+`README.md` (the index near the top) says what each part is; the canonical files are:
+
+- `GRAPH_FORMAT.md`: the task graph file, checker and ledger. `COMMANDS.md`: every command. `WEB_API.md`: the viewer's endpoints. `SKILLS.md`: the skills.
+- `docs/LOOPS.md`, `docs/BLOCKS.md`: loops and blocks. `docs/CLAUDE_CODE.md`: the Claude Code plugin and the MCP server.
+- `docs/ARCHITECTURE.md`: how the parts connect. `docs/REPORT.md`: numbers, evidence and limits.
+- `tests/test_doc_links.py` checks that every relative link in the root and `docs/` Markdown files, and its `#anchor`, resolves.
+
 ## Generated files: change the source, rebuild, check
 
 - After editing `agentgraph/web/` or `desktop-plugin/src/`, run `node desktop-plugin/build.mjs` to rebuild `desktop-plugin/gui-experimental.cjs`. After a fresh build `git status` must show no change beyond what you edited.

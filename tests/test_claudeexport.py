@@ -1,5 +1,8 @@
 """The Claude Code plugin's agents, skill and commands are rendered from the toolkit's prompts and stay in step with them."""
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,7 +28,11 @@ class Shipped(unittest.TestCase):
         market = json.loads((REPO / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
         self.assertEqual([p["name"] for p in market["plugins"]], ["agentgraph"])
         servers = json.loads((REPO / manifest["mcpServers"]).read_text(encoding="utf-8"))["mcpServers"]
-        self.assertEqual(servers["agentgraph"]["args"][-1], "agentgraph.mcpserver")
+        server = servers["agentgraph"]
+        self.assertEqual(server["command"], "node")
+        self.assertEqual(server["args"], ["${CLAUDE_PLUGIN_ROOT}/claude/bin/mcp-launch.mjs"])
+        self.assertEqual(server["env"], {"PYTHONPATH": "${CLAUDE_PLUGIN_ROOT}", "AGENTGRAPH_HOST": "claude"})
+        self.assertTrue((REPO / "claude" / "bin" / "mcp-launch.mjs").is_file())
 
     def test_every_agent_file_has_frontmatter_claude_code_reads(self):
         for path in (REPO / "claude" / "agents").glob("*.md"):
@@ -37,6 +44,58 @@ class Shipped(unittest.TestCase):
             json.loads(keys["description"])
             self.assertIn(keys["model"], ("opus", "sonnet", "haiku", "fable", "inherit"))
             self.assertNotIn("~/.config/opencode/orchestration", text, path)
+
+
+LAUNCHER = REPO / "claude" / "bin" / "mcp-launch.mjs"
+
+
+def node_run(*args, stdin="", env=None, cwd=None):
+    return subprocess.run(["node", *args], input=stdin, capture_output=True, text=True, timeout=120, cwd=cwd, env=env)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class Launcher(unittest.TestCase):
+    MESSAGES = "\n".join(json.dumps(m) for m in (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "agentgraph", "arguments": {"args": ["check"]}}})) + "\n"
+
+    def answers(self, *flags, project=None):
+        done = node_run(str(LAUNCHER), *flags, stdin=self.MESSAGES, cwd=project)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return {a["id"]: a for a in map(json.loads, done.stdout.splitlines())}
+
+    def test_full_mode_through_the_launcher(self):
+        project = tempfile.mkdtemp()
+        answers = self.answers(project=project)
+        names = [t["name"] for t in answers[2]["result"]["tools"]]
+        self.assertIn("agentgraph", names)
+        self.assertIn("run_cancel", names)
+        self.assertIn("$ agentgraph check", answers[3]["result"]["content"][0]["text"])
+
+    def test_read_only_through_the_launcher_refuses_the_generic_tool(self):
+        answers = self.answers("--read-only", "--root", ".", project=tempfile.mkdtemp())
+        self.assertEqual([t["name"] for t in answers[2]["result"]["tools"]], ["graph_check", "task_status", "run_status", "route"])
+        self.assertEqual(answers[3]["error"]["code"], -32602)
+
+    def test_candidate_order_per_platform(self):
+        script = ("import {candidates, pythonPath} from %s;"
+                  "console.log(JSON.stringify([candidates('win32'), candidates('darwin'), candidates('linux'), pythonPath({PYTHONPATH: 'a'}, '/r'),"
+                  "pythonPath({PYTHONPATH: '/r'}, '/r'), pythonPath({}, '/r')]))" % json.dumps(LAUNCHER.as_uri()))
+        done = node_run("--input-type=module", "-e", script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        win, mac, linux, prepended, once, bare = json.loads(done.stdout)
+        self.assertEqual(win, [["py", "-3"], ["python"], ["python3"]])
+        self.assertEqual(mac, linux)
+        self.assertEqual([c[0] for c in mac], ["python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "python3.13", "python3.12", "python3.11", "python"])
+        self.assertEqual((prepended, once, bare), (f"/r{os.pathsep}a", "/r", "/r"))
+
+    def test_a_python_that_is_too_old_or_missing_is_a_clear_error(self):
+        for wanted in ("/no/such/python", "false"):
+            done = node_run(str(LAUNCHER), env={**os.environ, "AGENTGRAPH_PYTHON": wanted})
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("AGENTGRAPH_PYTHON", done.stderr)
+            self.assertEqual(done.stdout, "")
 
 
 class Rendering(unittest.TestCase):

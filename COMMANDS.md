@@ -134,3 +134,7 @@ The page calls `description` “Text shown in command lists and discovery” and
 ## Not verified in the app
 
 Static and ledger tests do not verify live discovery, built-in or project-name collisions, runtime argument expansion or hot reload, tool permissions, or the `/learn` approval dialog. The OpenCode app and CLI were not started.
+
+## MCP server
+
+`agentgraph mcp` serves the commands as MCP tools over stdio (full mode, for the trusted Claude Code plugin). For a new or untrusted MCP client, such as Codex or a shared setup, use `agentgraph mcp --read-only --root DIR`: only `graph_check` (without history writes), `task_status`, `run_status` and `route` are offered and enforced, and every `project` must stay inside DIR (also settable as `AGENTGRAPH_MCP_ROOT`). See `docs/CLAUDE_CODE.md`.

@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "agentgraph": {
-      "command": "python3",
-      "args": ["-P", "-m", "agentgraph.mcpserver"],
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/claude/bin/mcp-launch.mjs"],
       "env": {"PYTHONPATH": "${CLAUDE_PLUGIN_ROOT}", "AGENTGRAPH_HOST": "claude"}
     }
   }

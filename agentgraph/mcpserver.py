@@ -13,11 +13,23 @@ Tools:
 - `loop_start`, `blocks_start`, `run_status`, `run_cancel`: run a drawn loop or a blocks program and follow it. A run started here is
   detached (it outlives the tool call) and runs its agent turns on the host in `AGENTGRAPH_HOST` (the plugin sets `claude`).
 
-The project folder is the tool's `project` argument, else `$CLAUDE_PROJECT_DIR`, else the server's working folder. The protocol is
-JSON-RPC 2.0, one message per line on stdin and stdout (MCP's stdio transport); stderr is for the server's own notes.
+- `route`: the routing table (`agentgraph route --json`), read only.
+
+The project folder is the tool's `project` argument, else `$CLAUDE_PROJECT_DIR`, else the server's working folder.
+
+Two switches narrow what a client may do (the default, full mode, is for the trusted Claude Code plugin):
+
+- `--read-only`: serve only `graph_check` (always with `--no-history`, so it writes nothing), `task_status`, `run_status` and `route`.
+  `tools/list` shows only those and `tools/call` refuses every other tool, whatever the client sends.
+- `--root DIR` (or `$AGENTGRAPH_MCP_ROOT`): pin the project folder. An omitted `project` means DIR; a `project` (and a `workdir`) must
+  resolve inside DIR, symlinks and `..` included. It pins the folder of a call, not the paths inside the generic `agentgraph` tool's
+  arguments: pair it with `--read-only` for a client you do not trust.
+
+The protocol is JSON-RPC 2.0, one message per line on stdin and stdout (MCP's stdio transport); stderr is for the server's own notes.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -32,9 +44,13 @@ TIMEOUT = 300
 OUTPUT_LIMIT = 60_000
 NEVER_ENDS = ("serve",)
 
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}
+_MUTATING = {"readOnlyHint": False, "destructiveHint": False}
+_WRITES_HISTORY = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True}  # a full-mode check records .history
 _PROJECT = {"type": "string", "description": "the project folder (default: the session's project)"}
 TOOLS = [
     {"name": "agentgraph",
+     "annotations": _MUTATING,
      "description": "Run one agentgraph command, exactly as `agentgraph ARGS` on the command line, in the project folder. Use it for every "
                     "command the agentgraph rules name (check, record, feedback, signals, graph set, status, loop, blocks, flow, cost, "
                     "route, ...). The live views (no arguments, serve) are refused.",
@@ -43,46 +59,88 @@ TOOLS = [
          "stdin": {"type": "string", "description": "text for the command's standard input (for --stdin or `-` file arguments)"},
          "project": _PROJECT}, "required": ["args"], "additionalProperties": False}},
     {"name": "graph_check",
+     "annotations": _WRITES_HISTORY,
      "description": "Validate the task graph files (.opencode/graph/<task>.json) and print every problem; exit 0 when the graph is valid.",
      "inputSchema": {"type": "object", "properties": {"task": {"type": "string", "description": "the task name (recommended)"},
                                                       "project": _PROJECT}, "additionalProperties": False}},
     {"name": "task_status",
+     "annotations": _READ_ONLY,
      "description": "Read-only resume view of one task graph: which nodes are ready, running (live, quiet, orphan), returned or stale.",
      "inputSchema": {"type": "object", "properties": {"task": {"type": "string"}, "project": _PROJECT},
                      "required": ["task"], "additionalProperties": False}},
     {"name": "loop_start",
+     "annotations": _MUTATING,
      "description": "Start a saved loop of a drawn flow (`agentgraph loop start`): code runs the agent, runs the check and counts attempts "
                     "until the check passes or a limit stops it. Returns the run id; follow it with run_status.",
      "inputSchema": {"type": "object", "properties": {"flow": {"type": "string"}, "goal": {"type": "string"},
                                                       "workdir": {"type": "string"}, "project": _PROJECT},
                      "required": ["flow"], "additionalProperties": False}},
     {"name": "blocks_start",
+     "annotations": _MUTATING,
      "description": "Start the saved blocks program of a flow (`agentgraph blocks start`): agent turns, judges, checks, branches, parallel "
                     "lanes, for-each, escalation and flow calls, repeated until the check passes. Returns the run id.",
      "inputSchema": {"type": "object", "properties": {"flow": {"type": "string"}, "goal": {"type": "string"},
                                                       "workdir": {"type": "string"}, "project": _PROJECT},
                      "required": ["flow"], "additionalProperties": False}},
     {"name": "run_status",
+     "annotations": _READ_ONLY,
      "description": "How a loop or blocks run stands (no run: the list of runs).",
      "inputSchema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["loop", "blocks"]}, "run": {"type": "string"},
                                                       "project": _PROJECT}, "required": ["kind"], "additionalProperties": False}},
+    {"name": "route",
+     "annotations": _READ_ONLY,
+     "description": "Read-only routing table (`agentgraph route --json`): every agent, its group, pool, escalation and when to use it.",
+     "inputSchema": {"type": "object", "properties": {"project": _PROJECT}, "additionalProperties": False}},
     {"name": "run_cancel",
+     "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True},
      "description": "Stop a loop or blocks run.",
      "inputSchema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["loop", "blocks"]}, "run": {"type": "string"},
                                                       "project": _PROJECT}, "required": ["kind", "run"], "additionalProperties": False}},
 ]
+READ_ONLY_TOOLS = ("graph_check", "task_status", "run_status", "route")
+
+
+def tools_list(read_only: bool = False) -> list[dict]:
+    """The tools a server in this mode offers. In read-only mode `graph_check` is truly read only (it runs with --no-history)."""
+    if not read_only:
+        return TOOLS
+    return [{**tool, "annotations": _READ_ONLY} for tool in TOOLS if tool["name"] in READ_ONLY_TOOLS]
 
 
 class ToolError(Exception):
     pass
 
 
-def project_dir(given=None, env=None) -> Path:
+def pinned_root(value) -> Path | None:
+    """The folder `--root` / AGENTGRAPH_MCP_ROOT names, resolved; ToolError when it is not an existing folder."""
+    if not value:
+        return None
+    try:
+        folder = Path(value).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ToolError(f"the root {value} does not exist") from None
+    if not folder.is_dir():
+        raise ToolError(f"the root {value} is not a folder")
+    return folder
+
+
+def _inside(folder: Path, root: Path, what: str) -> Path:
+    resolved = folder.expanduser().resolve()
+    if not resolved.is_relative_to(root):
+        raise ToolError(f"the {what} {folder} is outside the pinned root")
+    return resolved
+
+
+def project_dir(given=None, env=None, root: Path | None = None) -> Path:
     env = os.environ if env is None else env
-    folder = Path(given or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()).expanduser()
+    if root is not None:
+        root = Path(root).expanduser().resolve()
+        folder = _inside(Path(given), root, "project folder") if given else root
+    else:
+        folder = Path(given or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()).expanduser()
     if not folder.is_dir():
         raise ToolError(f"the project folder {folder} does not exist")
-    return folder.absolute()
+    return folder if root is not None else folder.absolute()
 
 
 def _strings(value, what: str) -> list[str]:
@@ -91,9 +149,11 @@ def _strings(value, what: str) -> list[str]:
     return value
 
 
-def command_for(name: str, arguments: dict) -> tuple[list[str], str | None]:
+def command_for(name: str, arguments: dict, read_only: bool = False) -> tuple[list[str], str | None]:
     """(the agentgraph arguments, stdin) a tool call stands for; ToolError when the call cannot be run."""
     a = arguments if isinstance(arguments, dict) else {}
+    if read_only and name not in READ_ONLY_TOOLS:
+        raise ToolError(f"tool {name!r} is disabled in read-only mode")
     text = lambda key: a.get(key) if isinstance(a.get(key), str) and a.get(key) else None  # noqa: E731
     if name == "agentgraph":
         args = _strings(a.get("args"), "args")
@@ -102,7 +162,9 @@ def command_for(name: str, arguments: dict) -> tuple[list[str], str | None]:
             raise ToolError("this command does not end on its own (a live view, a server, or a --wait run): run it in a terminal instead")
         return args, a.get("stdin") if isinstance(a.get("stdin"), str) else None
     if name == "graph_check":
-        return ["check", *(["--task", text("task")] if text("task") else [])], None
+        return ["check", *(["--no-history"] if read_only else []), *(["--task", text("task")] if text("task") else [])], None
+    if name == "route":
+        return ["route", "--json"], None
     if name == "task_status":
         if not text("task"):
             raise ToolError("task is required")
@@ -146,10 +208,13 @@ def _clip(text: str) -> str:
     return text if len(text) <= OUTPUT_LIMIT else text[:OUTPUT_LIMIT] + f"\n[... {len(text) - OUTPUT_LIMIT} more characters cut]"
 
 
-def call(name: str, arguments: dict, runner=run) -> dict:
+def call(name: str, arguments: dict, runner=run, read_only: bool = False, root: Path | None = None) -> dict:
     try:
-        args, stdin = command_for(name, arguments)
-        project = project_dir((arguments or {}).get("project") if isinstance(arguments, dict) else None)
+        args, stdin = command_for(name, arguments, read_only)
+        a = arguments if isinstance(arguments, dict) else {}
+        project = project_dir(a.get("project") if isinstance(a.get("project"), str) else None, root=root)
+        if root is not None and isinstance(a.get("workdir"), str) and a["workdir"]:
+            _inside(project / a["workdir"], Path(root).expanduser().resolve(), "workdir")
     except ToolError as exc:
         return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
     done = runner(args, stdin, project)
@@ -161,7 +226,7 @@ def call(name: str, arguments: dict, runner=run) -> dict:
     return {"content": [{"type": "text", "text": "\n".join(parts)}], "isError": done["code"] not in (0,)}
 
 
-def handle(message: dict, runner=run) -> dict | None:
+def handle(message: dict, runner=run, read_only: bool = False, root: Path | None = None) -> dict | None:
     """The answer to one JSON-RPC message, or None for a notification."""
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return {"jsonrpc": "2.0", "id": message.get("id") if isinstance(message, dict) else None,
@@ -173,24 +238,29 @@ def handle(message: dict, runner=run) -> dict | None:
         asked = params.get("protocolVersion") if isinstance(params, dict) else None
         result = {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0], "capabilities": {"tools": {"listChanged": False}},
                   "serverInfo": {"name": NAME, "version": VERSION},
-                  "instructions": "The agentgraph toolkit: task graphs checked by code, loops and blocks run by a controller. Use the "
-                                  "`agentgraph` tool wherever the agentgraph rules say to run `agentgraph ARGS`."}
+                  "instructions": (
+                      "The agentgraph toolkit, read-only: `graph_check` validates a task graph without writing anything, `task_status` "
+                      "and `run_status` show where a task or a run stands, `route` lists the agents and when to use each. Nothing here "
+                      "starts, changes or stops anything." if read_only else
+                      "The agentgraph toolkit: task graphs checked by code, loops and blocks run by a controller. Use the "
+                      "`agentgraph` tool wherever the agentgraph rules say to run `agentgraph ARGS`.")}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        result = {"tools": tools_list(read_only)}
     elif method == "tools/call":
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "tools/call needs a name"}}
-        if params["name"] not in {tool["name"] for tool in TOOLS}:
-            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool {params['name']!r}"}}
-        result = call(params["name"], params.get("arguments") or {}, runner)
+        if params["name"] not in {tool["name"] for tool in tools_list(read_only)}:
+            what = "is disabled in read-only mode" if read_only and params["name"] in {tool["name"] for tool in TOOLS} else "is unknown"
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"tool {params['name']!r} {what}"}}
+        result = call(params["name"], params.get("arguments") or {}, runner, read_only, root)
     else:
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
-def serve(stdin=None, stdout=None, runner=run) -> int:
+def serve(stdin=None, stdout=None, runner=run, read_only: bool = False, root: Path | None = None) -> int:
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     for line in stdin:
@@ -201,7 +271,7 @@ def serve(stdin=None, stdout=None, runner=run) -> int:
         except ValueError:
             answer = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
         else:
-            answer = [a for a in (handle(m, runner) for m in message) if a] if isinstance(message, list) else handle(message, runner)
+            answer = [a for a in (handle(m, runner, read_only, root) for m in message) if a] if isinstance(message, list) else handle(message, runner, read_only, root)
         if answer:
             stdout.write(json.dumps(answer, ensure_ascii=False) + "\n")
             stdout.flush()
@@ -210,13 +280,19 @@ def serve(stdin=None, stdout=None, runner=run) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] in ("-h", "--help"):
-        print(__doc__)
-        return 0
+    parser = argparse.ArgumentParser(prog="agentgraph mcp", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--read-only", action="store_true", help="serve only graph_check, task_status, run_status and route")
+    parser.add_argument("--root", metavar="DIR", help="pin the project folder (default: $AGENTGRAPH_MCP_ROOT)")
+    options = parser.parse_args(args)
+    try:
+        root = pinned_root(options.root or os.environ.get("AGENTGRAPH_MCP_ROOT"))
+    except ToolError as exc:
+        print(f"agentgraph mcp: {exc}", file=sys.stderr)
+        return 2
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
         sys.stdout.reconfigure(encoding="utf-8")
-    return serve()
+    return serve(read_only=options.read_only, root=root)
 
 
 if __name__ == "__main__":
