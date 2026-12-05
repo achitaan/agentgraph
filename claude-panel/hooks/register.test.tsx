@@ -3,7 +3,7 @@ import type { Mounted as Drawing } from 'claude-code/testing'
 
 import * as core from './graph'
 import { applyOp, centreOf, clash, cleanGraph, cycleKey, cycles, DEFAULT_LOOP, discBoxes, emptyGraph, footprint, freeShift, freeSpot, invertOp, isPair, MODELS, PAIR_SPAN, pairBox, PLANET_R, radiusOf, SUN_R } from './graph'
-import type { Graph, Op } from './graph'
+import type { Graph, Kind, Op } from './graph'
 import * as canvasModule from './canvas'
 import { builder, chatLayer, checkLines, cleanChat, heardTurn, isCodingBrief, loopFailed, migrateImplementers, platformOf, promptOf, pythonCandidates, runVerifierLoop, sameChat, spoiledPass, verdictOf, waitHeld, waitSlice } from './register'
 import type { Check } from './register'
@@ -98,7 +98,7 @@ function teamFiles(files = bare()): Map<string, string> {
   return files
 }
 
-const node = (id: string, agent: string, x: number, y: number, kind = 'mine') => ({ id, agent, x, y, model: 'sonnet', kind })
+const node = (id: string, agent: string, x: number, y: number, kind: Kind = 'mine') => ({ id, agent, x, y, model: 'sonnet', kind })
 const sun = (x: number, y: number) => ({ id: 'hub', agent: 'claude-code', x, y, model: 'inherit', kind: 'hub' })
 
 /**
