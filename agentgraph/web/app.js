@@ -3910,7 +3910,8 @@
       setupSaid(block, 'mode');
     }
     // ---- a model per agent, as buttons: on the agent's details and in the run details (Models) ----
-    const MODEL_SPEC = /^[^\s/#]+\/[^\s#]+(#[^\s#]+)?$/;
+    const PRESET_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+    const MODEL_SPEC = /^[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,127}\/[A-Za-z0-9_][A-Za-z0-9_.:@+\/-]{0,199}(#[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,63})?$/;
     const modelList = (setup, current) => {
       const list = (Array.isArray(setup?.models) ? setup.models : []).filter(item => typeof item === 'string' && item).slice(0, LIST_LIMIT);
       return current && !list.includes(current) ? [current, ...list] : list;
@@ -4027,7 +4028,7 @@
         list.append(row);
       });
       if (!names.length) block.append(el('p', 'ag-run-empty', 'No presets'));
-      if (editable) {
+      if (editable && names.length) {
         if (!presetForm) block.append(setupButton('+ New preset', { presetNew: '' }, () => {
           if (setupBusy.size) return;
           presetForm = { base: active || names[0] || '' }; setupAsking = ''; setupLine = null; forceDetail();
@@ -4041,7 +4042,7 @@
     function presetFormBlock(names, active) {
       const form = el('div', 'ag-preset-form'), field = el('label', 'ag-field'), box = el('input', 'ag-input');
       form.dataset.presetForm = '';
-      box.type = 'text'; box.autocomplete = 'off'; box.spellcheck = false; box.maxLength = 80; box.placeholder = 'fast-custom';
+      box.type = 'text'; box.autocomplete = 'off'; box.spellcheck = false; box.maxLength = 64; box.placeholder = 'fast-custom';
       box.dataset.setupField = 'preset'; box.dataset.presetField = 'name'; box.dataset.saved = ''; box.value = presetDraft;
       box.addEventListener('input', () => { presetDraft = box.value; });
       field.append(el('span', 'ag-form-label', 'Name'), box); form.append(field);
@@ -4053,8 +4054,9 @@
       });
       form.append(bases);
       const create = () => {
-        const name = box.value.trim(), base = presetForm.base || active;
-        if (!SETUP_NAME.test(name)) { setupInvalid(box, 'preset', 'A preset name uses lowercase letters, digits and "-", starting with a letter or digit (80 characters at most).'); return; }
+        const name = box.value.trim(), base = presetForm.base || active || names[0] || '';
+        if (!base) { setupInvalid(box, 'preset', 'Choose an existing preset to copy from.'); return; }
+        if (!PRESET_ID.test(name)) { setupInvalid(box, 'preset', 'A preset name uses lowercase letters, digits and "-", starting with a letter or digit (64 characters at most).'); return; }
         if (names.includes(name)) { setupInvalid(box, 'preset', 'There is already a preset named ' + name + '.'); return; }
         setupWrite(setupAction, { op: 'preset-add', name, base }, 'preset', reply => {
           presetDraft = ''; presetForm = null;

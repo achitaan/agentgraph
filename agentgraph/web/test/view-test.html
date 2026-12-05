@@ -9605,7 +9605,7 @@
         await n10Click(root, '[data-preset-new]');
         const box = n10Q(root, '[data-preset-field="name"]'); assert(box && box.placeholder === 'fast-custom' && document.activeElement === box && !n10Q(root, '[data-preset-new]'), 'the form is not open');
         assert(uiAll(root, '[data-preset-base]').map(item => item.dataset.presetBase).join() === 'normal,ultra-fast,fast' && uiPressed(root, '[data-preset-base]').join() === 'normal', 'Copy from: ' + uiPressed(root, '[data-preset-base]'));
-        for (const bad of ['Bad Name', '', 'normal']) { uiType(root, '[data-preset-field="name"]', bad); await n10Click(root, '[data-preset-create]'); assert(!fakes.setup.calls.length && n10Q(root, '[data-setup-line]')?.dataset.setupLine === 'error', 'asked or not said for ' + JSON.stringify(bad)); }
+        for (const bad of ['Bad Name', '', 'a'.repeat(65), 'normal']) { uiType(root, '[data-preset-field="name"]', bad); await n10Click(root, '[data-preset-create]'); assert(!fakes.setup.calls.length && n10Q(root, '[data-setup-line]')?.dataset.setupLine === 'error', 'asked or not said for ' + JSON.stringify(bad)); }
         assert(/already a preset named normal/.test(n10Said(root)), 'a taken name: ' + n10Said(root));
         await n10Click(root, '[data-preset-base="fast"]'); assert(uiPressed(root, '[data-preset-base]').join() === 'fast' && n10Q(root, '[data-preset-field="name"]').value === 'normal', 'the base or the typing did not stay');
         uiType(root, '[data-preset-field="name"]', 'fast-custom'); await n10Click(root, '[data-preset-create]');
