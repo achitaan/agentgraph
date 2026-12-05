@@ -1450,23 +1450,51 @@ async function redraw($: Api, tries = 4): Promise<void> {
   }
 }
 
+/**
+ * The Python 3 commands to try for bin/ccbuild.py, each as the start of an argv, in order.
+ * `AGENTGRAPH_PYTHON` wins when set, and is the only one tried: a path someone chose must not be quietly replaced.
+ * Windows has `py -3` as its standard launcher (`python3` there is often the Store stub); on macOS and Linux the PATH
+ * a desktop app starts with can lack Homebrew's folder, so its usual places are tried after `python3`.
+ */
+export function pythonCandidates(platform: string, env: { AGENTGRAPH_PYTHON?: string } = {}): string[][] {
+  const chosen = (env.AGENTGRAPH_PYTHON ?? '').trim().replace(/^"(.*)"$/, '$1')
+  if (chosen) return [[chosen]]
+  if (platform === 'win32') return [['py', '-3'], ['python'], ['python3']]
+  return [['python3'], ['/opt/homebrew/bin/python3'], ['/usr/local/bin/python3'], ['python']]
+}
+
+/** Windows when the environment says so (`OS=Windows_NT`) or the plugin sits at a drive letter; anything else is POSIX. */
+export const platformOf = (os: string | undefined, root: string): string => (os === 'Windows_NT' || /^[A-Za-z]:[\\/]/.test(root) ? 'win32' : 'posix')
+
 /** Runs bin/ccbuild.py with one request; its answer, or `{ error }`. */
-async function builder($: Api, request: Record<string, unknown>, timeoutMs = 60000): Promise<Answer> {
+export async function builder($: Api, request: Record<string, unknown>, timeoutMs = 60000): Promise<Answer> {
   const p = await where($)
   const stdin = JSON.stringify({ ...request, cwd: p.cwd, config: p.config, ...(p.plugin ? { plugin: p.plugin } : {}) })
-  let why = 'Python 3 was not found'
-  for (const python of ['python3', 'python']) {
+  const given = (await $.env.get('AGENTGRAPH_PYTHON').catch(() => undefined)) ?? ''
+  const os = await $.env.get('OS').catch(() => undefined)
+  const reasons: string[] = []
+  for (const python of pythonCandidates(platformOf(os, $.plugin.root), { AGENTGRAPH_PYTHON: given })) {
     try {
-      const ran = await $.process.run([python, `${$.plugin.root}/bin/ccbuild.py`], { stdin, timeoutMs })
-      const doc = JSON.parse(ran.stdout || '{}') as Answer
-      if (doc.ok === true) return doc
-      const error = str(doc.error) || ran.stderr.trim().split('\n').pop() || `ccbuild exited ${ran.exitCode}`
-      await log($, [`ccbuild ${str(request.op)} failed: ${error}`])
-      return { error }
+      const ran = await $.process.run([...python, `${$.plugin.root}/bin/ccbuild.py`], { stdin, timeoutMs })
+      let doc: Answer | undefined
+      try {
+        doc = JSON.parse(ran.stdout || '{}') as Answer
+      } catch {
+        doc = undefined
+      }
+      // Only an answer of ccbuild's own, with `ok` true or false, is final; anything else is a launcher that did not run it.
+      if (doc !== undefined && typeof doc === 'object' && doc !== null && typeof doc.ok === 'boolean') {
+        if (doc.ok === true) return doc
+        const error = str(doc.error) || `ccbuild exited ${ran.exitCode}`
+        await log($, [`ccbuild ${str(request.op)} failed: ${error}`])
+        return { error }
+      }
+      reasons.push(`${python.join(' ')}: ${ran.stderr.trim().split('\n').pop() || `exited ${ran.exitCode} with no answer`}`)
     } catch (e) {
-      why = e instanceof Error ? e.message : String(e)
+      reasons.push(`${python.join(' ')}: ${e instanceof Error ? e.message : String(e)}`)
     }
   }
+  const why = given.trim() ? `AGENTGRAPH_PYTHON did not run ccbuild (${reasons.join('; ')})` : `Python 3 was not found (${reasons.join('; ')})`
   await log($, [`ccbuild ${str(request.op)} failed: ${why}`])
   return { error: why }
 }

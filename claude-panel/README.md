@@ -20,8 +20,20 @@ claude plugin install agentgraph-panel@agentgraph
 The panel opens when a session starts. To open it again, press **Agent graph** above the message box, or type
 `/agentgraph`.
 
-It needs Python 3 on `PATH` (standard library only). It needs the `agentgraph` plugin to sync and run loops. Without that
-plugin you can still draw, save graphs and write agent files.
+It needs Python 3 (standard library only) to run its builder, `bin/ccbuild.py`. It looks for one in this order: the
+command in `AGENTGRAPH_PYTHON`, if you set it (it is the only one tried, so a wrong path is an error and not a quiet
+fallback); on Windows, `py -3`, then `python`, then `python3`; on macOS and Linux, `python3`, then Homebrew's
+`/opt/homebrew/bin/python3` and `/usr/local/bin/python3` (a desktop app's `PATH` often lacks them), then `python`. A
+command that cannot start, or that starts but prints no answer (the Windows Store stub does this), is skipped for the
+next; an answer from `ccbuild.py` itself, a refusal too, is final. It needs the `agentgraph` plugin to sync and run
+loops. Without that plugin you can still draw, save graphs and write agent files.
+
+The builder only works inside this panel's own folders: a graph's structure folder must be
+`<config>/agentgraph-panel/graphs/<name>/structure`, with no link in it that leads elsewhere, and the `agentgraph`
+command it runs must lie inside the plugin's own folder.
+
+Maintainers: after editing `hooks/graph.ts`, run `python3 bin/inline-core.py` (and `--check` to verify); then
+`claude plugin test .` and `python -m pytest tests` (for example `uv run --with pytest python -m pytest -q tests`).
 
 ## The panel
 

@@ -484,6 +484,85 @@ def test_a_folder_that_is_not_a_structure_folder_is_refused(fake):
             ccbuild.structure({"structure": bad})
 
 
+def test_a_structure_folder_must_be_a_graph_of_this_panels_graphs_folder(fake):
+    graphs = ccbuild.CONFIG / "agentgraph-panel" / "graphs"
+    good = graphs / "my-team-2" / "structure"
+    assert ccbuild.structure({"structure": str(good)}) == good and good.is_dir()
+    other = ccbuild.CONFIG.parent / "elsewhere" / "structure"
+    for bad in [other, graphs / "structure", graphs / "a" / "b" / "structure", graphs / ".hidden" / "structure", graphs / "has space" / "structure"]:
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.structure({"structure": str(bad)})
+        assert not bad.exists()
+
+
+def test_a_link_that_leads_out_of_the_graphs_folder_is_refused_and_nothing_is_made_there(fake, tmp):
+    graphs = ccbuild.CONFIG / "agentgraph-panel" / "graphs"
+    graphs.mkdir(parents=True)
+    outside = tmp / "outside"
+    outside.mkdir()
+    try:
+        (graphs / "linked").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("this machine cannot make links")
+    with pytest.raises(ccbuild.Refused):
+        ccbuild.structure({"structure": str(graphs / "linked" / "structure")})
+    assert list(outside.iterdir()) == []
+    (graphs / "own").mkdir()
+    (graphs / "own" / "structure").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ccbuild.Refused):
+        ccbuild.sync({**fake["req"], "structure": str(graphs / "own" / "structure"), "graph": {"nodes": [], "edges": []}})
+    assert list(outside.iterdir()) == []
+
+
+def test_a_plugin_whose_command_is_not_inside_it_is_not_run(fake, tmp, monkeypatch):
+    elsewhere = tmp / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "tool").write_text(FAKE)
+    (elsewhere / "tool").chmod(0o755)
+    root = tmp / "linked-plugin"
+    (root / "bin").mkdir(parents=True)
+    try:
+        (root / "bin" / "agentgraph").symlink_to(elsewhere / "tool")
+    except OSError:
+        pytest.skip("this machine cannot make links")
+    assert ccbuild.plugin_root({"plugin": str(root)}) is None
+    # Not absolute, or with `..` in it, or with no command at all: the same.
+    assert ccbuild.plugin_root({"plugin": "relative/plugin"}) is None
+    assert ccbuild.plugin_root({"plugin": str(tmp / "plugin" / ".." / "plugin")}) is None
+    assert ccbuild.plugin_root({"plugin": str(elsewhere)}) is None
+    with pytest.raises(ccbuild.Refused):
+        ccbuild.loop_status({**fake["req"], "plugin": str(root), "run": "r1"})
+    assert fake["calls"]() == []
+    # The real one, a plain folder with its own command, is run.
+    assert ccbuild.plugin_root({"plugin": str(tmp / "plugin")}) == tmp / "plugin"
+
+
+def test_an_agent_file_is_not_written_through_a_link_that_leaves_the_structure_folder(fake, tmp):
+    outside = tmp / "outside"
+    outside.mkdir()
+    folder = ccbuild.structure(fake["req"])
+    try:
+        (folder / "60-yours").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("this machine cannot make links")
+    ccbuild.ensure_placed(fake["req"], folder, ["planner"], None)
+    assert list(outside.iterdir()) == []
+
+
+def test_removing_and_restoring_an_agent_never_leaves_the_config_agents_folder_and_its_removed_folder(fake, tmp):
+    for bad in ["../x", "a/b", "", "Up", "x" * 80]:
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.agent_remove({"name": bad})
+    for bad in ["../1-x", "1-x/../..", "x", "1-X"]:
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.agent_restore({"record": bad})
+    for bad in ["../x", "a/b", "r 1", ""]:
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.loop_status({**fake["req"], "run": bad})
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.blocks_read({**fake["req"], "flow": bad})
+
+
 # ---------------------------------------------------------------- sync, against the real agentgraph
 
 

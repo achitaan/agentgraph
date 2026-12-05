@@ -5,7 +5,7 @@ import * as core from './graph'
 import { applyOp, centreOf, clash, cleanGraph, cycleKey, cycles, DEFAULT_LOOP, discBoxes, emptyGraph, footprint, freeShift, freeSpot, invertOp, isPair, MODELS, PAIR_SPAN, pairBox, PLANET_R, radiusOf, SUN_R } from './graph'
 import type { Graph, Op } from './graph'
 import * as canvasModule from './canvas'
-import { chatLayer, checkLines, cleanChat, heardTurn, isCodingBrief, loopFailed, migrateImplementers, promptOf, runVerifierLoop, sameChat, spoiledPass, verdictOf, waitHeld, waitSlice } from './register'
+import { builder, chatLayer, checkLines, cleanChat, heardTurn, isCodingBrief, loopFailed, migrateImplementers, platformOf, promptOf, pythonCandidates, runVerifierLoop, sameChat, spoiledPass, verdictOf, waitHeld, waitSlice } from './register'
 import type { Check } from './register'
 import type { ChatRec } from './register'
 import { CANVAS } from './canvas-key'
@@ -5218,3 +5218,90 @@ for (const [cols, surface, fine, lines] of FIT_CASES) {
     await ui.unmount()
   })
 }
+
+test('python launcher: AGENTGRAPH_PYTHON is the only candidate when set; on Windows py -3 comes first; on macOS and Linux Homebrew follows python3', () => {
+  expect(pythonCandidates('win32', {})).toEqual([['py', '-3'], ['python'], ['python3']])
+  expect(pythonCandidates('posix', {})).toEqual([['python3'], ['/opt/homebrew/bin/python3'], ['/usr/local/bin/python3'], ['python']])
+  expect(pythonCandidates('darwin', { AGENTGRAPH_PYTHON: '' })[0]).toEqual(['python3'])
+  expect(pythonCandidates('linux', { AGENTGRAPH_PYTHON: '   ' })[0]).toEqual(['python3'])
+  expect(pythonCandidates('win32', { AGENTGRAPH_PYTHON: '  /opt/py/bin/python3  ' })).toEqual([['/opt/py/bin/python3']])
+  expect(pythonCandidates('posix', { AGENTGRAPH_PYTHON: '"C:\\Python 3\\python.exe"' })).toEqual([['C:\\Python 3\\python.exe']])
+  expect(platformOf('Windows_NT', '/x')).toBe('win32')
+  expect(platformOf(undefined, 'C:\\Users\\x\\plugin')).toBe('win32')
+  expect(platformOf(undefined, '/tmp/agtest-plugin')).toBe('posix')
+})
+
+type Launch = (argv: string[]) => { exitCode: number; stdout: string; stderr: string }
+
+/** Just enough of the plugin's API for `builder`: the session's folder, two environment variables, no files, and a process runner that answers each run with `launch` (a throw is a launcher that could not start). */
+function launcherApi(variables: Record<string, string>, launch: Launch): Parameters<typeof builder>[0] {
+  const api = {
+    session: { cwd: async () => PROJECT },
+    env: { get: async (name: string) => (name === 'HOME' ? HOME : name === 'CLAUDE_CONFIG_DIR' ? CONFIG : variables[name]) },
+    fs: {
+      read: async () => {
+        throw new Error('ENOENT')
+      },
+      write: async () => undefined,
+      exists: async () => false,
+    },
+    clock: { now: async () => 0 },
+    plugin: { root: PLUGIN },
+    process: { run: async (argv: string[]) => ({ ...launch(argv), isStdoutTruncated: false, isStderrTruncated: false }) },
+  }
+  return api as unknown as Parameters<typeof builder>[0]
+}
+
+test('python launcher: a launcher that throws or prints no answer falls through to the next Python; a real ccbuild answer, ok or not, is final', async () => {
+  // python3 cannot start (ENOENT), the Homebrew one is a stub that only writes to stderr, the next prints no JSON, then python answers.
+  const tried: string[] = []
+  const first = launcherApi({}, argv => {
+    tried.push(argv[0]!)
+    if (argv[0] === 'python3') throw new Error('spawn python3 ENOENT')
+    if (argv[0] === '/opt/homebrew/bin/python3') return { exitCode: 9009, stdout: '', stderr: 'Python was not found; run without arguments to install from the Store' }
+    if (argv[0] === '/usr/local/bin/python3') return { exitCode: 0, stdout: 'not json at all', stderr: '' }
+    return { exitCode: 0, stdout: JSON.stringify({ ok: true, pong: 1 }), stderr: '' }
+  })
+  expect(await builder(first, { op: 'ping' })).toEqual({ ok: true, pong: 1 })
+  expect(tried).toEqual(['python3', '/opt/homebrew/bin/python3', '/usr/local/bin/python3', 'python'])
+
+  // A real refusal from ccbuild stops at once: no other Python is asked.
+  const asked: string[] = []
+  const refused = launcherApi({}, argv => {
+    asked.push(argv[0]!)
+    return { exitCode: 0, stdout: JSON.stringify({ ok: false, error: 'no structure folder was named' }), stderr: '' }
+  })
+  expect(await builder(refused, { op: 'sync' })).toEqual({ error: 'no structure folder was named' })
+  expect(asked).toEqual(['python3'])
+
+  // Nothing ran anywhere: one error that says why.
+  const none = await builder(
+    launcherApi({}, () => {
+      throw new Error('spawn ENOENT')
+    }),
+    { op: 'sync' },
+  )
+  expect(none.error).toContain('Python 3 was not found')
+  expect(none.error).toContain('spawn ENOENT')
+})
+
+test('python launcher: AGENTGRAPH_PYTHON is run alone, and when it fails nothing else is tried', async () => {
+  const tried: string[][] = []
+  const api = launcherApi({ AGENTGRAPH_PYTHON: '/opt/chosen/python3' }, argv => {
+    tried.push(argv.slice(0, -1))
+    throw new Error('spawn /opt/chosen/python3 ENOENT')
+  })
+  const got = await builder(api, { op: 'sync' })
+  expect(tried).toEqual([['/opt/chosen/python3']])
+  expect(got.error).toContain('AGENTGRAPH_PYTHON')
+})
+
+test('python launcher: on Windows the first command is py -3, then python, then python3', async () => {
+  const tried: string[][] = []
+  const api = launcherApi({ OS: 'Windows_NT' }, argv => {
+    tried.push(argv.slice(0, -1))
+    return argv[0] === 'python3' ? { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: '' } : { exitCode: 9009, stdout: '', stderr: 'Python was not found' }
+  })
+  expect(await builder(api, { op: 'sync' })).toEqual({ ok: true })
+  expect(tried).toEqual([['py', '-3'], ['python'], ['python3']])
+})

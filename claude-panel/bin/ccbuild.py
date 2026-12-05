@@ -35,6 +35,7 @@ YOURS = "60-yours"
 # The folder of each group of a team, numbered as agentgraph's own structure is; a group not named here gets 70 and up.
 GROUP_FOLDERS = {"hub": "00-hub", "council": "10-council", "decide": "20-decide", "build": "30-build", "verify": "40-verify", "understand": "50-understand"}
 GROUP = re.compile(r"[a-z][a-z0-9-]{0,23}")
+SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 # This panel's own agent files: the team's agents, each on a Claude model.
 OWN_AGENTS = Path(__file__).resolve().parent.parent / "agents"
 # The sun of the panel's graph: the session itself, not an agent. A path may end at it (an agent reports back),
@@ -91,7 +92,7 @@ def front_matter(path: Path) -> dict:
 def plugin_root(req: dict) -> Path | None:
     """Where the agentgraph plugin is installed: the request's `plugin`, else the one Claude Code lists."""
     given = req.get("plugin")
-    if isinstance(given, str) and given and (Path(given) / "bin" / "agentgraph").is_file():
+    if isinstance(given, str) and given and genuine(Path(given)):
         return Path(given)
     try:
         with (CONFIG / "plugins" / "installed_plugins.json").open(encoding="utf-8") as fh:
@@ -101,21 +102,46 @@ def plugin_root(req: dict) -> Path | None:
                 continue
             for one in installs or []:
                 root = Path(str(one.get("installPath", "")))
-                if (root / "bin" / "agentgraph").is_file():
+                if genuine(root):
                     return root
     except (OSError, ValueError, AttributeError):
         pass
     return None
 
 
+def genuine(root: Path) -> bool:
+    """Whether `root` is an agentgraph plugin folder this builder may run: an absolute path whose `bin/agentgraph` is a
+    file that really lies inside it (a link that leads elsewhere is not the plugin's command)."""
+    try:
+        command = root / "bin" / "agentgraph"
+        return root.is_absolute() and ".." not in root.parts and command.is_file() and command.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def within(root: Path, path: Path) -> bool:
+    """Whether `path`, with every link in it followed, lies inside `root`."""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def structure(req: dict) -> Path:
-    """The graph's own structure folder, made empty the first time."""
+    """The graph's own structure folder, `<config>/agentgraph-panel/graphs/<slug>/structure`, made empty the first time.
+    A link in the way that leads elsewhere is refused before anything is made."""
     raw = req.get("structure")
     if not isinstance(raw, str) or not raw:
         raise Refused("no structure folder was named")
     folder = Path(raw)
     if not folder.is_absolute() or folder.name != "structure" or ".." in folder.parts:
         raise Refused(f"{raw[:80]!r} is not a graph's structure folder")
+    graphs = CONFIG / "agentgraph-panel" / "graphs"
+    if folder.parent.parent != graphs or not SLUG.fullmatch(folder.parent.name):
+        raise Refused(f"{raw[:80]!r} is not in this panel's graphs folder")
+    # Resolved, it must be exactly where it says: no link at the graph's folder or at `structure` may lead elsewhere.
+    if folder.resolve() != graphs.resolve() / folder.parent.name / "structure":
+        raise Refused(f"{raw[:80]!r} leads outside this panel's graphs folder")
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -488,6 +514,8 @@ def ensure_placed(req: dict, folder: Path, names: list[str], graph: dict | None 
             settings.append(f"use_when: {seat['when']}")
         text = ("\n".join(settings) + "\n\n" if settings else "") + about + "\n"
         to = folder / group_folder(folder, seat["group"]) / f"{name}.md"
+        if not within(folder, to.parent) or (to.is_symlink() and not within(folder, to)):
+            continue  # a link in the way that leads out of the structure folder: nothing is written through it
         to.parent.mkdir(parents=True, exist_ok=True)
         if old is not None and old != to:
             old.replace(to)
