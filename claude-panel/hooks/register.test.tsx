@@ -2466,31 +2466,211 @@ test('graph tool show: the graph with its teams, then how to run work through th
   await ui.unmount()
 })
 
-test('routing text: a council asks every member the same question at the same time, each alone, and its manager combines; the main chat combines when it manages', async ($, on) => {
+test('routing text: a council owned by a VP is given to the VP whole; the main chat combines the answers itself only when it manages the council', async ($, on) => {
   const w = world(on, teamFiles())
   const ui = await pane($, w)
-  const ask = 'Put the same question to every member at the same time, each on its own and without the others\' answers, then'
   const prompt = (await teamSection($))!.text
-  expect(prompt).toContain(`- Council council: councillor-fable, councillor-opus, councillor-sonnet. ${ask} hand the question and all their answers to council, which combines them into one view.`)
-  // The council in the order work passes: after decide, before build.
+  // The Chief of Staff and its VPs.
+  expect(prompt).toContain('You are its Chief of Staff, the hub')
+  expect(prompt).toContain('The agents below report to you and are your VPs')
+  expect(prompt).toContain("- Council council: councillor-fable, councillor-opus, councillor-sonnet. Call council, the VP that owns it, with the question: it asks every member alone, has them criticize each other's answers for up to three rounds, and returns one settled view. Do not start the members yourself.")
+  // The VP is marked, and so is each seat: who starts it.
+  expect(prompt).toMatch(/`agentgraph-panel:council`, opus\. Use for: .*VP: it manages council \(councillor-fable, councillor-opus, councillor-sonnet\)\. Give it the whole question or piece of work, never the pieces for its members/)
+  expect(prompt).toMatch(/`agentgraph-panel:councillor-fable`, fable\. Use for: .* A member of council's team: council starts it, not you\./)
+  expect(prompt).not.toMatch(/`agentgraph-panel:oracle`, opus\..*A member of/)
+  // The VP's own graph is read with the graph tool, by a VP that is handed this section.
+  expect(prompt).toContain('call `graph` with action show and agent set to your own name')
+  // The hand-offs are no longer "the agents do not call each other".
+  expect(prompt).not.toContain('the agents do not call each other')
+  expect(prompt).toContain('a VP drives its own team, and its members never go through you')
+  // A council the main chat manages: it asks every member alone and combines the answers itself.
   await callGraph($, w, { action: 'team', name: 'views', kind: 'council', agents: ['explorer', 'researcher', 'oracle'], text: 'Three views of the plan.' })
   const next = (await teamSection($))!.text
-  expect(next).toContain(`- Council views: explorer, researcher, oracle (Three views of the plan.). ${ask} combine the answers yourself: where they agree, where they differ and why, and one recommendation.`)
+  expect(next).toContain("- Council views: explorer, researcher, oracle (Three views of the plan.). Put the same question to every member at the same time, each on its own and without the others' answers, then combine the answers yourself: where they agree, where they differ and why, and one recommendation.")
   await ui.unmount()
 })
 
-test('routing text: a workforce has its manager plan the split, its members do the parts at the same time, and the results are checked and combined', async ($, on) => {
+test('routing text: a workforce owned by a VP is given to the VP whole, and its members split the parts; the main chat splits only when it manages the workforce', async ($, on) => {
   const w = world(on, teamFiles())
   const ui = await pane($, w)
   await callGraph($, w, { action: 'team', name: 'crew', kind: 'workforce', manager: 'oracle', agents: ['explorer', 'researcher'] })
   await callGraph($, w, { action: 'team', name: 'solo', kind: 'workforce', agents: ['councillor-sonnet', 'council'], text: 'Draft and polish.' })
   const text = (await teamSection($))!.text
-  expect(text).toContain('- Workforce crew: explorer, researcher. Ask oracle to plan the split, start a member on each part at the same time, then give oracle the results to check and combine.')
+  expect(text).toContain('- Workforce crew: explorer, researcher. Give the whole piece of work to oracle, the VP that owns it: it plans the split, starts a member on each part at the same time, checks and combines the results, and returns one verified result. Do not start the members yourself.')
   expect(text).toContain('- Workforce solo: councillor-sonnet, council (Draft and polish.). Plan the split yourself, start a member on each part at the same time, then check and combine the results.')
   // The same lines when the tool shows it.
   const shown = String((await callGraph($, w, { action: 'show' })).result)
-  expect(shown).toContain('- Workforce crew: explorer, researcher. Ask oracle to plan the split')
+  expect(shown).toContain('- Workforce crew: explorer, researcher. Give the whole piece of work to oracle, the VP that owns it')
   await ui.unmount()
+})
+
+test('routing text: the Chief of Staff dispatches on return, hands a VP the whole job, and never goes round a VP to its members', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  const prompt = (await teamSection($))!.text
+  expect(prompt).toContain('- A VP that manages a team owns it: hand the VP the whole question or goal, never the pieces for its members, and do not start its members yourself.')
+  expect(prompt).toContain('- Dispatch on return: every time a VP or subagent returns, evaluate its result at once and give out the next tasks in the same turn: start every step the result unblocks, send failed work back for rework, and dispatch new tasks for gaps or follow-up work it uncovered. Keep driving the graph until every objective has passed its final check; do not stop after one return while objectives remain.')
+  // The rule is a part of how to run work, after the briefing and before the check on a returned pass.
+  expect(prompt.indexOf('Dispatch on return')).toBeGreaterThan(prompt.indexOf('Brief each agent so it can work alone'))
+  expect(prompt.indexOf('Dispatch on return')).toBeLessThan(prompt.indexOf('A returned pass is a claim'))
+  // With no VP that manages a team, there is no VP rule to follow.
+  await callGraph($, w, { action: 'remove', agent: 'council' })
+  const none = (await teamSection($))!.text
+  expect(none).not.toContain('A VP that manages a team owns it')
+  expect(none).toContain('Dispatch on return')
+  await ui.unmount()
+})
+
+/** The graph tool's answer for show, as the VP `agent` reads it. */
+const vpView = async ($: Engine, w: ReturnType<typeof world>, agent: string) => callGraph($, w, { action: 'show', agent })
+
+test('routing text for a VP: only its own team, the rules the Chief of Staff runs by one level down, and nothing outside it', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  await callGraph($, w, { action: 'team', name: 'crew', kind: 'workforce', manager: 'oracle', agents: ['explorer', 'researcher'], text: 'Look and read in parallel.' })
+  const got = await vpView($, w, 'oracle')
+  expect(got.isError).toBeUndefined()
+  const text = String(got.result)
+  expect(text).toContain('# Agent graph: your team (crew)')
+  expect(text).toContain('You are `oracle`, a VP in the agent graph')
+  expect(text).toContain('The main chat is the Chief of Staff')
+  expect(text).toContain('## Your team')
+  expect(text).toContain('- `agentgraph-panel:explorer`, haiku. Use for:')
+  expect(text).toContain('- `agentgraph-panel:researcher`, sonnet. Use for:')
+  expect(text).toContain('- Workforce crew: explorer, researcher (Look and read in parallel.). Plan the split, start a member on each part at the same time, then check and combine the results.')
+  // The same rules, scoped to the team: fan out, dispatch on return, a pass is a claim, one settled result up.
+  expect(text).toContain('- Fan out: run independent pieces at the same time')
+  expect(text).toContain('- Dispatch on return: when a member returns, evaluate the result at once and give out the next tasks in the same turn: start every step it unblocks, send failed work back for rework (SendMessage to the same member), and dispatch new tasks for gaps or follow-up work the result uncovered. Keep driving the team until your brief is met and its final check has passed; do not stop after one return while anything is open.')
+  expect(text).toContain('A returned pass is a claim.')
+  expect(text).toContain('- Return one settled, verified result to whoever started you')
+  expect(text).toContain('never start an agent that is not listed above')
+  // Nothing of the rest of the graph: not the other agents, not the council, not the Chief of Staff's own rules.
+  for (const outside of ['councillor-fable', 'councillor-opus', '`agentgraph-panel:council`', 'agentgraph-panel:oracle`', 'Council council']) expect(text).not.toContain(outside)
+  expect(text).not.toContain('# Agent graph: the team of this session')
+  expect(text).not.toContain('Small work is yours')
+  expect(text).not.toContain('Chief of Staff, the hub')
+  // The council's VP reads its own: the council loop, its seats, and none of the workforce.
+  const council = String((await vpView($, w, 'council')).result)
+  expect(council).toContain('# Agent graph: your team (council)')
+  expect(council).toContain('- `agentgraph-panel:councillor-fable`, fable. Use for:')
+  expect(council).toContain('- Council council: councillor-fable, councillor-opus, councillor-sonnet. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others\' answers without their names (Seat A, Seat B…) to criticize and revise (round 2, then a third at most)')
+  for (const outside of ['explorer', 'researcher', 'oracle', 'Workforce crew']) expect(council).not.toContain(outside)
+  await ui.unmount()
+})
+
+test('routing text for a VP: a sub-VP in its team is given the whole piece, and the members of the sub-VP are never started by the VP above', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  // oracle manages explorer and the council, which manages its three seats: the Chief of Staff, oracle, council, the seats.
+  await callGraph($, w, { action: 'team', name: 'board', kind: 'workforce', manager: 'oracle', agents: ['explorer', 'council'] })
+  const text = String((await vpView($, w, 'oracle')).result)
+  expect(text).toContain('# Agent graph: your team (board)')
+  expect(text).toMatch(/- `agentgraph-panel:council`, opus\. Use for: .* Sub-VP: it manages council \(councillor-fable, councillor-opus, councillor-sonnet\)\. Give it the whole question or piece of work/)
+  expect(text).toContain('- Sub-team council, run by council (a sub-VP of yours): councillor-fable, councillor-opus, councillor-sonnet. Call council with the whole piece of work; it runs that team the same way and returns one settled result. Never start those members yourself.')
+  expect(text).not.toContain('- `agentgraph-panel:councillor-fable`')
+  expect(text).toContain("never a member of a sub-VP's team (call the sub-VP)")
+  // The Chief of Staff sees oracle as the VP of council too: it goes to oracle, which goes to council.
+  const top = (await teamSection($))!.text
+  expect(top).toMatch(/`agentgraph-panel:council`, opus\. Use for: .*A member of oracle's team: oracle starts it, not you\./)
+  // The seats are in the team of the council, and in the sub-graph of oracle, which owns them down the line.
+  const g = (await canvasProps(ui)).graph
+  const sub = core.subGraphOf(g, 't-oracle')
+  expect(sub.members.sort()).toEqual(['t-councillor-fable', 't-councillor-opus', 't-councillor-sonnet', 't-council', 't-explorer'].sort())
+  expect(sub.subLeads).toEqual(['t-council'])
+  await ui.unmount()
+})
+
+test('graph tool show for a VP: an agent that manages no team, and one that is not there, are refused', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  expect(await vpView($, w, 'explorer')).toMatchObject({ isError: true, text: expect.stringContaining('explorer manages no team') })
+  expect(await vpView($, w, 'nobody')).toMatchObject({ isError: true, text: expect.stringContaining('No agent called nobody on the canvas') })
+  await ui.unmount()
+})
+
+test('graph tool team: a circle of managers is refused, whether the manager is a member of its own team or reports to one through other teams', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  // council manages the three seats: a seat cannot manage the council, which would make a circle of two.
+  const back = await callGraph($, w, { action: 'team', name: 'upside-down', kind: 'workforce', manager: 'councillor-fable', agents: ['council', 'explorer'] })
+  expect(back).toMatchObject({ isError: true, text: expect.stringContaining('a circle of managers is not allowed') })
+  expect((await canvasProps(ui)).graph.teams.map(t => t.id)).toEqual(['team-council'])
+  // A chain of three: oracle manages council, which manages the seats; a seat managing oracle closes it.
+  await callGraph($, w, { action: 'team', name: 'board', kind: 'workforce', manager: 'oracle', agents: ['council'] })
+  const loop = await callGraph($, w, { action: 'team', name: 'loop', kind: 'workforce', manager: 'councillor-opus', agents: ['oracle', 'explorer'] })
+  expect(loop).toMatchObject({ isError: true, text: expect.stringContaining('a circle of managers is not allowed') })
+  expect((await canvasProps(ui)).graph.teams.map(t => t.name)).toEqual(['council', 'board'])
+  await ui.unmount()
+})
+
+test('team cycles in the graph core: direct, three hops, a change of the same team, and the main chat as manager', () => {
+  const base = { ...emptyGraph('T'), nodes: ['a', 'b', 'c', 'd'].map((id, i) => node(id, id, 10 + 10 * i, 5)) }
+  const team = (id: string, lead: string, members: string[]) => ({ id, name: id, lead, members, text: '' })
+  // a manages b; b managing a is a circle.
+  const ab = applyOp(base, { t: 'team', team: team('t1', 'a', ['b']) })
+  expect(ab.teams).toHaveLength(1)
+  expect(applyOp(ab, { t: 'team', team: team('t2', 'b', ['a']) })).toBe(ab)
+  // a manages b, b manages c: c managing a is a circle of three.
+  const abc = applyOp(ab, { t: 'team', team: team('t2', 'b', ['c']) })
+  expect(abc.teams).toHaveLength(2)
+  expect(applyOp(abc, { t: 'team', team: team('t3', 'c', ['a']) })).toBe(abc)
+  expect(applyOp(abc, { t: 'team', team: team('t3', 'c', ['d', 'a']) })).toBe(abc)
+  // A fourth hop: c manages d, d managing a is a circle of four.
+  const abcd = applyOp(abc, { t: 'team', team: team('t3', 'c', ['d']) })
+  expect(abcd.teams).toHaveLength(3)
+  expect(applyOp(abcd, { t: 'team', team: team('t4', 'd', ['a']) })).toBe(abcd)
+  // A manager of a team that is its own member is no team; no circle through the main chat, and a chain with no circle is fine.
+  expect(core.teamLoops(abcd.teams, team('x', 'a', ['a']))).toBe(true)
+  expect(core.teamLoops(abcd.teams, team('x', core.HUB, ['a', 'b']))).toBe(false)
+  expect(core.teamLoops(abcd.teams, team('x', 'a', ['d']))).toBe(false)
+  // Changing a team does not make it conflict with its own old self: b manages c, and may manage a if a no longer manages b.
+  const swapped = applyOp(abc, { t: 'batch', ops: [{ t: 'unteam', id: 't1' }, { t: 'team', team: team('t2', 'b', ['c', 'a']) }] })
+  expect(swapped.teams.map(t => [t.lead, t.members])).toEqual([['b', ['c', 'a']]])
+  // A stored graph with a circle loses the team that closes it, and a put does too.
+  const stored = cleanGraph({ ...abcd, teams: [...abcd.teams, team('t4', 'd', ['a'])] })
+  expect(stored.teams.map(t => t.id)).toEqual(['t1', 't2', 't3'])
+  const put = applyOp(abc, { t: 'put', nodes: [], edges: [], loops: {}, teams: [team('t3', 'c', ['a'])] })
+  expect(put.teams.map(t => t.id)).toEqual(['t1', 't2'])
+})
+
+test('hierarchy helpers: teamLedBy, ownedByVp and subGraphOf over a VP, a sub-VP and a leaf, with what is drawn inside', () => {
+  const nodes = ['vp', 'sub', 'leaf1', 'leaf2', 'solo', 'staff'].map((id, i) => node(id, id, 10 + 10 * i, 5))
+  const edge = (id: string, from: string, to: string) => ({ id, from, to, text: '' })
+  const g: Graph = {
+    ...emptyGraph('H'),
+    nodes: [core.hubNode(150, 24), ...nodes],
+    // vp ↔ sub is a loop inside vp's team; solo → vp crosses its edge; sub → leaf1 is inside; staff → solo is outside.
+    edges: [edge('e1', 'vp', 'sub'), edge('e2', 'sub', 'vp'), edge('e3', 'solo', 'vp'), edge('e4', 'sub', 'leaf1'), edge('e5', 'staff', 'solo')],
+    teams: [
+      { id: 'top', name: 'top', lead: 'vp', members: ['sub', 'leaf1'], text: '', kind: 'workforce' },
+      { id: 'low', name: 'low', lead: 'sub', members: ['leaf2'], text: '', kind: 'council' },
+      { id: 'mine', name: 'mine', lead: core.HUB, members: ['staff', 'solo'], text: '', kind: 'workforce' },
+    ],
+    paths: [{ id: 'p1', name: 'in', text: '', nodes: ['vp', 'sub', 'leaf1'], command: '' }, { id: 'p2', name: 'out', text: '', nodes: ['solo', 'vp'], command: '' }],
+  }
+  expect(core.teamLedBy(g, 'vp')?.id).toBe('top')
+  expect(core.teamLedBy(g, 'sub')?.id).toBe('low')
+  expect(core.teamLedBy(g, 'leaf1')).toBeUndefined()
+  expect(core.teamLedBy(g, core.HUB)).toBeUndefined()
+  // Those a VP manages, down the line; the main chat's own team is not a VP's.
+  expect([...core.ownedByVp(g)].sort()).toEqual(['leaf1', 'leaf2', 'sub'])
+  const top = core.subGraphOf(g, 'vp')
+  expect(top.teams.map(t => t.id)).toEqual(['top', 'low'])
+  expect(top.members.sort()).toEqual(['leaf1', 'leaf2', 'sub'])
+  expect(top.subLeads).toEqual(['sub'])
+  expect(top.edges.map(e => e.id).sort()).toEqual(['e1', 'e2', 'e4'])
+  expect(top.loops).toHaveLength(1)
+  expect(top.paths.map(p => p.id)).toEqual(['p1'])
+  // The sub-VP's own view is its team alone.
+  const low = core.subGraphOf(g, 'sub')
+  expect(low.teams.map(t => t.id)).toEqual(['low'])
+  expect(low.members).toEqual(['leaf2'])
+  expect(low.subLeads).toEqual([])
+  expect(low.edges).toEqual([])
+  expect(low.paths).toEqual([])
+  // A leaf and the main chat have no team to run.
+  expect(core.subGraphOf(g, 'leaf1')).toMatchObject({ teams: [], members: [], edges: [] })
+  expect(core.subGraphOf(g, core.HUB).members).toEqual([])
 })
 
 test('the pane never says how Claude reads the team, before or after the system prompt took the section; only an agent that can dispatch gets the section', async ($, on) => {

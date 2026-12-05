@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, Hook, Register, RenderChildren, RenderNode } from 'claude-code'
 
-import { applyOp, cleanGraph, isChat, CHAT_ID, CHECK_ID, isCheck, PAIR_ID, isPair, pairSpot, pairBox, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
+import { applyOp, cleanGraph, ownedByVp, subGraphOf, teamLedBy, teamLoops, isChat, CHAT_ID, CHECK_ID, isCheck, PAIR_ID, isPair, pairSpot, pairBox, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
 import type { Area, Cycle, GEdge, GNode, Graph, Kind, LoopCfg, Op, Path, Team, TeamKind } from './graph'
 import { CANVAS, VERSION } from './canvas-key'
 import type { LiveLoop, LiveStep, PanelUi, Pick, RunRow, Sheet, Zone } from '../types'
@@ -1020,8 +1020,23 @@ function parseAgent(text: string): { meta: Record<string, string>; body: string 
   return { meta, body: end < 0 ? '' : text.slice(text.indexOf('\n', end + 1) + 1).trim() }
 }
 
+/**
+ * A front-matter line of an agent that manages a team, as it must read to start the team's members: `Agent` is taken out of
+ * a `disallowedTools` list, and put in a `tools` list that lacks it. Other lines are as they were.
+ */
+function allowAgent(line: string): string {
+  const m = /^(disallowedTools|tools):\s*(.*)$/.exec(line)
+  if (!m) return line
+  const items = m[2]!.replace(/^\[|\]$/g, '').split(',').map(x => x.trim()).filter(Boolean)
+  if (m[1] === 'disallowedTools') {
+    const rest = items.filter(x => x !== 'Agent' && !x.startsWith('Agent(') && x !== 'Task')
+    return rest.length === items.length ? line : rest.length ? `disallowedTools: ${rest.join(', ')}` : ''
+  }
+  return items.some(x => x === 'Agent' || x.startsWith('Agent(') || x === 'Task') ? line : `tools: ${[...items, 'Agent'].join(', ')}`
+}
+
 /** An agent file with this name, description, model and prompt; the other settings of `old` kept as they were. */
-function agentText(old: string | undefined, name: string, description: string, model: string, prompt: string): string {
+function agentText(old: string | undefined, name: string, description: string, model: string, prompt: string, dispatches = false): string {
   const kept: string[] = []
   if (old?.startsWith('---')) {
     const end = old.indexOf('\n---', 3)
@@ -1029,7 +1044,8 @@ function agentText(old: string | undefined, name: string, description: string, m
     for (const line of (end < 0 ? '' : old.slice(4, end)).split('\n')) {
       if (/^(name|description|model):/.test(line)) skipping = true
       else if (!/^\s/.test(line)) skipping = false
-      if (!skipping && line.trim() !== '') kept.push(line)
+      const l = dispatches ? allowAgent(line) : line
+      if (!skipping && l.trim() !== '') kept.push(l)
     }
   }
   const head = ['---', `name: ${name}`, `description: ${JSON.stringify(description)}`, ...(model !== 'inherit' ? [`model: ${model}`] : []), ...kept, '---']
@@ -1749,7 +1765,9 @@ async function saveAgent($: Api, id: string) {
   const old = oldFile ? String(await $.fs.read(oldFile).catch(() => '')) : f.base
   const description = f.description!.trim().replace(/\s+/g, ' ') || `${name}: an agent drawn in the agent graph.`
   try {
-    await $.fs.write(file, agentText(old || undefined, name, description, f.model, f.prompt || `You are ${name}.`))
+    // An agent that manages a team starts its members, so its file never denies it the Agent tool.
+    const manages = d.graph.teams.some(t => t.lead === id)
+    await $.fs.write(file, agentText(old || undefined, name, description, f.model, f.prompt || `You are ${name}.`, manages))
   } catch (e) {
     return say($, `Could not write ${file}: ${e instanceof Error ? e.message : String(e)}`)
   }
@@ -3659,11 +3677,32 @@ async function loopDetails($: Api, el: El, d: Doc, key: string, list: RunRow[]):
 
 /** What each kind of team does, as its sheet says it. */
 const TEAM_SAYS: Record<TeamKind, string> = {
-  council: 'Every member gets the same question at the same time, each alone; the manager combines the answers into one view.',
-  workforce: 'The manager splits the work, the members do the parts at the same time, and the manager checks and combines them.',
+  council: 'The manager is a VP that owns this team: every member gets the same question at the same time, each alone, they criticize each other\'s answers, and the manager settles on one view.',
+  workforce: 'The manager is a VP that owns this team: it splits the work, the members do the parts at the same time, and it checks and combines them.',
 }
 
-function teamDetails($: Api, el: El, d: Doc, id: string): RenderNode {
+/**
+ * The manager of a team whose agent file keeps it from starting agents (`Agent` denied, or a `tools` list without it), so it
+ * could not run its team: the manager's name and whose file it is; undefined when it can, or the sun manages.
+ */
+async function blockedLead($: Api, d: Doc, teamId: string): Promise<{ name: string; kind: Kind } | undefined> {
+  const t = d.graph.teams.find(x => x.id === teamId)
+  const n = t && t.lead !== HUB ? nodeOf(d, t.lead) : undefined
+  if (!n || n.kind === 'draft') return undefined
+  try {
+    const file = await fileOf($, n)
+    if (!file) return undefined
+    const { meta } = parseAgent(String(await $.fs.read(file).catch(() => '')))
+    const list = (v: string | undefined) => (v ?? '').replace(/^\[|\]$/g, '').split(',').map(x => x.trim()).filter(Boolean)
+    const isAgent = (x: string) => x === 'Agent' || x.startsWith('Agent(') || x === 'Task'
+    const blocked = list(meta.disallowedTools).some(isAgent) || (meta.tools !== undefined && !list(meta.tools).some(isAgent))
+    return blocked ? { name: n.agent, kind: n.kind } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function teamDetails($: Api, el: El, d: Doc, id: string, blocked?: { name: string; kind: Kind }): RenderNode {
   const { Box, Text, Input, Select } = el
   const k = kit($, el)
   const t = d.graph.teams.find(x => x.id === id)
@@ -3683,6 +3722,7 @@ function teamDetails($: Api, el: El, d: Doc, id: string): RenderNode {
           <Select key="lead" label="Manager" value={t.lead} options={[{ value: HUB, label: 'Managed by the main chat' }, ...all.map(m => ({ value: m, label: `Manager: ${who(d, m)}` }))]} onSelect={v => put({ ...t, lead: v, members: all.filter(m => m !== v) })} />
         </Box>
         {k.hint(TEAM_SAYS[kind])}
+        {blocked && k.hint(`${blocked.name}'s file keeps it from starting agents (the Agent tool is denied), so it cannot run this team. ${blocked.kind === 'mine' ? 'Save it again from its card and the panel lifts the denial.' : "Its file is not edited here: take Agent out of its disallowedTools, or pick another manager."}`)}
       </Box>
       <Input key="team-text" label="For" rows={2} value={t.text} placeholder="What the team is for" onSubmit={v => put({ ...t, text: v.slice(0, 4000) })} />
       {k.section(
@@ -3734,7 +3774,7 @@ function nodesDetails($: Api, el: El, d: Doc, sel: Pick): RenderNode {
         ids.length > 1 && k.button('Make workforce', () => makeTeam('workforce'), 'make-team'),
         ids.length > 0 && k.button('Remove', () => edit($, { t: 'del', nodes: ids, edges: [] }, { sel: NO_SEL, sheet: 'none' }), 'remove-many'),
       )}
-      {ids.length > 1 && k.hint('A council asks them all the same question and combines the answers. A workforce splits one piece of work between them.')}
+      {ids.length > 1 && k.hint('A council asks them all the same question, has them criticize each other\'s answers and settles on one view. A workforce splits one piece of work between them. A manager, one of them, is a VP that runs the team as its own graph.')}
     </Box>
   )
 }
@@ -3784,7 +3824,7 @@ async function detailsSheet($: Api, el: El, d: Doc, u: PanelUi, list: RunRow[]):
   if (sel.kind === 'edge') return edgeDetails($, el, d, sel.ids[0]!)
   if (sel.kind === 'path') return pathDetails($, el, d, sel.ids[0]!)
   if (sel.kind === 'loop') return loopDetails($, el, d, sel.ids[0]!, list)
-  if (sel.kind === 'team') return teamDetails($, el, d, sel.ids[0]!)
+  if (sel.kind === 'team') return teamDetails($, el, d, sel.ids[0]!, await blockedLead($, d, sel.ids[0]!))
   return graphDetails($, el, d)
 }
 
@@ -4233,14 +4273,14 @@ const GRAPH_TOOL_DESCRIPTION = [
   'Use it also when the person wants to see, sketch or change how their agents work together: who is on the team, what each is for, a council, a review loop, a pipeline.',
   'Every call answers with the whole graph as it is after the change, and the panel redraws at once.',
   'Actions:',
-  '- show: the graph as it is, and how to run work through it.',
+  '- show {agent?}: the graph as it is, and how to run work through it as the Chief of Staff. With agent set to a VP (the manager of a team), only that VP\'s team and how it runs it, as the VP reads it; a VP that asks for show with no agent gets its own team.',
   "- map: puts the person's whole setup on the canvas: the starting team at its places, then every other agent file (theirs, the project's, the team's) in rings around Claude Code, and a line to Claude Code from each agent with none.",
   '- add_agent {name, model?, description?, prompt?, save?}: an agent on the canvas. name is lowercase letters, digits and -. An agent file of that name already on disk is put on the canvas as it is. Otherwise it is a draft; save: true also writes ~/.claude/agents/NAME.md, which a loop or path needs before it can run.',
   '- set {agent, group?, pool?, up?, when?}: the agent\'s place in the team. group is a lowercase word (understand, decide, council, build, verify, or a new one); pool is how many copies may run at once (1 to 9); up is the agent that takes over when this one is stuck twice; when is one line on the work to send it. An empty string takes a setting away.',
   '- connect {from, to, text?}: a line from one agent to another (a hand-off), with what is handed over. "claude-code" is the sun, which may receive and never send.',
   '- loop {agent, with?, goal?, check?, attempts?}: a work loop on one agent, or a review loop where agent works and `with` judges. check is a shell command that passes when the work is done; attempts 1 to 50.',
   '- path {agents, name?, text?, command?}: a path through agents in order (missing lines are drawn), with an instruction for the whole path and an optional /command that runs it. It may end at claude-code.',
-  '- team {agents, kind?, manager?, name?, text?}: groups agents on the canvas. kind is council (every member gets the same question at the same time, each alone, and the manager combines the answers) or workforce (the manager splits one piece of work, the members do the parts, the manager checks and combines; the default). manager is one agent, or left out when the main chat manages the team itself. A team of that name is changed, not made twice.',
+  '- team {agents, kind?, manager?, name?, text?}: groups agents on the canvas under a manager. kind is council (the manager asks every member the same question alone, has them criticize each other\'s answers over up to three rounds and settles on one view) or workforce (the manager splits one piece of work, the members do the parts, the manager checks and combines; the default). manager is one agent, a VP that owns the team and runs it as its own graph (the main chat, the Chief of Staff, then hands the VP the whole job and not its members; a member may itself manage a team, but a circle of managers is refused), or left out when the main chat manages the team itself. A team of that name is changed, not made twice.',
   '- remove {agent}: takes the agent and its lines off the canvas (its file stays; the person can undo).',
   '- open: opens the panel.',
   'It only draws: nothing runs and nothing costs money until the person starts a loop or path from the panel.',
@@ -4258,7 +4298,7 @@ const GRAPH_TOOL_SCHEMA = {
     from: { type: 'string' },
     to: { type: 'string' },
     text: { type: 'string', description: 'connect: what is handed over; path: the instruction for the whole path; team: what the team is for' },
-    agent: { type: 'string', description: 'loop, remove, set: the agent' },
+    agent: { type: 'string', description: 'loop, remove, set: the agent; show: a VP (the manager of a team) to see only its own team, as it runs it' },
     group: { type: 'string', description: 'set: the group, a lowercase word; empty for none' },
     pool: { type: 'integer', minimum: 1, maximum: 9, description: 'set: how many copies may run at once' },
     up: { type: 'string', description: 'set: the agent to hand up to when stuck; empty for none' },
@@ -4343,32 +4383,133 @@ const ROUTING_ID = 'agentgraph-panel:team'
  * The graph as the main chat reads it, in its system prompt or as the graph
  * tool's `show` answers it: who is on the team and what each is for, what is
  * drawn between them, and how to run work through them at the least cost.
- * '' for a graph with no agents.
+ * The main chat is the Chief of Staff and the agents it starts are its VPs: a VP
+ * is one agent that does bounded work, or one that manages a team and runs it
+ * as its own graph, with the same rules, one level down. With `forLeadId`, the
+ * text is that VP's: only its team, the sub-graph it owns. '' for a graph with
+ * no agents, or a VP with no team.
  */
-async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt'): Promise<string> {
+async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', forLeadId?: string): Promise<string> {
   const p = await where($)
   const g = d.graph
   const agents = g.nodes.filter(n => !isHub(n) && !isChat(n))
   if (agents.length === 0) return ''
+  const vp = forLeadId && forLeadId !== HUB ? nodeOf(d, forLeadId) : undefined
+  if (forLeadId && forLeadId !== HUB && (!vp || isHub(vp) || !teamLedBy(g, vp.id))) return ''
   const own = new Set((await agentsIn($, p.own)).map(a => a.name))
   const said = new Map<string, string>()
   for (const src of [...sources(p)].reverse()) for (const a of await agentsIn($, src.dir)) said.set(`${src.kind}:${a.name}`, a.description)
   const has = (name: string) => agents.some(n => n.agent === name && n.kind !== 'draft')
   const name = (id: string) => {
     const n = nodeOf(d, id)
-    return !n ? '?' : isHub(n) ? 'you' : n.agent
+    return !n ? '?' : isHub(n) || n.id === vp?.id ? 'you' : n.agent
   }
-  const entry = (n: GNode) => {
+  const names = (ids: string[]) => ids.filter(id => nodeOf(d, id)).map(name)
+  /** The teams a manager runs. */
+  const runs = (id: string) => g.teams.filter(t => t.lead === id && t.members.some(m => nodeOf(d, m)))
+  /** Who manages the agent, among the agents (never the sun): the VP the Chief of Staff goes through. */
+  const vpOf = new Map<string, string>()
+  for (const t of g.teams) if (t.lead !== HUB && nodeOf(d, t.lead)) for (const m of t.members) if (nodeOf(d, m) && !vpOf.has(m)) vpOf.set(m, t.lead)
+  const entry = (n: GNode, inside = false) => {
     const use = (n.when || clip(said.get(`${n.kind}:${n.agent}`) ?? fields.get(`node:${n.id}:${n.agent}`)?.description ?? '', 200)).replace(/[.\s]+$/, '')
     if (n.kind === 'draft') return `- ${n.agent}: a draft with no file yet, so it cannot be dispatched until the person saves it in the panel${use ? `. Meant for: ${use}` : ''}.`
     const type = n.kind === 'preset' ? `${own.has(n.agent) ? 'agentgraph-panel' : 'agentgraph'}:${n.agent}` : n.agent
     const bits = [`\`${type}\``, n.model !== 'inherit' ? n.model : '', n.pool ? `up to ${n.pool} at once` : ''].filter(Boolean)
-    return `- ${bits.join(', ')}${use ? `. Use for: ${use}.` : '.'}${n.up && has(n.up) ? ` Stuck twice: hand up to ${n.up}.` : ''}`
+    const team = runs(n.id)
+    const owns = team.length ? ` ${inside ? 'Sub-VP' : 'VP'}: it manages ${team.map(t => `${t.name} (${names(t.members).join(', ')})`).join(' and ')}. Give it the whole question or piece of work, never the pieces for its members; it runs its own team and returns one settled result.` : ''
+    const boss = vpOf.get(n.id)
+    const under = !inside && boss ? ` A member of ${name(boss)}'s team: ${name(boss)} starts it, not you.` : ''
+    return `- ${bits.join(', ')}${use ? `. Use for: ${use}.` : '.'}${!inside && n.up && has(n.up) ? ` Stuck twice: hand up to ${n.up}.` : ''}${owns}${under}`
   }
+  /** What is drawn between agents, among `ids` (all of them when not given). */
+  const drawnAmong = (ids?: Set<string>) => {
+    const keep = (id: string) => !ids || ids.has(id)
+    const cs = cycles(g).filter(c => c.edges.every(id => g.edges.some(e => e.id === id && keep(e.from) && keep(e.to))))
+    const inLoop = new Set(cycles(g).flatMap(c => c.edges))
+    const lines: string[] = []
+    for (const e of g.edges) {
+      const to = nodeOf(d, e.to)
+      if (inLoop.has(e.id) || !to || !keep(e.from) || !keep(e.to) || (isHub(to) && (e.text === '' || e.text === REPORTS))) continue
+      lines.push(`- Hand-off: ${name(e.from)} → ${name(e.to)}${e.text ? ` (${clip(e.text, 160)})` : ''}. When ${name(e.from)} finishes, its result goes to ${name(e.to)}.`)
+    }
+    for (const c of cs) {
+      const cfg = loopOf(d, c.key)
+      const worker = cfg.worker && c.nodes.includes(cfg.worker) ? cfg.worker : c.worker
+      const judges = c.nodes.filter(id => id !== worker).map(name)
+      const goal = cfg.goal ? ` Goal: ${clip(cfg.goal, 240).replace(/[.\s]+$/, '')}.` : ''
+      const check = cfg.check ? ` The check is \`${clip(cfg.check, 160)}\`.` : ''
+      lines.push(
+        judges.length === 0
+          ? `- Work loop on ${name(worker)}: it works, the check runs, and the failure goes back to it, until the check passes or ${cfg.attempts} attempts are used.${goal}${check}`
+          : `- Review loop: ${name(worker)} works and ${judges.join(' and ')} judge${judges.length === 1 ? 's' : ''}; the findings go back to ${name(worker)} until the work passes or ${cfg.attempts} attempts are used.${goal}${check}`,
+      )
+    }
+    return lines
+  }
+  const pathLines = (ids?: Set<string>) =>
+    g.paths
+      .filter(path => !ids || path.nodes.every(id => ids.has(id)))
+      .map(path => `- Path ${pathLabel(g, path)}: ${path.nodes.map(name).join(' → ')}${path.command ? `, also run by /${path.command}` : ''}${path.text ? ` (${clip(path.text, 200)})` : ''}. Each agent gets the result of the one before.`)
+  const autoCheck = mode.verifierRounds > 0
+
+  // ---- a VP's own view: its team is its graph, and it runs it by the rules the Chief of Staff runs the whole graph by
+  if (vp) {
+    const sub = subGraphOf(g, vp.id)
+    const direct = [...new Set(sub.teams.filter(t => t.lead === vp.id).flatMap(t => t.members))].filter(id => nodeOf(d, id))
+    const inside = new Set([vp.id, ...sub.members])
+    const mates = agents.filter(n => direct.includes(n.id))
+    const local = (nm: string) => mates.some(n => n.agent === nm && n.kind !== 'draft')
+    const mineTeams = sub.teams.filter(t => t.lead === vp.id && t.members.some(m => nodeOf(d, m)))
+    const label = mineTeams.map(t => t.name).join(', ')
+    const out: string[] = [
+      `# Agent graph: your team (${label})`,
+      '',
+      `You are \`${vp.agent}\`, a VP in the agent graph the person keeps in the Agent graph side panel ("${g.name}"). The main chat is the Chief of Staff, and whoever started you (it, or the VP above you) gave you a brief. You own the team below, and its graph is yours the way the whole graph is the Chief of Staff's: you plan, dispatch, check and answer for it. The members are subagents you start with the Agent tool, with \`subagent_type\` as written. ${as === 'prompt' ? 'The person can redraw the graph at any time and this section is written again from it, so go by it as it reads now.' : 'The person can redraw the graph at any time, so call show again before the next piece of work you hand out.'}`,
+      '',
+      '## Your team',
+      '',
+      ...mates.map(n => entry(n, true)),
+    ]
+    const drawn: string[] = []
+    for (const t of mineTeams) {
+      const ms = names(t.members)
+      const what = t.text ? ` (${clip(t.text, 160)})` : ''
+      drawn.push(
+        t.kind === 'council'
+          ? `- Council ${t.name}: ${ms.join(', ')}${what}. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others' answers without their names (Seat A, Seat B…) to criticize and revise (round 2, then a third at most), and stop at agreement, at a stalemate or after the third round. Settle on one view: where they agree, where they differ and why, and one recommendation.`
+          : `- Workforce ${t.name}: ${ms.join(', ')}${what}. Plan the split, start a member on each part at the same time, then check and combine the results.`,
+      )
+    }
+    for (const t of sub.teams.filter(u => u.lead !== vp.id)) {
+      if (!t.members.some(m => nodeOf(d, m))) continue
+      drawn.push(`- Sub-team ${t.name}, run by ${name(t.lead)} (a sub-VP of yours): ${names(t.members).join(', ')}. Call ${name(t.lead)} with the whole piece of work; it runs that team the same way and returns one settled result. Never start those members yourself.`)
+    }
+    drawn.push(...drawnAmong(inside), ...pathLines(inside))
+    out.push('', '## Drawn inside your team', '', ...drawn)
+    const checker = local('verifier') ? 'verifier' : ''
+    const gate = local('reviewer') ? 'reviewer' : ''
+    out.push(
+      '',
+      '## How to run your team',
+      '',
+      `Run it by the same rules the Chief of Staff runs the whole graph by, scoped to ${label}.`,
+      '- Do bounded work yourself when you can check it yourself, unless you only coordinate. Hand larger pieces and anything a member is better at to the cheapest member whose use fits.',
+      '- Fan out: run independent pieces at the same time, several Agent calls in one message, each with its own write scope, no two writing the same files. A member marked "up to N at once" can run as that many copies.',
+      '- Brief each member so it can work alone, as it has none of your conversation: the goal, the scope and what is out of scope, the paths and facts it needs, what done looks like and a check it can run itself.',
+      '- Dispatch on return: when a member returns, evaluate the result at once and give out the next tasks in the same turn: start every step it unblocks, send failed work back for rework (SendMessage to the same member), and dispatch new tasks for gaps or follow-up work the result uncovered. Keep driving the team until your brief is met and its final check has passed; do not stop after one return while anything is open.',
+      `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${checker ? ` When a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once.` : ''}${autoCheck ? " Coding work sent to implementer is checked by the panel's verifier on its own, and its report comes back with the verdict under it." : ''}`,
+      '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong, then change the approach or the member.',
+      `- Stay inside your team: never start an agent that is not listed above, never a member of a sub-VP's team (call the sub-VP), and never the VP above you. Claude Code allows three layers of subagents below the main chat, so keep the chain short.`,
+      '- Return one settled, verified result to whoever started you: the answer, why, and the evidence, and what was verified and what was not. Do not hand back the members\' transcripts.',
+      ...(as === 'tool' && modeSentence(mode) ? [`- ${modeSentence(mode)}`] : []),
+    )
+    return out.join('\n')
+  }
+
   const out: string[] = [
     '# Agent graph: the team of this session',
     '',
-    `The person keeps an agent graph for this session in the Agent graph side panel ("${g.name}"), and it is the plan for how work here is orchestrated. You are its hub: you plan, dispatch, check and answer. The agents below are subagents you start with the Agent tool, with \`subagent_type\` as written. ${as === 'prompt' ? 'The person can redraw the graph at any time and this section is written again from it, so go by it as it reads now.' : 'The person can redraw the graph at any time, so call show again before the next piece of work you hand out.'} An agent of the team that is not listed joins the graph when you start it. When the person asks you to change the team, use the \`graph\` tool.`,
+    `The person keeps an agent graph for this session in the Agent graph side panel ("${g.name}"), and it is the plan for how work here is orchestrated. You are its Chief of Staff, the hub: you plan, dispatch, check and answer. The agents below report to you and are your VPs: a VP does bounded work itself, or manages a team of its own and runs it as its own graph, by the same rules you run this one by. They are subagents you start with the Agent tool, with \`subagent_type\` as written. ${as === 'prompt' ? 'The person can redraw the graph at any time and this section is written again from it, so go by it as it reads now.' : 'The person can redraw the graph at any time, so call show again before the next piece of work you hand out.'} An agent of the team that is not listed joins the graph when you start it. When the person asks you to change the team, use the \`graph\` tool. If you are a VP, a subagent that manages a team, and not the main chat, this is not your graph: call \`graph\` with action show and agent set to your own name to read your team, and run only that.`,
     '',
     '## Agents',
   ]
@@ -4378,42 +4519,23 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt'): Pr
     out.push('', group ? `${group[0]!.toUpperCase()}${group.slice(1)}` : agents.some(n => n.group) ? 'Not in a group' : 'On the canvas')
     for (const n of here) out.push(entry(n))
   }
-  const cs = cycles(g)
-  const inLoop = new Set(cs.flatMap(c => c.edges))
-  const drawn: string[] = []
-  for (const e of g.edges) {
-    const to = nodeOf(d, e.to)
-    if (inLoop.has(e.id) || !to || (isHub(to) && (e.text === '' || e.text === REPORTS))) continue
-    drawn.push(`- Hand-off: ${name(e.from)} → ${name(e.to)}${e.text ? ` (${clip(e.text, 160)})` : ''}. When ${name(e.from)} finishes, its result goes to ${name(e.to)}.`)
-  }
-  for (const c of cs) {
-    const cfg = loopOf(d, c.key)
-    const worker = cfg.worker && c.nodes.includes(cfg.worker) ? cfg.worker : c.worker
-    const judges = c.nodes.filter(id => id !== worker).map(name)
-    const goal = cfg.goal ? ` Goal: ${clip(cfg.goal, 240).replace(/[.\s]+$/, '')}.` : ''
-    const check = cfg.check ? ` The check is \`${clip(cfg.check, 160)}\`.` : ''
-    drawn.push(
-      judges.length === 0
-        ? `- Work loop on ${name(worker)}: it works, the check runs, and the failure goes back to it, until the check passes or ${cfg.attempts} attempts are used.${goal}${check}`
-        : `- Review loop: ${name(worker)} works and ${judges.join(' and ')} judge${judges.length === 1 ? 's' : ''}; the findings go back to ${name(worker)} until the work passes or ${cfg.attempts} attempts are used.${goal}${check}`,
-    )
-  }
+  const drawn: string[] = drawnAmong()
   for (const t of g.teams) {
-    const members = t.members.filter(id => nodeOf(d, id)).map(name)
+    const members = names(t.members)
     if (members.length === 0) continue
     const what = t.text ? ` (${clip(t.text, 160)})` : ''
     const lead = t.lead !== HUB && nodeOf(d, t.lead) ? name(t.lead) : ''
     drawn.push(
       t.kind === 'council'
-        ? `- Council ${t.name}: ${members.join(', ')}${what}. Put the same question to every member at the same time, each on its own and without the others' answers, then ${lead ? `hand the question and all their answers to ${lead}, which combines them into one view` : 'combine the answers yourself: where they agree, where they differ and why, and one recommendation'}.`
-        : `- Workforce ${t.name}: ${members.join(', ')}${what}. ${lead ? `Ask ${lead} to plan the split, start a member on each part at the same time, then give ${lead} the results to check and combine` : 'Plan the split yourself, start a member on each part at the same time, then check and combine the results'}.`,
+        ? `- Council ${t.name}: ${members.join(', ')}${what}. ${lead ? `Call ${lead}, the VP that owns it, with the question: it asks every member alone, has them criticize each other's answers for up to three rounds, and returns one settled view. Do not start the members yourself` : "Put the same question to every member at the same time, each on its own and without the others' answers, then combine the answers yourself: where they agree, where they differ and why, and one recommendation"}.`
+        : `- Workforce ${t.name}: ${members.join(', ')}${what}. ${lead ? `Give the whole piece of work to ${lead}, the VP that owns it: it plans the split, starts a member on each part at the same time, checks and combines the results, and returns one verified result. Do not start the members yourself` : 'Plan the split yourself, start a member on each part at the same time, then check and combine the results'}.`,
     )
   }
-  for (const path of g.paths) drawn.push(`- Path ${pathLabel(g, path)}: ${path.nodes.map(name).join(' → ')}${path.command ? `, also run by /${path.command}` : ''}${path.text ? ` (${clip(path.text, 200)})` : ''}. Each agent gets the result of the one before.`)
-  if (drawn.length) out.push('', '## Drawn between them', '', 'Run these as drawn when the work fits or the person asks for one. You drive them: the agents do not call each other.', ...drawn)
+  drawn.push(...pathLines())
+  if (drawn.length) out.push('', '## Drawn between them', '', 'Run these as drawn when the work fits or the person asks for one. You, the Chief of Staff, drive the hand-offs, loops and paths between VPs; a VP drives its own team, and its members never go through you.', ...drawn)
   const checker = has('verifier') ? 'verifier' : ''
   const gate = has('reviewer') ? 'reviewer' : ''
-  const autoCheck = mode.verifierRounds > 0
+  const owned = ownedByVp(g)
   out.push(
     '',
     '## How to run work through the team',
@@ -4421,8 +4543,10 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt'): Pr
     "Aim for the best result at the least cost and wait. The person's own instructions come first.",
     '- Small work is yours. Do it directly when the whole change fits in context you already hold and you can check it yourself: a quick fix, a question, up to about 150 changed lines in a few files. Sending work that small to an agent costs about twice as much and takes longer for the same result.',
     '- Dispatch what is larger than that, what an agent here is better at, and searches or research that would fill your context. Choose the cheapest agent whose use fits. When unsure how big a piece is, start with the agent for bounded work and move up only when it fails its check.',
+    ...(owned.size > 0 ? ['- A VP that manages a team owns it: hand the VP the whole question or goal, never the pieces for its members, and do not start its members yourself. It splits, fans out, checks and settles inside its own team, and returns one verified result.'] : []),
     '- Run independent pieces at the same time: several Agent calls in one message, each with its own write scope, no two writing the same files. An agent marked "up to N at once" can run as that many copies. Do not split one piece of work to use more agents.',
     '- Brief each agent so it can work alone, as it has none of this conversation: the goal, the scope and what is out of scope, the paths and facts it needs, what done looks like, and a check it can run itself.',
+    '- Dispatch on return: every time a VP or subagent returns, evaluate its result at once and give out the next tasks in the same turn: start every step the result unblocks, send failed work back for rework, and dispatch new tasks for gaps or follow-up work it uncovered. Keep driving the graph until every objective has passed its final check; do not stop after one return while objectives remain.',
     `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${autoCheck ? ` Coding work sent to ${mode.defaultImplementer ? 'implementer, or as a plain Agent call that asks for a change to code or files (which runs as implementer),' : 'implementer'} is checked by the panel's verifier on its own (it starts the verifier after each report, up to ${mode.verifierRounds} round${mode.verifierRounds === 1 ? '' : 's'}, a FAIL going back to the implementer), and its report comes back with the verdict under it: do not start \`verifier\` for that work yourself, and read the verdict before you accept the report. A plain Agent call for research or a question is no coding work: it is not checked.` : ''}${checker ? ` ${autoCheck ? 'For any other worker, when' : 'When'} a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass, and send its findings back to the same worker (SendMessage) until it passes.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once: give it the goal and the changed files, not your conclusions.` : ''}`,
     ...(has('implementer') || mode.defaultImplementer ? ['- Coding work goes to `implementer`. For big, cross-module or subtle work (a hard bug, numerics, performance, a large refactor) pass model "opus" on the Agent call; for the rest leave the model unset.'] : []),
     '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong. Otherwise hand the work up to the agent named for it above, with the failure evidence.',
@@ -4454,7 +4578,7 @@ type ToolArgs = Record<string, unknown>
 const argStr = (a: ToolArgs, k: string, max = 4000) => (typeof a[k] === 'string' ? (a[k] as string).trim().slice(0, max) : '')
 
 /** One call of the graph tool: what it did, then the graph; or why it did nothing. */
-async function graphTool($: Api, a: ToolArgs): Promise<{ ok: boolean; text: string }> {
+async function graphTool($: Api, a: ToolArgs, caller?: string): Promise<{ ok: boolean; text: string }> {
   const action = a.action as GraphAction
   if (!GRAPH_ACTIONS.includes(action)) return { ok: false, text: `action is one of ${GRAPH_ACTIONS.join(', ')}.` }
   const d = await current($)
@@ -4467,6 +4591,15 @@ async function graphTool($: Api, a: ToolArgs): Promise<{ ok: boolean; text: stri
   switch (action) {
     case 'show': {
       await canvasProps($, d).catch(() => undefined)
+      // A VP (a manager of a team) sees its own team: the agent named, else the subagent that asks when it is one.
+      const asked = a.agent ?? a.lead
+      const vp = asked !== undefined && asked !== '' ? nodeNamed(d, asked) : caller ? d.graph.nodes.find(n => !isHub(n) && n.agent === shortType(caller) && teamLedBy(d.graph, n.id)) : undefined
+      if (asked !== undefined && asked !== '' && (!vp || isHub(vp))) return fail(`No agent called ${String(asked)} on the canvas.`)
+      if (vp && !isHub(vp)) {
+        const mine = await routingText($, d, 'tool', vp.id).catch(() => '')
+        if (!mine) return fail(`${vp.agent} manages no team, so it has no team of its own to show: ask it to work from its brief.`)
+        return { ok: true, text: mine }
+      }
       const how = await routingText($, d, 'tool').catch(() => '')
       return { ok: true, text: how ? `${graphText(d)}\n\n${how}` : graphText(d) }
     }
@@ -4592,6 +4725,7 @@ async function graphTool($: Api, a: ToolArgs): Promise<{ ok: boolean; text: stri
       let i = d.graph.teams.length + 1
       while (d.graph.teams.some(t => t.id === `t-${i}`)) i++
       const team: Team = { id: old?.id ?? `t-${i}`, name: named || `${kind === 'council' ? 'council' : 'team'}-${i}`, lead, members, text: argStr(a, 'text', 4000) || old?.text || '', kind }
+      if (teamLoops(d.graph.teams, team)) return fail(`${who(d, lead)} already reports, directly or through other teams, to a member of this team: a circle of managers is not allowed.`)
       await edit($, teamOp(d.graph, team), { sel: { kind: 'team', ids: [team.id] }, note: `Claude ${old ? 'changed' : 'made'} the ${kind} ${team.name}.` })
       if (!(await current($)).graph.teams.some(t => t.id === team.id)) return fail('Could not make that team.')
       return done(`${kind === 'council' ? 'Council' : 'Workforce'} ${team.name}: ${lead === HUB ? 'the main chat manages' : `${who(d, lead)} manages`} ${members.map(id => who(d, id)).join(', ')}.`)
@@ -4793,6 +4927,8 @@ function keep<K, V>(m: Map<K, V>, k: K, v: V, max: number) {
 
 /** What each subagent was asked, by agent id: the verifier of a check is shown it. */
 const tasks = new Map<string, { prompt: string; call: string; model?: string }>()
+/** The type each subagent started as, by agent id: a VP that asks the graph tool for show is given its own team. */
+const types = new Map<string, string>()
 
 /**
  * The loop a subagent runs in: the one the person set for it; else, for an implementer, the one userConfig sets (on with
@@ -5464,6 +5600,7 @@ export const register: Register = (on, options) => {
     }
     got ??= await next(e)
     // What it was asked, for a check: an implementer's always runs, any other subagent's when the person turns it on on its card.
+    if (got.agentId && typeof a.subagentType === 'string' && a.subagentType !== '') keep(types, got.agentId, a.subagentType, LOOP_KEPT)
     if (got.agentId) keep(tasks, got.agentId, { prompt: a.prompt, call: a.tool_use_id, ...(typeof a.model === 'string' && a.model !== '' ? { model: a.model } : {}) }, LOOP_KEPT)
     // A coding subagent started after "Use for new subagents" has this session's default as its own loop.
     if (got.agentId && loopDefault && IMPL_TYPES.has(a.subagentType)) keep(loopSets, got.agentId, { ...loopDefault }, LOOP_KEPT)
@@ -5555,7 +5692,7 @@ export const register: Register = (on, options) => {
   on('tool.run', { tool: GRAPH_TOOL_MATCH }, async ($, e) => {
     const { tool: _tool, tool_use_id: _id, agentId: _agent, requestMeta: _meta, ...args } = e as unknown as Record<string, unknown>
     try {
-      const got = await graphTool($, args)
+      const got = await graphTool($, args, typeof _agent === 'string' ? types.get(_agent) : undefined)
       return got.ok ? { result: got.text } : { deny: got.text }
     } catch (err) {
       const why = err instanceof Error ? err.message : String(err)

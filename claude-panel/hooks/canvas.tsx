@@ -269,6 +269,31 @@ export function cleanTeam(raw: unknown): Team | undefined {
   return { id: raw.id, name: str(raw.name, 60) || raw.id, lead: raw.lead, members, text: str(raw.text, 4000), ...(raw.kind === 'council' || raw.kind === 'workforce' ? { kind: raw.kind } : {}) }
 }
 
+/**
+ * Everyone above `id` in the chain of command: the manager of each team it is a member of, and theirs in turn.
+ * The sun (`HUB`) is the top and is not listed. Read from `teams`, so a team being replaced can be left out.
+ */
+export function leadsAbove(teams: readonly Team[], id: string): Set<string> {
+  const out = new Set<string>()
+  const todo = [id]
+  while (todo.length) {
+    const at = todo.pop()!
+    for (const t of teams) if (t.lead !== HUB && t.members.includes(at) && !out.has(t.lead)) (out.add(t.lead), todo.push(t.lead))
+  }
+  return out
+}
+
+/**
+ * Whether `team` would close a circle of managers: its manager already reports, directly or through other teams,
+ * to one of its own members (or is one). `teams` are the other teams, the one with the same id left out.
+ */
+export function teamLoops(teams: readonly Team[], team: Team): boolean {
+  if (team.lead === HUB) return false
+  const rest = teams.filter(t => t.id !== team.id)
+  const above = leadsAbove(rest, team.lead)
+  return team.members.some(m => m === team.lead || above.has(m))
+}
+
 /** Two nodes that would be the same agent: the sun is no agent, so it never clashes. */
 const sameAgent = (a: GNode, b: GNode) => a.id !== HUB && b.id !== HUB && a.agent === b.agent
 
@@ -303,7 +328,9 @@ export function cleanGraph(raw: unknown, name = 'My graph'): Graph {
   const teams: Team[] = []
   for (const t of Array.isArray(o.teams) ? o.teams : []) {
     const c = cleanTeam(t)
-    if (c && ids.has(c.lead) && !teams.some(u => u.id === c.id)) teams.push({ ...c, members: c.members.filter(m => ids.has(m) && m !== HUB) })
+    if (!c || !ids.has(c.lead) || teams.some(u => u.id === c.id)) continue
+    const whole = { ...c, members: c.members.filter(m => ids.has(m) && m !== HUB) }
+    if (!teamLoops(teams, whole)) teams.push(whole)
   }
   const g: Graph = { version: 1, name: str(o.name, 60) || name, nodes, edges, loops, teams, paths: [] }
   for (const p of Array.isArray(o.paths) ? o.paths : []) {
@@ -411,7 +438,8 @@ export function applyOp(g: Graph, op: Op): Graph {
       const nodes = [...g.nodes, ...op.nodes.filter(n => !g.nodes.some(m => m.id === n.id || sameAgent(m, n)))]
       const ids = new Set(nodes.map(n => n.id))
       const edges = [...g.edges, ...op.edges.filter(e => e.from !== HUB && ids.has(e.from) && ids.has(e.to) && !g.edges.some(d => d.id === e.id || (d.from === e.from && d.to === e.to)))]
-      const teams = [...g.teams.filter(t => !op.teams.some(u => u.id === t.id)), ...op.teams]
+      const teams = g.teams.filter(t => !op.teams.some(u => u.id === t.id))
+      for (const t of op.teams) if (!teamLoops(teams, t)) teams.push(t)
       const next = { ...g, nodes, edges, teams, loops: { ...g.loops, ...op.loops } }
       const more = (op.paths ?? []).filter(p => pathFits(next, p))
       return { ...next, paths: [...g.paths.filter(p => !more.some(q => q.id === p.id)), ...more] }
@@ -477,7 +505,7 @@ export function applyOp(g: Graph, op: Op): Graph {
       return { ...g, loops: { ...g.loops, [op.key]: op.cfg } }
     }
     case 'team': {
-      if (op.team.members.includes(HUB)) return g
+      if (op.team.members.includes(HUB) || teamLoops(g.teams, op.team)) return g
       const old = g.teams.find(t => t.id === op.team.id)
       if (old && JSON.stringify(old) === JSON.stringify(op.team)) return g
       return { ...g, teams: old ? g.teams.map(t => (t.id === op.team.id ? op.team : t)) : [...g.teams, op.team] }
@@ -798,6 +826,71 @@ export function withTeams(g: Graph, ids: readonly string[]): string[] {
     for (const t of g.teams) if (t.lead === id) for (const m of t.members) if (!out.includes(m)) out.push(m)
   }
   return out
+}
+
+/** The team `id` manages, if any: its manager is that agent. The sun manages the teams the main chat runs itself, which are not any agent's. */
+export function teamLedBy(g: Graph, id: string): Team | undefined {
+  return id === HUB ? undefined : g.teams.find(t => t.lead === id)
+}
+
+/**
+ * The agents that belong to a team of a manager that is an agent (a VP), the sun's own teams left out: whoever the
+ * main chat, the Chief of Staff, hands work to is the VP, never one of these. A member of a team the sun manages is not in it.
+ */
+export function ownedByVp(g: Graph): Set<string> {
+  const out = new Set<string>()
+  for (const t of g.teams) if (t.lead !== HUB) for (const m of t.members) out.add(m)
+  return out
+}
+
+/** What one manager (a VP) runs: its own view of the graph, down to the last nested team. */
+export type SubGraph = {
+  lead: string
+  /** The teams it manages and, below them, the teams its members manage in turn; the manager's own first. */
+  teams: Team[]
+  /** Everyone under it, nested teams included, the manager not in it. */
+  members: string[]
+  /** The members that manage a team of their own (sub-VPs). */
+  subLeads: string[]
+  /** The lines that run between the manager and everyone under it, or inside the team. */
+  edges: GEdge[]
+  /** The loops (cycle keys) whose agents are all in the team, the manager counted. */
+  loops: string[]
+  /** The paths whose agents are all in the team, the manager counted. */
+  paths: Path[]
+}
+
+/** The graph as the VP `leadId` runs it: only its own team, its nested teams and what is drawn inside them. */
+export function subGraphOf(g: Graph, leadId: string): SubGraph {
+  const teams: Team[] = []
+  const members: string[] = []
+  const todo = [leadId]
+  const seen = new Set<string>()
+  while (todo.length) {
+    const at = todo.shift()!
+    if (at === HUB || seen.has(at)) continue
+    seen.add(at)
+    for (const t of g.teams) {
+      if (t.lead !== at || teams.some(u => u.id === t.id)) continue
+      teams.push(t)
+      for (const m of t.members) if (m !== leadId && !members.includes(m)) (members.push(m), todo.push(m))
+    }
+  }
+  const inside = new Set([leadId, ...members])
+  const edges = g.edges.filter(e => inside.has(e.from) && inside.has(e.to))
+  const edgeIds = new Set(edges.map(e => e.id))
+  const loops = cycles(g)
+    .filter(c => c.edges.every(id => edgeIds.has(id)))
+    .map(c => c.key)
+  return {
+    lead: leadId,
+    teams,
+    members,
+    subLeads: members.filter(m => teams.some(t => t.lead === m)),
+    edges,
+    loops,
+    paths: g.paths.filter(p => p.nodes.every(id => inside.has(id))),
+  }
 }
 
 /** How far from its manager a team's members circle it, in pixels: 128 at least, wider for a large team so their names stay apart. */

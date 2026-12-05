@@ -859,7 +859,7 @@ test('team sheet: the head says Council or Workforce, the name, the kind and the
   // The manager: the main chat first, then everyone in the team.
   expect(await optionsOf(ui, 'lead')).toEqual([['hub', 'Managed by the main chat'], ['n1', 'Manager: planner'], ['n2', 'Manager: coder']])
   expect(await value(ui, 'lead')).toBe('hub')
-  const council_says = 'Every member gets the same question at the same time, each alone; the manager combines the answers into one view.'
+  const council_says = "The manager is a VP that owns this team: every member gets the same question at the same time, each alone, they criticize each other's answers, and the manager settles on one view."
   expect(await ui.find({ type: 'Text', text: council_says })).toBeDefined()
   expect(await labelOf(ui, 'team-text')).toBe('For')
   expect((await ui.find({ type: 'Button', key: 'unmember-n1' }))?.props.label).toBe('Remove')
@@ -872,7 +872,7 @@ test('team sheet: the head says Council or Workforce, the name, the kind and the
   expect(teamOf(w).kind).toBe('workforce')
   expect(await ui.find({ type: 'Text', text: 'Workforce' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: council_says })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: 'The manager splits the work, the members do the parts at the same time, and the manager checks and combines them.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'The manager is a VP that owns this team: it splits the work, the members do the parts at the same time, and it checks and combines them.' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -908,7 +908,7 @@ test('several picked: Make council makes a council the main chat manages, of all
   expect((await ui.find({ type: 'Button', key: 'make-team' }))?.props.label).toBe('Make workforce')
   expect((await ui.find({ type: 'Button', key: 'remove-many' }))?.props.label).toBe('Remove')
   await isPlain(ui)
-  expect(await ui.find({ type: 'Text', text: 'A council asks them all the same question and combines the answers. A workforce splits one piece of work between them.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: "A council asks them all the same question, has them criticize each other's answers and settles on one view. A workforce splits one piece of work between them. A manager, one of them, is a VP that runs the team as its own graph." })).toBeDefined()
   await ui.press({ key: 'make-council' })
   await w.clock.settle()
   expect(w.saved().teams).toEqual([{ id: 't-1', name: 'council-1', lead: 'hub', members: ['n2', 'n1', 'n3'], text: '', kind: 'council' }])

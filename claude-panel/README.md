@@ -187,11 +187,30 @@ A team groups agents under a manager. Pick several agents and press **Make counc
 in a team has a button named for the team in its details, which opens the team's sheet. There you set its name, its kind, its
 manager, what it is for, and its members.
 
-- A **council** gets one question. Every member answers it at the same time, each alone, and the manager combines the
-  answers into one view.
+- A **council** gets one question. Every member answers it at the same time, each alone. The manager then sends each
+  member the others' answers without their names and has them criticize and revise, for up to three rounds, stopping
+  early when they agree or stop moving. It settles on one view (`## Council Response`).
 - A **workforce** gets one piece of work. The manager splits it, the members do the parts at the same time, and the
   manager checks and combines them.
 - The manager is one of the agents, or the main chat itself (**Managed by the main chat**).
+
+### A chain of command
+
+The graph is run recursively. The main chat is the **Chief of Staff**. The agents it starts are its **VPs**. A VP is
+either one agent that does bounded work itself, or an agent that manages a team: it owns that team as its own graph and
+runs it by the same rules the Chief of Staff runs the whole graph by, one level down. **council** is such a VP, with its
+three seats as its team. A member of a team can manage a team of its own (a sub-VP); a circle of managers is refused when
+you make the team, in the sheet or with the `graph` tool.
+
+- The Chief of Staff hands a VP the whole question or piece of work, never the pieces for its members, and does not start
+  the members itself. The VP fans out to its members, checks what comes back, runs any rounds, and returns one settled,
+  verified result to whoever started it. To consult the council, Claude calls **council**, not the councillors.
+- A team the main chat manages itself (**Managed by the main chat**) has no VP: the main chat runs it directly.
+- An agent with no team under it is a leaf. Its file denies the `Agent` tool, so it does its work and reports to whoever
+  started it. An agent that manages a team needs the `Agent` tool: **council** has it, and when you save your own agent
+  that manages a team, the panel takes `Agent` out of its denied tools. The team's sheet says so when the manager's file
+  (a team's or the project's, which are not edited here) still denies it.
+- Claude Code allows three layers of subagents below the main chat, so keep chains short.
 
 When an agent manages a team, the members are its moons. They sit on a ring round it, and the ring is drawn faintly in
 the team's colour. Drag the manager and they all move with it. Make an agent the manager, or change who is in the team,
@@ -199,12 +218,17 @@ and the members go to the ring in the same step, so one undo takes both back. A 
 at its centre, so its members stay where they are. A graph saved before this is drawn with the members on the ring,
 and saved that way at its next change.
 
-Agents never call each other. The main chat starts each one and passes the results on.
+Leaf agents never call each other. The main chat starts each VP and passes the results on; a VP starts its own team.
+A subagent started by a VP is drawn as its planet like any other, so a team at work lights up on its manager's ring.
 
 ### How Claude reads the graph
 
-Claude in the chat has a `graph` tool. `show` answers with the agents, what each is for, what is drawn between them,
-and how to run work through them. The same tool adds agents, lines, loops, paths and teams when you ask Claude to
+Claude in the chat has a `graph` tool. `show` answers with the agents, what each is for (VPs and the teams they own are
+marked), what is drawn between them, and how to run work through them. `show` with `agent` set to a VP answers with only
+that VP's team, as the VP reads it; a VP that calls `show` with no agent gets its own team. The Chief of Staff is told to
+**dispatch on return**: each time a VP or subagent returns, it evaluates the result and gives out the next tasks at once
+(steps the result unblocks, rework for a failure, new tasks for gaps and follow-up work) until every objective passes its
+final check. A VP follows the same rule inside its own team. The same tool adds agents, lines, loops, paths and teams when you ask Claude to
 change the graph. The agents also appear in Claude's list of subagents, each with its description.
 
 Some builds of the desktop app keep plugins you installed out of Claude Code's system prompt. There the graph is not

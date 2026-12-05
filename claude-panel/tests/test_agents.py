@@ -21,3 +21,50 @@ def test_the_verifier_runs_on_opus_at_high_effort() -> None:
     assert meta["model"] == "opus"
     assert meta["effort"] == "high"
     assert meta["disallowedTools"] == "Edit, Write, NotebookEdit, Agent, WebFetch, WebSearch"
+
+
+def body(name: str) -> str:
+    return (AGENTS / f"{name}.md").read_text(encoding="utf-8").split("\n---\n", 1)[1]
+
+
+def denied(name: str) -> list[str]:
+    return [t.strip() for t in front_matter(name).get("disallowedTools", "").split(",") if t.strip()]
+
+
+LEAVES = ["councillor-fable", "councillor-opus", "councillor-sonnet", "explorer", "researcher", "oracle", "oracle-lite", "designer", "implementer", "verifier", "reviewer"]
+
+
+def test_the_council_is_a_vp_that_can_start_its_seats_and_edit_nothing() -> None:
+    assert "Agent" not in denied("council")
+    assert denied("council") == ["Edit", "Write", "NotebookEdit"]
+
+
+def test_the_council_runs_its_own_debate_and_returns_one_council_response() -> None:
+    text = body("council")
+    for seat in ("councillor-fable", "councillor-opus", "councillor-sonnet"):
+        assert f"agentgraph-panel:{seat}" in text
+    assert "Round 1, alone" in text
+    assert "Round 2, critique" in text
+    assert "Round 3 only if it is worth it" in text
+    assert "Seat A" in text
+    for field in ("## Council Response", "**Answer:**", "**Why:**", "**Where seats disagreed and how it was resolved:**", "**Confidence:**"):
+        assert field in text
+    assert "VP" in text and "Chief of Staff" in text
+    # Its caller asks once and never starts a councillor.
+    assert "Do not start the councillors yourself" in front_matter("council")["description"]
+
+
+def test_every_leaf_agent_denies_the_agent_tool_and_says_it_is_a_leaf() -> None:
+    for name in LEAVES:
+        assert "Agent" in denied(name), f"{name} can start agents"
+        assert "You are a leaf" in body(name), f"{name} does not say it is a leaf"
+        assert "Chief of Staff" in body(name)
+        assert "report to the orchestrator" not in body(name)
+
+
+def test_councillors_read_the_others_only_in_a_critique_round() -> None:
+    for name in ("councillor-fable", "councillor-opus", "councillor-sonnet"):
+        text = body(name)
+        assert "In the first round you do not see the other councillors' answers" in text
+        assert "A critique round." in text
+        assert "overrides the instruction above not to look" in text
