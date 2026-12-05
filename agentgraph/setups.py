@@ -1,7 +1,9 @@
 """The default preset and saved setups: show the preset, switch it, and save, list, restore and remove a named setup,
 each change undoable. `preset add NAME --from BASE` copies a preset, `preset remove NAME` removes one that is not the
 default, and `model set AGENT provider/model[#variant] [--preset P]` changes one agent's model in a preset; each edits
-only that text of the preset file, in place, and `preset restore RECORD` undoes it.
+only that text of the preset file, in place, and `preset restore RECORD` undoes it. A council seat (`councillor-KEY`, a key of
+`council.presets.<preset>`) is named after its model: `model set councillor-KEY M` renames the seat to M's short name
+(`seat_slug`), `council add M [--prompt TEXT]` adds one and `council remove SEAT` removes one (the last one stays).
 
 **The preset.** The plugin reads one top-level string, `preset`, in `~/.config/opencode/oh-my-opencode-slim.json`
 (the name of one entry of its `presets`) when OpenCode starts. `preset switch NAME` changes only that string, in
@@ -54,6 +56,7 @@ import argparse
 import copy
 from contextlib import ExitStack
 from dataclasses import dataclass
+from collections.abc import Iterable
 from datetime import date, datetime, timezone
 import hashlib
 import json
@@ -1132,14 +1135,153 @@ def _spec_text(spec) -> str:
     return found[0] + (f"#{found[1]}" if found[1] else "")
 
 
+def _edit_model(text: str, base: tuple, entry: dict, model: str, variant: str) -> str:
+    """`text` with the entry at `base` given `model` and `variant` ("" removes the one set), nothing else changed."""
+    spans, _ = skillset._spans(text)
+    start, end = spans[(*base, "model")]
+    text = skillset._replace(text, [(start, end, json.dumps(model))])
+    spans, _ = skillset._spans(text)
+    has_variant = "variant" in entry
+    if variant and has_variant:
+        start, end = spans[(*base, "variant")]
+        text = skillset._replace(text, [(start, end, json.dumps(variant))])
+    elif variant:
+        text = _insert_member(text, base, "variant", json.dumps(variant), like=(*base, "model"))
+    elif has_variant:
+        text = _remove_member(text, (*base, "variant"))
+    return text
+
+
+# --- council seats: the keys of `council.presets.<preset>`; an agent named `councillor-<key>` ----------------------
+
+SEAT_PREFIX = "councillor-"
+SEAT_FAMILIES = ("sonnet", "opus", "haiku", "fable", "sol", "astra", "carbon", "neon", "hydrogen", "gemini", "claude",
+                 "gpt", "llama", "qwen", "deepseek", "mistral")
+SEAT_PROMPT = ("Take an independent critical angle: test hidden assumptions, edge cases, and failure modes the other "
+               "seats may overlook.")
+_SEAT_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+_SEAT_NOISE = frozenset(("latest", "preview", "instruct", "chat", "beta"))
+
+
+def _seat_base(model_spec) -> str:
+    """The short lowercase name a model stands for: a known family word of its id, else its cleanest word."""
+    model = model_spec.partition("#")[0] if isinstance(model_spec, str) else ""
+    words = re.findall(r"[a-z0-9]+", model.rpartition("/")[2].lower())
+    for family in SEAT_FAMILIES:
+        if family in words:
+            return family
+    for family in SEAT_FAMILIES:
+        if len(family) > 3 and any(word.startswith(family) and word[len(family):].isdigit() for word in words):
+            return family
+    letters = [word for word in words if word not in _SEAT_NOISE and any(c.isalpha() for c in word)]
+    for pool in ([w for w in letters if w.isalpha() and len(w) >= 3], [w for w in letters if len(w) >= 2], letters):
+        if pool:
+            return pool[0][:28]
+    return "seat"
+
+
+def seat_slug(model_spec: str, taken: Iterable[str], current: str = "") -> str:
+    """The key of a council seat for `provider/model(#variant)`: the model's short name (`sonnet`, `opus`, ...), with
+    `-2`, `-3` ... until it is not in `taken`. `current` (a seat's key now) is kept when it is already that name, with or
+    without such a number, and no other seat has it."""
+    taken = {key for key in taken if isinstance(key, str)}
+    base = _seat_base(model_spec)
+    if (isinstance(current, str) and _SEAT_KEY.fullmatch(current) and re.fullmatch(re.escape(base) + r"(-[0-9]+)?", current)
+            and current not in (taken - {current})):
+        return current
+    key, number = base, 1
+    while key in taken:
+        number += 1
+        key = f"{base}-{number}"
+    return key
+
+
+def _council_target(obj: dict, preset=None):
+    """The council preset to edit: `preset` when it is one, else the council's default, else the active preset's name
+    when the council has a preset of it; None when there is none."""
+    groups = obj.get("council", {}).get("presets", {})
+    for name in (preset, obj.get("council", {}).get("default_preset"), obj["preset"]):
+        if isinstance(name, str) and name in groups:
+            return name
+    return None
+
+
+def _council_edit_target(obj: dict, preset):
+    if preset is not None and (not isinstance(preset, str) or preset not in obj.get("council", {}).get("presets", {})):
+        raise SetupError(f"unknown council preset {preset!r}; the council presets are: "
+                         + (", ".join(obj.get("council", {}).get("presets", {})) or "none"))
+    target = _council_target(obj, preset)
+    if target is None:
+        raise SetupError("the preset file has no council preset to edit")
+    return target
+
+
+def _group_proof(text: str, new_text: str, obj: dict, target: str, new_group: dict) -> dict:
+    """The parsed `new_text`, proved to differ from `obj` only by the council preset `target` becoming `new_group`
+    (same key order)."""
+    new_obj = skillset._parse(new_text)
+    expected = copy.deepcopy(obj)
+    expected["council"]["presets"][target] = new_group
+    if (new_obj != expected or list(new_obj["council"]["presets"][target]) != list(new_group)
+            or list(new_obj["council"]["presets"]) != list(obj["council"]["presets"])):
+        raise SetupError("council edit proof failed: unrelated data changed; nothing was written")
+    return new_obj
+
+
+def _seat_names_of(group: dict) -> list:
+    return [SEAT_PREFIX + key for key in group]
+
+
+def _set_council_model(w: Where, agent: str, model: str, variant: str, normalized: str, preset):
+    """`set_model` for a council seat, or None when `agent` is not a seat of the council preset it would edit."""
+    with skillset._locked(w.config) as dirs:
+        text, mode, obj = _config(w)
+        target = _council_target(obj, preset)
+        group = obj.get("council", {}).get("presets", {}).get(target) if target else None
+        key = agent[len(SEAT_PREFIX):]
+        if not group or key not in group:
+            return None
+        entry = group[key]
+        if not isinstance(entry.get("model"), str):
+            raise SetupError(f"{agent!r} in council preset {target!r} lists several models; edit that entry in the file")
+        if _spec_text(entry) == normalized:
+            return {"ok": True, "agent": agent, "new_agent": agent, "renamed": False, "preset": target,
+                    "model": normalized, "changed": False, "message": "No change needed."}
+        base = ("council", "presets", target, key)
+        new_text = _edit_model(text, base, entry, model, variant)
+        new_key = seat_slug(normalized, [k for k in group if k != key], key)
+        if new_key != key:
+            spans, members = skillset._spans(new_text)
+            start = dict(members[base[:-1]])[key]
+            new_text = skillset._replace(new_text, [(start, skillset._TOKEN.match(new_text, start).end(),
+                                                     json.dumps(new_key))])
+        new_entry = {k: (model if k == "model" else v) for k, v in entry.items() if k != "variant"}
+        if variant:
+            new_entry["variant"] = variant
+        new_group = {(new_key if k == key else k): (new_entry if k == key else v) for k, v in group.items()}
+        _group_proof(text, new_text, obj, target, new_group)
+        saved = _write_config(w, text, mode, new_text, dirs)
+    renamed = new_key != key
+    return {"ok": True, "agent": agent, "new_agent": SEAT_PREFIX + new_key, "renamed": renamed, "preset": target,
+            "model": normalized, "changed": True, "record": saved["record"],
+            "message": (f"{agent} set to {normalized}" + (f" and renamed {SEAT_PREFIX}{new_key}" if renamed else "")
+                        + f" in council preset {target}. " + PRESET_MESSAGE)}
+
+
 def set_model(agent, model_spec, *, preset=None, **paths) -> dict:
     """Set an agent's model (and variant, when `model_spec` has `#variant`; without one a variant already set is
-    removed) in `preset` (default: the active preset), in place, with a dated backup and an undo record."""
+    removed) in `preset` (default: the active preset), in place, with a dated backup and an undo record. A council seat
+    (`councillor-<key>`) is edited in the council's preset (`preset` when it is one, else the council's default) and
+    renamed after its new model (`new_agent`, `renamed`); its prompt stays."""
     w = _where(paths)
     if not isinstance(agent, str) or not agent or len(agent) > 100:
         raise SetupError("name the agent")
     model, variant = _parse_model(model_spec)
     normalized = model + (f"#{variant}" if variant else "")
+    if agent.startswith(SEAT_PREFIX):
+        seat = _set_council_model(w, agent, model, variant, normalized, preset)
+        if seat is not None:
+            return seat
     with skillset._locked(w.config) as dirs:
         text, mode, obj = _config(w)
         target = obj["preset"] if preset is None else preset
@@ -1156,19 +1298,7 @@ def set_model(agent, model_spec, *, preset=None, **paths) -> dict:
             return {"ok": True, "agent": agent, "preset": target, "model": normalized, "changed": False,
                     "message": "No change needed."}
         base = ("presets", target, agent)
-        new_text = text
-        spans, _ = skillset._spans(new_text)
-        start, end = spans[(*base, "model")]
-        new_text = skillset._replace(new_text, [(start, end, json.dumps(model))])
-        spans, _ = skillset._spans(new_text)
-        has_variant = "variant" in entry
-        if variant and has_variant:
-            start, end = spans[(*base, "variant")]
-            new_text = skillset._replace(new_text, [(start, end, json.dumps(variant))])
-        elif variant:
-            new_text = _insert_member(new_text, base, "variant", json.dumps(variant), like=(*base, "model"))
-        elif has_variant:
-            new_text = _remove_member(new_text, (*base, "variant"))
+        new_text = _edit_model(text, base, entry, model, variant)
         new_obj = skillset._parse(new_text)
         expected = copy.deepcopy(obj)
         expected["presets"][target][agent]["model"] = model
@@ -1181,6 +1311,76 @@ def set_model(agent, model_spec, *, preset=None, **paths) -> dict:
         saved = _write_config(w, text, mode, new_text, dirs)
     return {"ok": True, "agent": agent, "preset": target, "model": normalized, "changed": True,
             "record": saved["record"], "message": f"{agent} set to {normalized} in {target}. " + PRESET_MESSAGE}
+
+
+def _seat_value_text(text: str, parent: tuple, value: dict) -> str:
+    """JSON text of a new seat, laid out like the group's last seat (one line, or indented under its key)."""
+    spans, members = skillset._spans(text)
+    last_key, last_start = members[parent][-1]
+    start, end = spans[(*parent, last_key)]
+    if "\n" not in text[start:end]:
+        return json.dumps(value)
+    line = text.rfind("\n", 0, last_start) + 1
+    indent = text[line:last_start]
+    inner = re.search(r"\n([ \t]+)", text[start:end])
+    step = inner.group(1)[len(indent):] if inner and inner.group(1).startswith(indent) else "  "
+    return json.dumps(value, indent=step or "  ").replace("\n", "\n" + indent)
+
+
+def council_seat_add(model_spec, *, prompt="", preset=None, **paths) -> dict:
+    """Add a council seat for `provider/model(#variant)` to the council preset (`preset`, else the council's default),
+    named after the model (`councillor-sonnet`, `-2` when taken), in place, with a dated backup and an undo record
+    (`preset restore`). `prompt` is the seat's angle (a default one when blank)."""
+    w = _where(paths)
+    model, variant = _parse_model(model_spec)
+    normalized = model + (f"#{variant}" if variant else "")
+    if prompt is None:
+        prompt = ""
+    if not isinstance(prompt, str) or len(prompt) > 2000 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", prompt):
+        raise SetupError("the seat's angle is text of at most 2000 characters")
+    prompt = prompt.strip() or SEAT_PROMPT
+    with skillset._locked(w.config) as dirs:
+        text, mode, obj = _config(w)
+        target = _council_edit_target(obj, preset)
+        group = obj["council"]["presets"][target]
+        key = seat_slug(normalized, group)
+        value = {"model": model, **({"variant": variant} if variant else {}), "prompt": prompt}
+        if group:
+            new_text = _insert_member(text, ("council", "presets", target), key,
+                                      _seat_value_text(text, ("council", "presets", target), value))
+        else:
+            spans, _ = skillset._spans(text)
+            start, end = spans[("council", "presets", target)]
+            new_text = text[:start] + "{" + json.dumps(key) + ": " + json.dumps(value) + "}" + text[end:]
+        _group_proof(text, new_text, obj, target, {**group, key: value})
+        saved = _write_config(w, text, mode, new_text, dirs)
+    seats = _seat_names_of({**group, key: value})
+    return {"ok": True, "seat": SEAT_PREFIX + key, "key": key, "preset": target, "model": normalized, "seats": seats,
+            "record": saved["record"], "message": f"Added {SEAT_PREFIX}{key} ({normalized}). " + PRESET_MESSAGE}
+
+
+def council_seat_remove(seat, *, preset=None, **paths) -> dict:
+    """Remove a council seat (`councillor-<key>` or `<key>`) from the council preset, in place, with a dated backup and
+    an undo record. Refused for an unknown seat and for the last seat left."""
+    w = _where(paths)
+    if not isinstance(seat, str) or not seat or len(seat) > 100:
+        raise SetupError("name the seat to remove")
+    key = seat[len(SEAT_PREFIX):] if seat.startswith(SEAT_PREFIX) else seat
+    with skillset._locked(w.config) as dirs:
+        text, mode, obj = _config(w)
+        target = _council_edit_target(obj, preset)
+        group = obj["council"]["presets"][target]
+        if key not in group:
+            raise SetupError(f"unknown seat {SEAT_PREFIX + key!r}; the seats are: "
+                             + (", ".join(_seat_names_of(group)) or "none"))
+        if len(group) <= 1:
+            raise SetupError("it is the last seat; the council keeps at least one")
+        new_text = _remove_member(text, ("council", "presets", target, key))
+        new_group = {k: v for k, v in group.items() if k != key}
+        _group_proof(text, new_text, obj, target, new_group)
+        saved = _write_config(w, text, mode, new_text, dirs)
+    return {"ok": True, "removed": SEAT_PREFIX + key, "preset": target, "seats": _seat_names_of(new_group),
+            "record": saved["record"], "message": f"Removed {SEAT_PREFIX}{key}. " + PRESET_MESSAGE}
 
 
 # --- the snapshot -------------------------------------------------------------------------------------------------
@@ -1202,14 +1402,23 @@ def _models(w: Where) -> dict:
                                                if _spec_text(spec)}}
 
 
+def _council(w: Where) -> dict:
+    """`{"preset", "seats": [{"name", "key", "model"}]}`: the council preset in force and its seats (never a prompt)."""
+    obj = _config(w)[2]
+    target = _council_target(obj)
+    group = obj.get("council", {}).get("presets", {}).get(target) if target else None
+    return {"preset": target, "seats": [{"name": SEAT_PREFIX + key, "key": key, "model": _spec_text(spec)}
+                                        for key, spec in (group or {}).items() if _spec_text(spec)]}
+
+
 def annotate(document: dict, *, project=None, env=None, **paths) -> dict:
     """Add `setup` to a snapshot document: `{"preset", "presets", "override", "saved": [{"name", "saved", "preset",
-    "rev"}], "undo", "models", "agent_models"}` (`undo`: the newest undo record, or None; `models`: the distinct
-    `provider/model#variant` of all presets, the active one's first; `agent_models`: the active preset's model for each
-    agent). Cheap: one file parsed, the manifests listed, one
+    "rev"}], "undo", "models", "agent_models", "council"}` (`undo`: the newest undo record, or None; `models`: the distinct
+    `provider/model#variant` of all presets, the active one's first, then the council seats'; `agent_models`: the active
+    preset's model for each agent; `council`: `{"preset", "seats": [{"name", "key", "model"}]}`). Cheap: one file parsed, the manifests listed, one
     folder listed; nothing is hashed. Never raises."""
     setup = {"preset": None, "presets": [], "override": None, "saved": [], "undo": None, "models": [],
-             "agent_models": {}}
+             "agent_models": {}, "council": {"preset": None, "seats": []}}
     try:
         w = _where(paths)
         try:
@@ -1219,6 +1428,13 @@ def annotate(document: dict, *, project=None, env=None, **paths) -> dict:
             setup["error"] = f"The preset file could not be read: {exc}"
         try:
             setup.update(_models(w))
+        except (SetupError, OSError, ValueError, KeyError):
+            pass
+        try:
+            setup["council"] = _council(w)
+            for seat in setup["council"]["seats"]:
+                if seat["model"] not in setup["models"]:
+                    setup["models"].append(seat["model"])
         except (SetupError, OSError, ValueError, KeyError):
             pass
         setup["saved"] = [{key: item[key] for key in ("name", "saved", "preset", "rev", "damaged") if key in item}
@@ -1260,6 +1476,14 @@ def _parser():
     setting.add_argument("agent")
     setting.add_argument("model", help="provider/model or provider/model#variant")
     setting.add_argument("--preset", help="the preset to change (default: the active one)")
+    council = groups.add_parser("council", allow_abbrev=False).add_subparsers(dest="op", required=True)
+    seat_add = council.add_parser("add", parents=[common], allow_abbrev=False)
+    seat_add.add_argument("model", help="provider/model or provider/model#variant")
+    seat_add.add_argument("--prompt", default="", help="the seat's angle (default: an independent critical one)")
+    seat_remove = council.add_parser("remove", parents=[common], allow_abbrev=False)
+    seat_remove.add_argument("seat", help="councillor-KEY or KEY")
+    for adding_to in (seat_add, seat_remove):
+        adding_to.add_argument("--preset", help="the council preset to change (default: the council's default)")
     setup = groups.add_parser("setup", allow_abbrev=False).add_subparsers(dest="op", required=True)
     saving = setup.add_parser("save", parents=[common], allow_abbrev=False)
     saving.add_argument("name")
@@ -1339,6 +1563,11 @@ def main(argv=None) -> int:
                 result = restore_preset(args.record, **paths)
         elif args.group == "model":
             result = set_model(args.agent, args.model, preset=args.preset, **paths)
+        elif args.group == "council":
+            if args.op == "add":
+                result = council_seat_add(args.model, prompt=args.prompt, preset=args.preset, **paths)
+            else:
+                result = council_seat_remove(args.seat, preset=args.preset, **paths)
         elif args.op == "save":
             result = save(args.name, replace=args.replace, **extra, **paths)
         elif args.op == "list":

@@ -12,6 +12,15 @@ mode switch in the page). On every turn the plugin's `context` hook reads it:
   It goes last so the start of the prompt (the cached prefix) never changes, and it is never added twice.
 - **ask** (the default; also a missing, empty or damaged file): nothing is added, so the default mode costs nothing.
 
+**Council seats.** The same hook tells the `council` agent which seats exist, so seats added, removed or renamed in the page (or with
+`agentgraph council add|remove`, `agentgraph model set councillor-KEY M`) need no edit of its prompt. When `event.agent === "council"` it reads
+ONLY the key names of the active council preset (`council.presets[council.default_preset]` in `oh-my-opencode-slim.json`, beside the mode file;
+names that are not plain ids `^[a-z0-9][a-z0-9-]{0,63}$` are dropped) and adds ONE more entry at the END of `event.system`:
+*Active council seats: councillor-fable, councillor-astra. Probe ONLY these seat names in round 1 and assign them fixed letters Seat A, Seat B,
+... for all 2 seats.* Prompts, models, keys and every other setting are never read out or exposed; the file is checked by modification time and
+size like the mode file, and only for the council (other agents cost nothing). No config file, no seats or a damaged file: nothing is added, and
+`council.md` falls back to probing the known seat names.
+
 **Applies at once.** The file is checked with one `stat` per turn (modification time and size) and read again only when that changes, so a
 switch made in the page applies on the very next turn, with no restart of OpenCode.
 
@@ -25,7 +34,7 @@ each leaves the prompt as it was. Only the exact value `"auto"` turns auto on.
 **Where the file is.** `ctx.options.file`, else `$AGENTGRAPH_MODE_FILE`, else `~/.config/opencode/agentgraph-mode.json` (the same default as
 `agentgraph/mode.py`).
 
-**Turn off:** `AGENTGRAPH_MODE_PLUGIN=off` in the environment (checked on every turn), or set the mode to ask, or remove the folder.
+**Turn off:** `AGENTGRAPH_MODE_PLUGIN=off` in the environment (checked on every turn; it turns off the seat line too), or set the mode to ask (the seat line stays), or remove the folder.
 
 **Install:** copy this folder to `~/.config/opencode/plugins/agentgraph-mode/` and restart OpenCode (once; later switches need no restart).
 **Remove:** delete that folder and restart OpenCode.

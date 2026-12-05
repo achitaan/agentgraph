@@ -3769,6 +3769,8 @@
     let setupAsking = '', setupWhere = '', setupLine = null, setupUndo = null, setupBusy = new Set(), setupDraft = '', limitDraft = '', presetDraft = '', setupRefocus = null;
     // The new-preset form, the model boxes and the drawer's open agent.
     let presetForm = null, modelCustom = '', modelDraft = '', modelOpen = '', modelCardOpen = '';
+    // The council's seats: the add-seat form (open, the model picked, a custom model and its draft, the angle) and the seat asked about removing.
+    let seatFormOpen = false, seatModel = '', seatCustom = false, seatDraft = '', seatPrompt = '', seatRemoving = '';
     const spendOf = () => { const figures = snapshot?.spend; return figures && typeof figures === 'object' ? figures : null; };
     const setupOf = () => { const value = snapshot?.setup; return value && typeof value === 'object' ? value : null; };
     const dollars = value => Number.isInteger(value) ? '$' + value : cost(value);
@@ -3795,7 +3797,7 @@
       return selected?.type === 'run' && [...detailScroll.querySelectorAll('[data-setup-field]')].some(box => document.activeElement === box || box.value !== box.dataset.saved);
     }
     // One write: ask, say the answer, refresh, draw again. `done(reply)` says what happened and what undoes it.
-    function setupWrite(fn, request, where, done) {
+    function setupWrite(fn, request, where, done, after) {
       const lane = fn === spendAction ? 'spend' : fn === modeAction ? 'mode' : 'setup';
       if (!fn || setupBusy.has(lane)) return;
       if (setupWhere !== where) setupUndo = null;
@@ -3811,6 +3813,7 @@
         if (!alive) return;
         done(reply);
         try { await afterChange(); } catch (_) { /* the refusal of a refresh is said by the next one */ }
+        if (alive && typeof after === 'function') after(reply);
       }, error => {
         if (!alive) return;
         setupLine = { kind: 'error', text: sentence(message(error, 'Not changed')) };
@@ -3830,7 +3833,7 @@
       if (setupUndo) {
         const row = el('p', 'ag-setup-undo'); row.append(el('span', '', setupUndo.what + ' '), setupButton('Undo', { setupUndo: setupUndo.kind }, () => {
           const last = setupUndo; if (!last || setupBusy.size) return;
-          setupWrite(last.fn(), last.request, setupWhere, reply => { setupUndo = null; setupLine = { kind: 'ok', text: last.undone(reply) }; });
+          setupWrite(last.fn(), last.request, setupWhere, reply => { setupUndo = null; setupLine = { kind: 'ok', text: last.undone(reply) }; }, last.after);
         }));
         parent.append(row);
       }
@@ -3917,17 +3920,29 @@
       return current && !list.includes(current) ? [current, ...list] : list;
     };
     const agentModelOf = (setup, name) => setup?.agent_models && typeof setup.agent_models === 'object' && Object.hasOwn(setup.agent_models, name) && typeof setup.agent_models[name] === 'string' ? setup.agent_models[name] : '';
+    // The council seat of the setup's active council preset with this name (`councillor-KEY`), or null; and the preset's seats.
+    const councilSeats = setup => (Array.isArray(setup?.council?.seats) ? setup.council.seats : []).filter(seat => seat && typeof seat === 'object' && typeof seat.name === 'string' && seat.name && typeof seat.model === 'string').slice(0, LIST_LIMIT);
+    const seatOf = (setup, name) => councilSeats(setup).find(seat => seat.name === name) || null;
     function modelSet(agent, spec, where, before) {
       if (!setupAction || setupBusy.size) return;
       const fromCard = where.startsWith('model:');
       setupRefocus = () => fromCard
         ? detailScroll.querySelector('[data-model-toggle]')
         : [...detailScroll.querySelectorAll('[data-model-agent]')].find(item => item.dataset.modelAgent === agent);
+      // A council seat is renamed after its new model (reply.new_agent): its card moves to the new name.
+      let renamed = '';
       setupWrite(setupAction, { op: 'model-set', agent, model: spec }, where, reply => {
         modelCustom = ''; modelDraft = ''; modelCardOpen = ''; modelOpen = '';
         const label = shortModelLabel(spec) || spec;
-        setupLine = { kind: 'ok', text: reply?.changed === false ? agent + ' already uses ' + label + '.' : agent + ' now uses ' + label + '. ' + PRESET_APPLIES };
-        setupUndo = reply?.changed !== false && typeof reply?.record === 'string' && reply.record ? { kind: 'model', what: agent + '’s model changed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => agent + ' is back to ' + (shortModelLabel(before) || before || 'what it was') + '. ' + PRESET_APPLIES } : null;
+        renamed = reply?.renamed === true && typeof reply.new_agent === 'string' && reply.new_agent && reply.new_agent !== agent ? reply.new_agent : '';
+        if (renamed && fromCard) setupWhere = 'model:' + renamed;
+        setupLine = { kind: 'ok', text: reply?.changed === false ? agent + ' already uses ' + label + '.' : (renamed ? agent + ' is now ' + renamed + ', on ' : agent + ' now uses ') + label + '. ' + PRESET_APPLIES };
+        setupUndo = reply?.changed !== false && typeof reply?.record === 'string' && reply.record ? { kind: 'model', what: (renamed ? agent + ' was renamed ' + renamed + '.' : agent + '’s model changed.'), fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => (renamed ? renamed + ' is back as ' + agent + ' on ' : agent + ' is back to ') + (shortModelLabel(before) || before || 'what it was') + '. ' + PRESET_APPLIES,
+          after: renamed ? () => { movePlace(renamed, agent); if (fromCard) setupWhere = 'model:' + agent; if (agentsByName.has(agent)) select('agent', agent, nodes.get(agent)); } : undefined } : null;
+      }, () => {
+        if (!renamed) return;
+        movePlace(agent, renamed);
+        if (agentsByName.has(renamed)) select('agent', renamed, nodes.get(renamed));
       });
     }
     // The model choices of one agent (shown inside its open dropdown) and a Custom… button for any other model.
@@ -3964,8 +3979,12 @@
     }
     // On an agent's details: one compact dropdown button showing its live model (or preset model) until clicked.
     function modelSection(agent) {
-      const setup = setupOf(); if (!setup || !setupAction || setup.override) return;
-      const presetSpec = agentModelOf(setup, agent.name), list = modelList(setup, '');
+      const setup = setupOf(); if (!setup || !setupAction) return;
+      // A council seat keeps its model in the council's own preset (which an override of the agents' preset does not touch).
+      const seat = isSeatAgent(agent) ? seatOf(setup, agent.name) : null;
+      if (setup.override && !seat) return;
+      if (!seat && isSeatAgent(agent) && councilSeats(setup).length) return; // a seat of another council preset: nothing to set here
+      const presetSpec = seat ? seat.model : agentModelOf(setup, agent.name), list = modelList(setup, '');
       const liveSpec = typeof agent.session_model === 'string' ? agent.session_model : '';
       const overridden = Boolean(liveSpec && presetSpec && liveSpec !== presetSpec);
       const shown = liveSpec || presetSpec || (list.length && typeof agent.model === 'string' ? agent.model : '');
@@ -3996,6 +4015,84 @@
         item.append(modelPills(agent.name, presetSpec || shown, choices, where));
       }
       setupSaid(item, where); detailScroll.append(item);
+    }
+    // On a seat's details: Remove seat (asks once, then seat-remove; Undo through preset-restore). The last seat stays.
+    function seatRemoveSection(agent) {
+      const setup = setupOf(); if (!setup || !setupAction || !isSeatAgent(agent) || !seatOf(setup, agent.name) || councilSeats(setup).length < 2) return;
+      const item = el('section', 'ag-detail-section ag-seat-section'), where = 'seat:' + agent.name, asking = seatRemoving === agent.name;
+      item.dataset.seatSection = agent.name;
+      const row = el('div', 'ag-seat-row');
+      const remove = setupButton(asking ? 'Yes, remove it' : 'Remove seat', { seatRemove: agent.name }, () => {
+        if (!seatRemoving || seatRemoving !== agent.name) { seatRemoving = agent.name; setupWhere = where; setupLine = null; setupUndo = null; forceDetail(); detailScroll.querySelector('[data-seat-remove]')?.focus({ preventScroll: true }); return; }
+        if (setupBusy.size) return;
+        const lead = agent.parent && agentsByName.has(agent.parent) ? agent.parent : '';
+        setupRefocus = () => detailScroll.querySelector('[data-seat-add], [data-seat-remove]');
+        setupWrite(setupAction, { op: 'seat-remove', agent: agent.name }, where, reply => {
+          seatRemoving = ''; if (lead) setupWhere = 'seat:add'; // said on the council's card, where the user lands
+          const gone = typeof reply?.removed === 'string' && reply.removed ? reply.removed : agent.name;
+          setupLine = { kind: 'ok', text: 'Removed ' + gone + '. ' + PRESET_APPLIES };
+          setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'seat', what: gone + ' was removed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => gone + ' is back. ' + PRESET_APPLIES,
+            after: () => { setupWhere = where; if (agentsByName.has(agent.name)) select('agent', agent.name, nodes.get(agent.name)); } } : null;
+        }, () => { if (!agentsByName.has(agent.name) && lead) select('agent', lead, nodes.get(lead)); });
+      }, 'ag-pill-btn ag-seat-remove' + (asking ? ' ag-pill-primary' : ''));
+      remove.setAttribute('aria-label', asking ? 'Remove ' + agent.name + ' from the council' : 'Remove seat ' + agent.name);
+      row.append(remove);
+      if (asking) {
+        row.append(el('span', 'ag-wear-fact ag-seat-ask', 'Remove ' + agent.name + ' from the council?'));
+        row.append(setupButton('Keep', { seatKeep: agent.name }, () => { seatRemoving = ''; forceDetail(); detailScroll.querySelector('[data-seat-remove]')?.focus({ preventScroll: true }); }, 'ag-pill-btn'));
+      }
+      item.append(row); setupSaid(item, where); detailScroll.append(item);
+    }
+    // On the council's details, under its seats: + Add seat opens a compact form (a model, an angle) that asks seat-add.
+    function seatAddBlock(parent) {
+      const setup = setupOf(); if (!setup || !setupAction || !Array.isArray(setup.council?.seats)) return;
+      const where = 'seat:add', block = el('div', 'ag-seat-add-block');
+      const toggle = setupButton('+ Add seat', { seatAdd: '' }, () => {
+        seatFormOpen = !seatFormOpen; setupWhere = where; setupLine = null; setupUndo = null; forceDetail();
+        detailScroll.querySelector(seatFormOpen ? '[data-seat-model], [data-seat-pick]' : '[data-seat-add]')?.focus({ preventScroll: true });
+      }, 'ag-pill-btn ag-pill-add ag-seat-add');
+      toggle.setAttribute('aria-expanded', String(seatFormOpen)); block.append(toggle);
+      if (seatFormOpen) {
+        const form = el('div', 'ag-seat-form'); form.dataset.seatForm = '';
+        const group = el('div', 'ag-pill-group'); group.setAttribute('role', 'group'); group.setAttribute('aria-label', 'Model for the new seat');
+        modelList(setup, '').forEach(spec => {
+          const on = !seatCustom && spec === seatModel, pick = setupButton(shortModelLabel(spec) || spec, { seatPick: spec }, () => { seatModel = spec; seatCustom = false; forceDetail(); }, 'ag-pill-btn ag-model-pill');
+          pick.title = spec; pick.setAttribute('aria-pressed', String(on)); group.append(pick);
+        });
+        const more = setupButton('Custom…', { seatCustom: '' }, () => { seatCustom = !seatCustom; forceDetail(); detailScroll.querySelector(seatCustom ? '[data-seat-model]' : '[data-seat-custom]')?.focus({ preventScroll: true }); }, 'ag-pill-btn ag-pill-add');
+        more.setAttribute('aria-pressed', String(seatCustom)); group.append(more); form.append(group);
+        let modelBox = null;
+        if (seatCustom) {
+          const field = el('label', 'ag-field'); modelBox = el('input', 'ag-input');
+          modelBox.type = 'text'; modelBox.autocomplete = 'off'; modelBox.spellcheck = false; modelBox.maxLength = 160; modelBox.placeholder = 'provider/model#variant'; modelBox.value = seatDraft;
+          modelBox.dataset.seatModel = ''; modelBox.dataset.saved = ''; modelBox.addEventListener('input', () => { seatDraft = modelBox.value; });
+          field.append(el('span', 'ag-form-label', 'Any other model'), modelBox); form.append(field);
+        }
+        const angle = el('label', 'ag-field'), promptBox = el('input', 'ag-input');
+        promptBox.type = 'text'; promptBox.autocomplete = 'off'; promptBox.maxLength = 600; promptBox.placeholder = 'Angle or focus (optional)'; promptBox.value = seatPrompt;
+        promptBox.dataset.seatPrompt = ''; promptBox.dataset.saved = ''; promptBox.addEventListener('input', () => { seatPrompt = promptBox.value; });
+        angle.append(el('span', 'ag-form-label', 'Angle'), promptBox); form.append(angle);
+        const create = () => {
+          const spec = seatCustom ? (modelBox?.value || '').trim() : seatModel;
+          if (!MODEL_SPEC.test(spec)) { setupWhere = where; setupLine = { kind: 'error', text: 'Choose a model, or write provider/model, or provider/model#variant.' }; setupUndo = null; forceDetail(); return; }
+          if (setupBusy.size) return;
+          const request = { op: 'seat-add', model: spec }, angleText = promptBox.value.trim();
+          if (angleText) request.prompt = angleText;
+          setupRefocus = () => detailScroll.querySelector('[data-seat-add]');
+          setupWrite(setupAction, request, where, reply => {
+            seatFormOpen = false; seatModel = ''; seatCustom = false; seatDraft = ''; seatPrompt = '';
+            const added = typeof reply?.seat === 'string' && reply.seat ? reply.seat : 'a new seat';
+            setupLine = { kind: 'ok', text: 'Added ' + added + ' (' + (shortModelLabel(spec) || spec) + '). ' + PRESET_APPLIES };
+            setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'seat', what: added + ' was added.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => added + ' is gone again. ' + PRESET_APPLIES } : null;
+          });
+        };
+        [modelBox, promptBox].forEach(box => box?.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); create(); } }));
+        const buttons = el('div', 'ag-form-buttons');
+        buttons.append(setupButton('Add seat', { seatCreate: '' }, create, 'ag-pill-btn ag-pill-primary'),
+          setupButton('Cancel', { seatCancel: '' }, () => { seatFormOpen = false; seatCustom = false; setupLine = null; forceDetail(); detailScroll.querySelector('[data-seat-add]')?.focus({ preventScroll: true }); }, 'ag-pill-btn'));
+        form.append(buttons); block.append(form);
+      }
+      parent.append(block); setupSaid(parent, where);
     }
     // In the run details: every agent of the active preset with its model; an agent opens to its dropdown choices.
     function renderModelsFold() {
@@ -4265,10 +4362,17 @@
         if (!view.loading && !view.error) { const size = fileSize(view.size); if (size || view.truncated) meta.append(el('span', 'ag-file-size', [size, view.truncated ? '(truncated)' : ''].filter(Boolean).join(' '))); }
         const copy = el('button', 'ag-pill-btn ag-file-copy', view.copied ? 'Copied' : 'Copy path'); copy.type = 'button'; copy.dataset.fileCopy = '';
         copy.addEventListener('click', () => {
-          // The relative path only. A clipboard that is missing or refuses is no error: the state is the same, quietly.
-          try { const writing = navigator.clipboard?.writeText?.(view.path); if (writing && typeof writing.catch === 'function') writing.catch(() => {}); } catch (error) { /* no clipboard */ }
-          view.copied = true; copy.textContent = 'Copied';
-          later(() => { view.copied = false; if (copy.isConnected) copy.textContent = 'Copy path'; }, 1600);
+          // The relative path only. "Copied" only once the clipboard says it has it; a clipboard that is missing or refuses is no
+          // alert, only a quiet "Copy failed" on the button for a moment.
+          const done = ok => {
+            if (!alive) return;
+            view.copied = ok; copy.textContent = ok ? 'Copied' : 'Copy failed';
+            later(() => { view.copied = false; if (copy.isConnected) copy.textContent = 'Copy path'; }, 1600);
+          };
+          let writing = null;
+          try { writing = navigator.clipboard?.writeText?.(view.path); } catch (error) { writing = null; }
+          if (!writing || typeof writing.then !== 'function') { done(false); return; }
+          writing.then(() => done(true), () => done(false));
         });
         head.append(back, copy, meta); parts.push(head);
         if (view.loading) parts.push(el('p', 'ag-file-note', 'Loading…'));
@@ -6814,7 +6918,7 @@
       if (ownBox && ownBox.dataset.agentText === selected.key && agentsByName.has(selected.key) && (document.activeElement === ownBox || ownBox.value !== ownBox.dataset.saved)) return;
       if (outputHeld()) return; // a step's output being edited
       if (!force && setupFieldHeld()) return; // n10: a limit or a setup name being typed
-      if (!force && [...detailScroll.querySelectorAll('[data-model-field]')].some(box => document.activeElement === box || box.value !== box.dataset.saved)) return; // a model being typed
+      if (!force && [...detailScroll.querySelectorAll('[data-model-field], [data-seat-model], [data-seat-prompt]')].some(box => document.activeElement === box || box.value !== box.dataset.saved)) return; // a model being typed
       if (!force && proposalFieldHeld()) return; // n24: a reason for rejecting being typed
       if (!force && lcFieldHeld()) { lcLate = true; return; } // v4: a loop field being typed in
       if (!force && detailScroll.querySelector('[data-form]')?.dataset.form === selected.type + ':' + selected.key) return;
@@ -6961,7 +7065,7 @@
         if (agent.effort) badges.append(el('span', 'ag-badge', agent.effort + ' effort'));
         if (agent.pool) badges.append(el('span', 'ag-badge', 'Pool of ' + agent.pool));
         detailScroll.append(badges);
-        if (!planet) modelSection(agent);
+        if (!planet) { modelSection(agent); seatRemoveSection(agent); }
         stats(detailScroll, usageOf(agent.sessions));
         // The red dot on its circle (and the "! N" above the graph): what it means for this agent.
         const trouble = attentionAgents().get(agent.name);
@@ -6978,9 +7082,14 @@
         const children = snapshot.agents.filter(a => a.parent === agent.name);
         if (children.length || agent.parent) {
           const family = section(detailScroll, agent.parent ? 'Council lead' : 'Council seats');
+          const seatSetup = agent.parent ? null : setupOf();
           appendList(family, agent.parent ? snapshot.agents.filter(a => a.name === agent.parent) : children, a => {
             const link = el('button', 'ag-family-link', a.name); link.type = 'button'; link.dataset.flowPeer = a.name; family.append(link);
+            // A seat of the council shows its model beside its name.
+            const seat = seatSetup && isSeatAgent(a) ? seatOf(seatSetup, a.name) : null;
+            if (seat && seat.model) { const label = shortModelLabel(seat.model) || seat.model; link.title = seat.model; link.append(el('span', 'ag-family-model', label)); }
           });
+          if (!agent.parent && children.some(isSeatAgent)) seatAddBlock(family);
         }
         flowSection(agent, true, relevant); flowSection(agent, false, relevant);
         const work = section(detailScroll, 'Steps in this run' + (steps.length ? ' · ' + steps.length : ''));

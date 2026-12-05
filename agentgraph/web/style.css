@@ -1138,3 +1138,13 @@
 @keyframes ag-iloop-back { to { stroke-dashoffset: 10; } }
 @media (prefers-reduced-motion: reduce) { .agentgraph .ag-edge[data-loop="done"] { animation: none; } }
 .agentgraph[data-ag-motion="none"] .ag-edge[data-loop="done"] { animation: none; }
+
+/* Council seats: the model beside a seat's name, the add-seat form and the remove-seat button */
+.agentgraph .ag-family-link .ag-family-model { margin-left: 8px; color: var(--ag-muted); font-size: 11px; }
+.agentgraph .ag-seat-add-block { margin-top: 6px; }
+.agentgraph .ag-seat-add { width: auto; }
+.agentgraph .ag-seat-form { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding: 8px; border: 1px solid var(--ag-line); border-radius: 6px; background: var(--ag-paper); }
+.agentgraph .ag-seat-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.agentgraph .ag-seat-remove { color: var(--ag-danger); }
+.agentgraph .ag-seat-remove.ag-pill-primary { color: inherit; }
+.agentgraph .ag-seat-ask { margin: 0; }
