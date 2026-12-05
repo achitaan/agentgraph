@@ -1029,3 +1029,144 @@ def test_blocks_against_the_real_agentgraph(tmp):
     assert ask({"op": "blocks-read", "flow": fid})["blocks"]["body"][1]["kind"] == "branch"  # the refused save changed nothing
     assert ask({"op": "blocks-remove", "flow": fid})["blocks"] is None
     assert not (home / ".config").exists()
+
+
+# --- files-list and files-read: the read-only file browser of the panel's sheet ---
+
+
+def browse(tmp: Path) -> dict:
+    proj = tmp / "browse"
+    (proj / "src" / "deep").mkdir(parents=True)
+    (proj / ".git").mkdir()
+    (proj / "node_modules").mkdir()
+    (proj / "src" / "a.py").write_text("print('hi')\n")
+    (proj / "src" / "deep" / "b.txt").write_text("b\n")
+    (proj / "README.md").write_text("# Hi\n")
+    for hid in [".env", ".env.local", "opencode.json", "oh-my-opencode-slim.jsonc", "k.pem", "k.key", "d.sqlite3", "d.db", "my-" + "sec" + "ret.txt", "credentials.json", "id_rsa", "id_ed25519.pub"]:
+        (proj / hid).write_text("x")
+    (proj / ".git" / "config").write_text("x")
+    return {"root": "project", "cwd": str(proj)}
+
+
+def test_files_list_shows_folders_first_and_hides_what_must_stay_private(tmp):
+    req = browse(tmp)
+    got = ccbuild.files_list(req)
+    assert got == {"ok": True, "root": "project", "path": "", "entries": [
+        {"name": "src", "path": "src", "kind": "dir", "size": 0},
+        {"name": "README.md", "path": "README.md", "kind": "file", "size": 5},
+    ]}
+    sub = ccbuild.files_list({**req, "path": "src"})
+    assert [(e["path"], e["kind"]) for e in sub["entries"]] == [("src/deep", "dir"), ("src/a.py", "file")]
+    assert sub["path"] == "src"
+
+
+def test_files_list_is_capped_at_200_entries(tmp):
+    req = browse(tmp)
+    for i in range(230):
+        (Path(req["cwd"]) / "src" / f"f{i:03}.txt").write_text("x")
+    assert len(ccbuild.files_list({**req, "path": "src"})["entries"]) == 200
+
+
+def test_files_read_returns_the_text_and_caps_it_at_64_kib(tmp):
+    req = browse(tmp)
+    got = ccbuild.files_read({**req, "path": "src/a.py"})
+    assert got == {"ok": True, "root": "project", "path": "src/a.py", "size": 12, "truncated": False, "text": "print('hi')\n"}
+    (Path(req["cwd"]) / "big.txt").write_text("é" * 70000)  # two bytes each; the cut may fall inside one
+    big = ccbuild.files_read({**req, "path": "big.txt"})
+    assert big["truncated"] is True and big["size"] == 140000 and 65000 < len(big["text"].encode()) <= 65536
+    assert set(big["text"]) == {"é"}
+
+
+def test_files_reject_up_absolute_nul_and_hidden_paths(tmp):
+    req = browse(tmp)
+    for op in (ccbuild.files_list, ccbuild.files_read):
+        for bad in ["..", "../x", "src/../../x", "/etc/hosts", "src\0a.py", ".git/config", "node_modules", "C:/x", "src\\..\\..\\x"]:
+            with pytest.raises(ccbuild.Refused):
+                op({**req, "path": bad})
+    for hid in [".env", ".env.local", "opencode.json", "oh-my-opencode-slim.jsonc", "k.pem", "k.key", "d.sqlite3", "d.db", "my-" + "sec" + "ret.txt", "credentials.json", "id_rsa", "id_ed25519.pub", ".git/config"]:
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.files_read({**req, "path": hid})
+
+
+def test_files_read_refuses_folders_binary_and_invalid_text(tmp):
+    req = browse(tmp)
+    (Path(req["cwd"]) / "bin.dat").write_bytes(b"ab\0cd")
+    (Path(req["cwd"]) / "bad.txt").write_bytes(b"\xff\xfe abc")
+    for bad in ["src", "", "bin.dat", "bad.txt", "missing.txt"]:
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.files_read({**req, "path": bad})
+
+
+def test_files_never_follow_a_link(tmp):
+    req = browse(tmp)
+    outside = tmp / "outside"
+    outside.mkdir()
+    (outside / "o.txt").write_text("outside")
+    try:
+        (Path(req["cwd"]) / "out").symlink_to(outside, target_is_directory=True)
+        (Path(req["cwd"]) / "o-link.txt").symlink_to(outside / "o.txt")
+        (Path(req["cwd"]) / "src" / "inner").symlink_to(Path(req["cwd"]) / "README.md")
+    except OSError:
+        pytest.skip("this machine cannot make links")
+    names = [e["name"] for e in ccbuild.files_list(req)["entries"]]
+    assert "out" not in names and "o-link.txt" not in names
+    assert "inner" not in [e["name"] for e in ccbuild.files_list({**req, "path": "src"})["entries"]]
+    for path in ["out", "out/o.txt", "o-link.txt", "src/inner"]:
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.files_read({**req, "path": path})
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.files_list({**req, "path": path})
+
+
+def test_files_project_needs_a_real_absolute_folder(tmp):
+    for cwd in [None, "", "relative", str(tmp / "nope")]:
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.files_list({"root": "project", "cwd": cwd})
+    with pytest.raises(ccbuild.Refused):
+        ccbuild.files_list({"root": "elsewhere", "cwd": str(tmp)})
+
+
+def test_files_plugin_shows_only_its_own_allowlisted_folders(tmp, monkeypatch):
+    plug = tmp / "plug"
+    for d in ["agents", "skills", "hooks", "bin", "tests", "types"]:
+        (plug / d).mkdir(parents=True)
+    (plug / "README.md").write_text("readme")
+    (plug / "package.lock").write_text("x")
+    (plug / "agents" / "a.md").write_text("agent")
+    (plug / "tests" / "t.py").write_text("t")
+    (plug / "hooks" / "__pycache__").mkdir()
+    monkeypatch.setattr(ccbuild, "OWN_AGENTS", plug / "agents")
+    got = ccbuild.files_list({"root": "plugin"})
+    assert [e["name"] for e in got["entries"]] == ["agents", "bin", "hooks", "skills", "README.md"]
+    assert ccbuild.files_list({"root": "plugin", "path": "hooks"})["entries"] == []
+    assert ccbuild.files_read({"root": "plugin", "path": "agents/a.md"})["text"] == "agent"
+    for bad in ["tests/t.py", "package.lock", "tests", "types"]:
+        with pytest.raises(ccbuild.Refused):
+            ccbuild.files_read({"root": "plugin", "path": bad})
+    with pytest.raises(ccbuild.Refused):
+        ccbuild.files_list({"root": "plugin", "path": "tests"})
+
+
+def test_files_graph_is_read_only_and_made_nowhere(fake):
+    folder = fake["folder"]
+    req = {"root": "graph", "structure": str(folder)}
+    assert ccbuild.files_list(req) == {"ok": True, "root": "graph", "path": "", "entries": []}
+    assert not folder.exists() and not folder.parent.exists()
+    with pytest.raises(ccbuild.Refused):
+        ccbuild.files_read({**req, "path": "20-decide/oracle.md"})
+    assert not folder.exists()
+    ccbuild.sync({**fake["req"], "graph": team_graph()})
+    got = ccbuild.files_list(req)
+    assert [e["name"] for e in got["entries"]] == ["20-decide", "30-build", "40-verify", "50-understand"]
+    read = ccbuild.files_read({**req, "path": "30-build/implementer.md"})
+    assert read["text"].startswith("pool: 3\n")
+    with pytest.raises(ccbuild.Refused):
+        ccbuild.files_list({"root": "graph", "structure": str(folder.parent.parent / "x" / "other")})
+
+
+def test_files_ops_go_through_main(tmp):
+    req = browse(tmp)
+    run = subprocess.run([sys.executable, str(BIN / "ccbuild.py")], input=json.dumps({**req, "op": "files-read", "path": "README.md"}), capture_output=True, text=True, timeout=60)
+    assert json.loads(run.stdout)["text"] == "# Hi\n"
+    run = subprocess.run([sys.executable, str(BIN / "ccbuild.py")], input=json.dumps({**req, "op": "files-read", "path": "../x"}), capture_output=True, text=True, timeout=60)
+    assert json.loads(run.stdout)["ok"] is False

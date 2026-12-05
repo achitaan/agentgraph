@@ -119,6 +119,15 @@ function world(on: On, files: Map<string, string>, syncError = '') {
         return { ok: true, run: { id: 'r1', status: 'queued', text: 'run r1 started', trial: req.trial !== undefined } }
       case 'loop-status':
         return { ok: true, run: { ...state.run, id: req.run } }
+      case 'files-list': {
+        const tree: Record<string, unknown[]> = {
+          '': [{ name: 'src', path: 'src', kind: 'dir', size: 0 }, { name: 'README.md', path: 'README.md', kind: 'file', size: 5 }],
+          src: [{ name: 'a.ts', path: 'src/a.ts', kind: 'file', size: 17 }],
+        }
+        return req.root === 'graph' ? { ok: true, root: 'graph', path: '', entries: [] } : { ok: true, root: req.root, path: req.path, entries: tree[String(req.path)] ?? [] }
+      }
+      case 'files-read':
+        return req.path === 'src/a.ts' ? { ok: true, root: req.root, path: req.path, size: 17, truncated: false, text: 'line one\nline two' } : { ok: false, error: 'that is not a file' }
       default:
         return { ok: true }
     }
@@ -172,6 +181,12 @@ const byKey = async (ui: Mounted, key: string) => (await elements(ui)).find(e =>
 /** The keys of the buttons and selects the pane shows, in the order drawn. */
 const controls = async (ui: Mounted) => (await elements(ui)).filter(e => e.type === 'Button' || e.type === 'Select').map(e => String(e.props?.key))
 const optionsOf = async (ui: Mounted, key: string) => (((await ui.find({ type: 'Select', key }))?.props.options ?? []) as { value: string; label: string }[]).map(o => [o.value, o.label])
+/** The model buttons of an editable agent's card, in order, and the one marked ● (the card's model). */
+const modelKeys = async (ui: Mounted) => (await elements(ui)).filter(e => e.type === 'Button' && String(e.props?.key).startsWith('model-')).map(e => String(e.props?.key).slice(6))
+const modelNow = async (ui: Mounted) => {
+  const on = (await elements(ui)).find(e => e.type === 'Button' && String(e.props?.key).startsWith('model-') && String(e.props?.label).startsWith('● '))
+  return on ? String(on.props?.label).slice(2) : undefined
+}
 const canvasProps = async (ui: Mounted) => (await ui.find({ type: 'Client', key: CANVAS }))!.props.props as Record<string, unknown>
 
 // ---------------------------------------------------------------- the pane
@@ -266,7 +281,7 @@ test('add: the sheet offers a blank agent, a verifier, a copy of each agent, you
   await w.clock.settle()
   expect(await ui.find({ type: 'Button', key: 'add-blank' })).toBeUndefined()
   expect(await value(ui, 'name')).toBe('agent-1')
-  expect(await value(ui, 'model')).toBe('sonnet')
+  expect(await modelNow(ui)).toBe('sonnet')
   expect(w.saved().nodes.find(n => n.agent === 'agent-1')?.kind).toBe('draft')
   await ui.unmount()
 })
@@ -279,7 +294,7 @@ test('add: the verifier draft has the verifier body and may not write; Save writ
   await w.clock.settle()
   // verifier is the preset's name, so the draft is verifier-2.
   expect(await value(ui, 'name')).toBe('verifier-2')
-  expect(await value(ui, 'model')).toBe('opus')
+  expect(await modelNow(ui)).toBe('opus')
   expect(await value(ui, 'description')).toBe('Checks work against a goal and reports pass or fail, with the evidence for each.')
   expect(String(await value(ui, 'prompt'))).toMatch(/^You are given a goal and the work done for it\./)
   await ui.press({ key: 'save' })
@@ -308,7 +323,7 @@ test('add: a copy of an agent on the canvas, and of one of your agent files, sta
   await ui.select({ key: 'add-copy', value: 'file:reviewer' })
   await w.clock.settle()
   expect(await value(ui, 'name')).toBe('reviewer-2')
-  expect(await value(ui, 'model')).toBe('opus')
+  expect(await modelNow(ui)).toBe('opus')
   await ui.unmount()
 })
 
@@ -328,8 +343,8 @@ test('details: asked for, the picked agent shows in sections; a hand-off picks t
   await isPlain(ui)
   for (const head of ['In the team', 'Build', 'Receives from', 'Spent', 'History']) expect(await ui.find({ type: 'Text', text: head })).toBeUndefined()
   for (const none of ['None', 'Nothing yet', 'No runs yet']) expect(await ui.find({ type: 'Text', text: none })).toBeUndefined()
-  const models = (await ui.find({ type: 'Select', key: 'model' }))!.props.options as { value: string }[]
-  expect(models.map(o => o.value)).toEqual(['opus', 'sonnet', 'haiku', 'fable', 'inherit'])
+  expect(await modelKeys(ui)).toEqual(['haiku', 'sonnet', 'opus', 'fable', 'inherit'])
+  expect(await ui.find({ type: 'Select', key: 'model' })).toBeUndefined()
   expect((await ui.find({ type: 'Button', key: 'out-e1' }))?.props.label).toBe('coder')
   await ui.press({ key: 'out-e1' })
   await w.clock.settle()
@@ -465,13 +480,19 @@ const fieldOf = async (ui: Mounted, key: string) => {
 /** The label above a field: the Input or Select itself straight under it, with its own key and no label of its own. */
 const labelOf = async (ui: Mounted, key: string) => {
   const { label, under } = await fieldOf(ui, key)
+  // The model is a row of Buttons, one for each model, the one in use marked.
+  if (key === 'model') {
+    expect(under[0]?.type).toBe('Box')
+    expect(elementsIn(kidsOf(under[0]!)).every(b => b.type === 'Button' && String(b.props?.key).startsWith('model-'))).toBe(true)
+    return label
+  }
   expect(['Input', 'Select']).toContain(under[0]?.type)
   expect(under[0]?.props?.key).toBe(key)
   expect(under[0]?.props?.label).toBeUndefined()
   return label
 }
 /** The Buttons that open or fold a row (a disclosure, a link to something else): drawn with no chrome, as they were. */
-const DISCLOSURE = /^(graph|bk-show|bk-open-|loop-more|open-path-|pick-)/
+const DISCLOSURE = /^(graph|bk-show|bk-open-|loop-more|open-path-|pick-|presets-toggle|files-toggle|dir-toggle-|file-open-)/
 /**
  * The plain design, as the app's own settings forms are: outside the canvas no Box has a fill or a border (on the desktop
  * only the root and the canvas's Box hold agentgraph's ground), no Text has a fill, nothing is a block, a hat, a slot, a
@@ -506,7 +527,7 @@ test('agent sheet: an agent of yours reads as a settings form: its name, a muted
   expect((kidsOf((await byKey(ui, 'head'))!) as El[]).map(e => e.props?.key)).toEqual(['head-text', 'close'])
   expect((await ui.find({ type: 'Button', key: 'close' }))?.props).toMatchObject({ label: 'Close', role: 'dismiss' })
   expect(await value(ui, 'name')).toBe('planner')
-  expect(await value(ui, 'model')).toBe('sonnet')
+  expect(await modelNow(ui)).toBe('sonnet')
   expect(await value(ui, 'description')).toBe('Plans.')
   expect(await value(ui, 'prompt')).toBe('You are planner.')
   // Each setting, top to bottom, with its label above it in sentence case: no blocks, no slots, no colours.
@@ -522,7 +543,7 @@ test('agent sheet: an agent of yours reads as a settings form: its name, a muted
   expect((await ui.find({ type: 'Button', key: 'loop-self' }))?.props.label).toBe('Repeat until checked')
   expect(await labelOf(ui, 'loop-with')).toBe('Review loop with')
   // The controls in the order of the form.
-  expect((await controls(ui)).filter(k => ['model', 'group', 'pool', 'up'].includes(k))).toEqual(['model', 'group', 'pool', 'up'])
+  expect((await controls(ui)).filter(k => k.startsWith('model-') || ['group', 'pool', 'up'].includes(k))).toEqual(['model-haiku', 'model-sonnet', 'model-opus', 'model-fable', 'model-inherit', 'group', 'pool', 'up'])
   await isPlain(ui)
   // The actions row: Save, Remove and Delete file, the app's own Buttons; no team button (it is in none), no copy.
   const keys = await controls(ui)
@@ -605,10 +626,10 @@ test("agent sheet: a team agent follows its file as it is now: a model changed t
   expect(w.saved().nodes.find(n => n.id === 'n3')?.model).toBe('sonnet')
   // An agent of yours is not changed under you: its model is what you set on its card until you save.
   await detailsOf(ui, w, 'n1')
-  await ui.select({ key: 'model', value: 'haiku' })
+  await ui.press({ key: 'model-haiku' })
   await detailsOf(ui, w, 'n2')
   await detailsOf(ui, w, 'n1')
-  expect(await value(ui, 'model')).toBe('haiku')
+  expect(await modelNow(ui)).toBe('haiku')
   await ui.unmount()
 })
 
@@ -1695,7 +1716,7 @@ test("the desktop's agent card: the plain header and the labels above its fields
   // Each setting under its label, in sentence case.
   for (const [key, words] of [['name', 'Name'], ['model', 'Model'], ['when-n1', 'Pick it when'], ['description', 'Description'], ['prompt', 'Instructions'], ['group', 'Team'], ['pool', 'Run at once'], ['up', 'If stuck, hand to'], ['loop-with', 'Review loop with']]) {
     const [label, field] = elementsIn(kidsOf((await byKey(ui, `${key}-field`))!))
-    expect([textOf(label), label!.props?.color, field!.props?.key], key).toEqual([words, AG.muted, key])
+    expect([textOf(label), label!.props?.color, key === 'model' ? (field!.type === 'Box' ? 'model' : undefined) : field!.props?.key], key).toEqual([words, AG.muted, key])
   }
   await isPlain(ui)
   await inkOnGround(ui)
@@ -1762,5 +1783,152 @@ test('the terminal keeps the app\'s own Buttons in its sheets: no picture, no Cl
   await ui.press({ key: 'close' })
   await w.clock.settle()
   expect(await ui.find({ type: 'Button', key: 'add-blank' })).toBeUndefined()
+  await ui.unmount()
+})
+
+
+// ---------------------------------------------------------------- ≡: mode, presets, files
+
+const labelOfKey = async (ui: Mounted, key: string) => (await ui.find({ type: 'Button', key }))?.props.label
+const modelsSaved = (w: ReturnType<typeof world>) => Object.fromEntries(w.saved().nodes.filter(n => n.kind !== 'hub').map(n => [n.agent, n.model]))
+
+test('≡ mode: Ask is the default and is marked; Auto is one press, saved on the graph, said in the top row, and one press takes it back', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await pane($, w)
+  expect(await ui.find({ type: 'Text', text: 'Auto' })).toBeUndefined()
+  await say(ui, w, [cmd('runs')])
+  expect(await labelOfKey(ui, 'mode-ask')).toBe('● Ask')
+  expect(await labelOfKey(ui, 'mode-auto')).toBe('Auto')
+  expect(await ui.find({ type: 'Text', text: 'Asks before non-trivial plans, changes, or ambiguous choices.' })).toBeDefined()
+  expect((await fieldOf(ui, 'mode')).label).toBe('Mode')
+  await isPlain(ui)
+  await ui.press({ key: 'mode-auto' })
+  await w.clock.settle()
+  expect(w.saved().mode).toBe('auto')
+  expect(await labelOfKey(ui, 'mode-auto')).toBe('● Auto')
+  expect(await labelOfKey(ui, 'mode-ask')).toBe('Ask')
+  expect(await ui.find({ type: 'Text', text: 'Runs end-to-end without pausing to ask questions (stops only for destructive actions or blockers).' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Asks before non-trivial plans, changes, or ambiguous choices.' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Auto' })).toBeDefined()
+  await ui.press({ key: 'mode-ask' })
+  await w.clock.settle()
+  expect('mode' in w.saved()).toBe(false)
+  expect(await ui.find({ type: 'Text', text: 'Auto' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('≡ presets: collapsed at first; Balanced, Fast and Max Opus set the models as one undo step; a saved preset is applied and removed by its buttons', async ($, on) => {
+  const w = world(on, plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'verifier', model: 'opus', kind: 'preset' }, { id: 'n4', agent: 'oracle', model: 'haiku', kind: 'preset' }] }))
+  const ui = await pane($, w)
+  await say(ui, w, [cmd('runs')])
+  expect(await ui.find({ type: 'Button', key: 'preset-balanced' })).toBeUndefined()
+  expect(await labelOfKey(ui, 'presets-toggle')).toBe('▸ Presets')
+  await ui.press({ key: 'presets-toggle' })
+  await w.clock.settle()
+  expect(await labelOfKey(ui, 'presets-toggle')).toBe('▾ Presets')
+  expect(await labelOfKey(ui, 'preset-balanced')).toBe('Balanced')
+  expect(await labelOfKey(ui, 'preset-fast')).toBe('Fast')
+  expect(await labelOfKey(ui, 'preset-max-opus')).toBe('Max Opus')
+  await isPlain(ui)
+  await ui.press({ key: 'preset-balanced' })
+  await w.clock.settle()
+  expect(modelsSaved(w)).toEqual({ planner: 'sonnet', coder: 'sonnet', verifier: 'haiku', oracle: 'opus' })
+  await ui.press({ key: 'preset-max-opus' })
+  await w.clock.settle()
+  expect(modelsSaved(w)).toEqual({ planner: 'opus', coder: 'opus', verifier: 'sonnet', oracle: 'opus' })
+  // One undo step: one Undo brings Balanced back.
+  await ui.key({ key: 'u', in: CANVAS })
+  await w.clock.settle()
+  expect(modelsSaved(w)).toEqual({ planner: 'sonnet', coder: 'sonnet', verifier: 'haiku', oracle: 'opus' })
+  await ui.press({ key: 'preset-fast' })
+  await w.clock.settle()
+  expect(modelsSaved(w)).toEqual({ planner: 'haiku', coder: 'haiku', verifier: 'haiku', oracle: 'sonnet' })
+  // + Save preset: a name and Save keep the models now; a bad or built-in name is refused with a word.
+  await ui.press({ key: 'preset-add' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Input', key: 'preset-name' })).toBeDefined()
+  await ui.input({ key: 'preset-name', text: 'Fast' })
+  await ui.press({ key: 'preset-save' })
+  await w.clock.settle()
+  expect(w.saved().presets).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Fast is a built-in preset: pick another name.' })).toBeDefined()
+  expect(await labelOfKey(ui, 'preset-save')).toBe('Save')
+  // Enter in the name field saves too.
+  await ui.input({ key: 'preset-name', text: 'Cheap team' })
+  await w.clock.settle()
+  expect(w.saved().presets).toEqual({ 'Cheap team': { planner: 'haiku', coder: 'haiku', verifier: 'haiku', oracle: 'sonnet' } })
+  expect(await ui.find({ type: 'Input', key: 'preset-name' })).toBeUndefined()
+  await ui.press({ key: 'preset-max-opus' })
+  await w.clock.settle()
+  expect(modelsSaved(w).planner).toBe('opus')
+  await ui.press({ key: 'preset-use-Cheap team' })
+  await w.clock.settle()
+  expect(modelsSaved(w)).toEqual({ planner: 'haiku', coder: 'haiku', verifier: 'haiku', oracle: 'sonnet' })
+  await ui.press({ key: 'preset-del-Cheap team' })
+  await w.clock.settle()
+  expect(w.saved().presets).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'preset-use-Cheap team' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('agent card: the model is a row of Buttons, the one in use marked; a press changes it at once and Save writes it', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await pane($, w)
+  await detailsOf(ui, w, 'n1')
+  expect(await modelKeys(ui)).toEqual(['haiku', 'sonnet', 'opus', 'fable', 'inherit'])
+  expect(await modelNow(ui)).toBe('sonnet')
+  expect(await labelOfKey(ui, 'model-haiku')).toBe('haiku')
+  await ui.press({ key: 'model-opus' })
+  await w.clock.settle()
+  expect(await modelNow(ui)).toBe('opus')
+  await ui.press({ key: 'save' })
+  await w.clock.settle()
+  expect(w.files.get(`${CONFIG}/agents/planner.md`)).toMatch(/\nmodel: opus\n/)
+  expect(w.saved().nodes.find(n => n.id === 'n1')?.model).toBe('opus')
+  await ui.unmount()
+})
+
+test('≡ files: collapsed at first; a root switcher; folders open in place; a file opens as a read-only preview with Back', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await pane($, w)
+  await say(ui, w, [cmd('runs')])
+  expect(await labelOfKey(ui, 'files-toggle')).toBe('▸ Files')
+  expect(await ui.find({ type: 'Button', key: 'files-root-project' })).toBeUndefined()
+  expect(w.last('files-list')).toBeUndefined()
+  await ui.press({ key: 'files-toggle' })
+  await w.clock.settle()
+  expect(await labelOfKey(ui, 'files-toggle')).toBe('▾ Files')
+  expect(w.last('files-list')).toMatchObject({ root: 'project', path: '' })
+  expect(await labelOfKey(ui, 'files-root-project')).toBe('● Project')
+  expect(await labelOfKey(ui, 'files-root-graph')).toBe('Graph')
+  expect(await labelOfKey(ui, 'files-root-plugin')).toBe('Plugin')
+  expect(await labelOfKey(ui, 'dir-toggle-project:src')).toBe('▸ src/')
+  expect(await labelOfKey(ui, 'file-open-project:README.md')).toBe('README.md')
+  await isPlain(ui)
+  await ui.press({ key: 'dir-toggle-project:src' })
+  await w.clock.settle()
+  expect(w.last('files-list')).toMatchObject({ root: 'project', path: 'src' })
+  expect(await labelOfKey(ui, 'dir-toggle-project:src')).toBe('▾ src/')
+  await ui.press({ key: 'file-open-project:src/a.ts' })
+  await w.clock.settle()
+  expect(w.last('files-read')).toMatchObject({ root: 'project', path: 'src/a.ts' })
+  expect(await ui.find({ type: 'Text', text: 'src/a.ts' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '17 B' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'line one' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'line two' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'files-root-project' })).toBeUndefined()
+  await ui.press({ key: 'file-back' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'line one' })).toBeUndefined()
+  // The Graph root is asked with the graph's structure folder, and an empty folder says so.
+  await ui.press({ key: 'files-root-graph' })
+  await w.clock.settle()
+  expect(w.last('files-list')).toMatchObject({ root: 'graph', path: '', structure: `${GRAPHS}/test/structure` })
+  expect(await labelOfKey(ui, 'files-root-graph')).toBe('● Graph')
+  expect(await ui.find({ type: 'Text', text: 'Nothing here.' })).toBeDefined()
+  // Folded, it is gone; the sheet's state is read-only: nothing was ever written by it.
+  await ui.press({ key: 'files-toggle' })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Button', key: 'files-root-graph' })).toBeUndefined()
   await ui.unmount()
 })

@@ -18,6 +18,7 @@ and can be put back.
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -137,7 +138,7 @@ def within(root: Path, path: Path) -> bool:
         return False
 
 
-def structure(req: dict) -> Path:
+def structure(req: dict, make: bool = True) -> Path:
     """The graph's own structure folder, `<config>/agentgraph-panel/graphs/<slug>/structure`, made empty the first time.
     A link in the way that leads elsewhere is refused before anything is made."""
     raw = req.get("structure")
@@ -152,7 +153,8 @@ def structure(req: dict) -> Path:
     # Resolved, it must be exactly where it says: no link at the graph's folder or at `structure` may lead elsewhere.
     if folder.resolve() != graphs.resolve() / folder.parent.name / "structure":
         raise Refused(f"{raw[:80]!r} leads outside this panel's graphs folder")
-    folder.mkdir(parents=True, exist_ok=True)
+    if make:
+        folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
@@ -1153,6 +1155,120 @@ def blocks_cancel(req: dict) -> dict:
     return {"ok": True, "run": run, "status": str(got.get("text") or got.get("value") or "requested").strip()[:40]}
 
 
+FILE_ROOTS = ("plugin", "graph", "project")
+FILES_ENTRIES = 200
+FILES_BYTES = 64 * 1024
+PLUGIN_SHOWN = {"agents", "skills", "README.md", "hooks", "bin"}
+HIDDEN_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
+# Names the file browser never lists nor reads, whatever the root (matched on the lower-cased name).
+HIDDEN_NAMES = (".env*", "opencode.json*", "oh-my-opencode-slim.json*", "*.pem", "*.key", "*.sqlite*", "*.db",
+                "*sec" + "ret*", "*credentials*", "id_rsa*", "id_ed25519*")
+
+
+def hidden(name: str) -> bool:
+    low = name.lower()
+    return name in HIDDEN_DIRS or any(fnmatch.fnmatchcase(low, g) for g in HIDDEN_NAMES)
+
+
+def files_root(req: dict) -> Path:
+    """The folder a root name stands for. `graph` is only looked at, never made."""
+    which = req.get("root")
+    if which == "plugin":
+        return OWN_AGENTS.parent
+    if which == "graph":
+        return structure(req, make=False)
+    if which == "project":
+        cwd = req.get("cwd")
+        if not isinstance(cwd, str) or not cwd or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+            raise Refused("this session has no project folder")
+        return Path(cwd)
+    raise Refused(f"no such root: {str(which)[:20]}")
+
+
+def files_target(req: dict, root: Path) -> tuple[Path, str]:
+    """The folder or file a request's `path` names inside `root`: relative, no `..`, no NUL, nothing hidden, and no link
+    anywhere on the way (a link is never followed)."""
+    raw = req.get("path", "")
+    if raw is None:
+        raw = ""
+    if not isinstance(raw, str) or "\0" in raw or len(raw) > 1000:
+        raise Refused("that is not a path in this folder")
+    rel = raw.replace("\\", "/").strip("/") if not raw.startswith("/") else None
+    if rel is None or re.match(r"[A-Za-z]:", raw):
+        raise Refused("the path must be relative to the folder")
+    parts = [x for x in rel.split("/") if x not in ("", ".")]
+    if ".." in parts:
+        raise Refused("the path may not go up a folder")
+    target = root
+    for i, part in enumerate(parts):
+        if hidden(part) or (i == 0 and req.get("root") == "plugin" and part not in PLUGIN_SHOWN):
+            raise Refused("that file is not shown")
+        target = target / part
+        if target.is_symlink():
+            raise Refused("links are not followed")
+    if not within(root, target):
+        raise Refused("that path leads outside the folder")
+    return target, "/".join(parts)
+
+
+def files_list(req: dict) -> dict:
+    """One folder of a root, read only: folders first, then files, at most 200."""
+    root = files_root(req)
+    target, rel = files_target(req, root)
+    out = {"ok": True, "root": req["root"], "path": rel, "entries": []}
+    if not target.is_dir():
+        if req["root"] == "graph" and not rel:
+            return out  # a graph with no team written yet has no folder, and none is made
+        raise Refused("that is not a folder")
+    rows = []
+    try:
+        for child in target.iterdir():
+            name = child.name
+            if hidden(name) or child.is_symlink() or (not rel and req["root"] == "plugin" and name not in PLUGIN_SHOWN):
+                continue
+            path = f"{rel}/{name}" if rel else name
+            try:
+                if child.is_dir():
+                    rows.append({"name": name, "path": path, "kind": "dir", "size": 0})
+                elif child.is_file():
+                    rows.append({"name": name, "path": path, "kind": "file", "size": child.stat().st_size})
+            except OSError:
+                continue
+    except OSError as why:
+        raise Refused(f"cannot read that folder: {type(why).__name__}") from None
+    rows.sort(key=lambda r: (r["kind"] != "dir", r["name"].lower()))
+    out["entries"] = rows[:FILES_ENTRIES]
+    return out
+
+
+def files_read(req: dict) -> dict:
+    """One text file of a root, read only, at most 64 KiB; a folder, a link, a hidden name or a binary file is refused."""
+    root = files_root(req)
+    target, rel = files_target(req, root)
+    if not rel or not target.is_file():
+        raise Refused("that is not a file")
+    try:
+        size = target.stat().st_size
+        with target.open("rb") as fh:
+            data = fh.read(FILES_BYTES + 1)
+    except OSError as why:
+        raise Refused(f"cannot read that file: {type(why).__name__}") from None
+    truncated = len(data) > FILES_BYTES
+    data = data[:FILES_BYTES]
+    if b"\0" in data:
+        raise Refused("that is not a text file")
+    text = None
+    for cut in range(4 if truncated else 1):  # a cut can end inside one character
+        try:
+            text = (data[: len(data) - cut] if cut else data).decode("utf-8")
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise Refused("that is not a text file")
+    return {"ok": True, "root": req["root"], "path": rel, "size": size, "truncated": truncated, "text": text}
+
+
 OPS = {
     "sync": sync,
     "loop-start": loop_start,
@@ -1170,6 +1286,8 @@ OPS = {
     "blocks-start": blocks_start,
     "blocks-status": blocks_status,
     "blocks-cancel": blocks_cancel,
+    "files-list": files_list,
+    "files-read": files_read,
 }
 
 

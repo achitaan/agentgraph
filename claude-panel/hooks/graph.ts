@@ -68,6 +68,20 @@ export type Graph = {
   loops: Record<string, LoopCfg>
   teams: Team[]
   paths: Path[]
+  /** How Claude Code runs the graph's work: `ask` (the default, not stored) pauses to ask; `auto` runs end to end. */
+  mode?: ExecMode
+  /** The person's own model presets: a name, and the model of each agent by its name. */
+  presets?: Record<string, Record<string, Model>>
+}
+
+export const EXEC_MODES = ['ask', 'auto'] as const
+export type ExecMode = (typeof EXEC_MODES)[number]
+export const PRESET_MAX = 12
+const PRESET_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,23}$/
+/** A preset name as it is kept: spaces squeezed, at most 24 characters; '' when it cannot be one. */
+export const presetName = (raw: string) => {
+  const s = raw.replace(/\s+/g, ' ').trim().slice(0, 24).trim()
+  return PRESET_NAME.test(s) ? s : ''
 }
 
 export type Op =
@@ -84,6 +98,8 @@ export type Op =
   | { t: 'team'; team: Team }
   | { t: 'unteam'; id: string }
   | { t: 'name'; name: string }
+  | { t: 'mode'; mode: ExecMode }
+  | { t: 'preset'; name: string; models: Record<string, Model> | null }
   | { t: 'batch'; ops: Op[] }
   | { t: 'undo' }
   | { t: 'redo' }
@@ -331,7 +347,49 @@ export function cleanGraph(raw: unknown, name = 'My graph'): Graph {
     const c = cleanPath(p)
     if (c && pathFits(g, c) && !g.paths.some(q => q.id === c.id)) g.paths.push(c)
   }
+  if (o.mode === 'auto') g.mode = 'auto'
+  const presets = cleanPresets(o.presets)
+  if (presets) g.presets = presets
   return g
+}
+
+/** Stored presets, made whole: a valid name, agents by name, each on a known model; undefined when none is left. */
+function cleanPresets(raw: unknown): Record<string, Record<string, Model>> | undefined {
+  if (!isObj(raw)) return undefined
+  const out: Record<string, Record<string, Model>> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (Object.keys(out).length >= PRESET_MAX) break
+    if (!PRESET_NAME.test(k) || !isObj(v)) continue
+    const models: Record<string, Model> = {}
+    for (const [agent, m] of Object.entries(v)) if (NAME.test(agent) && isModel(m) && Object.keys(models).length < 60) models[agent] = m
+    if (Object.keys(models).length) out[k] = models
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+/** The quick presets: the model of an agent by its name, and the one for any other agent. */
+export const BUILT_IN_PRESETS: readonly { id: string; label: string; models: Record<string, Model>; fallback: Model }[] = [
+  { id: 'balanced', label: 'Balanced', fallback: 'sonnet', models: { explorer: 'haiku', verifier: 'haiku', oracle: 'opus', reviewer: 'opus', council: 'opus', 'councillor-opus': 'opus' } },
+  { id: 'fast', label: 'Fast', fallback: 'haiku', models: { implementer: 'sonnet', oracle: 'sonnet', 'oracle-lite': 'haiku', designer: 'sonnet' } },
+  { id: 'max-opus', label: 'Max Opus', fallback: 'opus', models: { explorer: 'sonnet', verifier: 'sonnet' } },
+]
+
+/** The op that puts `models` on the agents of the graph by name (and `fallback` on the rest, when given); one undo step. Undefined when nothing changes. */
+export function presetOp(g: Graph, models: Record<string, Model>, fallback?: Model): Op | undefined {
+  const ops: Op[] = []
+  for (const n of g.nodes) {
+    if (isHub(n) || n.id.startsWith(CHAT_ID)) continue
+    const m = models[n.agent] ?? fallback
+    if (m && m !== n.model) ops.push({ t: 'node', id: n.id, model: m })
+  }
+  return ops.length ? { t: 'batch', ops } : undefined
+}
+
+/** The models of the graph's agents by name, as a preset keeps them. */
+export function modelsOf(g: Graph): Record<string, Model> {
+  const out: Record<string, Model> = {}
+  for (const n of g.nodes) if (!isHub(n) && !n.id.startsWith(CHAT_ID) && isModel(n.model)) out[n.agent] = n.model
+  return out
 }
 
 /** An op the canvas posted, checked: only the kinds the canvas makes, with sound fields; else undefined. */
@@ -516,6 +574,26 @@ export function applyOp(g: Graph, op: Op): Graph {
       return g.paths.some(p => p.id === op.id) ? { ...g, paths: g.paths.filter(p => p.id !== op.id) } : g
     case 'name':
       return op.name === g.name ? g : { ...g, name: op.name }
+    case 'mode': {
+      if (!(EXEC_MODES as readonly string[]).includes(op.mode) || op.mode === (g.mode ?? 'ask')) return g
+      const { mode: _, ...rest } = g
+      return op.mode === 'auto' ? { ...rest, mode: 'auto' } : rest
+    }
+    case 'preset': {
+      const name = presetName(op.name)
+      const old = g.presets?.[name]
+      if (!name) return g
+      if (op.models === null) {
+        if (!old) return g
+        const { [name]: _, ...rest } = g.presets!
+        const { presets: __, ...bare } = g
+        return Object.keys(rest).length ? { ...bare, presets: rest } : bare
+      }
+      const models = cleanPresets({ [name]: op.models })?.[name]
+      if (!models || (old && JSON.stringify(old) === JSON.stringify(models))) return g
+      if (!old && Object.keys(g.presets ?? {}).length >= PRESET_MAX) return g
+      return { ...g, presets: { ...g.presets, [name]: models } }
+    }
     case 'batch':
       return op.ops.reduce(applyOp, g)
     default:
@@ -567,6 +645,10 @@ export function invertOp(g: Graph, op: Op): Op | undefined {
       return { t: 'path', path: g.paths.find(p => p.id === op.id)! }
     case 'name':
       return { t: 'name', name: g.name }
+    case 'mode':
+      return { t: 'mode', mode: g.mode ?? 'ask' }
+    case 'preset':
+      return { t: 'preset', name: op.name, models: g.presets?.[presetName(op.name)] ?? null }
     case 'put':
       return { t: 'del', nodes: op.nodes.map(n => n.id), edges: op.edges.map(e => e.id), paths: (op.paths ?? []).filter(p => !g.paths.some(q => q.id === p.id)).map(p => p.id) }
     case 'batch': {

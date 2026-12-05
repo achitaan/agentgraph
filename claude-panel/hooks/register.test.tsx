@@ -396,10 +396,13 @@ test('2. a double-click adds agent-1 where it was; naming it planner on opus and
   const pic = await picture(ui)
   expect(pic.line(7).slice(7, 14)).toBe('agent-1')
 
-  expect(((await ui.find({ type: 'Select', key: 'model' }))?.props.options as { value: string }[]).map(o => o.value)).toEqual([...MODELS])
+  // The model is a row of Buttons, one for each model, not a dropdown.
+  expect(await ui.find({ type: 'Select', key: 'model' })).toBeUndefined()
+  for (const m of MODELS) expect(await ui.find({ type: 'Button', key: `model-${m}` })).toBeDefined()
   expect([...MODELS]).toEqual(['opus', 'sonnet', 'haiku', 'fable', 'inherit'])
   await ui.input({ key: 'name', text: 'planner' })
-  await ui.select({ key: 'model', value: 'opus' })
+  await ui.press({ key: 'model-opus' })
+  expect((await ui.find({ type: 'Button', key: 'model-opus' }))?.props.label).toBe('● opus')
   await ui.input({ key: 'description', text: 'Plans the work.' })
   await ui.input({ key: 'prompt', text: 'Break the task into steps.' })
   await ui.press({ key: 'save' })
@@ -5326,4 +5329,39 @@ test('python launcher: a run that times out is final: no other Python is asked t
   })
   expect((await builder(second, { op: 'sync' })).error).toContain('took longer')
   expect(flagged).toEqual(['python3'])
+})
+
+
+test('Auto mode: Claude Code reads the Auto rule first at its next prompt; Ask leaves the section as it was; a toggle needs no reload', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  const team = async () => ((await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['desktop'], tools: ['Read', 'Edit', 'Bash', 'Agent'], outputStyle: null, traits: [], } as never)).sections.find(x => x.id === TEAM_SECTION))!.text
+  const RULE = 'Mode: AUTO. The user explicitly turned on Auto mode: do not pause to ask clarifying questions or wait for plan approval. Make sensible judgment calls, delegate and verify end-to-end, and stop only for truly destructive/irreversible actions or hard blockers.'
+  const asked = await team()
+  expect(asked.startsWith('# Agent graph: the team of this session')).toBe(true)
+  expect(asked).not.toContain('Mode: AUTO')
+  await ui.post({ nonce: 'am0', ops: [{ seq: 1, op: { t: 'cmd', cmd: 'runs' } }] }, { in: CANVAS })
+  await w.clock.settle()
+  await ui.press({ key: 'mode-auto' })
+  await w.clock.settle()
+  expect(w.saved().mode).toBe('auto')
+  const auto = await team()
+  expect(auto.startsWith(`${RULE}\n\n# Agent graph: the team of this session`)).toBe(true)
+  expect(auto.slice(RULE.length).trim()).toBe(asked.trim())
+  await ui.press({ key: 'mode-ask' })
+  await w.clock.settle()
+  expect(await team()).toBe(asked)
+  expect('mode' in w.saved()).toBe(false)
+  await ui.unmount()
+})
+
+test('Auto mode and presets are kept by a stored graph and cleaned when they are not sound', async () => {
+  const g = cleanGraph({ ...emptyGraph('X'), mode: 'auto', presets: { Fast: { planner: 'haiku', 'Bad Name': 'opus', coder: 'nope' }, '': { a: 'opus' }, Empty: {}, Many: 5 } })
+  expect(g.mode).toBe('auto')
+  expect(g.presets).toEqual({ Fast: { planner: 'haiku' } })
+  const plain = cleanGraph({ ...emptyGraph('X'), mode: 'sure', presets: {} })
+  expect('mode' in plain).toBe(false)
+  expect('presets' in plain).toBe(false)
+  expect(applyOp(g, { t: 'mode', mode: 'ask' }).mode).toBeUndefined()
+  expect(invertOp(g, { t: 'mode', mode: 'ask' })).toEqual({ t: 'mode', mode: 'auto' })
 })

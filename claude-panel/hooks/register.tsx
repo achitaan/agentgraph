@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, Hook, Register, RenderChildren, RenderNode } from 'claude-code'
 
-import { applyOp, cleanGraph, ownedByVp, subGraphOf, teamLedBy, teamLoops, isChat, CHAT_ID, CHECK_ID, isCheck, PAIR_ID, isPair, pairSpot, pairBox, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
-import type { Area, Cycle, GEdge, GNode, Graph, Kind, LoopCfg, Op, Path, Team, TeamKind } from './graph'
+import { BUILT_IN_PRESETS, PRESET_MAX, applyOp, cleanGraph, modelsOf, presetName, presetOp, ownedByVp, subGraphOf, teamLedBy, teamLoops, isChat, CHAT_ID, CHECK_ID, isCheck, PAIR_ID, isPair, pairSpot, pairBox, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
+import type { Area, Cycle, ExecMode, GEdge, GNode, Graph, Kind, LoopCfg, Model, Op, Path, Team, TeamKind } from './graph'
 import { CANVAS, VERSION } from './canvas-key'
 import type { LiveLoop, LiveStep, PanelUi, Pick, RunRow, Sheet, Zone } from '../types'
 
@@ -913,6 +913,8 @@ let shown: Area = { x0: 0, y0: 0, x1: 44, y1: 15 }
 const str = (v: unknown) => (typeof v === 'string' ? v : '')
 const money = (n: number) => (n < 0 ? '' : `$${n.toFixed(2)}`)
 const thousands = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+/** A size in bytes, short. */
+const bytes = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1048576).toFixed(1)} MiB`)
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
 const clip = (t: string, n: number) => {
   const one = t.replace(/\s+/g, ' ').trim()
@@ -2954,7 +2956,7 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
       {isReadOnly ? (
         k.field('model', 'Model', k.value(f.model!, 'model-value', true))
       ) : (
-        <Select key="model" label="Model" value={f.model} options={MODELS.map(m => ({ value: m, label: m }))} onSelect={v => void ((f.model = v), bump($))} />
+        k.field('model', 'Model', k.row(...MODEL_ORDER.map(m => k.button(f.model === m ? `● ${m}` : m, () => void ((f.model = m), bump($)), `model-${m}`))))
       )}
       <Input key={`when-${n.id}`} label="Pick it when" rows={2} value={n.when ?? ''} placeholder="The work Claude Code sends this agent" onSubmit={v => edit($, { t: 'node', id: n.id, when: v.trim().slice(0, WHEN_MAX) })} />
       {!isReadOnly && <Input key="description" label="Description" rows={2} value={f.description} placeholder="What it does, when to use it" onInput={set('description')} onSubmit={set('description')} />}
@@ -4258,9 +4260,195 @@ function chatDetails($: Api, el: El, id: string): RenderNode {
   )
 }
 
+/** The model buttons of an agent's card, and of a preset, in the order a person thinks of them: small to large. */
+const MODEL_ORDER: readonly Model[] = ['haiku', 'sonnet', 'opus', 'fable', 'inherit']
+
+/** What each way of running says it does, under its buttons. */
+const MODE_HINT: Record<ExecMode, string> = {
+  ask: 'Asks before non-trivial plans, changes, or ambiguous choices.',
+  auto: 'Runs end-to-end without pausing to ask questions (stops only for destructive actions or blockers).',
+}
+
+/** The instruction Claude Code reads, first, while the graph is in Auto. */
+const AUTO_RULE =
+  'Mode: AUTO. The user explicitly turned on Auto mode: do not pause to ask clarifying questions or wait for plan approval. Make sensible judgment calls, delegate and verify end-to-end, and stop only for truly destructive/irreversible actions or hard blockers.'
+
+// ---- the ≡ sheet's own state: which parts are open, the preset being named, and the file browser (reset with the session)
+type FileRoot = 'project' | 'graph' | 'plugin'
+type FileRow = { name: string; path: string; kind: 'dir' | 'file'; size: number }
+type FileDir = { rows: FileRow[]; error: string }
+type FileView = { root: FileRoot; path: string; size: number; truncated: boolean; text: string; error: string }
+const FILE_ROOTS: readonly { id: FileRoot; label: string }[] = [
+  { id: 'project', label: 'Project' },
+  { id: 'graph', label: 'Graph' },
+  { id: 'plugin', label: 'Plugin' },
+]
+const FILE_LINES = 300
+const sheetUi = {
+  isPresetsOpen: false,
+  isNaming: false,
+  isFilesOpen: false,
+  root: 'project' as FileRoot,
+  dirs: new Map<string, FileDir | 'loading'>(),
+  open: new Set<string>(),
+  file: undefined as FileView | undefined,
+}
+const resetSheetUi = () => {
+  sheetUi.isPresetsOpen = sheetUi.isNaming = sheetUi.isFilesOpen = false
+  sheetUi.root = 'project'
+  sheetUi.dirs.clear()
+  sheetUi.open.clear()
+  sheetUi.file = undefined
+}
+
+/** Asks the builder for one folder of the file browser (read only), then draws again. */
+async function filesLoad($: Api, root: FileRoot, path: string, force = false) {
+  const key = `${root}:${path}`
+  if (!force && sheetUi.dirs.has(key)) return
+  sheetUi.dirs.set(key, 'loading')
+  try {
+    const p = await where($)
+    const d = await current($)
+    const got = await builder($, { op: 'files-list', root, path, structure: structureOf(p, d.slug) }, 20000)
+    const rows = Array.isArray(got.entries) ? (got.entries as unknown[]).flatMap((e): FileRow[] => (isRec(e) && typeof e.name === 'string' && typeof e.path === 'string' && (e.kind === 'dir' || e.kind === 'file') ? [{ name: e.name, path: e.path, kind: e.kind, size: Number(e.size) || 0 }] : [])) : []
+    sheetUi.dirs.set(key, { rows, error: got.error ?? '' })
+  } catch (e) {
+    sheetUi.dirs.set(key, { rows: [], error: e instanceof Error ? e.message : String(e) })
+  }
+  await redraw($)
+}
+
+async function filesOpen($: Api, root: FileRoot, path: string) {
+  const p = await where($)
+  const d = await current($)
+  const got = await builder($, { op: 'files-read', root, path, structure: structureOf(p, d.slug) }, 20000)
+  sheetUi.file = { root, path, size: Number(got.size) || 0, truncated: got.truncated === true, text: typeof got.text === 'string' ? got.text : '', error: got.error ?? '' }
+  await redraw($)
+}
+
+const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+/** Puts the models of a preset on the graph's agents as one undo step. An editable agent's open card follows. */
+async function applyPreset($: Api, label: string, models: Record<string, Model>, fallback?: Model) {
+  const d = await current($)
+  const op = presetOp(d.graph, models, fallback)
+  if (!op || op.t !== 'batch') return say($, `${label}: every agent is on those models already.`)
+  for (const o of op.ops) {
+    const n = o.t === 'node' ? nodeOf(d, o.id) : undefined
+    const f = n && o.t === 'node' ? fields.get(`node:${n.id}:${n.agent}`) : undefined
+    if (f && n && n.kind !== 'preset' && n.kind !== 'project' && o.t === 'node' && o.model) f.model = o.model
+  }
+  await edit($, op, { note: `${label} set the model of ${plural(op.ops.length, 'agent')}. Undo takes it back.` })
+}
+
+async function savePreset($: Api) {
+  const d = await current($)
+  const name = presetName((fields.get('preset') ?? {}).name ?? '')
+  if (!name) return say($, 'A preset name is letters, digits, spaces and . _ + - (up to 24 characters).')
+  if (BUILT_IN_PRESETS.some(b => b.label.toLowerCase() === name.toLowerCase())) return say($, `${name} is a built-in preset: pick another name.`)
+  if (Object.keys(modelsOf(d.graph)).length === 0) return say($, 'Add agents first: a preset keeps the model of each.')
+  if (!d.graph.presets?.[name] && Object.keys(d.graph.presets ?? {}).length >= PRESET_MAX) return say($, `At most ${PRESET_MAX} presets: remove one first.`)
+  sheetUi.isNaming = false
+  fields.delete('preset')
+  await edit($, { t: 'preset', name, models: modelsOf(d.graph) }, { note: `Saved the preset ${name}.` })
+}
+
 function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
-  const { Box, Text, Input } = el
+  const { Box, Text, Input, Button } = el
   const k = kit($, el)
+  const way: ExecMode = d.graph.mode ?? 'ask'
+  const presetsRow = () => {
+    const custom = Object.keys(d.graph.presets ?? {})
+    const naming = fields.get('preset') ?? {}
+    fields.set('preset', naming)
+    return (
+      <Box key="presets-body" flexDirection="column" gap={1} paddingLeft={2}>
+        {k.hint('One press sets the model of each agent; Undo takes it back.')}
+        {k.row(...BUILT_IN_PRESETS.map(b => k.button(b.label, () => applyPreset($, b.label, b.models, b.fallback), `preset-${b.id}`)))}
+        {custom.map(name => (
+          <Box key={`preset-line-${name}`} gap={1} alignItems="center" flexWrap="wrap">
+            {k.button(name, () => applyPreset($, name, d.graph.presets![name]!), `preset-use-${name}`)}
+            {k.button('Remove', () => edit($, { t: 'preset', name, models: null }, { note: `Removed the preset ${name}.` }), `preset-del-${name}`)}
+          </Box>
+        ))}
+        {sheetUi.isNaming ? (
+          <Box key="preset-new" gap={1} alignItems="center" flexWrap="wrap">
+            <Input key="preset-name" label="Name" value={naming.name ?? ''} placeholder="My team" onInput={v => void (naming.name = v)} onSubmit={v => void ((naming.name = v), savePreset($))} />
+            {k.button('Save', () => savePreset($), 'preset-save')}
+            {k.button('Cancel', () => ((sheetUi.isNaming = false), bump($)), 'preset-cancel')}
+          </Box>
+        ) : (
+          k.button('+ Save preset', () => ((sheetUi.isNaming = true), bump($)), 'preset-add')
+        )}
+      </Box>
+    )
+  }
+  /** The rows of one folder, each folder a button that opens it in place. */
+  const tree = (root: FileRoot, path: string, depth: number): RenderNode[] => {
+    const got = sheetUi.dirs.get(`${root}:${path}`)
+    if (got === undefined || got === 'loading') return [<Text key={`files-wait-${root}:${path}`} dimColor>{'Reading…'}</Text>]
+    const out: RenderNode[] = []
+    if (got.error !== '') out.push(<Text key={`files-error-${root}:${path}`} color={WARN} wrap="wrap">{got.error}</Text>)
+    else if (got.rows.length === 0) out.push(<Text key={`files-empty-${root}:${path}`} dimColor>{'Nothing here.'}</Text>)
+    for (const row of got.rows) {
+      const key = `${root}:${row.path}`
+      if (row.kind === 'file') {
+        out.push(
+          <Box key={`file-${key}`} paddingLeft={depth * 2} gap={1}>
+            <Button key={`file-open-${key}`} label={row.name} plain onPress={() => filesOpen($, root, row.path)} />
+            <Text dimColor>{bytes(row.size)}</Text>
+          </Box>,
+        )
+        continue
+      }
+      const isOpen = sheetUi.open.has(key)
+      out.push(
+        <Box key={`dir-${key}`} paddingLeft={depth * 2}>
+          <Button key={`dir-toggle-${key}`} label={`${isOpen ? '▾' : '▸'} ${row.name}/`} plain onPress={() => (isOpen ? sheetUi.open.delete(key) : (sheetUi.open.add(key), void filesLoad($, root, row.path)), bump($))} />
+        </Box>,
+      )
+      if (isOpen) out.push(...tree(root, row.path, depth + 1))
+    }
+    return out
+  }
+  const filesBody = () => {
+    const f = sheetUi.file
+    if (f) {
+      const lines = f.text.split('\n')
+      return (
+        <Box key="files-view" flexDirection="column" paddingLeft={2}>
+          <Box gap={1} alignItems="center" flexWrap="wrap">
+            {k.button('Back', () => ((sheetUi.file = undefined), bump($)), 'file-back')}
+            <Text key="file-path" bold wrap="truncate-start">{f.path}</Text>
+            <Text key="file-size" dimColor>{bytes(f.size)}{f.truncated ? ' · first 64 KiB' : ''}</Text>
+          </Box>
+          {f.error !== '' && <Text color={WARN} wrap="wrap">{f.error}</Text>}
+          {lines.slice(0, FILE_LINES).map((line, i) => (
+            <Text key={`file-line-${i}`} mono wrap="wrap">{line === '' ? ' ' : line}</Text>
+          ))}
+          {lines.length > FILE_LINES && <Text dimColor>{`… ${lines.length - FILE_LINES} more lines`}</Text>}
+        </Box>
+      )
+    }
+    return (
+      <Box key="files-body" flexDirection="column" paddingLeft={2}>
+        {k.row(
+          ...FILE_ROOTS.map(r =>
+            k.button(
+              sheetUi.root === r.id ? `● ${r.label}` : r.label,
+              () => {
+                sheetUi.root = r.id
+                void filesLoad($, r.id, '')
+                return bump($)
+              },
+              `files-root-${r.id}`,
+            ),
+          ),
+        )}
+        {tree(sheetUi.root, '', 0)}
+      </Box>
+    )
+  }
   const nameOf = (r: RunRow) => {
     const loop = r.slug === d.slug ? cycles(d.graph).find(c => c.key === r.key) : undefined
     return loop ? `↻ loop ${loop.n}` : `${r.flow}${r.slug !== d.slug ? ' · another chat' : ''}`
@@ -4268,6 +4456,33 @@ function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
   return (
     <Box flexDirection="column" gap={1}>
       {k.head('Runs')}
+      <Box key="mode-box" flexDirection="column">
+        {k.field(
+          'mode',
+          'Mode',
+          k.row(...(['ask', 'auto'] as const).map(m => k.button(way === m ? `● ${cap(m)}` : cap(m), () => edit($, { t: 'mode', mode: m }), `mode-${m}`))),
+          <Text key="mode-hint" dimColor wrap="wrap">
+            {MODE_HINT[way]}
+          </Text>,
+        )}
+      </Box>
+      <Box key="presets-box" flexDirection="column">
+        <Button key="presets-toggle" label={`${sheetUi.isPresetsOpen ? '▾' : '▸'} Presets`} plain onPress={() => ((sheetUi.isPresetsOpen = !sheetUi.isPresetsOpen), bump($))} />
+        {sheetUi.isPresetsOpen && presetsRow()}
+      </Box>
+      <Box key="files-box" flexDirection="column">
+        <Button
+          key="files-toggle"
+          label={`${sheetUi.isFilesOpen ? '▾' : '▸'} Files`}
+          plain
+          onPress={() => {
+            sheetUi.isFilesOpen = !sheetUi.isFilesOpen
+            if (sheetUi.isFilesOpen) void filesLoad($, sheetUi.root, '')
+            return bump($)
+          }}
+        />
+        {sheetUi.isFilesOpen && filesBody()}
+      </Box>
       {list.length === 0 && k.hint('No runs yet. Pick a loop, open its details and press Run.')}
       {list.map(r => {
         const isWaiting = r.status === 'waiting'
@@ -4449,7 +4664,8 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
   const p = await where($)
   const g = d.graph
   const agents = g.nodes.filter(n => !isHub(n) && !isChat(n))
-  if (agents.length === 0) return ''
+  const auto = g.mode === 'auto' ? [AUTO_RULE, ''] : []
+  if (agents.length === 0) return forLeadId ? '' : auto.join('\n').trim()
   const vp = forLeadId && forLeadId !== HUB ? nodeOf(d, forLeadId) : undefined
   if (forLeadId && forLeadId !== HUB && (!vp || isHub(vp) || !teamLedBy(g, vp.id))) return ''
   const own = new Set((await agentsIn($, p.own)).map(a => a.name))
@@ -4518,6 +4734,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
     const mineTeams = sub.teams.filter(t => t.lead === vp.id && t.members.some(m => nodeOf(d, m)))
     const label = mineTeams.map(t => t.name).join(', ')
     const out: string[] = [
+      ...auto,
       `# Agent graph: your team (${label})`,
       '',
       `You are \`${vp.agent}\`, a VP in the agent graph the person keeps in the Agent graph side panel ("${g.name}"). The main chat is the Chief of Staff, and whoever started you (it, or the VP above you) gave you a brief. You own the team below, and its graph is yours the way the whole graph is the Chief of Staff's: you plan, dispatch, check and answer for it. The members are subagents you start with the Agent tool, with \`subagent_type\` as written. ${as === 'prompt' ? 'The person can redraw the graph at any time and this section is written again from it, so go by it as it reads now.' : 'The person can redraw the graph at any time, so call show again before the next piece of work you hand out.'}`,
@@ -4563,6 +4780,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
   }
 
   const out: string[] = [
+    ...auto,
     '# Agent graph: the team of this session',
     '',
     `The person keeps an agent graph for this session in the Agent graph side panel ("${g.name}"), and it is the plan for how work here is orchestrated. You are its Chief of Staff, the hub: you plan, dispatch, check and answer. The agents below report to you and are your VPs: a VP does bounded work itself, or manages a team of its own and runs it as its own graph, by the same rules you run this one by. They are subagents you start with the Agent tool, with \`subagent_type\` as written. ${as === 'prompt' ? 'The person can redraw the graph at any time and this section is written again from it, so go by it as it reads now.' : 'The person can redraw the graph at any time, so call show again before the next piece of work you hand out.'} An agent of the team that is not listed joins the graph when you start it. When the person asks you to change the team, use the \`graph\` tool. If you are a VP, a subagent that manages a team, and not the main chat, this is not your graph: call \`graph\` with action show and agent set to your own name to read your team, and run only that.`,
@@ -5519,6 +5737,7 @@ export const register: Register = (on, options) => {
     docs.clear()
     acked.clear()
     fields.clear()
+    resetSheetUi()
     lastNonce = ''
     scene = undefined
     lastMove = undefined
@@ -5877,6 +6096,11 @@ export const register: Register = (on, options) => {
             <Text key="graph-count" dimColor wrap="truncate-end">
               {plural(g.nodes.filter(n => !isHub(n)).length, 'agent')}
             </Text>
+            {g.mode === 'auto' && (
+              <Text key="graph-auto" dimColor wrap="truncate-end">
+                Auto
+              </Text>
+            )}
           </Box>
           <Text key="graph-used" dimColor wrap="truncate-start">
             {[used, `v${VERSION}`].filter(Boolean).join(' · ')}

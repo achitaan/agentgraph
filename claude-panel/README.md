@@ -65,7 +65,7 @@ Maintainers: after editing `hooks/graph.ts`, run `python3 bin/inline-core.py` (a
     **Bring in a team agent** (one of the team's other agents); and under **Add several**, **Your whole setup**, **Your
     agents** (yours and the project's) and **The default team** (the starting team, if you removed some of it).
   - **Details** (asked for on the canvas, or opened by a new draft): the settings of what is picked. For an agent: its
-    name, and under it a muted line with its kind, model and file. Then **Name**, **Model**, **Pick it when**,
+    name, and under it a muted line with its kind, model and file. Then **Name**, **Model** (a row of buttons, one per model, the one in use marked **●**; Save writes it to the file), **Pick it when**,
     **Description**, **Instructions**, **Team**, **Run at once** and **If stuck, hand to**. Under **Loops**, each loop it
     is in is one line, "Repeat until" a checker "passes, up to" some rounds, with who does the work and who checks under
     it and a button that opens it; **Repeat until checked** and **Review loop with** make new ones. Under **Hands result
@@ -79,6 +79,18 @@ Maintainers: after editing `hooks/graph.ts`, run `python3 bin/inline-core.py` (a
     stay open until **Close**.
   - **Runs** (the canvas's **≡**, or **Runs** on the terminal): each run's status, "N of M attempts", time and cost, and what it allows: Pause,
     Resume, Approve, Send back (with a note), Stop. A run that waits says who is asking and what.
+    The same sheet holds three more controls:
+    - **Mode**: **Ask** (the default) or **Auto**, the active one marked **●**, with one line under it saying what it does. In
+      **Auto**, Claude Code is told, first in what it reads of the graph, not to pause for clarifying questions or plan
+      approval, and to stop only for destructive actions or real blockers; the graph row shows a quiet **Auto** while it is on,
+      and the very next prompt follows the change. It is saved with the graph (`mode`); Ask is not stored.
+    - **Presets** (folded at first): **Balanced**, **Fast** and **Max Opus** set the model of every agent on the graph in one
+      press, as one undo step. **+ Save preset** keeps the models of the agents now under a name; its button applies it,
+      **Remove** drops it. Saved presets are kept with the graph (`presets`, by agent name).
+    - **Files** (folded at first): a read-only browser with **Project**, **Graph** and **Plugin** roots, folders that open in
+      place (**▸** / **▾**) and a plain-text preview of a file, up to 64 KiB, with **Back**. It never writes, never follows a
+      link out of its root, and hides `.git`, dependency and cache folders, environment, key, certificate, database and
+      credential files, and agent-host config files.
 - A sync that fails is one muted line under the canvas. A sync that works says nothing.
 - When the app is slow to start the canvas (it can be, just after a reload), the panel says "The canvas was slow to
   start. Starting it again…" and starts it again by itself: after 1.5, 4, 10 and 20 seconds. **Start it now** does not
