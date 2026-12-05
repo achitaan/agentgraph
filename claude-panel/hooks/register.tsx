@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, Hook, Register, RenderChildren, RenderNode } from 'claude-code'
 
-import { BUILT_IN_PRESETS, PRESET_MAX, applyOp, cleanGraph, modelsOf, presetName, presetOp, ownedByVp, subGraphOf, teamLedBy, teamLoops, isChat, CHAT_ID, CHECK_ID, isCheck, PAIR_ID, isPair, pairSpot, pairBox, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
+import { BUILT_IN_PRESETS, PRESET_MAX, applyOp, cleanGraph, councillorName, modelsOf, presetName, presetOp, ownedByVp, subGraphOf, teamLedBy, teamLoops, isChat, CHAT_ID, CHECK_ID, isCheck, PAIR_ID, isPair, pairSpot, pairBox, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
 import type { Area, Cycle, ExecMode, GEdge, GNode, Graph, Kind, LoopCfg, Model, Op, Path, Team, TeamKind } from './graph'
 import { CANVAS, VERSION } from './canvas-key'
 import type { LiveLoop, LiveStep, PanelUi, Pick, RunRow, Sheet, Zone } from '../types'
@@ -51,6 +51,9 @@ const GROUND = '#131111'
 const AG_INK = '#e8e0da'
 const AG_MUTED = '#b0a39c'
 
+const COUNCIL_SEAT_DESCRIPTION = "A seat on the council: answers the council's question alone, from its own independent angle"
+const COUNCIL_SEAT_PROMPT =
+  "You are a seat on a council. You get one question and answer it alone, without seeing the other seats. Take your own independent angle: say what you would do and the strongest reason for it, name the main risk, and what would change your mind. If you are later sent the other seats' anonymized answers, say which points you accept, which you still dispute and why, and give a revised answer. Reply concisely in a short structured shape: Recommendation, Reasoning, Risks, What would change it."
 const VERIFIER_DESCRIPTION = 'Checks work against a goal and reports pass or fail, with the evidence for each.'
 const VERIFIER_PROMPT = [
   'You are given a goal and the work done for it. Check the work against the goal and report pass or fail, with the evidence for each.',
@@ -1612,6 +1615,37 @@ const addVerifier = async ($: Api) => {
   await addDraft($, { name, model: 'opus', description: VERIFIER_DESCRIPTION, prompt: VERIFIER_PROMPT, base: VERIFIER_BASE }, `Added ${name}, a verifier that may not write: Save writes its file.`)
 }
 
+/** Models a new council seat tries first, in this order: the first one no seat of the council is on yet. */
+const SEAT_MODELS = ['opus', 'sonnet', 'haiku', 'fable'] as const
+/** A seat name made by `councillorName`: `councillor-MODEL` or `councillor-MODEL-N`. */
+const SEAT_NAMED = /^councillor-(?:opus|sonnet|haiku|fable|inherit)(?:-\d+)?$/
+
+/** What a seat's name should be when its model is `model`: its own when the person named it, else `councillor-MODEL`. */
+function seatNameFor(d: Doc, id: string, name: string, model: Model): string {
+  if (!SEAT_NAMED.test(name)) return name
+  const used = [...d.graph.nodes.filter(o => !isHub(o) && o.id !== id).map(o => o.agent), ...taken]
+  return councillorName(model, used, name)
+}
+
+/** One click: a new draft seat on the council `teamId`, on the first model the council lacks, named for it, in the team and open on its card. */
+async function addSeat($: Api, teamId: string) {
+  const d = await current($)
+  const t = d.graph.teams.find(x => x.id === teamId)
+  if (!t || t.kind !== 'council') return say($, 'That council is gone.')
+  const seated = new Set(t.members.map(m => nodeOf(d, m)?.model))
+  const model: Model = SEAT_MODELS.find(m => !seated.has(m)) ?? 'sonnet'
+  const name = councillorName(model, [...d.graph.nodes.filter(n => !isHub(n)).map(n => n.agent), ...taken])
+  const lead = t.lead !== HUB ? nodeOf(d, t.lead) : undefined
+  const spot = lead ? freeSpot(d.graph, lead.x + 14, lead.y + NODE_ROWS + 2, name) : freeSpot(d.graph, shown.x0 + 6, shown.y0 + 1, name, shown)
+  const id = newId(d.graph)
+  const node: GNode = { id, agent: name, x: spot.x, y: spot.y, model, kind: 'draft', group: 'council' }
+  fields.set(`node:${id}:${name}`, { name, model, description: COUNCIL_SEAT_DESCRIPTION, prompt: COUNCIL_SEAT_PROMPT })
+  const add: Op = { t: 'add', node }
+  const next = teamOp(applyOp(d.graph, add), { ...t, members: [...t.members, id] })
+  const u = await read($, ui)
+  await edit($, { t: 'batch', ops: [add, ...(next.t === 'batch' ? next.ops : [next])] }, { sel: { kind: 'node', ids: [id] }, pick: { id, n: u.pick.n + 1 }, sheet: 'details', note: `Added ${name} to the council: pick its model (its name follows) and Save.` })
+}
+
 /** A draft that starts as a copy of an agent on the canvas (`node:ID`) or of one of your agent files (`file:NAME`). */
 async function addCopy($: Api, source: string) {
   const d = await current($)
@@ -2906,6 +2940,7 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
   // A team or project agent follows its file as it is now: a model changed there since the agent joined is the one kept.
   if (isReadOnly) followFile($, d, n, f.model!)
   const team = g.teams.find(t => t.lead === n.id || t.members.includes(n.id))
+  const councils = g.teams.filter(t => t.lead === n.id && t.kind === 'council')
   const set = (key: string) => (v: string) => void (f[key] = v)
   const from = n.kind === 'draft' ? 'draft, not saved yet' : n.kind === 'mine' ? tilde(p, `${p.config}/agents/${n.agent}.md`) : n.kind === 'project' ? `.claude/agents/${n.agent}.md, read-only` : "the team's agent, read-only"
   const kindWord = n.kind === 'draft' ? 'Draft' : n.kind === 'mine' ? 'Your agent' : n.kind === 'project' ? 'Project agent' : 'Team agent'
@@ -2956,7 +2991,7 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
       {isReadOnly ? (
         k.field('model', 'Model', k.value(f.model!, 'model-value', true))
       ) : (
-        <Select key="model" label="Model" value={f.model} options={MODELS.map(m => ({ value: m, label: m }))} onSelect={v => void ((f.model = v), bump($))} />
+        <Select key="model" label="Model" value={f.model} options={MODELS.map(m => ({ value: m, label: m }))} onSelect={v => void ((f.model = v), isModel(v) && (f.name = seatNameFor(d, n.id, f.name ?? n.agent, v)), bump($))} />
       )}
       <Input key={`when-${n.id}`} label="Pick it when" rows={2} value={n.when ?? ''} placeholder="The work Claude Code sends this agent" onSubmit={v => edit($, { t: 'node', id: n.id, when: v.trim().slice(0, WHEN_MAX) })} />
       {!isReadOnly && <Input key="description" label="Description" rows={2} value={f.description} placeholder="What it does, when to use it" onInput={set('description')} onSubmit={set('description')} />}
@@ -2996,6 +3031,7 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
       {g.edges.some(e => e.to === n.id) && receives()}
       {k.row(
         !isReadOnly && k.button('Save', () => saveAgent($, n.id), 'save'),
+        councils.length > 0 && k.button('+ Add seat', () => addSeat($, councils[0]!.id), 'council-add-seat'),
         team && openTeam(team),
         isReadOnly && k.button('Make my own copy', () => addCopy($, `node:${n.id}`), 'own-copy'),
         k.button('Remove', () => edit($, { t: 'del', nodes: [n.id], edges: [] }, { sel: NO_SEL, sheet: 'none' }), 'remove'),
@@ -3797,6 +3833,7 @@ function teamDetails($: Api, el: El, d: Doc, id: string, blocked?: { name: strin
             ))}
           </Box>
         ),
+        kind === 'council' && k.button('+ Add seat', () => addSeat($, t.id), 'council-add-seat'),
         others.length > 0 && (
           <Select key="add-member" value="" options={[{ value: '', label: 'Add member…' }, ...others.map(n => ({ value: n.id, label: n.agent }))]} onSelect={v => (v ? put({ ...t, members: [...t.members, v] }) : undefined)} />
         ),
@@ -4336,6 +4373,12 @@ async function applyPreset($: Api, label: string, models: Record<string, Model>,
     const n = o.t === 'node' ? nodeOf(d, o.id) : undefined
     const f = n && o.t === 'node' ? fields.get(`node:${n.id}:${n.agent}`) : undefined
     if (f && n && n.kind !== 'preset' && n.kind !== 'project' && o.t === 'node' && o.model) f.model = o.model
+    // A draft seat renamed for its new model keeps what was typed, under its new name.
+    if (f && n && o.t === 'node' && o.agent && o.agent !== n.agent) {
+      f.name = o.agent
+      fields.delete(`node:${n.id}:${n.agent}`)
+      fields.set(`node:${n.id}:${o.agent}`, f)
+    }
   }
   await edit($, op, { note: `${label} set the model of ${plural(op.ops.length, 'agent')}. Undo takes it back.` })
 }

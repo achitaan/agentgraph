@@ -5385,3 +5385,146 @@ test('Auto mode: a VP reads the Auto rule first through the graph tool, as the C
   expect(String((await vpView($, w, 'oracle')).result)).toBe(asked)
   await ui.unmount()
 })
+
+// ---------------------------------------------------------------- council seats: names that follow the model, and + Add seat
+
+test('councillorName: councillor-MODEL when free, -2, -3 when taken, and a valid current name is kept', () => {
+  expect(core.councillorName('opus', [])).toBe('councillor-opus')
+  expect(core.councillorName('haiku', ['councillor-opus', 'councillor-sonnet'])).toBe('councillor-haiku')
+  expect(core.councillorName('inherit', [])).toBe('councillor-inherit')
+  expect(core.councillorName('opus', ['councillor-opus'])).toBe('councillor-opus-2')
+  expect(core.councillorName('opus', new Set(['councillor-opus', 'councillor-opus-2']))).toBe('councillor-opus-3')
+  // A name that already fits the model is kept, with or without a number, so nothing churns.
+  expect(core.councillorName('opus', ['councillor-opus'], 'councillor-opus')).toBe('councillor-opus')
+  expect(core.councillorName('opus', ['councillor-opus', 'councillor-opus-2'], 'councillor-opus-2')).toBe('councillor-opus-2')
+  // The model changed: the old name is let go, and a free base name is taken.
+  expect(core.councillorName('sonnet', ['councillor-opus'], 'councillor-opus')).toBe('councillor-sonnet')
+  expect(core.councillorName('sonnet', ['councillor-sonnet', 'councillor-opus-2'], 'councillor-opus-2')).toBe('councillor-sonnet-2')
+  // Taken by someone else is not kept; another name of the same model is not a match.
+  expect(core.councillorName('opus', ['councillor-opus', 'councillor-opus-x'], 'councillor-opus-x')).toBe('councillor-opus-2')
+  expect(core.councillorName('opus', [], 'councillor-opusx')).toBe('councillor-opus')
+})
+
+test('presetOp: an unsaved council seat is named for its new model; a saved or team seat keeps its name', () => {
+  const g = {
+    ...emptyGraph('T'),
+    nodes: [
+      { id: 'a', agent: 'councillor-opus', x: 0, y: 0, model: 'opus', kind: 'draft' },
+      { id: 'b', agent: 'councillor-haiku', x: 0, y: 0, model: 'haiku', kind: 'mine' },
+      { id: 'c', agent: 'councillor-fable', x: 0, y: 0, model: 'fable', kind: 'preset' },
+      { id: 'd', agent: 'planner', x: 0, y: 0, model: 'haiku', kind: 'draft' },
+    ],
+  } as Graph
+  const op = core.presetOp(g, {}, 'sonnet')
+  expect(op).toEqual({
+    t: 'batch',
+    ops: [
+      { t: 'node', id: 'a', model: 'sonnet', agent: 'councillor-sonnet' },
+      { t: 'node', id: 'b', model: 'sonnet' },
+      { t: 'node', id: 'c', model: 'sonnet' },
+      { t: 'node', id: 'd', model: 'sonnet' },
+    ],
+  })
+})
+
+test('+ Add seat: on the council card it adds a draft seat on the first model the council lacks, in the team, with its card open; its model sets its name, Save writes its file, and the council lists it', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  const open = async (id: string) => {
+    await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind: 'node', ids: [id] } }, { in: CANVAS })
+    await w.clock.settle()
+  }
+  await open('t-council')
+  expect((await ui.find({ type: 'Button', key: 'council-add-seat' }))?.props.label).toBe('+ Add seat')
+  await ui.press({ key: 'council-add-seat' })
+  await w.clock.settle()
+  // fable, opus and sonnet are seated, so the first new one is on haiku.
+  let g = w.saved()
+  const seat = seatOf(g, 'councillor-haiku')
+  expect(seat).toMatchObject({ kind: 'draft', model: 'haiku', group: 'council' })
+  expect(g.teams[0]!.members).toEqual(['t-councillor-fable', 't-councillor-opus', 't-councillor-sonnet', seat.id])
+  expect(new Set(g.nodes.map(n => `${n.x},${n.y}`)).size).toBe(g.nodes.length)
+  // Its card is open, the name and the model as made, a description and instructions for a seat.
+  expect(await ui.find({ type: 'Input', key: 'name' })).toMatchObject({ props: { value: 'councillor-haiku' } })
+  expect((await ui.find({ type: 'Select', key: 'model' }))?.props.value).toBe('haiku')
+  expect(String((await ui.find({ type: 'Input', key: 'description' }))?.props.value)).toMatch(/^A seat on the council/)
+  expect(String((await ui.find({ type: 'Input', key: 'prompt' }))?.props.value)).toMatch(/independent angle/)
+  // Another model: the name follows (opus is taken, so -2).
+  await ui.select({ key: 'model', value: 'opus' })
+  await w.clock.settle()
+  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('councillor-opus-2')
+  // A model whose name is free takes the plain name.
+  await ui.select({ key: 'model', value: 'inherit' })
+  await w.clock.settle()
+  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('councillor-inherit')
+  await ui.select({ key: 'model', value: 'opus' })
+  await w.clock.settle()
+  await ui.press({ key: 'save' })
+  await w.clock.settle()
+  expect(w.files.get(`${CONFIG}/agents/councillor-opus-2.md`)).toMatch(/^---\nname: councillor-opus-2\n(?:.*\n)*?model: opus\n/)
+  g = w.saved()
+  expect(g.nodes.find(n => n.id === seat.id)).toMatchObject({ agent: 'councillor-opus-2', model: 'opus', kind: 'mine' })
+  expect(g.teams[0]!.members).toContain(seat.id)
+  // The council's own view lists the new seat among its members.
+  const view = String((await vpView($, w, 'council')).result)
+  expect(view).toContain('- `councillor-opus-2`, opus. Use for:')
+  expect(view).toContain('- Council council: councillor-fable, councillor-opus, councillor-sonnet, councillor-opus-2.')
+  // Another seat: haiku is free again, so it is the first model the council lacks.
+  await open('t-council')
+  await ui.press({ key: 'council-add-seat' })
+  await w.clock.settle()
+  expect(seatOf(w.saved(), 'councillor-haiku')).toMatchObject({ kind: 'draft', model: 'haiku' })
+  await ui.unmount()
+})
+
+test('+ Add seat: with every model seated the new seat is sonnet, named councillor-sonnet-2; a name typed by the person is not renamed by the model', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  const open = async (kind: string, id: string) => {
+    await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind, ids: [id] } }, { in: CANVAS })
+    await w.clock.settle()
+  }
+  // From the council's sheet this time.
+  await open('team', 'team-council')
+  expect((await ui.find({ type: 'Button', key: 'council-add-seat' }))?.props.label).toBe('+ Add seat')
+  await ui.press({ key: 'council-add-seat' })
+  await w.clock.settle()
+  expect(seatOf(w.saved(), 'councillor-haiku')).toBeDefined()
+  await open('team', 'team-council')
+  await ui.press({ key: 'council-add-seat' })
+  await w.clock.settle()
+  // Seated now: fable, opus, sonnet, haiku. The fifth falls back to sonnet.
+  const fifth = w.saved().nodes.find(n => n.agent === 'councillor-sonnet-2')
+  expect(fifth).toMatchObject({ kind: 'draft', model: 'sonnet' })
+  await ui.input({ key: 'name', text: 'skeptic' })
+  await ui.select({ key: 'model', value: 'fable' })
+  await w.clock.settle()
+  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('skeptic')
+  await ui.unmount()
+})
+
+test('+ Add seat: a preset renames the unsaved seat for its new model and keeps what was typed; the team seats keep their names', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind: 'node', ids: ['t-council'] } }, { in: CANVAS })
+  await w.clock.settle()
+  await ui.press({ key: 'council-add-seat' })
+  await w.clock.settle()
+  await ui.input({ key: 'description', text: 'Argues the other side.' })
+  await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'runs' } }] }, { in: CANVAS })
+  await w.clock.settle()
+  await ui.press({ key: 'presets-toggle' })
+  await w.clock.settle()
+  await ui.press({ key: 'preset-max-opus' })
+  await w.clock.settle()
+  const g = w.saved()
+  const seat = g.nodes.find(n => n.kind === 'draft')!
+  expect(seat).toMatchObject({ agent: 'councillor-opus-2', model: 'opus' })
+  expect(g.nodes.filter(n => n.agent.startsWith('councillor-') && n.kind === 'preset').map(n => n.agent).sort()).toEqual(['councillor-fable', 'councillor-opus', 'councillor-sonnet'])
+  await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind: 'node', ids: [seat.id] } }, { in: CANVAS })
+  await w.clock.settle()
+  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('councillor-opus-2')
+  expect((await ui.find({ type: 'Select', key: 'model' }))?.props.value).toBe('opus')
+  expect((await ui.find({ type: 'Input', key: 'description' }))?.props.value).toBe('Argues the other side.')
+  await ui.unmount()
+})

@@ -215,6 +215,13 @@ manager, what it is for, and its members.
 - A **council** gets one question. Every member answers it at the same time, each alone. The manager then sends each
   member the others' answers without their names and has them criticize and revise, for up to three rounds, stopping
   early when they agree or stop moving. It settles on one view (`## Council Response`).
+  - **+ Add seat** (on the council's own card and on the council's sheet) adds a seat in one click: a new draft agent on
+    the first model the council does not use yet (opus, sonnet, haiku, then fable; else sonnet), already a member, with
+    a council-seat description and instructions, and its card open. A seat's name follows its model: it is
+    `councillor-<model>`, or `councillor-<model>-2`, `-3` when that is taken. Pick another model in the card and the
+    name changes with it (a name you typed yourself is left alone); Save writes `~/.claude/agents/<name>.md`. A preset
+    renames unsaved seats the same way; the team's own seats keep the names of their files. **council** reads its
+    seats from the graph, so it asks as many as there are.
 - A **workforce** gets one piece of work. The manager splits it, the members do the parts at the same time, and the
   manager checks and combines them.
 - The manager is one of the agents, or the main chat itself (**Managed by the main chat**).

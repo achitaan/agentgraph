@@ -374,13 +374,42 @@ export const BUILT_IN_PRESETS: readonly { id: string; label: string; models: Rec
   { id: 'max-opus', label: 'Max Opus', fallback: 'opus', models: { explorer: 'sonnet', verifier: 'sonnet' } },
 ]
 
-/** The op that puts `models` on the agents of the graph by name (and `fallback` on the rest, when given); one undo step. Undefined when nothing changes. */
+/**
+ * The name of a council seat on `model`: `councillor-MODEL`, or `councillor-MODEL-N` from 2 when that is taken.
+ * `current` is kept when it is already such a name and no one else holds it, so a seat is not renamed for nothing.
+ */
+export function councillorName(model: Model, taken: Iterable<string>, current?: string): string {
+  const base = `councillor-${model}`
+  const used = new Set(taken)
+  if (current !== undefined) {
+    used.delete(current)
+    if ((current === base || (current.startsWith(`${base}-`) && /^[2-9]$|^[1-9][0-9]+$/.test(current.slice(base.length + 1)))) && !used.has(current)) return current
+  }
+  if (!used.has(base)) return base
+  let i = 2
+  while (used.has(`${base}-${i}`)) i++
+  return `${base}-${i}`
+}
+
+/** The op that puts `models` on the agents of the graph by name (and `fallback` on the rest, when given); one undo step. Unsaved council seats are named for their new model. Undefined when nothing changes. */
 export function presetOp(g: Graph, models: Record<string, Model>, fallback?: Model): Op | undefined {
   const ops: Op[] = []
+  const names = new Set(g.nodes.filter(n => !isHub(n)).map(n => n.agent))
   for (const n of g.nodes) {
     if (isHub(n) || n.id.startsWith(CHAT_ID)) continue
     const m = models[n.agent] ?? fallback
-    if (m && m !== n.model) ops.push({ t: 'node', id: n.id, model: m })
+    if (!m || m === n.model) continue
+    const op: Op = { t: 'node', id: n.id, model: m }
+    // A draft council seat has no file yet, so its name is free to follow its model.
+    if (n.kind === 'draft' && n.agent.startsWith('councillor-') && isModel(m)) {
+      const name = councillorName(m, names, n.agent)
+      if (name !== n.agent) {
+        names.delete(n.agent)
+        names.add(name)
+        op.agent = name
+      }
+    }
+    ops.push(op)
   }
   return ops.length ? { t: 'batch', ops } : undefined
 }
