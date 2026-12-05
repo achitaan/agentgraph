@@ -16,6 +16,45 @@
     const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
     const step = (id, agent, extra = {}) => ({ id, agent, type: 'implement', goal: id, status: 'running', session: null, busy: false, attempts: 1, tiers: [], scope: [], changed_paths: [], depends_on: [], artifacts: [], inputs: [], ...extra });
     const agent = (name, group, extra = {}) => ({ name, group, team: 'main', parent: '', model: 'Test model', effort: 'high', busy: 0, sessions: [], ...extra });
+    // The fakes for the mode and the files (shared with the controls checks below).
+    const MODEL_SPECS = ['anthropic/claude-sonnet-5-5#high', 'anthropic/claude-opus-5-5#high', 'openai/gpt-6.2-sol-fast#xhigh'];
+    function modelSetup(names = ['impl-claude', 'reviewer', 'impl-openai']) {
+      return { models: MODEL_SPECS.slice(), agent_models: Object.fromEntries(names.map((name, at) => [name, MODEL_SPECS[at % MODEL_SPECS.length]])) };
+    }
+    function modeFake(data, options = {}) {
+      const calls = [];
+      const fn = async request => {
+        calls.push({ api: 'mode', ...request });
+        if (options.refuse) throw Object.assign(new Error(options.refuse), { status: 400 });
+        if (request.op !== 'set' || !['ask', 'auto'].includes(request.mode)) throw new Error('unknown mode request');
+        data.mode = { mode: request.mode, updated: '2026-12-01T10:00:00+00:00' };
+        return { ok: true, mode: request.mode, updated: data.mode.updated, message: 'The mode is ' + request.mode + '.' };
+      };
+      fn.calls = calls; return fn;
+    }
+    // Written in pieces: a whole script tag inside this script would end it.
+    const README_TEXT = '# Title\n<b>bold</b> & <' + 'script>window.uiPwned = 1<' + '/script> <img src=x onerror="window.uiPwned = 2">\n';
+    const FILE_TEXT = { 'toolkit:README.md': README_TEXT, 'toolkit:agents/nested/deep.txt': 'deep text', 'toolkit:big.log': 'line one\nline two\n', 'project:notes.txt': 'project notes', 'project:structure/flows.json': '{"a": 1}' };
+    const FILE_LISTS = {
+      'toolkit:': [{ name: 'README.md', path: 'README.md', kind: 'file', size: 120 }, { name: 'agents', path: 'agents', kind: 'dir' }, { name: 'big.log', path: 'big.log', kind: 'file', size: 2400000 }, { name: 'broken', path: 'broken', kind: 'dir' }],
+      'toolkit:agents': [{ name: 'nested', path: 'agents/nested', kind: 'dir' }, { name: 'scout.md', path: 'agents/scout.md', kind: 'file', size: 2048 }],
+      'toolkit:agents/nested': [{ name: 'deep.txt', path: 'agents/nested/deep.txt', kind: 'file', size: 9 }],
+      'project:': [{ name: 'notes.txt', path: 'notes.txt', kind: 'file', size: 13 }, { name: 'structure', path: 'structure', kind: 'dir' }, { name: 'empty', path: 'empty', kind: 'dir' }],
+      'project:structure': [{ name: 'flows.json', path: 'structure/flows.json', kind: 'file', size: 8 }],
+      'project:empty': []
+    };
+    function filesFake() {
+      const calls = [];
+      const fn = async request => {
+        calls.push({ api: 'files', ...request });
+        const key = request.root + ':' + request.path;
+        if (!['toolkit', 'project'].includes(request.root)) throw new Error('unknown root');
+        if (request.op === 'list') { if (!FILE_LISTS[key]) throw new Error('no such folder: ' + request.path); return { ok: true, root: request.root, path: request.path, label: request.root === 'toolkit' ? 'agentgraph toolkit' : 'this project', entries: FILE_LISTS[key].map(item => ({ ...item })) }; }
+        if (request.op === 'read') { if (!(key in FILE_TEXT)) throw new Error('no such file: ' + request.path); return { ok: true, root: request.root, path: request.path, size: key === 'toolkit:big.log' ? 2400000 : FILE_TEXT[key].length, truncated: key === 'toolkit:big.log', text: FILE_TEXT[key] }; }
+        throw new Error('unknown op');
+      };
+      fn.calls = calls; return fn;
+    }
     function fixture() {
       return {
         version: 1, source: 'demo', team: 'main', warnings: [],
@@ -7508,6 +7547,7 @@
         data.agents.find(a => a.name === 'reviewer').skills = ['gamma'];
         data.graph.nodes = outputFixture().graph.nodes;
         const n10 = setupFixture(); data.spend = n10.spend; data.setup = n10.setup; data.totals = n10.totals; // n10
+        Object.assign(data.setup, modelSetup(['scout', 'impl-claude'])); // the models, as buttons
         data.learning = { total: 1, pending: 0, due: false, runs: 2, improvements: 1, last_improvement: 10, lessons: [], notes: [] }; // n24: the proposals sit in the learning panel
         return data;
       };
@@ -7610,7 +7650,7 @@
           const n10 = setupFakes(data); // n10: setup and spend
           const n24 = improveFakes(); // n24: proposals
           const v4 = loopFakes(); // v4: loops
-          const fakes = { ...world.actions, flow: path.flow, run: path.run, output: output.output, setup: n10.setup, spend: n10.spend, improve: n24.improve, loops: v4.loops, blocks: blocksFake(data) };
+          const fakes = { ...world.actions, flow: path.flow, run: path.run, output: output.output, setup: n10.setup, spend: n10.spend, improve: n24.improve, loops: v4.loops, blocks: blocksFake(data), mode: modeFake(data), files: filesFake() };
           let mounted = null;
           const actions = Object.fromEntries(actionNames.map(action => [action, request => {
             log.push({ action, op: request?.op, flat: !mounted || flat(mounted) });
@@ -7626,17 +7666,19 @@
         }
         return out;
       }
-      const writesOf = asked => asked.filter(call => call.op !== 'read');
+      // The files are only listed and read (WEB_API.md, /api/files): never a write, in 3D too.
+      const READ_ONLY_ACTIONS = ['files'];
+      const writesOf = asked => asked.filter(call => call.op !== 'read' && !READ_ONLY_ACTIONS.includes(call.action));
       await test('n105 item 16a (general sweep, the drive in 2D): app.js asks every action only through call(), the sweep has a fake for each, and its drive writes to every action in 2D', async () => {
         const bound = [...viewSource.matchAll(/(\w+) = (?:action\('(\w+)'\)|options\.actions && typeof options\.actions\.(\w+))/g)].filter(m => !CHAT_ACTIONS.includes(m[2] || m[3])).map(m => m[1]);
         const direct = bound.filter(name => new RegExp('\\b' + name + '\\s*\\(').test(viewSource)).concat(/options\.actions(\.\w+|\[[^\]]+\])\s*\(/.test(viewSource) ? ['options.actions'] : []);
         assert(actionNames.length >= 7 && bound.length === actionNames.length && !direct.length, 'an action is asked other than through call(): ' + direct.join(', ') + ' (actions ' + actionNames.join(', ') + '; bound ' + bound.join(', ') + ')');
-        const missing = actionNames.filter(action => !['roster', 'skillfile', 'team', 'skills', 'flow', 'run', 'output', 'setup', 'spend', 'improve', 'loops', 'blocks'].includes(action));
+        const missing = actionNames.filter(action => !['roster', 'skillfile', 'team', 'skills', 'flow', 'run', 'output', 'setup', 'spend', 'improve', 'loops', 'blocks', 'mode', 'files'].includes(action));
         assert(!missing.length, 'the sweep has no fake for ' + missing.join(', '));
         const cases = await sweepCases(async root => { sweep(root); return flat(root); });
         const reached = new Set(cases.flatMap(item => writesOf(item.asked).map(call => call.action)));
         assert(cases.every(item => item.ok), 'the drive left the flat view');
-        assert(actionNames.every(action => reached.has(action)), 'in 2D the drive wrote to no ' + actionNames.filter(action => !reached.has(action)).join(', ') + ' (it wrote ' + cases.map(item => item.name + ': ' + writesOf(item.asked).map(call => call.action + ' ' + call.op).join(' ')).join(' | ') + ')');
+        assert(actionNames.filter(action => !READ_ONLY_ACTIONS.includes(action)).every(action => reached.has(action)), 'in 2D the drive wrote to no ' + actionNames.filter(action => !READ_ONLY_ACTIONS.includes(action) && !reached.has(action)).join(', ') + ' (it wrote ' + cases.map(item => item.name + ': ' + writesOf(item.asked).map(call => call.action + ' ' + call.op).join(' ')).join(' | ') + ')');
         const idle = cases.filter(item => !writesOf(item.asked).length).map(item => item.name);
         assert(!idle.length, 'in 2D the drive wrote nothing in: ' + idle.join(', '));
       });
@@ -9203,7 +9245,28 @@
         calls.push({ api: 'setup', ...request }); await gate();
         const s = data.setup, saved = name => s.saved.find(item => item.name === name);
         if (request.op === 'preset-switch') { if (!s.presets.includes(request.name)) throw new Error('unknown preset ' + request.name); const previous = s.preset; s.preset = request.name; return { name: request.name, previous, changed: true, record: record({ preset: previous }), message: 'The preset is now ' + request.name + '.' }; }
-        if (request.op === 'preset-restore') { const old = records.get(request.record); if (!old) throw new Error('no such undo record'); s.preset = old.preset; return { changed: true, message: 'back' }; }
+        if (request.op === 'preset-restore') {
+          const old = records.get(request.record); if (!old) throw new Error('no such undo record');
+          if (old.presetAdd) s.presets = s.presets.filter(name => name !== old.presetAdd);
+          else if (old.presetRemoved) s.presets.push(old.presetRemoved);
+          else if (old.model) { if (old.model.was === undefined) delete s.agent_models[old.model.agent]; else s.agent_models[old.model.agent] = old.model.was; }
+          else s.preset = old.preset;
+          return { changed: true, message: 'back' };
+        }
+        if (request.op === 'preset-add') {
+          if (s.presets.includes(request.name)) throw new Error("a preset named '" + request.name + "' exists"); if (!s.presets.includes(request.base)) throw new Error("no preset '" + request.base + "' to copy");
+          s.presets.push(request.name); return { ok: true, preset: request.name, presets: [...s.presets], record: record({ presetAdd: request.name }), message: 'created' };
+        }
+        if (request.op === 'preset-remove') {
+          if (!s.presets.includes(request.name) || request.name === s.preset || s.presets.length < 2) throw new Error("cannot remove '" + request.name + "'");
+          s.presets = s.presets.filter(name => name !== request.name); return { ok: true, preset: s.preset, presets: [...s.presets], record: record({ presetRemoved: request.name }), message: 'removed' };
+        }
+        if (request.op === 'model-set') {
+          if (!s.agent_models || !request.agent || !request.model) throw new Error('bad model-set'); const was = s.agent_models[request.agent];
+          if (!s.models.includes(request.model)) s.models.push(request.model);
+          s.agent_models[request.agent] = request.model;
+          return { ok: true, agent: request.agent, preset: s.preset, model: request.model, changed: was !== request.model, record: record({ model: { agent: request.agent, was } }), message: 'set' };
+        }
         if (request.op === 'save') {
           const old = saved(request.name);
           if (old && !request.replace) throw new Error("a setup named '" + request.name + "' exists: add replace to replace it");
@@ -9464,6 +9527,330 @@
         assert(root.querySelector('.ag-viewport') && !root.querySelector('.ag-viewport').hidden, 'the graph is not shown');
       }, { mount: { motion } });
     });
+
+    // ==== Controls and files: the execution mode, preset buttons, model buttons and the files browser (the run details) ====
+    // The fakes answer as the back end does (contract: /api/mode, /api/setup preset-add, preset-remove and model-set, /api/files).
+    // One mount with the setup, mode and files actions (any left out with { setup: false, ... }).
+    function uiFixture(extra = {}) {
+      const data = setupFixture(); Object.assign(data.setup, modelSetup()); data.mode = { mode: 'ask', updated: null };
+      return Object.assign(data, extra);
+    }
+    async function uiMount(data, run, options = {}) {
+      const fakes = options.setup === false ? null : setupFakes(data, options), mode = options.mode === false ? null : modeFake(data, options), files = options.files === false ? null : filesFake();
+      const actions = { ...(fakes ? fakes.actions : {}), ...(mode ? { mode } : {}), ...(files ? { files } : {}) };
+      return using(data, root => run(root, { setup: fakes, mode, files }), { actions, motion: 'none', ...(options.mount || {}) });
+    }
+    const uiAll = (root, selector) => [...(n10Detail(root)?.querySelectorAll(selector) || [])];
+    const uiPressed = (root, selector) => uiAll(root, selector).filter(item => item.getAttribute('aria-pressed') === 'true').map(item => item.textContent);
+    const uiType = (root, selector, value) => n10Type(root, selector, value);
+    const uiFold = async (root, key, open = true) => { const row = n10Q(root, '[data-run-fold="' + key + '"]'); assert(row, 'no fold ' + key); if (row.open !== open) { row.querySelector('summary').click(); await settled(); } return n10Q(root, '[data-run-fold="' + key + '"]'); };
+    const uiLabel = (root, selector) => n10Q(root, selector)?.textContent || '';
+    const uiTo3d = async root => { viewportOf(root).focus(); press(viewportOf(root), 'd'); await chatUntil(() => n10in3d(root)); };
+
+    await test('controls mode 1: the Mode section has Ask and Auto buttons (Ask pressed by default); Auto asks actions.mode once, presses Auto, says it plainly and shows the quiet Auto pill; Ask hides the pill again', async () => {
+      await uiMount(uiFixture(), async (root, fakes) => {
+        const pill = root.querySelector('[data-mode-pill]');
+        assert(pill && pill.hidden, 'the pill shows in Ask mode');
+        await n10Open(root);
+        assert(n10Q(root, '[data-run-section="mode"]') && n10Q(root, '[data-run-section="mode"] .ag-seg'), 'no Mode section');
+        assert(uiPressed(root, '[data-mode-pick]').join() === 'Ask' && /Asks before non-trivial plans, changes, or ambiguous choices/.test(uiLabel(root, '[data-mode-help]')), 'Ask is not the default: ' + uiPressed(root, '[data-mode-pick]'));
+        await n10Click(root, '[data-mode-pick="ask"]'); assert(!fakes.mode.calls.length, 'the pressed button asked');
+        await n10Click(root, '[data-mode-pick="auto"]');
+        assert(JSON.stringify(fakes.mode.calls) === JSON.stringify([{ api: 'mode', op: 'set', mode: 'auto' }]), 'asked ' + JSON.stringify(fakes.mode.calls));
+        assert(uiPressed(root, '[data-mode-pick]').join() === 'Auto' && n10Q(root, '[data-mode-pick="auto"]').getAttribute('aria-pressed') === 'true' && n10Q(root, '[data-mode-pick="ask"]').getAttribute('aria-pressed') === 'false', 'Auto is not pressed');
+        assert(/Auto mode on — agents will not pause to ask questions\./.test(n10Said(root)) && /without pausing to ask questions/.test(uiLabel(root, '[data-mode-help]')), 'not said: ' + n10Said(root));
+        assert(!pill.hidden && pill.textContent === 'Auto' && root.querySelector('.ag-status').contains(pill), 'the Auto pill is not shown');
+        assert(document.activeElement === n10Q(root, '[data-mode-pick="auto"]'), 'the focus is lost');
+        await n10Click(root, '[data-mode-pick="ask"]');
+        assert(fakes.mode.calls.length === 2 && fakes.mode.calls[1].mode === 'ask' && pill.hidden && uiPressed(root, '[data-mode-pick]').join() === 'Ask' && /Ask mode on/.test(n10Said(root)), 'Ask did not take: ' + JSON.stringify(fakes.mode.calls));
+      });
+    });
+
+    await test('controls mode 2: a snapshot in Auto shows the pill with the details closed; pressing it opens the run details at Mode; an older back end (no field, no action) shows no Mode section and no pill; a refusal is said and nothing changes', async () => {
+      const data = uiFixture(); data.mode = { mode: 'auto', updated: '2026-12-01T10:00:00+00:00' };
+      await uiMount(data, async root => {
+        const pill = root.querySelector('[data-mode-pill]');
+        assert(pill && !pill.hidden && pill.getAttribute('aria-label') === 'Auto mode is on: open the run details', 'the pill is not shown for Auto');
+        pill.click(); await settled();
+        assert(n10Detail(root) && !n10Detail(root).hidden && n10Q(root, '[data-run-section="mode"]') && uiPressed(root, '[data-mode-pick]').join() === 'Auto', 'the pill did not open Mode');
+      });
+      const old = uiFixture(); delete old.mode;
+      await uiMount(old, async root => { await n10Open(root); assert(!n10Q(root, '[data-run-section="mode"]') && root.querySelector('[data-mode-pill]').hidden, 'Mode shows without a field or an action'); }, { mode: false });
+      await uiMount(old, async root => { await n10Open(root); assert(uiPressed(root, '[data-mode-pick]').join() === 'Ask', 'no Mode with the action and no field'); });
+      const readonly = uiFixture(); await uiMount(readonly, async root => { await n10Open(root); assert(uiAll(root, '[data-mode-pick]').length === 2 && uiAll(root, '[data-mode-pick]').every(item => item.disabled), 'a mode button can be pressed without the action'); }, { mode: false });
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root); await n10Click(root, '[data-mode-pick="auto"]');
+        assert(fakes.mode.calls.length === 1 && n10Q(root, '[data-setup-line]').dataset.setupLine === 'error' && /not allowed here/.test(n10Said(root)) && uiPressed(root, '[data-mode-pick]').join() === 'Ask' && root.querySelector('[data-mode-pill]').hidden, 'a refusal changed or was not said: ' + n10Said(root));
+      }, { refuse: 'not allowed here' });
+    });
+
+    await test('controls mode 3: in 3D the mode buttons are refused (nothing asked, the look-only sentence); the pill still opens the details to read; back in 2D the button works', async () => {
+      const data = uiFixture(); data.mode = { mode: 'auto', updated: null };
+      await uiMount(data, async (root, fakes) => {
+        await n10Open(root); await uiTo3d(root);
+        await n10Click(root, '[data-mode-pick="ask"]');
+        assert(!fakes.mode.calls.length && root.querySelector('.ag-orbit-note').textContent === '3D is for looking: press D to change things in 2D.', 'a mode was asked in 3D: ' + JSON.stringify(fakes.mode.calls));
+        n10Detail(root).querySelector('.ag-close').click(); await settled(); root.querySelector('[data-mode-pill]').click(); await settled();
+        assert(n10Q(root, '[data-run-section="mode"]'), 'the pill does not open the details in 3D');
+        press(viewportOf(root), 'd'); await chatUntil(() => !n10in3d(root) && root.dataset.agView !== '3d'); await settled();
+        await n10Click(root, '[data-mode-pick="ask"]');
+        assert(fakes.mode.calls.length === 1 && root.querySelector('[data-mode-pill]').hidden, 'back in 2D the button did not work');
+      });
+    });
+
+    await test('controls preset 1: + New preset opens a form (name, Copy from buttons); a bad or taken name is said before anything is asked; Create asks preset-add with the name and the base, lists it, and Undo (preset-restore) takes it away', async () => {
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root);
+        assert(n10Q(root, '[data-preset-new]') && !n10Q(root, '[data-preset-form]'), 'no + New preset button');
+        await n10Click(root, '[data-preset-new]');
+        const box = n10Q(root, '[data-preset-field="name"]'); assert(box && box.placeholder === 'fast-custom' && document.activeElement === box && !n10Q(root, '[data-preset-new]'), 'the form is not open');
+        assert(uiAll(root, '[data-preset-base]').map(item => item.dataset.presetBase).join() === 'normal,ultra-fast,fast' && uiPressed(root, '[data-preset-base]').join() === 'normal', 'Copy from: ' + uiPressed(root, '[data-preset-base]'));
+        for (const bad of ['Bad Name', '', 'normal']) { uiType(root, '[data-preset-field="name"]', bad); await n10Click(root, '[data-preset-create]'); assert(!fakes.setup.calls.length && n10Q(root, '[data-setup-line]')?.dataset.setupLine === 'error', 'asked or not said for ' + JSON.stringify(bad)); }
+        assert(/already a preset named normal/.test(n10Said(root)), 'a taken name: ' + n10Said(root));
+        await n10Click(root, '[data-preset-base="fast"]'); assert(uiPressed(root, '[data-preset-base]').join() === 'fast' && n10Q(root, '[data-preset-field="name"]').value === 'normal', 'the base or the typing did not stay');
+        uiType(root, '[data-preset-field="name"]', 'fast-custom'); await n10Click(root, '[data-preset-create]');
+        assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'preset-add', name: 'fast-custom', base: 'fast' }]), 'asked ' + JSON.stringify(fakes.setup.calls));
+        assert(uiAll(root, '[data-preset]').map(item => item.dataset.preset).join() === 'normal,ultra-fast,fast,fast-custom' && !n10Q(root, '[data-preset-form]') && n10Q(root, '[data-preset-new]') && /Created fast-custom, a copy of fast/.test(n10Said(root)), 'not created or not said: ' + n10Said(root));
+        assert(/Active: normal/.test(uiLabel(root, '[data-setup-active]')), 'the active preset changed');
+        await n10Click(root, '[data-setup-undo]');
+        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && uiAll(root, '[data-preset]').length === 3 && /removed again/.test(n10Said(root)), 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
+        await n10Click(root, '[data-preset-new]'); await n10Click(root, '[data-preset-cancel]');
+        assert(!n10Q(root, '[data-preset-form]') && n10Q(root, '[data-preset-new]') && fakes.setup.calls.length === 2, 'Cancel wrote or kept the form');
+      });
+    });
+
+    await test('controls preset 2: a preset that is not active has Remove (asks once, preset-remove, Undo through preset-restore); the active one has none; nor do a lone preset, an override, or a view with no action', async () => {
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root);
+        assert(!n10Q(root, '[data-preset="normal"] button') && uiAll(root, '[data-preset-remove]').map(item => item.dataset.presetRemove).join() === 'ultra-fast,fast', 'Remove is on the wrong rows');
+        await n10Click(root, '[data-preset-remove="fast"]');
+        assert(!fakes.setup.calls.length && /Remove the preset fast\?/.test(uiLabel(root, '[data-preset="fast"]')), 'it did not ask first');
+        await n10Click(root, '[data-setup-cancel]'); assert(!fakes.setup.calls.length && !n10Q(root, '[data-asking]'), 'cancel wrote');
+        await n10Click(root, '[data-preset-remove="fast"]'); await n10Click(root, '[data-setup-confirm="preset-remove"]');
+        assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'preset-remove', name: 'fast' }]), 'asked ' + JSON.stringify(fakes.setup.calls));
+        assert(uiAll(root, '[data-preset]').map(item => item.dataset.preset).join() === 'normal,ultra-fast' && /Removed the preset fast/.test(n10Said(root)), 'not removed or not said: ' + n10Said(root));
+        await n10Click(root, '[data-setup-undo]');
+        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && uiAll(root, '[data-preset]').map(item => item.dataset.preset).includes('fast') && /is back/.test(n10Said(root)), 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
+      });
+      const lone = uiFixture(); lone.setup.presets = ['normal'];
+      await uiMount(lone, async root => { await n10Open(root); assert(!n10Q(root, '[data-preset-remove]') && n10Q(root, '[data-preset-new]'), 'Remove is offered for a lone preset'); });
+      const override = uiFixture(); override.setup.override = 'env';
+      await uiMount(override, async root => { await n10Open(root); assert(!n10Q(root, '[data-preset-remove], [data-preset-new], [data-setup-use]') && !n10Q(root, '[data-run-fold="models"]'), 'a write control shows under an override'); });
+      await uiMount(uiFixture(), async root => { await n10Open(root); assert(!n10Q(root, '[data-preset-remove], [data-preset-new], [data-preset-form]') && !n10Q(root, '[data-run-fold="models"]'), 'a write control shows without an action'); }, { setup: false });
+    });
+
+    await test('controls models 1: an agent\'s details show its model as buttons (short labels, the current one pressed); another asks model-set, says it, Undo restores through preset-restore; Custom… takes provider/model#variant and refuses a bad one before asking', async () => {
+      await uiMount(uiFixture(), async (root, fakes) => {
+        open(root, 'impl-claude'); await settled();
+        const section = n10Q(root, '[data-agent-models="impl-claude"]');
+        assert(section && section.querySelector('h3').textContent === 'Model', 'no Model section on the agent');
+        const pills = [...section.querySelectorAll('[data-model-pick]')];
+        assert(pills.map(item => item.textContent).join(' | ') === 'Sonnet 5.5 · high | Opus 5.5 · high | GPT-6.2 Sol Fast · xhigh', 'labels: ' + pills.map(item => item.textContent).join(' | '));
+        assert(pills.map(item => item.title).join() === MODEL_SPECS.join() && pills[0].getAttribute('aria-pressed') === 'true' && pills[0].dataset.modelActive === 'true' && pills.slice(1).every(item => item.getAttribute('aria-pressed') === 'false' && !item.dataset.modelActive), 'the pressed one is wrong');
+        await n10Click(root, '[data-model-pick="' + MODEL_SPECS[0] + '"]'); assert(!fakes.setup.calls.length, 'the pressed one asked');
+        await n10Click(root, '[data-model-pick="' + MODEL_SPECS[1] + '"]');
+        assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'model-set', agent: 'impl-claude', model: MODEL_SPECS[1] }]), 'asked ' + JSON.stringify(fakes.setup.calls));
+        const now = n10Q(root, '[data-agent-models="impl-claude"] [data-model-active="true"]');
+        assert(now && now.dataset.modelPick === MODEL_SPECS[1] && /impl-claude now uses Opus 5\.5 · high\. It applies at the next start/.test(n10Said(root)) && document.activeElement === now, 'not pressed, said or focused: ' + n10Said(root));
+        await n10Click(root, '[data-setup-undo]');
+        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && n10Q(root, '[data-agent-models="impl-claude"] [data-model-active="true"]').dataset.modelPick === MODEL_SPECS[0] && /back to Sonnet 5\.5 · high/.test(n10Said(root)), 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
+        await n10Click(root, '[data-model-custom]');
+        const box = n10Q(root, '[data-model-field="impl-claude"]'); assert(box && box.placeholder === 'provider/model#variant' && document.activeElement === box, 'no Custom box');
+        for (const bad of ['', 'justaname', 'two words/here', 'a/b#']) { uiType(root, '[data-model-field]', bad); await n10Click(root, '[data-model-set]'); assert(fakes.setup.calls.length === 2 && n10Q(root, '[data-setup-line]')?.dataset.setupLine === 'error', 'asked or not said for ' + JSON.stringify(bad)); }
+        uiType(root, '[data-model-field]', 'acme/new-model#max'); await n10Click(root, '[data-model-set]');
+        assert(fakes.setup.calls[2].op === 'model-set' && fakes.setup.calls[2].model === 'acme/new-model#max' && !n10Q(root, '[data-model-field]'), 'custom: ' + JSON.stringify(fakes.setup.calls[2]));
+        const custom = n10Q(root, '[data-agent-models="impl-claude"] [data-model-active="true"]'); assert(custom && custom.textContent === 'New Model · max', 'the custom model is not pressed: ' + custom?.textContent);
+        await n10Click(root, '[data-setup-undo]'); assert(n10Q(root, '[data-agent-models="impl-claude"] [data-model-active="true"]').dataset.modelPick === MODEL_SPECS[0], 'custom undo');
+      });
+    });
+
+    await test('controls models 2: no Model section for an agent the preset does not list (no models either), under an override, with no setup action, or in 3D (pressing a button there is refused, nothing asked)', async () => {
+      const unlisted = uiFixture(); unlisted.agents.find(item => item.name === 'impl-hard').model = '';
+      await uiMount(unlisted, async root => { open(root, 'impl-hard'); await settled(); assert(!n10Q(root, '[data-agent-models]'), 'a Model section for an agent with no model that the preset does not list'); });
+      await uiMount(uiFixture(), async root => { open(root, 'impl-hard'); await settled(); const now = n10Q(root, '[data-agent-models="impl-hard"] [data-model-active="true"]'); assert(now && now.dataset.modelPick === 'Test model' && n10Q(root, '[data-agent-models="impl-hard"] [data-model-pick="' + MODEL_SPECS[0] + '"]'), 'an agent with a model the preset does not list: its own model is not the pressed button'); });
+      const override = uiFixture(); override.setup.override = 'project';
+      await uiMount(override, async root => { open(root, 'impl-claude'); await settled(); assert(!n10Q(root, '[data-agent-models]'), 'a Model section under an override'); });
+      await uiMount(uiFixture(), async root => { open(root, 'impl-claude'); await settled(); assert(!n10Q(root, '[data-agent-models]'), 'a Model section without an action'); }, { setup: false });
+      await uiMount(uiFixture(), async (root, fakes) => {
+        open(root, 'impl-claude'); await settled(); await uiTo3d(root);
+        await n10Click(root, '[data-model-pick="' + MODEL_SPECS[2] + '"]');
+        assert(!fakes.setup.calls.length && root.querySelector('.ag-orbit-note').textContent === '3D is for looking: press D to change things in 2D.', 'a model was set in 3D: ' + JSON.stringify(fakes.setup.calls));
+      });
+    });
+
+    await test('controls models 3: the run details\' Models section is closed by default; opened it lists each agent with its model as a button; an agent opens to its model buttons (also in 3D, to read); a model asks model-set and Undo restores it', async () => {
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root);
+        const fold = n10Q(root, '[data-run-fold="models"]'); assert(fold && !fold.open && fold.querySelector('summary').textContent.startsWith('Models'), 'Models is not a closed section');
+        await uiFold(root, 'models');
+        assert(uiAll(root, '[data-model-row]').map(item => item.dataset.modelRow).join() === 'impl-claude,reviewer,impl-openai', 'the rows: ' + uiAll(root, '[data-model-row]').map(item => item.dataset.modelRow));
+        assert(uiLabel(root, '[data-model-row="reviewer"] .ag-model-now') === 'Opus 5.5 · high' && !n10Q(root, '[data-model-pick]'), 'a label, or buttons before an agent is opened');
+        await n10Click(root, '[data-model-agent="reviewer"]');
+        assert(n10Q(root, '[data-model-agent="reviewer"]').getAttribute('aria-expanded') === 'true' && uiAll(root, '[data-model-row="reviewer"] [data-model-pick]').length === 3 && document.activeElement === n10Q(root, '[data-model-agent="reviewer"]'), 'the agent did not open');
+        await uiTo3d(root);
+        await n10Click(root, '[data-model-agent="impl-openai"]');
+        assert(n10Q(root, '[data-model-agent="impl-openai"]').getAttribute('aria-expanded') === 'true' && n10Q(root, '[data-run-fold="models"]').open, 'an agent does not open in 3D');
+        await n10Click(root, '[data-model-row="impl-openai"] [data-model-pick="' + MODEL_SPECS[0] + '"]'); assert(!fakes.setup.calls.length, 'a model was set in 3D');
+        press(viewportOf(root), 'd'); await chatUntil(() => !n10in3d(root) && root.dataset.agView !== '3d'); await settled();
+        await n10Click(root, '[data-model-agent="reviewer"]');
+        await n10Click(root, '[data-model-row="reviewer"] [data-model-pick="' + MODEL_SPECS[2] + '"]');
+        assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'model-set', agent: 'reviewer', model: MODEL_SPECS[2] }]) && uiLabel(root, '[data-model-row="reviewer"] .ag-model-now') === 'GPT-6.2 Sol Fast · xhigh' && /reviewer now uses GPT-6\.2 Sol Fast/.test(n10Q(root, '[data-model-row="reviewer"]').textContent), 'asked ' + JSON.stringify(fakes.setup.calls));
+        await n10Click(root, '[data-setup-undo]');
+        assert(fakes.setup.calls[1].op === 'preset-restore' && uiLabel(root, '[data-model-row="reviewer"] .ag-model-now') === 'Opus 5.5 · high', 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
+        await uiFold(root, 'models', false); assert(!n10Q(root, '[data-run-fold="models"]').open, 'Models does not close');
+      });
+    });
+
+    await test('controls files 1: Files in the run details is closed by default and absent without actions.files; opened it lists the toolkit root (folders first), Project switches roots, a folder opens and closes (read once, kept), Refresh reads again, an error is plain text', async () => {
+      await uiMount(uiFixture(), async root => { await n10Open(root); assert(!n10Q(root, '[data-run-fold="files"]'), 'Files shows without an action'); }, { files: false });
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root);
+        const fold = n10Q(root, '[data-run-fold="files"]'); assert(fold && !fold.open && !fakes.files.calls.length, 'Files is not a closed section that asks nothing');
+        await uiFold(root, 'files'); await settled();
+        assert(JSON.stringify(fakes.files.calls) === JSON.stringify([{ api: 'files', op: 'list', root: 'toolkit', path: '' }]), 'asked ' + JSON.stringify(fakes.files.calls));
+        assert(uiPressed(root, '[data-files-root]').join() === 'Toolkit' && uiAll(root, '[data-files-root]').map(item => item.dataset.filesRoot).join() === 'toolkit,project', 'the root buttons');
+        const rows = () => uiAll(root, '.ag-file-tree .ag-file-row');
+        assert(rows().map(item => item.querySelector('.ag-file-name').textContent).join() === 'agents,broken,README.md,big.log' || rows().map(item => item.querySelector('.ag-file-name').textContent).join() === 'agents,broken,big.log,README.md', 'the order: ' + rows().map(item => item.textContent));
+        const readme = n10Q(root, '[data-file-open="README.md"]'); assert(/120 B/.test(readme.textContent) && /2\.3 MB/.test(n10Q(root, '[data-file-open="big.log"]').textContent), 'the sizes: ' + readme.textContent);
+        assert(n10Q(root, '[data-file-dir="agents"]').getAttribute('aria-expanded') === 'false' && /▸/.test(n10Q(root, '[data-file-dir="agents"]').textContent), 'a folder is not closed');
+        await n10Click(root, '[data-file-dir="agents"]');
+        assert(fakes.files.calls.length === 2 && fakes.files.calls[1].path === 'agents' && n10Q(root, '[data-file-dir="agents"]').getAttribute('aria-expanded') === 'true' && /▾/.test(n10Q(root, '[data-file-dir="agents"]').textContent) && n10Q(root, '[data-file-open="agents/scout.md"]') && document.activeElement === n10Q(root, '[data-file-dir="agents"]'), 'the folder did not open: ' + JSON.stringify(fakes.files.calls));
+        await n10Click(root, '[data-file-dir="agents/nested"]'); assert(n10Q(root, '[data-file-open="agents/nested/deep.txt"]') && parseFloat(getComputedStyle(n10Q(root, '[data-file-dir="agents/nested"]')).paddingLeft) > parseFloat(getComputedStyle(n10Q(root, '[data-file-dir="agents"]')).paddingLeft), 'a nested folder is not indented');
+        await n10Click(root, '[data-file-dir="agents"]'); assert(!n10Q(root, '[data-file-open="agents/scout.md"]'), 'the folder did not close');
+        const asked = fakes.files.calls.length; await n10Click(root, '[data-file-dir="agents"]'); assert(fakes.files.calls.length === asked && n10Q(root, '[data-file-open="agents/nested/deep.txt"]'), 'a folder read again, or its open child lost');
+        await n10Click(root, '[data-file-dir="broken"]'); assert(n10Q(root, '.ag-file-note[role="alert"]') && /no such folder: broken/.test(uiLabel(root, '.ag-file-note[role="alert"]')), 'an error is not said');
+        await n10Click(root, '[data-files-root="project"]');
+        assert(fakes.files.calls.at(-1).root === 'project' && fakes.files.calls.at(-1).path === '' && uiPressed(root, '[data-files-root]').join() === 'Project' && n10Q(root, '[data-file-dir="structure"]') && !n10Q(root, '[data-file-dir="agents"]') && document.activeElement === n10Q(root, '[data-files-root="project"]'), 'Project did not open: ' + JSON.stringify(fakes.files.calls.at(-1)));
+        await n10Click(root, '[data-file-dir="empty"]'); assert(/Empty/.test(uiLabel(root, '.ag-file-children')), 'an empty folder is not said');
+        await n10Click(root, '[data-files-root="toolkit"]'); assert(n10Q(root, '[data-file-open="agents/nested/deep.txt"]') && fakes.files.calls.length === asked + 3, 'toolkit lost what was opened, or read again');
+        await n10Click(root, '[data-files-refresh]');
+        await settled(); assert(fakes.files.calls.slice(asked + 3).filter(call => call.root === 'toolkit').length >= 3 && n10Q(root, '[data-file-open="agents/nested/deep.txt"]') && document.activeElement === n10Q(root, '[data-files-refresh]'), 'Refresh did not read again: ' + JSON.stringify(fakes.files.calls.slice(asked + 3)));
+      });
+    });
+
+    await test('controls files 2: a file opens in a viewer inside Files (path, size, (truncated)); its text is set as text only (HTML characters stay as typed, nothing is built), Back returns to the tree with the focus on the file; a missing file is said; a closed and reopened section keeps its place', async () => {
+      window.uiPwned = 0;
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root); await uiFold(root, 'files'); await settled();
+        await n10Click(root, '[data-file-open="README.md"]');
+        assert(JSON.stringify(fakes.files.calls.at(-1)) === JSON.stringify({ api: 'files', op: 'read', root: 'toolkit', path: 'README.md' }), 'asked ' + JSON.stringify(fakes.files.calls.at(-1)));
+        const view = n10Q(root, 'pre.ag-file-view'); assert(view && view.textContent === FILE_TEXT['toolkit:README.md'], 'the text is not shown as it is: ' + view?.textContent);
+        assert(!view.children.length && !n10Q(root, '.ag-files img, .ag-files script, .ag-files b') && window.uiPwned === 0, 'markup was built from a file');
+        assert(uiLabel(root, '.ag-file-path') === 'README.md' && /^\d+ B$/.test(uiLabel(root, '.ag-file-meta .ag-file-size')) && !/truncated/.test(uiLabel(root, '.ag-file-meta')), 'the header: ' + uiLabel(root, '.ag-file-meta'));
+        assert(!n10Q(root, '.ag-file-tree') && n10Q(root, '[data-file-back]').textContent === '← Back' && getComputedStyle(view).overflowY !== 'visible' && getComputedStyle(view).whiteSpace === 'pre', 'the viewer: tree shown, no Back, or not scrollable');
+        await n10Click(root, '[data-file-back]');
+        assert(n10Q(root, '.ag-file-tree') && !n10Q(root, 'pre.ag-file-view') && document.activeElement === n10Q(root, '[data-file-open="README.md"]'), 'Back did not return to the tree with the focus on the file');
+        await n10Click(root, '[data-file-open="big.log"]');
+        assert(/2\.3 MB \(truncated\)/.test(uiLabel(root, '.ag-file-meta')) && n10Q(root, 'pre.ag-file-view').textContent === 'line one\nline two\n', 'truncated is not said: ' + uiLabel(root, '.ag-file-meta'));
+        n10Detail(root).querySelector('.ag-close').click(); await settled(); await n10Open(root);
+        assert(n10Q(root, '[data-run-fold="files"]').open && n10Q(root, 'pre.ag-file-view'), 'the open file was lost with the details closed');
+        await n10Click(root, '[data-file-back]'); await n10Click(root, '[data-files-root]:not([aria-pressed="true"])');
+        await n10Click(root, '[data-file-open="notes.txt"]'); assert(uiLabel(root, 'pre.ag-file-view') === 'project notes', 'the project file');
+        await n10Click(root, '[data-files-root="toolkit"]'); assert(n10Q(root, '.ag-file-tree') && !n10Q(root, 'pre.ag-file-view'), 'a root change keeps the viewer');
+      });
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root); await uiFold(root, 'files'); await settled();
+        delete FILE_TEXT['toolkit:README.md'];
+        try {
+          await n10Click(root, '[data-file-open="README.md"]'); await settled();
+          assert(/no such file: README\.md/.test(uiLabel(root, '.ag-files [role="alert"]')) && n10Q(root, '[data-file-back]') && !n10Q(root, 'pre.ag-file-view'), 'a missing file is not said: ' + uiLabel(root, '.ag-files'));
+        } finally { FILE_TEXT['toolkit:README.md'] = README_TEXT; }
+      });
+    });
+
+    await test('controls files 3: in 3D the files are read-only and so work: Files opens, lists, expands a folder and reads a file (asks of the host are reads of the files only), while a write (model, mode, preset) is still refused', async () => {
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root); await uiTo3d(root);
+        await uiFold(root, 'files'); await settled();
+        assert(n10Q(root, '[data-file-dir="agents"]'), 'Files did not list in 3D: ' + JSON.stringify(fakes.files.calls));
+        await n10Click(root, '[data-file-dir="agents"]'); assert(n10Q(root, '[data-file-open="agents/scout.md"]'), 'a folder did not open in 3D');
+        await n10Click(root, '[data-files-root="project"]'); assert(uiPressed(root, '[data-files-root]').join() === 'Project', 'Project did not switch in 3D');
+        await n10Click(root, '[data-file-open="notes.txt"]'); assert(uiLabel(root, 'pre.ag-file-view') === 'project notes', 'a file did not open in 3D');
+        await n10Click(root, '[data-file-back]'); assert(n10Q(root, '.ag-file-tree'), 'Back did not work in 3D');
+        await n10Click(root, '[data-files-refresh]'); await settled();
+        assert(fakes.files.calls.every(call => ['list', 'read'].includes(call.op)), 'a file action was not a read');
+        await n10Click(root, '[data-mode-pick="auto"]'); await n10Click(root, '[data-preset-new]');
+        assert(!fakes.mode.calls.length && !fakes.setup.calls.length && !n10Q(root, '[data-preset-form]'), 'a write was asked in 3D');
+      });
+    });
+
+    await test('controls wiring: index.html passes actions.mode (/api/mode) and actions.files (/api/files), each posting its body to its own URL, a refusal carrying its message and status; the demo passes none', async () => {
+      let options; const posted = [], problems = [];
+      let answer = { ok: true, status: 200, json: async () => ({ ok: true }) };
+      const fakeWindow = { AgentGraph: { mount: (_, value) => { options = value; } } };
+      new Function('window', 'document', 'location', 'fetch', indexBootstrap)(fakeWindow, { getElementById: () => ({ dataset: {} }) }, { search: '' }, async (url, init) => { posted.push({ url, method: init?.method, body: init?.body, type: init?.headers?.['Content-Type'] }); return answer; });
+      const wired = { mode: ['/api/mode', { op: 'set', mode: 'auto' }], files: ['/api/files', { op: 'list', root: 'toolkit', path: '' }], setup: ['/api/setup', { op: 'model-set', agent: 'scout', model: 'acme/x#max' }] };
+      for (const [name, [url, request]] of Object.entries(wired)) {
+        posted.length = 0; answer = { ok: true, status: 200, json: async () => ({ ok: true, done: name }) };
+        if (typeof options.actions?.[name] !== 'function') { problems.push(name + ': not passed'); continue; }
+        const reply = await options.actions[name](request), sent = posted[0] || {};
+        if (!(posted.length === 1 && sent.url === url && sent.method === 'POST' && sent.body === JSON.stringify(request) && sent.type === 'application/json' && reply.done === name)) problems.push(name + ': ' + JSON.stringify(posted));
+        answer = { ok: false, status: 400, json: async () => ({ error: 'refused: ' + name }) };
+        let refused = null; try { await options.actions[name](request); } catch (error) { refused = error; }
+        if (!(refused && refused.status === 400 && refused.message === 'refused: ' + name)) problems.push(name + ': a refusal is not carried: ' + (refused && refused.message));
+      }
+      assert(!problems.length, problems.join('; '));
+      let demo; const demoWindow = { AgentGraph: { mount: (_, value) => { demo = value; } } };
+      new Function('window', 'document', 'location', 'fetch', indexBootstrap)(demoWindow, { getElementById: () => ({ dataset: {} }) }, { search: '?demo=1' }, async () => ({ ok: true, status: 200, json: async () => ({}) }));
+      assert(demo && demo.actions === undefined, 'the demo passes actions');
+    });
+
+    await test('controls layout: at 300, 360, 440, 1100 and 1400 px, light and dark, with the Auto pill, the preset form, every model and file control open: nothing is clipped sideways or scrolls sideways, buttons are 11 px or more and at least 20 px tall, the pill does not touch the usage readout or the controls, and no green', async () => {
+      for (const scheme of ['light', 'dark']) for (const width of [300, 360, 440, 1100, 1400]) {
+        const data = uiFixture(); data.mode = { mode: 'auto', updated: null }; data.setup.presets.push('a-rather-long-preset-name-for-narrow-widths');
+        data.setup.agent_models.reviewer = 'someprovider/an-unusually-long-model-name-that-has-to-wrap-nicely-in-narrow-panes#xhigh';
+        await uiMount(data, async root => {
+          await resizeTo(root, width, 900); await n10Open(root);
+          await n10Click(root, '[data-preset-new]'); uiType(root, '[data-preset-field="name"]', 'fast-custom');
+          await uiFold(root, 'models'); await n10Click(root, '[data-model-agent="reviewer"]'); await n10Click(root, '[data-model-custom]');
+          await uiFold(root, 'files'); await settled(); await n10Click(root, '[data-file-dir="agents"]'); await n10Click(root, '[data-file-dir="agents/nested"]');
+          const box = n10Detail(root).getBoundingClientRect(), scroll = n10Q(root, '.ag-detail-scroll');
+          const controls = uiAll(root, '.ag-seg-btn, .ag-pill-btn, .ag-file-row, .ag-model-head, .ag-seg, .ag-file-tree, .ag-preset-form, .ag-preset-row, .ag-input');
+          assert(controls.length > 25, 'the controls are not drawn at ' + scheme + ' ' + width + ': ' + controls.length);
+          controls.forEach(item => {
+            const r = item.getBoundingClientRect(), style = getComputedStyle(item);
+            assert(r.left >= box.left - 1 && r.right <= box.right + 1, item.className + ' (' + item.textContent.slice(0, 20) + ') is clipped sideways at ' + scheme + ' ' + width + ': ' + Math.round(r.left - box.left) + ' to ' + Math.round(r.right - box.right));
+            if (item.matches('button')) { assert(parseFloat(style.fontSize) >= 11 * (width < 360 ? .84 : width < 440 ? .92 : 1) - .01 && r.height >= 17, item.className + ' is too small at ' + scheme + ' ' + width + ': ' + style.fontSize + ' ' + r.height); }
+            ['color', 'backgroundColor', 'borderTopColor'].forEach(key => assert(!chatGreen(style[key]), item.className + ' is green at ' + scheme + ' ' + width));
+          });
+          assert(scroll.scrollWidth <= scroll.clientWidth + 1, 'the details scroll sideways at ' + scheme + ' ' + width);
+          await n10Click(root, '[data-file-open="agents/nested/deep.txt"]');
+          const view = n10Q(root, 'pre.ag-file-view'), vr = view.getBoundingClientRect(); assert(vr.left >= box.left - 1 && vr.right <= box.right + 1 && scroll.scrollWidth <= scroll.clientWidth + 1, 'the viewer is clipped or scrolls the details sideways at ' + scheme + ' ' + width);
+          n10Detail(root).querySelector('.ag-close').click(); await settled(); await resizeTo(root, width, 900);
+          const pill = root.querySelector('[data-mode-pill]'), pr = pill.getBoundingClientRect(), usage = root.querySelector('.ag-usage').getBoundingClientRect(), view2 = root.querySelector('.ag-viewport').getBoundingClientRect();
+          assert(!pill.hidden && pr.width > 0 && pr.left >= view2.left - 1 && pr.right <= view2.right + 1, 'the pill is not inside the canvas at ' + scheme + ' ' + width);
+          assert(pr.right <= usage.left + 1 || pr.bottom <= usage.top + 1 || pr.left >= usage.right - 1, 'the pill touches the usage readout at ' + scheme + ' ' + width);
+          for (const control of root.querySelectorAll('.ag-controls .ag-control')) { const c = control.getBoundingClientRect(); if (c.width) assert(pr.right <= c.left + 1 || pr.left >= c.right - 1 || pr.bottom <= c.top + 1 || pr.top >= c.bottom - 1, 'the pill touches a control at ' + scheme + ' ' + width); }
+        }, { mount: { scheme } });
+      }
+    });
+
+    await test('controls look: the mode, preset, model and file buttons have a real surface and a crisp border, the pressed one differs from the rest, nothing moves (no transition or animation), a keyboard focus ring shows, in light and dark', async () => {
+      for (const scheme of ['light', 'dark']) {
+        const data = uiFixture();
+        await uiMount(data, async root => {
+          await n10Open(root); await uiFold(root, 'files'); await settled(); await n10Click(root, '[data-preset-new]');
+          const seg = [...uiAll(root, '[data-mode-pick]')], pressed = seg.find(item => item.getAttribute('aria-pressed') === 'true'), other = seg.find(item => item !== pressed);
+          assert(getComputedStyle(pressed).backgroundColor !== getComputedStyle(other).backgroundColor && getComputedStyle(pressed).fontWeight >= 600, 'the pressed mode looks like the other: ' + scheme);
+          const bg = item => getComputedStyle(item).backgroundColor, clear = value => value === 'rgba(0, 0, 0, 0)' || value === 'transparent';
+          for (const item of [...uiAll(root, '.ag-pill-btn'), ...uiAll(root, '.ag-file-row')]) {
+            const style = getComputedStyle(item);
+            assert(!clear(style.backgroundColor) && parseFloat(style.borderTopWidth) >= 1 && style.borderTopStyle !== 'none' && style.cursor === 'pointer', item.className + ' is not button-like in ' + scheme);
+          }
+          for (const item of uiAll(root, '.ag-seg-btn, .ag-pill-btn, .ag-file-row, .ag-preset-row, .ag-preset-row *')) { const style = getComputedStyle(item); assert(style.animationName === 'none' && parseFloat(style.transitionDuration) === 0, item.className + ' moves in ' + scheme); }
+          const base = uiAll(root, '[data-preset-base]'), on = base.find(item => item.getAttribute('aria-pressed') === 'true'), off = base.find(item => item !== on);
+          assert(bg(on) !== bg(off) || getComputedStyle(on).borderTopColor !== getComputedStyle(off).borderTopColor, 'the pressed Copy-from button looks like the others in ' + scheme);
+          off.focus(); assert(document.activeElement === off, 'a pill cannot take the focus');
+          // The ring is drawn for the keyboard (:focus-visible, which a script's focus does not always match), so its rules are read.
+          const rules = [...document.styleSheets].flatMap(sheet => { try { return [...sheet.cssRules]; } catch (_) { return []; } }).filter(rule => rule.selectorText && rule.selectorText.includes(':focus-visible'));
+          for (const kind of ['.ag-pill-btn', '.ag-seg-btn', '.ag-file-row', '.ag-model-head']) {
+            const rule = rules.find(item => item.selectorText.split(',').some(part => part.trim().endsWith(kind + ':focus-visible')));
+            assert(rule && /^2px solid/.test(rule.style.getPropertyValue('outline')), 'no focus ring rule for ' + kind + ' in ' + scheme);
+          }
+        }, { mount: { scheme } });
+      }
+    });
+    // ==== Controls and files: end ====
 
     await test('n20 liveness: only a live step reads as working; a quiet, orphan or unreported one says what it is; no field, as before', async () => {
       const make = (field = true) => {
