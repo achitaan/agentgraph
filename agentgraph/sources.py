@@ -513,13 +513,18 @@ _CACHE_COLUMNS = ("tokens_cache_read", "tokens_cache_write")
 
 def _session(row: tuple) -> Session:
     (sid, parent, agent, model, title, directory, cost, tin, tout, created, updated, busy, idle, *cached) = row
-    model_name, effort = "", ""
+    model_name, effort, model_spec = "", "", ""
     if model:
         try:
             data = json.loads(model) if isinstance(model, str) else model
             if isinstance(data, dict):
-                model_name = pretty_model(data["id"]) if data.get("id") else ""
+                mid = data.get("id")
+                provider = data.get("providerID")
+                model_name = pretty_model(mid) if isinstance(mid, str) and mid else ""
                 effort = str(data.get("variant") or "")
+                if isinstance(mid, str) and mid:
+                    base_spec = f"{provider}/{mid}" if isinstance(provider, str) and provider else mid
+                    model_spec = f"{base_spec}#{effort}" if effort else base_spec
         except Exception:  # noqa: BLE001
             pass
     return Session(
@@ -538,6 +543,7 @@ def _session(row: tuple) -> Session:
         tokens_in=int(_num(tin) + sum(_num(value) for value in cached)),
         tokens_out=int(_num(tout)),
         directory=_str(directory),
+        model_spec=model_spec,
     )
 
 

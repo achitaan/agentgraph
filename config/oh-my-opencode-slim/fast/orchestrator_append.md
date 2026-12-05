@@ -4,7 +4,7 @@ This is the **fast preset**: Fast-tier (not Ultrafast) Sol models and normal-spe
 
 | Agent | Model | Use for |
 |---|---|---|
-| you (Chief of Staff) | Fable 5.2 High | Plan, split, dispatch, reconcile, verify |
+| you (Chief of Staff) | active chat model (preset default: Fable 5.2 High) | Plan, split, dispatch, reconcile, verify |
 | @impl-openai (3 slots) | GPT-6.2 Sol Fast High | Default: any bounded, well-specified code |
 | @impl-claude (2 slots) | Opus 5.5 High | Big (4+ files, 200+ lines), cross-module, or open-design work |
 | @impl-hard | Opus 5.5 High | Genuinely difficult implementations, subtle refactors, bugs that survive 2+ attempts |

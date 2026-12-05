@@ -4,7 +4,7 @@ This is the **ultra-fast preset**. The global `AGENTS.md` and any skill text may
 
 | Agent | Model | Use for |
 |---|---|---|
-| you (Chief of Staff) | Opus 5.5 High | Plan, split, dispatch, reconcile, verify |
+| you (Chief of Staff) | active chat model (preset default: Opus 5.5 High) | Plan, split, dispatch, reconcile, verify |
 | @impl-openai (3 slots) | GPT-6.1 Sol Ultrafast High | Default: any bounded, well-specified code |
 | @impl-claude (2 slots) | Opus 5.5 High | Big (4+ files, 200+ lines), cross-module, open-design, AND hard subtle changes |
 | @impl-hard | Haiku 5.5 High | Optional bounded root-cause probing. NOT a stronger tier than @impl-claude |

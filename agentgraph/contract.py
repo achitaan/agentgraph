@@ -131,6 +131,7 @@ class Session:
     context: int | None = None  # tokens in the context window at the last model call
     idle_since: float | None = None  # unix seconds the session last went idle; None while busy or never recorded
     wear: dict | None = None  # root session only: context window use and how often it was summarized
+    model_spec: str = ""  # raw "provider/model#variant" from OpenCode's session_v2.model when recorded
 
 
 @dataclass

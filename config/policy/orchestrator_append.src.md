@@ -23,7 +23,7 @@ This is the **ultra-fast preset**. The global `AGENTS.md` and any skill text may
 | Agent | Model | Use for |
 |---|---|---|
 <!-- only: fast -->
-| you (Chief of Staff) | Fable 5.2 High | Plan, split, dispatch, reconcile, verify |
+| you (Chief of Staff) | active chat model (preset default: Fable 5.2 High) | Plan, split, dispatch, reconcile, verify |
 | @impl-openai (3 slots) | GPT-6.2 Sol Fast High | Default: any bounded, well-specified code |
 | @impl-claude (2 slots) | Opus 5.5 High | Big (4+ files, 200+ lines), cross-module, or open-design work |
 | @impl-hard | Opus 5.5 High | Genuinely difficult implementations, subtle refactors, bugs that survive 2+ attempts |
@@ -37,7 +37,7 @@ This is the **ultra-fast preset**. The global `AGENTS.md` and any skill text may
 | council | Sonnet 5.5 Medium synthesizer; seats `sonnet` (Sonnet 5.5), `sol` (GPT-6.2 Sol Fast), `carbon` (Gemini 4 Carbon) | Only when the user asks for diverse ideas or for high-stakes decisions |
 <!-- end -->
 <!-- only: normal -->
-| you (Chief of Staff) | Fable 5.2 High | Plan, split, dispatch, reconcile, verify |
+| you (Chief of Staff) | active chat model (preset default: Fable 5.2 High) | Plan, split, dispatch, reconcile, verify |
 | @impl-openai (3 slots) | Sonnet 5.5 High | Default implementer: any bounded, well-specified code. The name is historical; it runs a Claude model here, as agent names are the same in every preset |
 | @impl-claude (2 slots) | Opus 5.5 High | Big (4+ files, 200+ lines), cross-module, or open-design work |
 | @impl-hard | Opus 5.5 High | When a lane is tough: genuinely difficult implementations, subtle refactors, a bug that survives 2+ attempts |
@@ -51,7 +51,7 @@ This is the **ultra-fast preset**. The global `AGENTS.md` and any skill text may
 | council | Sonnet 5.5 Medium synthesizer; seats `sonnet` (Sonnet 5.5), `sol` (GPT-6.2 Sol Fast), `carbon` (Gemini 4 Carbon) | Only when the user asks for diverse ideas or for high-stakes decisions |
 <!-- end -->
 <!-- only: ultra-fast -->
-| you (Chief of Staff) | Opus 5.5 High | Plan, split, dispatch, reconcile, verify |
+| you (Chief of Staff) | active chat model (preset default: Opus 5.5 High) | Plan, split, dispatch, reconcile, verify |
 | @impl-openai (3 slots) | GPT-6.1 Sol Ultrafast High | Default: any bounded, well-specified code |
 | @impl-claude (2 slots) | Opus 5.5 High | Big (4+ files, 200+ lines), cross-module, open-design, AND hard subtle changes |
 | @impl-hard | Haiku 5.5 High | Optional bounded root-cause probing. NOT a stronger tier than @impl-claude |

@@ -9669,6 +9669,20 @@
       });
     });
 
+    await test('controls models 1b: when a chat session overrides the preset model (session_model), the dropdown shows the live model with a note and Save to preset persists it', async () => {
+      const data = uiFixture();
+      const orch = data.agents.find(item => item.name === 'orchestrator');
+      orch.model = 'Gemini 4 Neon'; orch.effort = 'xhigh'; orch.session_model = 'google/gemini-4-neon#xhigh';
+      data.setup.agent_models.orchestrator = MODEL_SPECS[0];
+      await uiMount(data, async (root, fakes) => {
+        open(root, 'orchestrator'); await settled();
+        assert(uiLabel(root, '[data-model-toggle="orchestrator"] .ag-model-trigger-label') === 'Gemini 4 Neon · xhigh', 'live model not on trigger');
+        assert(/In this chat · preset default: Sonnet 5\.5 · high/.test(uiLabel(root, '[data-model-override]')), 'override note missing');
+        await n10Click(root, '[data-model-sync="orchestrator"]');
+        assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'model-set', agent: 'orchestrator', model: 'google/gemini-4-neon#xhigh' }]), 'sync call: ' + JSON.stringify(fakes.setup.calls));
+      });
+    });
+
     await test('controls models 2: no Model section for an agent the preset does not list (no models either), under an override, with no setup action, or in 3D (dropdown opens to read, picking a model is refused)', async () => {
       const unlisted = uiFixture(); unlisted.agents.find(item => item.name === 'impl-hard').model = '';
       await uiMount(unlisted, async root => { open(root, 'impl-hard'); await settled(); assert(!n10Q(root, '[data-agent-models]'), 'a Model section for an agent with no model that the preset does not list'); });

@@ -3962,28 +3962,42 @@
       }
       return wrap;
     }
-    // On an agent's details: one compact dropdown button showing only its current model until clicked.
+    // On an agent's details: one compact dropdown button showing its live model (or preset model) until clicked.
     function modelSection(agent) {
       const setup = setupOf(); if (!setup || !setupAction || setup.override) return;
-      const own = agentModelOf(setup, agent.name), list = modelList(setup, '');
-      const current = own || (list.length && typeof agent.model === 'string' ? agent.model : '');
-      if (!current) return;
+      const presetSpec = agentModelOf(setup, agent.name), list = modelList(setup, '');
+      const liveSpec = typeof agent.session_model === 'string' ? agent.session_model : '';
+      const overridden = Boolean(liveSpec && presetSpec && liveSpec !== presetSpec);
+      const shown = liveSpec || presetSpec || (list.length && typeof agent.model === 'string' ? agent.model : '');
+      if (!shown) return;
       const item = el('section', 'ag-detail-section ag-model-section'), where = 'model:' + agent.name;
       const open = modelCardOpen === agent.name;
       item.dataset.agentModels = agent.name;
-      const trigger = setupButton('', { modelToggle: agent.name, modelCurrent: current }, () => {
+      const trigger = setupButton('', { modelToggle: agent.name, modelCurrent: shown }, () => {
         modelCardOpen = open ? '' : agent.name; forceDetail();
         detailScroll.querySelector('[data-model-toggle]')?.focus({ preventScroll: true });
       }, 'ag-model-head ag-model-trigger');
       trigger.setAttribute('aria-expanded', String(open));
       trigger.setAttribute('aria-haspopup', 'listbox');
-      trigger.title = current;
-      trigger.append(el('span', 'ag-model-trigger-label', shortModelLabel(current) || current), el('span', 'ag-file-chev', open ? '▴' : '▾'));
+      trigger.title = shown;
+      trigger.append(el('span', 'ag-model-trigger-label', shortModelLabel(shown) || shown), el('span', 'ag-file-chev', open ? '▴' : '▾'));
       item.append(el('h3', '', 'Model'), trigger);
-      if (open) item.append(modelPills(agent.name, current, modelList(setup, current), where));
+      if (overridden) {
+        const note = el('p', 'ag-wear-fact ag-model-override', 'In this chat · preset default: ' + (shortModelLabel(presetSpec) || presetSpec));
+        note.dataset.modelOverride = liveSpec;
+        if (MODEL_SPEC.test(liveSpec)) {
+          note.append(' ', setupButton('Save to preset', { modelSync: agent.name }, () => modelSet(agent.name, liveSpec, where, presetSpec), 'ag-text-button'));
+        }
+        item.append(note);
+      }
+      if (open) {
+        const choices = modelList(setup, presetSpec || shown);
+        if (liveSpec && !choices.includes(liveSpec)) choices.unshift(liveSpec);
+        item.append(modelPills(agent.name, presetSpec || shown, choices, where));
+      }
       setupSaid(item, where); detailScroll.append(item);
     }
-    // In the run details: every agent of the active preset with its model; an agent opens to its buttons.
+    // In the run details: every agent of the active preset with its model; an agent opens to its dropdown choices.
     function renderModelsFold() {
       const setup = setupOf(); if (!setup || !setupAction || setup.override) return;
       const entries = Object.entries(setup.agent_models && typeof setup.agent_models === 'object' ? setup.agent_models : {}).filter(([name, model]) => name && typeof model === 'string' && model).slice(0, LIST_LIMIT);
@@ -3992,14 +4006,21 @@
         entries.forEach(([name, model]) => {
           const row = el('div', 'ag-model-row'), open = modelOpen === name, where = 'models:' + name;
           row.dataset.modelRow = name;
+          const liveAgent = snapshot?.agents?.find(item => item.name === name);
+          const liveSpec = typeof liveAgent?.session_model === 'string' && liveAgent.session_model !== model ? liveAgent.session_model : '';
           const head = setupButton('', { modelAgent: name }, () => {
             modelOpen = open ? '' : name; forceDetail();
             [...detailScroll.querySelectorAll('[data-model-agent]')].find(item => item.dataset.modelAgent === name)?.focus({ preventScroll: true });
           }, 'ag-model-head');
-          head.setAttribute('aria-expanded', String(open)); head.title = model;
-          head.append(el('span', 'ag-file-chev', open ? '▾' : '▸'), el('span', 'ag-model-agent-name', name), el('span', 'ag-model-now', shortModelLabel(model) || model));
+          head.setAttribute('aria-expanded', String(open)); head.title = liveSpec || model;
+          head.append(el('span', 'ag-file-chev', open ? '▾' : '▸'), el('span', 'ag-model-agent-name', name), el('span', 'ag-model-now', liveSpec ? (shortModelLabel(liveSpec) || liveSpec) + ' · chat' : (shortModelLabel(model) || model)));
           row.append(head);
-          if (open) row.append(modelPills(name, model, modelList(setup, model), where));
+          if (open) {
+            if (liveSpec) row.append(el('p', 'ag-wear-fact ag-model-override', 'In this chat · preset default: ' + (shortModelLabel(model) || model)));
+            const choices = modelList(setup, model);
+            if (liveSpec && !choices.includes(liveSpec)) choices.unshift(liveSpec);
+            row.append(modelPills(name, model, choices, where));
+          }
           setupSaid(row, where);
           body.append(row);
         });

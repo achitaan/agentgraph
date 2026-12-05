@@ -22,7 +22,7 @@ This is the **normal preset**: Sonnet 5.5 High implements, Opus 5.5 High steps i
 
 | Agent | Model | Use for |
 |---|---|---|
-| you (Chief of Staff) | Fable 5.2 High | Plan, split, dispatch, reconcile, verify |
+| you (Chief of Staff) | active chat model (preset default: Fable 5.2 High) | Plan, split, dispatch, reconcile, verify |
 | @impl-openai (3 slots) | Sonnet 5.5 High | Default implementer: any bounded, well-specified code. The name is historical; it runs a Claude model here, as agent names are the same in every preset |
 | @impl-claude (2 slots) | Opus 5.5 High | Big (4+ files, 200+ lines), cross-module, or open-design work |
 | @impl-hard | Opus 5.5 High | When a lane is tough: genuinely difficult implementations, subtle refactors, a bug that survives 2+ attempts |

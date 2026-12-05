@@ -555,6 +555,15 @@ class SnapshotDocumentTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in row["sessions"]], ["new", "old"])
         self.assertEqual(doc["root"]["title"], "<script>untrusted text</script>")
 
+    def test_root_session_model_override_replaces_preset_display(self):
+        root = Session("root", None, "orchestrator", "chat", "Gemini 4 Neon", "xhigh", True, 1, 90,
+                       model_spec="google/gemini-4-neon#xhigh")
+        snap = Snapshot(100, roster=[Agent("orchestrator", "Claude Fable 5.2", "high", "hub")], root=root)
+        doc = snapshot_json.snapshot_document(snap, "live")
+        orch = next(a for a in doc["agents"] if a["name"] == "orchestrator")
+        self.assertEqual((orch["model"], orch["effort"], orch["session_model"]),
+                         ("Gemini 4 Neon", "xhigh", "google/gemini-4-neon#xhigh"))
+
     def test_escalation_busy_waves_and_diagnostics(self):
         snap = demo_snapshot(1000)
         # oracle has only a finished session and graph nodes once it leaves the

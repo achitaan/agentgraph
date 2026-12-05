@@ -596,10 +596,15 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
             model, effort = (related[0].model, related[0].effort) if related else ("", "")
             agent = Agent(name, model or "", effort or "", shape.group_of(name), contract.POOL.get(name))
         group = "hub" if name == root_name else shape.group_of(name or "")
+        # When the watched chat overrode its preset model (e.g. via the chat model picker), show its live model and effort.
+        live = root if name == root_name and root is not None and root.model else None
+        shown_model = live.model if live is not None else agent.model
+        shown_effort = live.effort if live is not None else agent.effort
         # A root agent the roster does not list (OpenCode's own `build` or `plan`) is not filtered
         # by the plugin, so it may load every skill; any other agent keeps its roster list.
         grouped[group].append({
-            "name": name, "group": group, "model": agent.model, "effort": agent.effort,
+            "name": name, "group": group, "model": shown_model, "effort": shown_effort,
+            **({"session_model": live.model_spec} if live is not None and live.model_spec else {}),
             "pool": shape.pool(name, agent.pool), "configured": configured,
             "skills": ["*"] if name == root_name and not configured else list(agent.skills), "about": shape.about(name),
             "team": contract.team_of(name or ""), "parent": shape.parent_of(name or "", names),
