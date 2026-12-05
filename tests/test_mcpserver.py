@@ -144,7 +144,8 @@ class ReadOnlyAndRoot(unittest.TestCase):
             link = False
         self.assertEqual(mcpserver.project_dir(None, root=self.root), self.root)
         self.assertEqual(mcpserver.project_dir(str(self.root / "sub"), root=self.root), self.root / "sub")
-        outside = [str(self.base / "sibling"), str(self.root / ".." / "sibling"), str(self.root / "sub" / ".." / ".." / "out"), "/"]
+        self.assertEqual(mcpserver.project_dir("sub", root=self.root), self.root / "sub")
+        outside = [str(self.base / "sibling"), str(self.root / ".." / "sibling"), "../sibling", str(self.root / "sub" / ".." / ".." / "out"), "/"]
         if link:
             outside.append(str(self.root / "link"))
         for given in outside:

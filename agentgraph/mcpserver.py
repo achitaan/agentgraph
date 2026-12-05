@@ -135,7 +135,11 @@ def project_dir(given=None, env=None, root: Path | None = None) -> Path:
     env = os.environ if env is None else env
     if root is not None:
         root = Path(root).expanduser().resolve()
-        folder = _inside(Path(given), root, "project folder") if given else root
+        if given:
+            raw = Path(given).expanduser()
+            folder = _inside(raw if raw.is_absolute() else root / raw, root, "project folder")
+        else:
+            folder = root
     else:
         folder = Path(given or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()).expanduser()
     if not folder.is_dir():

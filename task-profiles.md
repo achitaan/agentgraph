@@ -67,7 +67,7 @@ an implementer asked to change UI reports design questions under `Discovered`.
 
 **Researcher.** Bound the question and the source scope. Separate supported
 findings, assumptions and unresolved questions. When a published technique could
-change a choice, follow the personal toolkit's paper-research notes (not shipped here). Do not search when
+change a choice, check the primary source and compare its assumptions against the project. Do not search when
 the project's own evidence already settles it. Distinguish a proof from numerical
 evidence. A read-only worker returns a report; the orchestrator saves it as the
 node's artifact.
