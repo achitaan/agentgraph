@@ -193,7 +193,51 @@ def demo_setup() -> dict:
             "saved": [{"name": "cheap-week", "saved": "2026-11-12T09:30:00Z", "preset": "fast", "rev": "0123456789abcdef"},
                       {"name": "full-power", "saved": "2026-11-18T16:05:00Z", "preset": "normal",
                        "rev": "fedcba9876543210"}],
-            "undo": None}
+            "undo": None,
+            "models": ["anthropic/claude-sonnet-4-5#high", "anthropic/claude-haiku-4-5", "openai/gpt-5.1#medium",
+                       "google/gemini-2.5-pro"],
+            "agent_models": {"orchestrator": "anthropic/claude-sonnet-4-5#high", "explorer": "anthropic/claude-haiku-4-5",
+                             "fixer": "openai/gpt-5.1#medium", "oracle": "google/gemini-2.5-pro"}}
+
+
+def demo_mode() -> dict:
+    """The snapshot's `mode` object for the demo: Ask, as a fresh install has it; no file is read."""
+    return {"mode": "ask", "updated": None}
+
+
+_DEMO_TREE = {
+    "toolkit": {"": [("dir", "docs"), ("dir", "skills"), ("dir", "structure"), ("file", "README.md", 1200)],
+                "docs": [("file", "overview.md", 800)], "skills": [], "structure": []},
+    "project": {"": [("dir", "src"), ("dir", "tests"), ("file", "README.md", 640), ("file", "pyproject.toml", 310)],
+                "src": [("file", "api.py", 2100), ("file", "limits.py", 900)], "tests": [("file", "test_limits.py", 700)]},
+}
+_DEMO_TEXT = "Sample file for the demo.\nNothing here is read from your disk.\n"
+
+
+def demo_files(op: str, root: str, path: str = "") -> dict:
+    """What `filesview` answers for the demo: a small fixed tree for each root; no file is read."""
+    from .filesview import FilesError, LABELS
+    tree = _DEMO_TREE.get(root)
+    if tree is None:
+        raise FilesError('the root must be "toolkit" or "project"')
+    folder = "/".join(part for part in path.split("/") if part not in ("", "."))
+    if op == "list":
+        if folder not in tree:
+            raise FilesError("there is no such folder", 404)
+        entries = []
+        for item in tree[folder]:
+            name = item[1]
+            entry = {"name": name, "path": f"{folder}/{name}" if folder else name, "kind": item[0]}
+            if item[0] == "file":
+                entry["size"] = item[2]
+            entries.append(entry)
+        return {"ok": True, "root": root, "path": folder, "label": LABELS[root], "entries": entries, "truncated": False}
+    parent, _, name = folder.rpartition("/")
+    for item in tree.get(parent, []):
+        if item[0] == "file" and item[1] == name:
+            return {"ok": True, "root": root, "path": folder, "size": len(_DEMO_TEXT), "truncated": False,
+                    "text": _DEMO_TEXT}
+    raise FilesError("there is no such file", 404)
 
 
 def demo_spend(document: dict) -> dict:

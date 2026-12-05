@@ -15,9 +15,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
-from . import (agentfiles, blocksapi, chatfeed, flowcommands, flowrun, improve, loopapi, mcpview, osfs, outputs, roster, setups, sidechat,
+from . import (agentfiles, blocksapi, chatfeed, filesview, flowcommands, flowrun, improve, loopapi, mcpview, mode as modefile, osfs, outputs, roster, setups, sidechat,
                skillfiles, skillset, spend, structure, teams)
-from .demo import demo_activity, demo_flows, demo_loop_reads, demo_loops, demo_run, demo_setup, demo_sidechat, demo_snapshot, demo_spend
+from .demo import demo_activity, demo_flows, demo_loop_reads, demo_loops, demo_files, demo_mode, demo_run, demo_setup, demo_sidechat, demo_snapshot, demo_spend
 from .snapshot_json import (ledger_home, learning_document, live_activity, live_loop_reads, load_structure,
                             skills_document, snapshot_document)
 from .sources import DB_PATH, ORCHESTRATION_GRAPH_DIR, build_snapshot, find_graph_dir
@@ -37,6 +37,10 @@ _OUTPUT_PATH = "/api/output"  # a step's output: read, write (undoable), restore
 _OUTPUT_BODY_LIMIT = 12 * outputs.TEXT_LIMIT + 16384  # an output's text as escaped JSON
 _SETUP_PATH = "/api/setup"  # the default preset and saved setups: switch, save, restore, undo, remove (agentgraph.setups)
 _SETUP_BODY_LIMIT = 4096
+_MODE_PATH = "/api/mode"  # Auto / Ask execution mode: show or set (agentgraph.mode)
+_MODE_BODY_LIMIT = 1024
+_FILES_PATH = "/api/files"  # read-only: list a folder or read a text file of the toolkit or the project (agentgraph.filesview)
+_FILES_BODY_LIMIT = 4096
 _SPEND_PATH = "/api/spend"  # the project's spend limit: set or remove (agentgraph.spend)
 _SPEND_BODY_LIMIT = 4096
 _IMPROVE_PATH = "/api/improve"  # improvement proposals: GET list or one, POST approve|reject|reopen|revert (agentgraph.improve)
@@ -49,7 +53,7 @@ _BLOCKS_PATH = "/api/blocks"  # GET: every flow with its saved blocks, and the n
 _BLOCKS_RUN_PATH = "/api/blocks/run"  # GET only: one blocks run with every step
 _BLOCKS_BODY_LIMIT = 12 * 20000 + 262144  # a goal as escaped JSON, and a body of blocks
 _POSTS = (_FLOW_PATH, _SKILLS_PATH, _ROSTER_PATH, _SKILLFILE_PATH, _TEAM_PATH, _OUTPUT_PATH, _SETUP_PATH, _SPEND_PATH,
-          _LOOP_PATH)
+          _LOOP_PATH, _MODE_PATH, _FILES_PATH)
 _LOOPBACK = frozenset({"127.0.0.1", "::1"})
 _FLOW_BODY_LIMIT = 32768  # an instruction of 2000 characters, each up to 12 bytes as escaped JSON (and a goal of 4000)
 # A write from a view that has not seen a later change (stale-contract.md): every op that names an existing thing
@@ -98,6 +102,7 @@ def make_server(
     opencode_dir: Path | None = None, ledger_root: Path | None = None, commands_dir: Path | None = None,
     sessions_db: Path | None = None, setups_dir: Path | None = None, improve_config_root: Path | None = None,
     loops_project: Path | None = None, loop_scratch: Path | None = None, loop_executor_spec: dict | None = None,
+    mode_file: Path | None = None, toolkit_dir: Path | None = None,
 ) -> ThreadingHTTPServer:
     """Bind a server; the caller is responsible for running and closing it.
     `structure_dir` is the folder `POST /api/structure/flow` edits (default: the
@@ -233,7 +238,7 @@ def make_server(
             handler = {_SKILLS_PATH: self._skills, _ROSTER_PATH: self._roster, _SKILLFILE_PATH: self._skillfile,
                        _TEAM_PATH: self._team, _OUTPUT_PATH: self._output, _SETUP_PATH: self._setup,
                        _SPEND_PATH: self._spend, _IMPROVE_PATH: self._improve_post, _LOOP_PATH: self._loop_post,
-                       _BLOCKS_PATH: self._blocks_post}.get(target)
+                       _BLOCKS_PATH: self._blocks_post, _MODE_PATH: self._mode, _FILES_PATH: self._files}.get(target)
             if handler is not None:
                 handler()
                 return
@@ -548,12 +553,16 @@ def make_server(
             request = self._request("the setups", _SETUP_BODY_LIMIT, {
                 "preset-switch": ({"op", "name"}, {"op", "name"}, {}),
                 "preset-restore": ({"op", "record"}, {"op", "record"}, {}),
+                "preset-add": ({"op", "name", "base"}, {"op", "name", "base"}, {}),
+                "preset-remove": ({"op", "name"}, {"op", "name"}, {}),
+                "model-set": ({"op", "agent", "model"}, {"op", "agent", "model", "preset"}, {}),
                 "save": ({"op", "name"}, {"op", "name", "replace"}, {"replace": bool}, EXPECT),
                 "restore": ({"op", "name"}, {"op", "name"}, {}, EXPECT),
                 "undo": ({"op", "record"}, {"op", "record"}, {}),
                 "remove": ({"op", "name"}, {"op", "name"}, {}, EXPECT)},
                 '{"op": "preset-switch"|"restore"|"remove", "name"}, {"op": "save", "name"} (with an optional '
-                '"replace": true), {"op": "preset-restore"|"undo", "record"}; save, restore and remove with an '
+                '"replace": true), {"op": "preset-restore"|"undo", "record"}, {"op": "preset-add", "name", "base"}, '
+                '{"op": "preset-remove", "name"}, {"op": "model-set", "agent", "model"} (with an optional "preset"); save, restore and remove with an '
                 'optional "expect": rev')
             if request is None:
                 return
@@ -567,6 +576,13 @@ def make_server(
                     return setups.restore_preset(request["record"], **where)
                 if op == "undo":
                     return setups.undo(request["record"], **where)
+                if op == "preset-add":
+                    return setups.preset_add(request["name"], request["base"], **where)
+                if op == "preset-remove":
+                    return setups.preset_remove(request["name"], **where)
+                if op == "model-set":
+                    return setups.set_model(request["agent"], request["model"], preset=request.get("preset"),
+                                            **where)
                 if op == "save":
                     return setups.save(request["name"], replace=request.get("replace", False),
                                        expect=request.get("expect"), **where)
@@ -574,6 +590,54 @@ def make_server(
                                                                               expect=request.get("expect"), **where)
 
             self._answer(run, setups.SetupError)
+
+        def _mode(self):
+            # {"op": "show"} or {"op": "set", "mode": "auto"|"ask"} (agentgraph.mode); the agents read it on their next turn.
+            request = self._json_body("the mode", _MODE_BODY_LIMIT)
+            if request is None:
+                return
+            op = request.get("op") if isinstance(request, dict) else None
+            valid = (op == "show" and set(request) == {"op"}) or (
+                op == "set" and set(request) == {"op", "mode"} and request["mode"] in modefile.MODES)
+            if not valid:
+                self._refuse(400, 'expected {"op": "show"} or {"op": "set", "mode": "auto"|"ask"}')
+                return
+            if demo:
+                if op == "set":
+                    self._refuse(403, "the demo cannot change the mode")
+                else:
+                    self._reply(200, "application/json", json.dumps({"ok": True, **demo_mode()}).encode("utf-8"))
+                return
+            try:
+                answer = modefile.set_mode(request["mode"], mode_file) if op == "set" else {
+                    "ok": True, **modefile.read_mode(mode_file)}
+            except modefile.ModeError as exc:
+                self._refuse(400, str(exc))
+                return
+            self._reply(200, "application/json", json.dumps(answer).encode("utf-8"))
+
+        def _files(self):
+            # {"op": "list"|"read", "root": "toolkit"|"project", "path"}: read only (agentgraph.filesview).
+            request = self._json_body("the files", _FILES_BODY_LIMIT)
+            if request is None:
+                return
+            valid = (isinstance(request, dict) and request.get("op") in ("list", "read")
+                     and {"op", "root"} <= set(request) <= {"op", "root", "path"}
+                     and request["root"] in ("toolkit", "project") and isinstance(request.get("path", ""), str))
+            if not valid:
+                self._refuse(400, 'expected {"op": "list"|"read", "root": "toolkit"|"project", "path": text}')
+                return
+            try:
+                if demo:
+                    answer = demo_files(request["op"], request["root"], request.get("path", ""))
+                else:
+                    answer = filesview.run(request["op"], request["root"], request.get("path", ""),
+                                           toolkit_root=toolkit_dir,
+                                           project_root=cwd if cwd is not None else Path.cwd())
+            except filesview.FilesError as exc:
+                self._refuse(exc.status if exc.status in (400, 403, 404) else 400, str(exc))
+                return
+            self._reply(200, "application/json", json.dumps(answer).encode("utf-8"))
 
         def _spend(self):
             # Keep, change or remove the project's spend limit (agentgraph.spend); nothing is enforced by it.
@@ -782,6 +846,7 @@ def make_server(
                 if use_demo:
                     document["structure"]["flows"] = demo_flows()  # two loops on one agent each, so the Loop section can be looked at
                     document["setup"] = demo_setup()
+                    document["mode"] = demo_mode()
                     document["sidechat"] = demo_sidechat()
                     document["spend"] = demo_spend(document)
                 else:
@@ -799,6 +864,7 @@ def make_server(
                                     agents_dir=agents_dir or roster.AGENTS_DIR, structure=structure_root)
                     skillfiles.annotate(document, skills=skills_dir or skillfiles.SKILLS, bundled=skills_bundled)
                     setups.annotate(document, project=cwd, **self._setup_paths())
+                    modefile.annotate(document, mode_file)
                     spend.annotate(document, project=cwd, root=snapshot.root, sessions=snapshot.sessions,
                                    db_path=sessions_db if sessions_db is not None else DB_PATH, now=snapshot.now)
                     sidechat.annotate(document, project=cwd, agents_dir=agents_dir,

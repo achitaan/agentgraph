@@ -22,6 +22,9 @@
 #                                   output restore RECORD; --dir DIR or --from DIR, --home DIR, --backups DIR)
 #   agentgraph preset show          the default preset, the presets and what overrides it (preset switch NAME / preset restore RECORD;
 #                                   --json, --config FILE, --backups DIR, --dir PROJECT)
+#                                   preset add NAME --from BASE / preset remove NAME; model set AGENT provider/model[#variant] [--preset P]
+#   agentgraph mode show|set auto|ask   Auto / Ask execution mode (agentgraph/mode.py; --file F, --json)
+#   agentgraph files list|read --root toolkit|project [--path P] [--dir PROJECT]   a read-only view of the toolkit's and the project's files
 #   agentgraph setup save NAME      save the managed files as a named setup (setup list / show NAME / restore NAME / undo RECORD /
 #                                   remove NAME; save --replace; --config-dir, --orchestration, --json)
 #   agentgraph spend limit AMOUNT   the project's spend limit in dollars (--warn AMOUNT; spend limit --off; spend show [--json]; --dir PROJECT)
@@ -99,8 +102,14 @@ case "$1" in
     run_python -P -m agentgraph.skillfiles "$@" ;;
   output)
     run_python -P -m agentgraph.outputs "$@" ;;
-  preset|setup)
+  preset|setup|model)
     run_python -P -m agentgraph.setups "$@" ;;
+  mode)
+    shift
+    run_python -P -m agentgraph.mode "$@" ;;
+  files)
+    shift
+    run_python -P -m agentgraph.filesview "$@" ;;
   spend)
     shift
     run_python -P -m agentgraph.spend "$@" ;;

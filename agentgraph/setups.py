@@ -1,5 +1,7 @@
 """The default preset and saved setups: show the preset, switch it, and save, list, restore and remove a named setup,
-each change undoable.
+each change undoable. `preset add NAME --from BASE` copies a preset, `preset remove NAME` removes one that is not the
+default, and `model set AGENT provider/model[#variant] [--preset P]` changes one agent's model in a preset; each edits
+only that text of the preset file, in place, and `preset restore RECORD` undoes it.
 
 **The preset.** The plugin reads one top-level string, `preset`, in `~/.config/opencode/oh-my-opencode-slim.json`
 (the name of one entry of its `presets`) when OpenCode starts. `preset switch NAME` changes only that string, in
@@ -49,6 +51,7 @@ target and renamed; a failure part-way puts back what was done.
 from __future__ import annotations
 
 import argparse
+import copy
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -62,7 +65,7 @@ import shutil
 import stat
 import sys
 
-from . import agentfiles, flowcommands, names, osfs, paths, skillset
+from . import agentfiles, flowcommands, names, osfs, paths, skillset, sources
 from .snapshot_json import STRUCTURE_DIR
 
 SETUPS = paths.resolve("setups")  # your personal folder's when there is one (agentgraph.paths)
@@ -981,14 +984,233 @@ def restore(name, *, expect=None, **paths) -> dict:
             "removed": sum(1 for _, _, new in plan if new is None), "record": record, "message": SETUP_MESSAGE}
 
 
+# --- presets added and removed, an agent's model changed ----------------------------------------------------------
+
+_PRESET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_MODEL_PART = re.compile(r"[^\s\x00-\x1f\x7f/#]+")
+_MODEL_BAD = re.compile(r"[\s\x00-\x1f\x7f]")
+
+
+def _preset_id(name, what: str = "preset") -> str:
+    if not isinstance(name, str) or not _PRESET_NAME.fullmatch(name):
+        raise SetupError(f"invalid {what} name: use lowercase letters, digits and '-' (at most 64 characters, "
+                         "starting with a letter or digit)")
+    return name
+
+
+def _member_span(spans, members, path):
+    """(start of the key, end of the value) of the object member at `path`."""
+    parent, key = path[:-1], path[-1]
+    return dict(members[parent])[key], spans[path][1]
+
+
+def _insert_member(text: str, parent: tuple, key: str, value: str, like: tuple | None = None) -> str:
+    """`text` with the member `key: value` (JSON text) added last in the object at `parent`, set out like the member
+    before it (`like`: the path of the member whose key style to use; default the last one)."""
+    spans, members = skillset._spans(text)
+    entries = members[parent]
+    if not entries:
+        raise SetupError("cannot add to an empty object; edit the file by hand")
+    last_key, last_start = entries[-1]
+    _, end = spans[(*parent, last_key)]
+    if len(entries) == 1:
+        gap = text[spans[parent][0] + 1:last_start]
+    else:
+        previous_end = spans[(*parent, entries[-2][0])][1]
+        gap = text[previous_end:last_start].partition(",")[2]
+    like_key, like_start = (like[-1], dict(entries)[like[-1]]) if like else (last_key, last_start)
+    value_start = spans[(*parent, like_key)][0]
+    key_style = text[skillset._TOKEN.match(text, like_start).end():value_start]
+    return text[:end] + "," + gap + json.dumps(key) + key_style + value + text[end:]
+
+
+def _remove_member(text: str, path: tuple) -> str:
+    """`text` without the object member at `path` (its separator goes with it)."""
+    spans, members = skillset._spans(text)
+    parent, key = path[:-1], path[-1]
+    entries = members[parent]
+    keys = [name for name, _ in entries]
+    index = keys.index(key)
+    start, end = _member_span(spans, members, path)
+    if len(entries) == 1:
+        return text[:spans[parent][0] + 1] + text[spans[parent][1] - 1:]
+    if index + 1 < len(entries):
+        return text[:start] + text[entries[index + 1][1]:]
+    previous_end = spans[(*parent, keys[index - 1])][1]
+    return text[:previous_end] + text[end:]
+
+
+def _write_config(w: Where, text: str, mode: int, new_text: str, dirs: list) -> dict:
+    """Commit `new_text` over the preset file with a dated backup and an undo record (as `switch_preset` does)."""
+    holder = []
+
+    def prepare():
+        backup = skillset._backup(w.config, w.backups, text, mode, "preset-switch")
+        holder.append(_save_file_record(w, "preset", None, "preset", {"preset": (text.encode("utf-8"), mode)},
+                                        {"preset": _sha(new_text.encode("utf-8"))}))
+        return backup
+
+    try:
+        skillset._commit([(w.config, text, new_text, mode)], dirs, prepare)
+    except BaseException:
+        for record in holder:
+            _drop_record(record)
+        raise
+    _prune(w.backups)
+    return {"record": holder[0]}
+
+
+def preset_add(name, base, **paths) -> dict:
+    """Add the preset `name` as a copy of the existing preset `base`, in place in the preset file, with a dated backup
+    and an undo record (`preset restore`). Refused for an invalid or used name and an unknown base."""
+    w = _where(paths)
+    _preset_id(name)
+    if not isinstance(base, str) or not base:
+        raise SetupError("name the preset to copy")
+    with skillset._locked(w.config) as dirs:
+        text, mode, obj = _config(w)
+        if name in obj["presets"]:
+            raise SetupError(f"a preset named {name!r} exists already; nothing was changed")
+        if base not in obj["presets"]:
+            raise SetupError(f"unknown preset {base!r}; the presets are: {', '.join(obj['presets'])}")
+        spans, members = skillset._spans(text)
+        start, end = _member_span(spans, members, ("presets", base))
+        value_start = spans[("presets", base)][0]
+        new_text = _insert_member(text, ("presets",), name, text[value_start:end], like=("presets", base))
+        new_obj = skillset._parse(new_text)
+        expected = {**obj, "presets": {**obj["presets"], name: copy.deepcopy(obj["presets"][base])}}
+        if new_obj != expected or list(new_obj["presets"]) != [*obj["presets"], name]:
+            raise SetupError("preset edit proof failed: unrelated data changed; nothing was written")
+        saved = _write_config(w, text, mode, new_text, dirs)
+    return {"ok": True, "preset": name, "presets": list(new_obj["presets"]), "record": saved["record"],
+            "message": f"Created preset {name} from {base}."}
+
+
+def preset_remove(name, **paths) -> dict:
+    """Remove the preset `name`, in place, with a dated backup and an undo record. Refused for the active preset,
+    for the last preset left and for an unknown name."""
+    w = _where(paths)
+    if not isinstance(name, str) or not name or len(name) > 100:
+        raise SetupError("name the preset to remove")
+    with skillset._locked(w.config) as dirs:
+        text, mode, obj = _config(w)
+        if name not in obj["presets"]:
+            raise SetupError(f"unknown preset {name!r}; the presets are: {', '.join(obj['presets'])}")
+        if name == obj["preset"]:
+            raise SetupError(f"{name!r} is the default preset; switch to another preset first")
+        if len(obj["presets"]) <= 1:
+            raise SetupError("it is the only preset; one preset must stay")
+        new_text = _remove_member(text, ("presets", name))
+        new_obj = skillset._parse(new_text)
+        expected = {**obj, "presets": {key: value for key, value in obj["presets"].items() if key != name}}
+        if new_obj != expected or list(new_obj["presets"]) != list(expected["presets"]):
+            raise SetupError("preset edit proof failed: unrelated data changed; nothing was written")
+        saved = _write_config(w, text, mode, new_text, dirs)
+    return {"ok": True, "preset": new_obj["preset"], "presets": list(new_obj["presets"]), "record": saved["record"],
+            "message": f"Removed preset {name}."}
+
+
+def _parse_model(spec) -> tuple[str, str]:
+    """(provider/model, variant) from `provider/model` or `provider/model#variant`; SetupError otherwise."""
+    if not isinstance(spec, str) or not spec or len(spec) > 200:
+        raise SetupError("name the model as provider/model or provider/model#variant")
+    if _MODEL_BAD.search(spec):
+        raise SetupError("a model name has no spaces or control characters")
+    model, hash_, variant = spec.partition("#")
+    if hash_ and not variant or "#" in variant:
+        raise SetupError("a variant after '#' must be one non-empty word")
+    provider, slash, rest = model.partition("/")
+    if not slash or not provider or not rest or rest.startswith("/") or rest.endswith("/") or "//" in rest:
+        raise SetupError("name the model as provider/model or provider/model#variant")
+    return model, variant
+
+
+def _spec_text(spec) -> str:
+    """`provider/model#variant` (or without a variant) for a preset entry, or ''."""
+    found = sources._model_spec(spec)
+    if not found:
+        return ""
+    return found[0] + (f"#{found[1]}" if found[1] else "")
+
+
+def set_model(agent, model_spec, *, preset=None, **paths) -> dict:
+    """Set an agent's model (and variant, when `model_spec` has `#variant`; without one a variant already set is
+    removed) in `preset` (default: the active preset), in place, with a dated backup and an undo record."""
+    w = _where(paths)
+    if not isinstance(agent, str) or not agent or len(agent) > 100:
+        raise SetupError("name the agent")
+    model, variant = _parse_model(model_spec)
+    normalized = model + (f"#{variant}" if variant else "")
+    with skillset._locked(w.config) as dirs:
+        text, mode, obj = _config(w)
+        target = obj["preset"] if preset is None else preset
+        if not isinstance(target, str) or target not in obj["presets"]:
+            raise SetupError(f"unknown preset {target!r}; the presets are: {', '.join(obj['presets'])}")
+        entries = obj["presets"][target]
+        if agent not in entries:
+            raise SetupError(f"{agent!r} has no entry in preset {target!r}, so there is no model to change there "
+                             "(council seats and added agents keep their model elsewhere)")
+        entry = entries[agent]
+        if not isinstance(entry.get("model"), str):
+            raise SetupError(f"{agent!r} in preset {target!r} lists several models; edit that entry in the file")
+        if _spec_text(entry) == normalized:
+            return {"ok": True, "agent": agent, "preset": target, "model": normalized, "changed": False,
+                    "message": "No change needed."}
+        base = ("presets", target, agent)
+        new_text = text
+        spans, _ = skillset._spans(new_text)
+        start, end = spans[(*base, "model")]
+        new_text = skillset._replace(new_text, [(start, end, json.dumps(model))])
+        spans, _ = skillset._spans(new_text)
+        has_variant = "variant" in entry
+        if variant and has_variant:
+            start, end = spans[(*base, "variant")]
+            new_text = skillset._replace(new_text, [(start, end, json.dumps(variant))])
+        elif variant:
+            new_text = _insert_member(new_text, base, "variant", json.dumps(variant), like=(*base, "model"))
+        elif has_variant:
+            new_text = _remove_member(new_text, (*base, "variant"))
+        new_obj = skillset._parse(new_text)
+        expected = copy.deepcopy(obj)
+        expected["presets"][target][agent]["model"] = model
+        if variant:
+            expected["presets"][target][agent]["variant"] = variant
+        else:
+            expected["presets"][target][agent].pop("variant", None)
+        if new_obj != expected:
+            raise SetupError("model edit proof failed: unrelated data changed; nothing was written")
+        saved = _write_config(w, text, mode, new_text, dirs)
+    return {"ok": True, "agent": agent, "preset": target, "model": normalized, "changed": True,
+            "record": saved["record"], "message": f"{agent} set to {normalized} in {target}. " + PRESET_MESSAGE}
+
+
 # --- the snapshot -------------------------------------------------------------------------------------------------
+
+
+def _models(w: Where) -> dict:
+    """`{"models": [...], "agent_models": {...}}`: the distinct models of all presets (the active one first) and the
+    active preset's model for each agent, each as `provider/model` or `provider/model#variant`."""
+    obj = _config(w)[2]
+    order = [obj["preset"], *[name for name in obj["presets"] if name != obj["preset"]]]
+    models: list = []
+    for name in order:
+        for spec in obj["presets"][name].values():
+            text = _spec_text(spec)
+            if text and text not in models:
+                models.append(text)
+    return {"models": models, "agent_models": {agent: _spec_text(spec)
+                                               for agent, spec in obj["presets"][obj["preset"]].items()
+                                               if _spec_text(spec)}}
 
 
 def annotate(document: dict, *, project=None, env=None, **paths) -> dict:
     """Add `setup` to a snapshot document: `{"preset", "presets", "override", "saved": [{"name", "saved", "preset",
-    "rev"}], "undo"}` (`undo`: the newest undo record, or None). Cheap: one file parsed, the manifests listed, one
+    "rev"}], "undo", "models", "agent_models"}` (`undo`: the newest undo record, or None; `models`: the distinct
+    `provider/model#variant` of all presets, the active one's first; `agent_models`: the active preset's model for each
+    agent). Cheap: one file parsed, the manifests listed, one
     folder listed; nothing is hashed. Never raises."""
-    setup = {"preset": None, "presets": [], "override": None, "saved": [], "undo": None}
+    setup = {"preset": None, "presets": [], "override": None, "saved": [], "undo": None, "models": [],
+             "agent_models": {}}
     try:
         w = _where(paths)
         try:
@@ -996,6 +1218,10 @@ def annotate(document: dict, *, project=None, env=None, **paths) -> dict:
             setup.update(preset=shown["preset"], presets=shown["presets"], override=shown["override"])
         except (SetupError, OSError, ValueError, KeyError) as exc:
             setup["error"] = f"The preset file could not be read: {exc}"
+        try:
+            setup.update(_models(w))
+        except (SetupError, OSError, ValueError, KeyError):
+            pass
         setup["saved"] = [{key: item[key] for key in ("name", "saved", "preset", "rev", "damaged") if key in item}
                           for item in list_setups(**paths)]
         setup["undo"] = _newest_record(w.backups)
@@ -1026,6 +1252,15 @@ def _parser():
     preset.add_parser("show", parents=[common], allow_abbrev=False)
     preset.add_parser("switch", parents=[common], allow_abbrev=False).add_argument("name")
     preset.add_parser("restore", parents=[common], allow_abbrev=False).add_argument("record")
+    adding = preset.add_parser("add", parents=[common], allow_abbrev=False)
+    adding.add_argument("name")
+    adding.add_argument("--from", dest="base", required=True, metavar="BASE", help="the preset to copy")
+    preset.add_parser("remove", parents=[common], allow_abbrev=False).add_argument("name")
+    model = groups.add_parser("model", allow_abbrev=False).add_subparsers(dest="op", required=True)
+    setting = model.add_parser("set", parents=[common], allow_abbrev=False)
+    setting.add_argument("agent")
+    setting.add_argument("model", help="provider/model or provider/model#variant")
+    setting.add_argument("--preset", help="the preset to change (default: the active one)")
     setup = groups.add_parser("setup", allow_abbrev=False).add_subparsers(dest="op", required=True)
     saving = setup.add_parser("save", parents=[common], allow_abbrev=False)
     saving.add_argument("name")
@@ -1097,8 +1332,14 @@ def main(argv=None) -> int:
                 result = show_preset(project=args.dir, **paths)
             elif args.op == "switch":
                 result = switch_preset(args.name, project=args.dir, **paths)
+            elif args.op == "add":
+                result = preset_add(args.name, args.base, **paths)
+            elif args.op == "remove":
+                result = preset_remove(args.name, **paths)
             else:
                 result = restore_preset(args.record, **paths)
+        elif args.group == "model":
+            result = set_model(args.agent, args.model, preset=args.preset, **paths)
         elif args.op == "save":
             result = save(args.name, replace=args.replace, **extra, **paths)
         elif args.op == "list":

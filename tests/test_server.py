@@ -11,7 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from agentgraph import server
+from agentgraph import mode as modefile, server
 from agentgraph.demo import demo_snapshot
 from tests.shellskip import CHECK_SECOND, TRUE
 from tests.winskip import CAN_SYMLINK
@@ -182,6 +182,116 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(server.main(["--port", str(self.httpd.server_port)]), 1)
         self.assertTrue(err.getvalue().startswith("agentgraph serve:"))
         self.assertEqual(len(err.getvalue().splitlines()), 1)
+
+
+class ModeAndFilesEndpointTests(unittest.TestCase):
+    """POST /api/mode and POST /api/files on scratch folders (the mode file, a toolkit copy and a project)."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.mode_file = self.root / "cfg" / "agentgraph-mode.json"
+        self.toolkit = self.root / "toolkit"
+        self.project = self.root / "project"
+        (self.toolkit / "docs").mkdir(parents=True)
+        (self.toolkit / "docs" / "a.md").write_text("doc\n", encoding="utf-8")
+        (self.toolkit / "README.md").write_text("readme\n", encoding="utf-8")
+        (self.project / "src").mkdir(parents=True)
+        (self.project / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+        (self.project / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        self.live = self.enterContext(patch.object(server, "build_snapshot", side_effect=AssertionError("live read")))
+        self.enterContext(patch.object(server, "DB_PATH", self.root / "no-sessions.db"))
+        self.httpd = self.serve()
+
+    def serve(self, **extra):
+        httpd = server.make_server(0, web_dir=self.root, graph_dir=self.root / "graphs", cwd=self.project,
+                                   session="root", mode_file=self.mode_file, toolkit_dir=self.toolkit, **extra)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.addCleanup(httpd.server_close)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(httpd.shutdown)
+        return httpd
+
+    def call(self, path, body=None, method="POST", headers=None, httpd=None):
+        httpd = httpd or self.httpd
+        conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+        try:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            sent = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{httpd.server_port}", **(headers or {})}
+            conn.request(method, path, body=data if method == "POST" else None, headers=sent)
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else None
+        finally:
+            conn.close()
+
+    def test_mode_show_set_and_the_snapshot_field(self):
+        self.assertEqual(self.call("/api/mode", {"op": "show"}), (200, {"ok": True, "mode": "ask", "updated": None}))
+        status, answer = self.call("/api/mode", {"op": "set", "mode": "auto"})
+        self.assertEqual((status, answer["ok"], answer["mode"], answer["previous"]), (200, True, "auto", "ask"))
+        self.assertTrue(answer["updated"] and answer["message"])
+        self.assertEqual(modefile.read_mode(self.mode_file)["mode"], "auto")
+        self.assertEqual(self.call("/api/mode", {"op": "show"})[1]["mode"], "auto")
+        self.assertEqual(self.call("/api/mode", {"op": "set", "mode": "ask"})[1]["mode"], "ask")
+
+    def test_mode_refusals(self):
+        for body in ({"op": "set", "mode": "AUTO"}, {"op": "set"}, {"op": "set", "mode": 1}, {"op": "show", "mode": "auto"},
+                     {"op": "toggle"}, {"mode": "auto"}, [], {"op": "set", "mode": "auto", "extra": 1}):
+            with self.subTest(body=body):
+                status, answer = self.call("/api/mode", body)
+                self.assertEqual(status, 400)
+                self.assertIn("error", answer)
+        self.assertFalse(self.mode_file.exists())
+        self.assertEqual(self.call("/api/mode", {"op": "show"}, headers={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.call("/api/mode", {"op": "set", "mode": "auto"}, headers={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.call("/api/mode", b"{}", headers={"Content-Type": "text/plain"})[0], 415)
+        self.assertEqual(self.call("/api/mode", method="GET")[0], 405)
+        self.assertFalse(self.mode_file.exists())
+
+    def test_the_demo_shows_ask_and_cannot_set(self):
+        demo = self.serve(demo=True)
+        self.assertEqual(self.call("/api/mode", {"op": "show"}, httpd=demo)[1]["mode"], "ask")
+        self.assertEqual(self.call("/api/mode", {"op": "set", "mode": "auto"}, httpd=demo)[0], 403)
+        self.assertFalse(self.mode_file.exists())
+        status, document = self.call("/api/snapshot", method="GET", httpd=demo)
+        self.assertEqual((status, document["mode"]), (200, {"mode": "ask", "updated": None}))
+
+    def test_files_list_and_read(self):
+        status, answer = self.call("/api/files", {"op": "list", "root": "toolkit"})
+        self.assertEqual(status, 200)
+        self.assertEqual([entry["name"] for entry in answer["entries"]], ["docs", "README.md"])
+        status, answer = self.call("/api/files", {"op": "list", "root": "project", "path": "src"})
+        self.assertEqual((status, answer["entries"][0]["path"], answer["label"]), (200, "src/app.py", "Project"))
+        status, answer = self.call("/api/files", {"op": "read", "root": "project", "path": "src/app.py"})
+        self.assertEqual((status, answer["text"], answer["truncated"]), (200, "print(1)\n", False))
+        self.assertEqual(self.call("/api/files", {"op": "list", "root": "project"})[1]["entries"][0]["name"], "src")
+
+    def test_files_refusals_are_400_403_404(self):
+        cases = (({"op": "read", "root": "project", "path": ".env"}, 403), ({"op": "read", "root": "project", "path": "../x"}, 400),
+                 ({"op": "read", "root": "project", "path": "/etc/passwd"}, 400), ({"op": "list", "root": "project", "path": "nope"}, 404),
+                 ({"op": "read", "root": "toolkit", "path": "setup.py"}, 403), ({"op": "read", "root": "project", "path": "src"}, 400),
+                 ({"op": "write", "root": "project"}, 400), ({"op": "list", "root": "home"}, 400), ({"op": "list"}, 400),
+                 ({"op": "list", "root": "project", "path": 5}, 400), ({"op": "list", "root": "project", "extra": 1}, 400),
+                 ({"op": "read", "root": "project", "path": "a\\b"}, 400))
+        for body, expected in cases:
+            with self.subTest(body=body):
+                status, answer = self.call("/api/files", body)
+                self.assertEqual(status, expected, answer)
+                self.assertIn("error", answer)
+                self.assertNotIn(str(self.root), answer["error"])
+        self.assertEqual(self.call("/api/files", {"op": "list", "root": "project"}, headers={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.call("/api/files", method="GET")[0], 405)
+        self.assertEqual((self.project / ".env").read_text(encoding="utf-8"), "SECRET=1\n")
+
+    def test_the_demo_files_are_a_fixed_tree_and_read_nothing(self):
+        demo = self.serve(demo=True)
+        status, answer = self.call("/api/files", {"op": "list", "root": "project"}, httpd=demo)
+        self.assertEqual((status, [e["name"] for e in answer["entries"]]), (200, ["src", "tests", "README.md", "pyproject.toml"]))
+        status, answer = self.call("/api/files", {"op": "read", "root": "project", "path": "src/api.py"}, httpd=demo)
+        self.assertEqual(status, 200)
+        self.assertIn("Sample file", answer["text"])
+        self.assertEqual(self.call("/api/files", {"op": "list", "root": "toolkit", "path": "nope"}, httpd=demo)[0], 404)
+        self.assertEqual(self.call("/api/files", {"op": "read", "root": "project", "path": "../x"}, httpd=demo)[0], 404)
 
 
 class ServeCommandTests(unittest.TestCase):

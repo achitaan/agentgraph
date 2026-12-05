@@ -753,7 +753,9 @@ class Route(Served):
             status, document, _ = self.call({}, method="GET", path="/api/snapshot")
         self.assertEqual(status, 200)
         self.assertEqual(document["setup"], {"preset": "normal", "presets": ["normal", "fast", "cheap"],
-                                             "override": None, "saved": [], "undo": None})
+                                             "override": None, "saved": [], "undo": None,
+                                             "models": ["a/one", "a/two#high", "a/three"],
+                                             "agent_models": {"orchestrator": "a/one"}})
         saved = self.ok({"op": "save", "name": "a"})
         switched = self.ok({"op": "preset-switch", "name": "fast"})
         with patch.dict(os.environ, {"OH_MY_OPENCODE_SLIM_PRESET": "cheap"}):
@@ -762,7 +764,8 @@ class Route(Served):
         self.assertEqual((setup["preset"], setup["override"], setup["undo"]), ("fast", "env", switched["record"]))
         self.assertEqual([(item["name"], item["preset"]) for item in setup["saved"]], [("a", "normal")])
         self.assertTrue(saved["record"])
-        self.assertEqual(set(setup), {"preset", "presets", "override", "saved", "undo"})
+        self.assertIn(document["mode"]["mode"], ("ask", "auto"))
+        self.assertEqual(set(setup), {"preset", "presets", "override", "saved", "undo", "models", "agent_models"})
         self.assertTrue({"name", "saved", "preset"} <= set(setup["saved"][0]))
 
     def test_the_snapshot_survives_an_unreadable_preset_file(self):
@@ -776,8 +779,216 @@ class Route(Served):
         demo_server = self.serve(demo=True)
         _, document, _ = self.call({}, method="GET", port=demo_server.server_port, path="/api/snapshot")
         self.assertEqual(document["setup"], demo.demo_setup())
-        self.assertEqual(set(document["setup"]), {"preset", "presets", "override", "saved", "undo"})
+        self.assertEqual(set(document["setup"]), {"preset", "presets", "override", "saved", "undo", "models",
+                                                  "agent_models"})
+        self.assertEqual(document["mode"], demo.demo_mode())
+        self.assertTrue(set(document["setup"]["agent_models"].values()) <= set(document["setup"]["models"]))
         self.assertFalse(self.setups.exists())
+
+
+class PresetEdits(Scratch):
+    """Add and remove a preset, and set an agent's model: in place, backed up, undoable with `preset restore`."""
+
+    def doc(self):
+        return json.loads(self.config.read_bytes())
+
+    def test_add_copies_a_preset_and_keeps_every_other_byte(self):
+        before = self.config.read_bytes()
+        result = setups.preset_add("mine", "fast", **self.paths)
+        self.assertEqual((result["ok"], result["preset"], result["presets"]),
+                         (True, "mine", ["normal", "fast", "cheap", "mine"]))
+        self.assertEqual(result["message"], "Created preset mine from fast.")
+        document = self.doc()
+        self.assertEqual(document["presets"]["mine"], document["presets"]["fast"])
+        self.assertIsNot(document["presets"]["mine"], document["presets"]["fast"])
+        self.assertEqual(document["preset"], "normal")
+        text = self.config.read_bytes()
+        self.assertTrue(text.startswith(before[:before.index(b"\n },\n")]), "the head is as it was")
+        self.assertIn(b'"mine":{ "orchestrator":{"model":"a/two","variant":"high"} }', text)
+        self.assertEqual(setups.restore_preset(result["record"], **self.paths)["changed"], True)
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_add_works_on_the_last_preset_and_a_pretty_file(self):
+        pretty = {"preset": "a", "presets": {"a": {"x": {"model": "p/m", "skills": []}},
+                                             "b": {"x": {"model": "p/n", "variant": "low"}}}}
+        self.config.write_text(json.dumps(pretty, indent=2) + "\n", encoding="utf-8", newline="\n")
+        setups.preset_add("c", "b", **self.paths)
+        text = self.config.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(text)["presets"]["c"], pretty["presets"]["b"])
+        self.assertIn('    "c": {\n      "x": {', text)
+
+    def test_add_refusals_write_nothing(self):
+        before = self.managed()
+        for name, base, message in (("normal", "fast", "exists already"), ("mine", "nope", "unknown preset"),
+                                    ("Mine", "fast", "invalid preset name"), ("-x", "fast", "invalid preset name"),
+                                    ("a" * 65, "fast", "invalid preset name"), ("a/b", "fast", "invalid preset name"),
+                                    ("", "fast", "invalid preset name"), (5, "fast", "invalid preset name"),
+                                    ("mine", "", "name the preset"), ("mine", None, "name the preset")):
+            with self.subTest(name=name, base=base):
+                with self.assertRaises(setups.SetupError) as caught:
+                    setups.preset_add(name, base, **self.paths)
+                self.assertIn(message, str(caught.exception))
+        self.assertEqual(self.managed(), before)
+        self.assertFalse(self.backups.exists())
+
+    def test_remove_drops_one_preset_and_is_undoable(self):
+        before = self.config.read_bytes()
+        for name in ("fast", "cheap"):
+            result = setups.preset_remove(name, **self.paths)
+        self.assertEqual((result["ok"], result["preset"], result["presets"]), (True, "normal", ["normal"]))
+        self.assertEqual(result["message"], "Removed preset cheap.")
+        self.assertEqual(self.doc()["presets"], {"normal": {"orchestrator": {"model": "a/one", "skills": ["x"]}}})
+        self.assertEqual(self.doc()["disabled_agents"], ["z"])
+        setups.restore_preset(result["record"], **self.paths)
+        self.assertEqual(self.doc()["presets"].keys(), {"normal", "cheap"})
+        again = setups.preset_remove("cheap", **self.paths)
+        setups.restore_preset(again["record"], **self.paths)
+        self.assertEqual([item for item in self.doc()["presets"]], ["normal", "cheap"])
+        self.assertNotEqual(self.config.read_bytes(), before)
+
+    def test_remove_keeps_the_first_preset_valid_json_whichever_member_goes(self):
+        for name in ("normal", "fast", "cheap"):
+            self.config.write_bytes(PRESET.replace(b'"preset"  :   "normal"', b'"preset"  :   "' + (b"cheap" if name == "normal" else b"normal") + b'"'))
+            setups.preset_remove(name, **self.paths)
+            self.assertNotIn(name, self.doc()["presets"])
+            self.assertEqual(len(self.doc()["presets"]), 2)
+
+    def test_remove_refusals(self):
+        before = self.managed()
+        with self.assertRaisesRegex(setups.SetupError, "default preset"):
+            setups.preset_remove("normal", **self.paths)
+        with self.assertRaisesRegex(setups.SetupError, "unknown preset"):
+            setups.preset_remove("nope", **self.paths)
+        with self.assertRaises(setups.SetupError):
+            setups.preset_remove("", **self.paths)
+        self.config.write_bytes(b'{"preset": "only", "presets": {"only": {"x": {"model": "p/m"}}}}')
+        with self.assertRaises(setups.SetupError):  # the active one is also the last one
+            setups.preset_remove("only", **self.paths)
+        self.config.write_bytes(PRESET)
+        self.assertEqual(self.managed(), before)
+
+    def test_set_model_changes_the_active_preset_in_place(self):
+        before = self.config.read_bytes()
+        result = setups.set_model("orchestrator", "b/other#low", **self.paths)
+        self.assertEqual((result["ok"], result["agent"], result["preset"], result["model"], result["changed"]),
+                         (True, "orchestrator", "normal", "b/other#low", True))
+        self.assertIn("orchestrator set to b/other#low in normal. ", result["message"])
+        self.assertIn(setups.PRESET_MESSAGE, result["message"])
+        entry = self.doc()["presets"]["normal"]["orchestrator"]
+        self.assertEqual(entry, {"model": "b/other", "skills": ["x"], "variant": "low"})
+        self.assertEqual(self.doc()["presets"]["fast"], json.loads(before)["presets"]["fast"])
+        setups.restore_preset(result["record"], **self.paths)
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_set_model_updates_or_removes_a_variant(self):
+        setups.set_model("orchestrator", "a/two#high", preset="fast", **self.paths)  # no change
+        self.assertEqual(self.doc()["presets"]["fast"]["orchestrator"], {"model": "a/two", "variant": "high"})
+        setups.set_model("orchestrator", "a/two#max", preset="fast", **self.paths)
+        self.assertEqual(self.doc()["presets"]["fast"]["orchestrator"], {"model": "a/two", "variant": "max"})
+        setups.set_model("orchestrator", "c/three", preset="fast", **self.paths)
+        self.assertEqual(self.doc()["presets"]["fast"]["orchestrator"], {"model": "c/three"})
+        setups.set_model("orchestrator", "c/three", preset="fast", **self.paths)  # still variantless: unchanged
+        self.assertEqual(self.doc()["presets"]["cheap"]["orchestrator"], {"model": "a/three"})
+
+    def test_set_model_unchanged_writes_nothing(self):
+        before = self.managed()
+        result = setups.set_model("orchestrator", "a/one", **self.paths)
+        self.assertEqual(result, {"ok": True, "agent": "orchestrator", "preset": "normal", "model": "a/one",
+                                  "changed": False, "message": "No change needed."})
+        self.assertEqual(setups.set_model("orchestrator", "a/two#high", preset="fast", **self.paths)["changed"], False)
+        self.assertEqual(self.managed(), before)
+        self.assertFalse(self.backups.exists())
+
+    def test_set_model_refusals_write_nothing(self):
+        before = self.managed()
+        for agent, model, preset, message in (
+                ("nobody", "a/b", None, "has no entry"), ("orchestrator", "a/b", "nope", "unknown preset"),
+                ("orchestrator", "ab", None, "provider/model"), ("orchestrator", "/b", None, "provider/model"),
+                ("orchestrator", "a/", None, "provider/model"), ("orchestrator", "a/b#", None, "variant"),
+                ("orchestrator", "a/b#x#y", None, "variant"), ("orchestrator", "a/b c", None, "spaces"),
+                ("orchestrator", "a/b\n", None, "spaces"), ("orchestrator", "a/b\x00", None, "spaces"),
+                ("orchestrator", "", None, "provider/model"), ("orchestrator", None, None, "provider/model"),
+                ("", "a/b", None, "name the agent"), (None, "a/b", None, "name the agent")):
+            with self.subTest(agent=agent, model=model, preset=preset):
+                with self.assertRaises(setups.SetupError) as caught:
+                    setups.set_model(agent, model, preset=preset, **self.paths)
+                self.assertIn(message, str(caught.exception))
+        self.assertEqual(self.managed(), before)
+
+    def test_set_model_refuses_a_model_list(self):
+        document = self.doc()
+        document["presets"]["normal"]["orchestrator"]["model"] = ["a/one", "a/two"]
+        self.config.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+        with self.assertRaisesRegex(setups.SetupError, "several models"):
+            setups.set_model("orchestrator", "a/b", **self.paths)
+
+    def test_annotate_lists_models_active_preset_first(self):
+        shown = setups.annotate({}, **self.calls())["setup"]
+        self.assertEqual(shown["models"], ["a/one", "a/two#high", "a/three"])
+        self.assertEqual(shown["agent_models"], {"orchestrator": "a/one"})
+        setups.switch_preset("fast", **self.calls())
+        shown = setups.annotate({}, **self.calls())["setup"]
+        self.assertEqual(shown["models"], ["a/two#high", "a/one", "a/three"])
+        self.assertEqual(shown["agent_models"], {"orchestrator": "a/two#high"})
+
+    def test_the_commands(self):
+        def run(*argv):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                code = setups.main([*argv, "--config", str(self.config), "--backups", str(self.backups), "--json"])
+            return code, json.loads(out.getvalue())
+        code, answer = run("preset", "add", "mine", "--from", "fast")
+        self.assertEqual((code, answer["preset"]), (0, "mine"))
+        code, answer = run("model", "set", "orchestrator", "x/y#hi", "--preset", "mine")
+        self.assertEqual((code, answer["model"], answer["preset"]), (0, "x/y#hi", "mine"))
+        code, answer = run("preset", "remove", "mine")
+        self.assertEqual((code, answer["presets"]), (0, ["normal", "fast", "cheap"]))
+        code, answer = run("preset", "remove", "normal")
+        self.assertEqual(code, 1)
+        self.assertIn("default preset", answer["error"])
+        code, answer = run("model", "set", "orchestrator", "bad model")
+        self.assertEqual(code, 1)
+
+
+class PresetEditRoutes(Served):
+    def test_ops(self):
+        added = self.ok({"op": "preset-add", "name": "mine", "base": "fast"})
+        self.assertEqual((added["preset"], added["presets"]), ("mine", ["normal", "fast", "cheap", "mine"]))
+        changed = self.ok({"op": "model-set", "agent": "orchestrator", "model": "x/y#z", "preset": "mine"})
+        self.assertEqual((changed["changed"], changed["model"]), (True, "x/y#z"))
+        _, document, _ = self.call({}, method="GET", path="/api/snapshot")
+        self.assertEqual(document["setup"]["agent_models"], {"orchestrator": "a/one"})
+        self.assertIn("x/y#z", document["setup"]["models"])
+        self.assertEqual(self.ok({"op": "preset-restore", "record": changed["record"]})["changed"], True)
+        self.assertEqual(self.ok({"op": "model-set", "agent": "orchestrator", "model": "x/y"})["changed"], True)
+        removed = self.ok({"op": "preset-remove", "name": "mine"})
+        self.assertEqual(removed["presets"], ["normal", "fast", "cheap"])
+        self.ok({"op": "preset-restore", "record": removed["record"]})
+        self.assertIn("mine", self.doc()["presets"])
+
+    def doc(self):
+        return json.loads(self.config.read_bytes())
+
+    def test_refusals_write_nothing(self):
+        for body, message in (({"op": "preset-add", "name": "normal", "base": "fast"}, "exists already"),
+                              ({"op": "preset-add", "name": "Bad", "base": "fast"}, "invalid preset name"),
+                              ({"op": "preset-remove", "name": "normal"}, "default preset"),
+                              ({"op": "preset-remove", "name": "nope"}, "unknown preset"),
+                              ({"op": "model-set", "agent": "orchestrator", "model": "nomodel"}, "provider/model"),
+                              ({"op": "model-set", "agent": "ghost", "model": "a/b"}, "has no entry"),
+                              ({"op": "preset-add", "name": "x"}, "expected"),
+                              ({"op": "preset-add", "name": "x", "base": "fast", "extra": "y"}, "expected"),
+                              ({"op": "model-set", "agent": "orchestrator", "model": 5}, "expected"),
+                              ({"op": "preset-remove", "name": ["a"]}, "expected")):
+            with self.subTest(body=body):
+                self.refused(body, message)
+
+    def test_the_demo_cannot_edit(self):
+        demo_server = self.serve(demo=True)
+        for body in ({"op": "preset-add", "name": "x", "base": "fast"}, {"op": "preset-remove", "name": "fast"},
+                     {"op": "model-set", "agent": "orchestrator", "model": "a/b"}):
+            code, _, _ = self.call(body, port=demo_server.server_port)
+            self.assertEqual(code, 403)
 
 
 class Annotate(Scratch):
@@ -794,7 +1005,7 @@ class WithoutTheModule(unittest.TestCase):
     def test_the_module_is_the_one_under_test(self):
         self.assertEqual(Path(setups.__file__).name, "setups.py")
         for name in ("show_preset", "switch_preset", "restore_preset", "save", "list_setups", "show_setup", "restore",
-                     "undo", "remove", "annotate", "main"):
+                     "undo", "remove", "annotate", "main", "preset_add", "preset_remove", "set_model"):
             self.assertTrue(callable(getattr(setups, name)))
 
 

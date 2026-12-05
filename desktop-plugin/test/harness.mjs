@@ -415,6 +415,15 @@ function windowContext(definition, overrides = {}) {
           if (input.name === "damaged") return JSON.stringify({ error: "'damaged' is damaged: a file is missing from it" });
           return JSON.stringify({ name: input.name, changed: true, record: "/tmp/backups/undo.json", message: "done" });
         },
+        mode: async (input, options) => {
+          calls.push({ op: "mode", input: JSON.parse(JSON.stringify(input)), options });
+          return JSON.stringify({ ok: true, mode: input.mode, updated: "2026-01-01T00:00:00Z", previous: "ask", message: "done" });
+        },
+        files: async (input, options) => {
+          calls.push({ op: "files", input: JSON.parse(JSON.stringify(input)), options });
+          if (input.path === "secret") return JSON.stringify({ error: "that name is not shown" });
+          return JSON.stringify({ ok: true, root: input.root, path: input.path, entries: [] });
+        },
         spend: async (input, options) => {
           calls.push({ op: "spend", input: JSON.parse(JSON.stringify(input)), options });
           if (input.limit === "999.00") return JSON.stringify({ error: "the limit is too high for this test" });
@@ -535,7 +544,7 @@ await check("main registers exactly one Ipc (<id>.snapshot) with snapshot, flow,
   // n14: the chat method (one session's recent chat: its id and a number of messages) joined them.
   // n8: the side method (one question to the side chat, sent on stdin) joined them (the key list above gains "side").
   // n10: the setup and spend methods (the preset, the saved setups, the spend limit) joined them.
-  assert.deepEqual(Object.keys(token.spec.methods), ["snapshot", "flow", "skills", "roster", "skillfile", "team", "output", "chat", "side", "setup", "spend", "improve", "loops"]);
+  assert.deepEqual(Object.keys(token.spec.methods), ["snapshot", "flow", "skills", "roster", "skillfile", "team", "output", "chat", "side", "setup", "spend", "improve", "loops", "mode", "files"]);
   // n24: the improve method (the improvement proposals) joined them.
   assert.deepEqual(Object.keys(token.spec.methods.improve.input.fields), ["op", "id", "note"]);
   assert.ok(Object.values(token.spec.methods.improve.input.fields).every((field) => field._tag === "String"), "improve: strings only");
@@ -544,9 +553,13 @@ await check("main registers exactly one Ipc (<id>.snapshot) with snapshot, flow,
   assert.deepEqual(Object.keys(token.spec.methods.loops.input.fields), ["directory", "request"]);
   assert.ok(Object.values(token.spec.methods.loops.input.fields).every((field) => field._tag === "String"), "loops: strings only");
   assert.ok(typeof impl.loops === "function");
-  assert.deepEqual(Object.keys(token.spec.methods.setup.input.fields), ["op", "directory", "name", "record", "replace", "expect"]);
+  assert.deepEqual(Object.keys(token.spec.methods.setup.input.fields), ["op", "directory", "name", "record", "replace", "expect", "base", "agent", "model", "preset"]);
+  assert.deepEqual(Object.keys(token.spec.methods.mode.input.fields), ["op", "mode"]);
+  assert.deepEqual(Object.keys(token.spec.methods.files.input.fields), ["op", "root", "path", "directory"]);
+  assert.ok(Object.values(token.spec.methods.mode.input.fields).concat(Object.values(token.spec.methods.files.input.fields)).every((field) => field._tag === "String"), "mode and files: strings only");
+  assert.ok(typeof impl.mode === "function" && typeof impl.files === "function");
   assert.deepEqual(Object.keys(token.spec.methods.spend.input.fields), ["op", "directory", "limit", "warn"]);
-  assert.ok(Object.entries(token.spec.methods.setup.input.fields).every(([key, field]) => key === "expect" ? field._tag === "optionalKey" && field.schema._tag === "String" : field._tag === "String"), "setup: strings and an optional expect");
+  assert.ok(Object.entries(token.spec.methods.setup.input.fields).every(([key, field]) => ["expect", "base", "agent", "model", "preset"].includes(key) ? field._tag === "optionalKey" && field.schema._tag === "String" : field._tag === "String"), "setup: strings and optional expect, base, agent, model, preset");
   assert.ok(Object.values(token.spec.methods.spend.input.fields).every((field) => field._tag === "String"), "spend: strings only");
   assert.ok(typeof impl.setup === "function" && typeof impl.spend === "function");
   assert.deepEqual(Object.keys(token.spec.methods.chat.input.fields), ["session", "limit", "side", "first"]);
@@ -1154,7 +1167,7 @@ await check("panel render: the view gets actions.flow, which asks main and turns
   definition.setup(demo.ctx);
   const r2 = windowLoad.solid.runWithOwner(() => value(demo.added[1].item).render(props));
   // n14: the demo is given the chat to read (the demo's example chats) and nothing that changes anything.
-  assert.deepEqual(Object.keys(mountCalls[mountCalls.length - 1].options.actions), ["chat"], "the demo can draw flows or send");
+  assert.deepEqual(Object.keys(mountCalls[mountCalls.length - 1].options.actions), ["chat", "files"], "the demo can draw flows or send");
   r2.dispose();
 });
 
@@ -2618,7 +2631,7 @@ await check("chat: an error document or a failing command rejects with one short
 await check("chat: the demo is given the chat alone, which reads `agentgraph.chatfeed --demo` through the real command", async () => {
   const t = chatWindow({ python: "python3", demo: true });
   try {
-    assert.deepEqual(Object.keys(t.options.actions), ["chat"]);
+    assert.deepEqual(Object.keys(t.options.actions), ["chat", "files"]);
     const feed = await t.actions.chat("ses_root", { limit: 5 });
     assert.equal(feed.session, "ses_root");
     assert.ok(Array.isArray(feed.items) && feed.items.length > 0, "the demo session has an example chat");
@@ -2833,7 +2846,7 @@ await check("send and stop: a client without session.prompt gives no send, one w
   // The demo never gets them, whatever the host has.
   const t = chatWindow({ python: "python3", demo: true, client: chatClient().client });
   try {
-    assert.deepEqual(Object.keys(t.options.actions), ["chat"]);
+    assert.deepEqual(Object.keys(t.options.actions), ["chat", "files"]);
   } finally {
     t.rendered.dispose();
   }
@@ -2971,7 +2984,7 @@ await check("side chat: the demo gives the page no side action and spawns nothin
   const demo = chatWindow({ python: chatPython("demo-side-python", `echo '{"answer":"x"}'`), demo: true, client: chatClient().client, snapshot: sideSnapshot() });
   try {
     assert.equal("side" in demo.actions, false, "the demo has a side action");
-    assert.deepEqual(Object.keys(demo.actions), ["chat"]);
+    assert.deepEqual(Object.keys(demo.actions), ["chat", "files"]);
     assert.equal(demo.log.length, 0);
   } finally {
     demo.rendered.dispose();
@@ -3293,6 +3306,187 @@ await check("n10 panel: a session with no folder cannot write setups or the spen
   rendered.dispose();
 });
 // ---- end n10 ----
+
+// ---- Auto / Ask mode, presets and per-agent models, and the read-only files view ----
+await check("main: setup preset-add, preset-remove and model-set run agentgraph.setups without a shell; the five-key calls are unchanged; bad new fields spawn nothing", async () => {
+  const python = path.join(TMP, "fake-setup2-python");
+  fs.writeFileSync(python, `#!/bin/sh
+cat > /dev/null
+shift 3
+printf '{"message": "done", "args": "%s"}\\n' "$*"
+`, { mode: 0o700 });
+  const log = [];
+  const loaded = loadMain(CODE, log);
+  const m = mainContext({ home: ORCHESTRATION, python });
+  resolveDefault(loaded.module.exports).main(m.ctx);
+  const impl = m.provided[0].impl;
+  const dir = ORCHESTRATION, tail = `--dir ${dir} --json`;
+  const blank = { op: "", directory: dir, name: "", record: "", replace: "" };
+  const setup = async (fields) => JSON.parse(await impl.setup({ ...blank, ...fields }));
+  assert.equal((await setup({ op: "preset-switch", name: "fast" })).args, `preset switch fast ${tail}`, "five keys, unchanged");
+  assert.equal((await setup({ op: "preset-switch", name: "fast", base: "", agent: "", model: "", preset: "" })).args, `preset switch fast ${tail}`, "blank new keys");
+  assert.equal((await setup({ op: "preset-add", name: "my-copy", base: "normal" })).args, `preset add my-copy --from normal ${tail}`);
+  assert.equal((await setup({ op: "preset-remove", name: "my-copy" })).args, `preset remove my-copy ${tail}`);
+  assert.equal((await setup({ op: "model-set", agent: "fixer", model: "openai/gpt-5.1#high" })).args, `model set fixer openai/gpt-5.1#high ${tail}`);
+  assert.equal((await setup({ op: "model-set", agent: "fixer", model: "a/b", preset: "fast" })).args, `model set fixer a/b --preset fast ${tail}`);
+  const spawned = log.length;
+  assert.equal(spawned, 6);
+  const bad = [
+    { op: "preset-add", name: "My Copy", base: "normal" }, { op: "preset-add", name: "x", base: "" }, { op: "preset-add", name: "x", base: "-y" }, { op: "preset-add", name: "-x", base: "n" },
+    { op: "preset-add", name: "x", base: "n", model: "a/b" }, { op: "preset-add", name: "a".repeat(65), base: "n" },
+    { op: "preset-remove", name: "" }, { op: "preset-remove", name: "-x" }, { op: "preset-remove", name: "x", base: "n" },
+    { op: "model-set", agent: "", model: "a/b" }, { op: "model-set", agent: "Fixer", model: "a/b" }, { op: "model-set", agent: "fixer", model: "nomodel" }, { op: "model-set", agent: "fixer", model: "a/b#" },
+    { op: "model-set", agent: "fixer", model: "a/b c" }, { op: "model-set", agent: "fixer", model: "-a/b" }, { op: "model-set", agent: "fixer", model: "a/b", preset: "-x" },
+    { op: "model-set", agent: "fixer", model: "a/b", name: "x" }, { op: "model-set", agent: "fixer", model: "a/b", record: "/tmp/r.json" },
+    { op: "preset-switch", name: "x", agent: "fixer" }, { op: "save", name: "x", model: "a/b" },
+  ];
+  for (const fields of bad) assert.equal(typeof (await setup(fields)).error, "string", JSON.stringify(fields));
+  assert.equal(typeof JSON.parse(await impl.setup({ ...blank, op: "model-set", agent: "fixer", model: 5 })).error, "string", "a non-string model");
+  assert.equal(log.length, spawned, "invalid requests spawned something");
+  const demo = mainContext({ home: ORCHESTRATION, python, demo: true });
+  resolveDefault(loaded.module.exports).main(demo.ctx);
+  assert.match(JSON.parse(await demo.provided[0].impl.setup({ ...blank, op: "preset-add", name: "x", base: "n" })).error, /demo/);
+  assert.equal(log.length, spawned, "the demo spawned something");
+});
+
+await check("main: mode runs `python3 -P -m agentgraph.mode set auto|ask --json` without a shell; anything else, and the demo, spawn nothing", async () => {
+  const python = path.join(TMP, "fake-mode-python");
+  fs.writeFileSync(python, `#!/bin/sh
+cat > /dev/null
+shift 3
+printf 'noise\\n{"ok": true, "mode": "%s", "updated": "2026-01-01T00:00:00Z", "previous": "ask", "message": "m", "args": "%s"}\\n' "$2" "$*"
+`, { mode: 0o700 });
+  const log = [];
+  const loaded = loadMain(CODE, log);
+  const m = mainContext({ home: ORCHESTRATION, python });
+  resolveDefault(loaded.module.exports).main(m.ctx);
+  const impl = m.provided[0].impl;
+  const mode = async (input) => JSON.parse(await impl.mode(input));
+  const auto = await mode({ op: "set", mode: "auto" });
+  assert.deepEqual([auto.mode, auto.args], ["auto", "set auto --json"]);
+  assert.equal((await mode({ op: "set", mode: "ask" })).args, "set ask --json");
+  const spawned = log.length;
+  assert.equal(spawned, 2);
+  for (const bad of [{ op: "set", mode: "AUTO" }, { op: "set", mode: "" }, { op: "set", mode: "auto; rm" }, { op: "show", mode: "auto" }, { op: "set" }, { mode: "auto" }, null, { op: "set", mode: 1 }])
+    assert.equal(typeof (await mode(bad)).error, "string", JSON.stringify(bad));
+  assert.equal(log.length, spawned, "invalid mode requests spawned something");
+  for (const entry of log) assert.ok(!JSON.stringify(entry).includes("shell\":true"), "a shell");
+  const demo = mainContext({ home: ORCHESTRATION, python, demo: true });
+  resolveDefault(loaded.module.exports).main(demo.ctx);
+  assert.match(JSON.parse(await demo.provided[0].impl.mode({ op: "set", mode: "auto" })).error, /demo/);
+  assert.equal(log.length, spawned, "the demo spawned something");
+});
+
+await check("main: files runs `python3 -P -m agentgraph.filesview list|read --root R --path=P [--dir D] --json` without a shell, reads the toolkit with no folder, refuses a bad request before spawning, and the demo answers from a fixed tree", async () => {
+  const python = path.join(TMP, "fake-files-python");
+  fs.writeFileSync(python, `#!/bin/sh
+shift 3
+printf '{"ok": true, "args": "%s"}\\n' "$*"
+`, { mode: 0o700 });
+  const log = [];
+  const loaded = loadMain(CODE, log);
+  const m = mainContext({ home: ORCHESTRATION, python });
+  resolveDefault(loaded.module.exports).main(m.ctx);
+  const impl = m.provided[0].impl;
+  const dir = ORCHESTRATION;
+  const files = async (fields) => JSON.parse(await impl.files({ op: "list", root: "toolkit", path: "", directory: "", ...fields }));
+  assert.equal((await files({})).args, "list --root toolkit --path= --json");
+  assert.equal((await files({ op: "read", path: "docs/a.md", directory: dir })).args, "read --root toolkit --path=docs/a.md --json", "the toolkit root takes no folder");
+  assert.equal((await files({ root: "project", directory: dir })).args, `list --root project --path= --dir ${dir} --json`);
+  assert.equal((await files({ op: "read", root: "project", path: "-x", directory: dir })).args, `read --root project --path=-x --dir ${dir} --json`, "a path starting with - is one value");
+  const spawned = log.length;
+  assert.equal(spawned, 4);
+  for (const bad of [{ op: "write" }, { root: "home" }, { op: "read", path: "" }, { path: "a\0b" }, { path: "x".repeat(1025) }, { root: "project", directory: "" }, { root: "project", directory: "relative" }, { op: 1 }])
+    assert.equal(typeof (await files(bad)).error, "string", JSON.stringify(bad));
+  assert.equal(typeof JSON.parse(await impl.files(null)).error, "string", "no request");
+  assert.equal(typeof JSON.parse(await impl.files({ op: "list", root: "toolkit" })).error, "string", "missing fields");
+  assert.equal(log.length, spawned, "invalid files requests spawned something");
+  for (const entry of log) assert.ok(!JSON.stringify(entry).includes("shell\":true"), "a shell");
+  const demo = mainContext({ home: ORCHESTRATION, python, demo: true });
+  resolveDefault(loaded.module.exports).main(demo.ctx);
+  const demoFiles = async (fields) => JSON.parse(await demo.provided[0].impl.files({ op: "list", root: "toolkit", path: "", directory: "", ...fields }));
+  const top = await demoFiles({});
+  assert.deepEqual([top.ok, top.label, top.entries.map((e) => e.name)], [true, "Toolkit", ["docs", "skills", "structure", "README.md"]]);
+  assert.equal((await demoFiles({ root: "project", path: "src", directory: dir })).entries[0].path, "src/api.py");
+  assert.match((await demoFiles({ op: "read", root: "project", path: "src/api.py", directory: dir })).text, /Sample file/);
+  assert.equal(typeof (await demoFiles({ path: "nope" })).error, "string");
+  assert.equal(log.length, spawned, "the demo spawned something");
+});
+
+await check("panel: the view gets actions.mode and actions.files (the demo gets files only); they ask main with string fields, send the session's folder for the project root, and refuse a bad request before main", async () => {
+  const definition = windowLoad.gui.defined[0];
+  const session = { key: "srv\nses_a", id: "ses_a", directory: ORCHESTRATION };
+  const props = { get session() { return session; }, screen: {} };
+  const w = windowContext(definition, { session });
+  definition.setup(w.ctx);
+  const rendered = windowLoad.solid.runWithOwner(() => value(w.added[1].item).render(props));
+  const { mode, files, setup } = mountCalls[mountCalls.length - 1].options.actions;
+  assert.equal(typeof mode, "function");
+  assert.equal(typeof files, "function");
+  const failure = async (action, request) => {
+    try {
+      await action(request);
+    } catch (error) {
+      return error;
+    }
+    return null;
+  };
+  const set = await mode({ op: "set", mode: "auto" });
+  assert.deepEqual([set.ok, set.mode], [true, "auto"]);
+  await mode({ op: "set", mode: "ask", extra: "ignored" });
+  await files({ op: "list", root: "toolkit" });
+  await files({ op: "read", root: "project", path: "src/a.py" });
+  assert.deepEqual(w.calls.filter((c) => c.op === "mode").map((c) => c.input), [{ op: "set", mode: "auto" }, { op: "set", mode: "ask" }]);
+  assert.deepEqual(w.calls.filter((c) => c.op === "files").map((c) => c.input), [
+    { op: "list", root: "toolkit", path: "", directory: ORCHESTRATION },
+    { op: "read", root: "project", path: "src/a.py", directory: ORCHESTRATION },
+  ]);
+  assert.match((await failure(files, { op: "read", root: "toolkit", path: "secret" })).message, /not shown/);
+  await setup({ op: "preset-add", name: "my-copy", base: "normal" });
+  await setup({ op: "preset-remove", name: "my-copy" });
+  await setup({ op: "model-set", agent: "fixer", model: "a/b#high", preset: "fast" });
+  await setup({ op: "model-set", agent: "fixer", model: "a/b" });
+  const base = { directory: ORCHESTRATION, name: "", record: "", replace: "" };
+  assert.deepEqual(w.calls.filter((c) => c.op === "setup").map((c) => c.input), [
+    { ...base, op: "preset-add", name: "my-copy", base: "normal" },
+    { ...base, op: "preset-remove", name: "my-copy" },
+    { ...base, op: "model-set", agent: "fixer", model: "a/b#high", preset: "fast" },
+    { ...base, op: "model-set", agent: "fixer", model: "a/b", preset: "" },
+  ]);
+  const count = w.calls.length;
+  for (const bad of [null, { op: "get", mode: "auto" }, { op: "set" }, { op: "set", mode: "AUTO" }, { op: "set", mode: true }])
+    assert.equal((await failure(mode, bad))?.message, "Bad mode request.", JSON.stringify(bad));
+  for (const bad of [null, { op: "write", root: "toolkit" }, { op: "list", root: "home" }, { op: "list" }, { op: "list", root: "toolkit", path: 5 }, { op: "list", root: "toolkit", path: "a\0b" }])
+    assert.equal((await failure(files, bad))?.message, "Bad files request.", JSON.stringify(bad));
+  for (const bad of [{ op: "preset-add", name: "X", base: "n" }, { op: "preset-add", name: "x" }, { op: "preset-remove" }, { op: "preset-remove", name: "x", expect: "0123456789abcdef" },
+    { op: "model-set", agent: "fixer", model: "nomodel" }, { op: "model-set", agent: "fixer" }, { op: "model-set", agent: "-x", model: "a/b" }, { op: "model-set", agent: "fixer", model: "a/b", preset: "a b" }])
+    assert.equal((await failure(setup, bad))?.message, "Bad setup request.", JSON.stringify(bad));
+  assert.equal(w.calls.length, count, "a bad request reached main");
+  rendered.dispose();
+
+  const demo = windowContext(definition, { session, options: { demo: true } });
+  definition.setup(demo.ctx);
+  const r2 = windowLoad.solid.runWithOwner(() => value(demo.added[1].item).render(props));
+  const actions = mountCalls[mountCalls.length - 1].options.actions;
+  assert.equal(actions.mode, undefined, "the demo cannot change the mode");
+  assert.equal(typeof actions.files, "function");
+  r2.dispose();
+});
+
+await check("panel: a session with no folder cannot read the project files; the toolkit files need none", async () => {
+  const definition = windowLoad.gui.defined[0];
+  const session = { key: "srv\nses_a", id: "ses_a", directory: "" };
+  const props = { get session() { return session; }, screen: {} };
+  const w = windowContext(definition, { session });
+  definition.setup(w.ctx);
+  const rendered = windowLoad.solid.runWithOwner(() => value(w.added[1].item).render(props));
+  const { files } = mountCalls[mountCalls.length - 1].options.actions;
+  await assert.rejects(() => files({ op: "list", root: "project" }), /No session is open\./);
+  assert.equal((await files({ op: "list", root: "toolkit" })).ok, true);
+  assert.deepEqual(w.calls.filter((c) => c.op === "files").map((c) => c.input), [{ op: "list", root: "toolkit", path: "", directory: "" }]);
+  rendered.dispose();
+});
+// ---- end mode, presets and files ----
 
 // ---- n24: the improvement proposals (Learning area) ----
 await check("n24 main: improve runs `python3 -P -m agentgraph.improve list|show|approve|reject|reopen|revert ... --line` in home without a shell, never with --force; ids are checked; bad input and the demo spawn nothing", async () => {

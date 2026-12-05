@@ -220,6 +220,7 @@ function snapshotIpc(pluginId) {
     // declare, so an undeclared `expect` would never reach main. Optional: absent means no check (an add, a read, a
     // restore, an old view); when present it is a string, and main and the view accept only a rev (REV).
     const expect = (Schema.optionalKey || Schema.optional)(Schema.String);
+    const optionalString = expect;
     token = gui.Ipc.define({
       id: pluginId + "." + IPC_SUFFIX,
       methods: {
@@ -317,9 +318,13 @@ function snapshotIpc(pluginId) {
         // session's directory (the project folder checked for a preset override), name, record (an undo record) and
         // replace ("true" or ""); "" when not given; `expect` is the rev of the setup shown. Output: JSON text, the
         // command's answer or {"error": "...", "rev"?}.
+        // Also (all optional strings, "" or left out when not used): `base` (the preset a new one copies; "preset-add"),
+        // `agent`, `model` ("provider/model" or "provider/model#variant") and `preset` ("model-set": the preset to change,
+        // default the active one). Ops "preset-add" (name, base), "preset-remove" (name), "model-set" (agent, model, preset?).
         setup: {
           input: Schema.Struct({
             op: Schema.String, directory: Schema.String, name: Schema.String, record: Schema.String, replace: Schema.String, expect,
+            base: optionalString, agent: optionalString, model: optionalString, preset: optionalString,
           }),
           output: Schema.String,
         },
@@ -349,6 +354,19 @@ function snapshotIpc(pluginId) {
           output: Schema.String,
         },
         // ---- end v4 ----
+        // mode (`agentgraph.mode set auto|ask --json`): op ("set") and mode ("auto" or "ask"). Output: JSON text, the
+        // command's answer ({"ok", "mode", "updated", "previous", "message"}) or {"error": "..."}.
+        mode: {
+          input: Schema.Struct({ op: Schema.String, mode: Schema.String }),
+          output: Schema.String,
+        },
+        // files (`agentgraph.filesview list|read`, read only): op ("list" or "read"), root ("toolkit" or "project"), path
+        // (relative, "" for the top) and the session's directory (the project root's folder; "" for the toolkit). Output:
+        // JSON text, the command's answer (WEB_API.md, POST /api/files) or {"error": "..."}.
+        files: {
+          input: Schema.Struct({ op: Schema.String, root: Schema.String, path: Schema.String, directory: Schema.String }),
+          output: Schema.String,
+        },
       },
     });
     ipcTokens.set(pluginId, token);
@@ -892,6 +910,8 @@ function createOutputRunner(deps) {
 // --dir SESSION_DIR --json` and `python3 -P -m agentgraph.spend limit AMOUNT|--off --dir SESSION_DIR --json`, without a
 // shell; names, records and amounts are checked here as the window checks them, and nothing but the answer's JSON comes back.
 const PRESET_NAME = /^[^\s\0-][^\s\0]{0,63}$/; // a preset's name is the preset file's own; the command checks it against the file
+const PRESET_ID = /^[a-z0-9][a-z0-9-]{0,63}$/; // a new preset's name
+const MODEL_SPEC = /^[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,127}\/[A-Za-z0-9_][A-Za-z0-9_.:@+\/-]{0,199}(#[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,63})?$/;
 const MONEY_TEXT = /^\d{1,7}(\.\d{1,2})?$/;
 function sessionDirectory(deps, directory) {
   if (typeof directory !== "string" || !directory || directory.length > 4096 || directory.includes("\0") || !deps.path.isAbsolute(directory)) return "";
@@ -900,13 +920,35 @@ function sessionDirectory(deps, directory) {
 function createSetupRunner(deps) {
   const fail = (message) => ({ error: oneLine(message) });
   const KEYS = ["op", "directory", "name", "record", "replace"];
+  const EXTRA = ["base", "agent", "model", "preset"]; // optional: a call without them (the five keys) is as it always was
   function command(input) {
     if (!isPlainObject(input) || !KEYS.every((key) => typeof input[key] === "string")) return fail("Bad setup request.");
+    if (!EXTRA.every((key) => input[key] === undefined || typeof input[key] === "string")) return fail("Bad setup request.");
     const { op, name, record, replace } = input;
+    const [base, agent, model, presetName] = EXTRA.map((key) => input[key] || "");
     const dir = sessionDirectory(deps, input.directory);
     if (!dir) return fail("The session has no usable directory.");
     const tail = ["--dir", dir, "--json"];
     if (replace && (replace !== "true" || op !== "save")) return fail("Bad setup request.");
+    if (op === "preset-add") {
+      if (record || replace || agent || model || presetName) return fail("Bad setup request.");
+      if (!PRESET_ID.test(name)) return fail("The new preset needs a name of lowercase letters, digits and '-'.");
+      if (!PRESET_NAME.test(base)) return fail("Choose the preset to copy.");
+      return { args: ["-P", "-m", "agentgraph.setups", "preset", "add", name, "--from", base].concat(tail), stdin: "" };
+    }
+    if (op === "preset-remove") {
+      if (record || replace || base || agent || model || presetName) return fail("Bad setup request.");
+      if (!PRESET_NAME.test(name)) return fail("The preset needs a valid name.");
+      return { args: ["-P", "-m", "agentgraph.setups", "preset", "remove", name].concat(tail), stdin: "" };
+    }
+    if (op === "model-set") {
+      if (record || replace || name || base) return fail("Bad setup request.");
+      if (!AGENT_NAME.test(agent)) return fail("The agent needs a valid name.");
+      if (!MODEL_SPEC.test(model)) return fail("The model must be provider/model or provider/model#variant.");
+      if (presetName && !PRESET_NAME.test(presetName)) return fail("The preset needs a valid name.");
+      return { args: ["-P", "-m", "agentgraph.setups", "model", "set", agent, model].concat(presetName ? ["--preset", presetName] : [], tail), stdin: "" };
+    }
+    if (base || agent || model || presetName) return fail("Bad setup request.");
     if (op === "preset-switch") {
       if (record || !PRESET_NAME.test(name)) return fail("The preset needs a valid name.");
       return { args: ["-P", "-m", "agentgraph.setups", "preset", "switch", name].concat(tail), stdin: "" };
@@ -946,6 +988,69 @@ function createSpendRunner(deps) {
   return { spend: serialRunner(deps, (input) => command(input), "The spend command", accept, "The demo cannot change the spend limit.") };
 }
 // ---- end n10 ----
+
+// Main process: `python3 -P -m agentgraph.mode set auto|ask --json` without a shell (Auto / Ask execution mode).
+function createModeRunner(deps) {
+  const fail = (message) => ({ error: oneLine(message) });
+  function command(input) {
+    if (!isPlainObject(input) || typeof input.op !== "string" || typeof input.mode !== "string") return fail("Bad mode request.");
+    if (input.op !== "set" || (input.mode !== "auto" && input.mode !== "ask")) return fail("The mode must be auto or ask.");
+    return { args: ["-P", "-m", "agentgraph.mode", "set", input.mode, "--json"], stdin: "" };
+  }
+  const accept = (doc) => (doc.ok === true && typeof doc.mode === "string" ? doc : null);
+  return { mode: serialRunner(deps, command, "The mode command", accept, "The demo cannot change the mode.") };
+}
+
+// Main process: `python3 -P -m agentgraph.filesview list|read --root toolkit|project ... --json` without a shell. Read only:
+// nothing is written, so it is allowed in every mode; the demo answers from a small fixed tree and reads nothing.
+const DEMO_FILE_TREE = {
+  toolkit: { "": [["dir", "docs"], ["dir", "skills"], ["dir", "structure"], ["file", "README.md", 1200]], docs: [["file", "overview.md", 800]], skills: [], structure: [] },
+  project: { "": [["dir", "src"], ["dir", "tests"], ["file", "README.md", 640], ["file", "pyproject.toml", 310]], src: [["file", "api.py", 2100], ["file", "limits.py", 900]], tests: [["file", "test_limits.py", 700]] },
+};
+const DEMO_FILE_TEXT = "Sample file for the demo.\nNothing here is read from your disk.\n";
+function demoFiles(input) {
+  const tree = DEMO_FILE_TREE[input.root];
+  const folder = input.path.split("/").filter((part) => part && part !== ".").join("/");
+  if (input.op === "list") {
+    const items = tree[folder];
+    if (!items) return { error: "There is no such folder." };
+    const label = input.root === "toolkit" ? "Toolkit" : "Project";
+    const entries = items.map((item) => Object.assign({ name: item[1], path: folder ? folder + "/" + item[1] : item[1], kind: item[0] }, item[0] === "file" ? { size: item[2] } : {}));
+    return { ok: true, root: input.root, path: folder, label, entries, truncated: false };
+  }
+  const at = folder.lastIndexOf("/");
+  const parent = at < 0 ? "" : folder.slice(0, at), name = folder.slice(at + 1);
+  if (!(tree[parent] || []).some((item) => item[0] === "file" && item[1] === name)) return { error: "There is no such file." };
+  return { ok: true, root: input.root, path: folder, size: DEMO_FILE_TEXT.length, truncated: false, text: DEMO_FILE_TEXT };
+}
+function createFilesRunner(deps) {
+  const fail = (message) => ({ error: oneLine(message) });
+  const KEYS = ["op", "root", "path", "directory"];
+  function command(input) {
+    if (!isPlainObject(input) || !KEYS.every((key) => typeof input[key] === "string")) return fail("Bad files request.");
+    const { op, root, path: rel } = input;
+    if (op !== "list" && op !== "read") return fail("Bad files request.");
+    if (root !== "toolkit" && root !== "project") return fail("Bad files request.");
+    if (rel.length > 1024 || rel.includes("\0")) return fail("The path is not valid.");
+    if (op === "read" && !rel) return fail("Name a file to read.");
+    const args = ["-P", "-m", "agentgraph.filesview", op, "--root", root, "--path=" + rel];
+    if (root === "project") {
+      const dir = sessionDirectory(deps, input.directory);
+      if (!dir) return fail("The session has no usable directory.");
+      args.push("--dir", dir);
+    }
+    args.push("--json");
+    return { args, stdin: "" };
+  }
+  const accept = (doc) => (doc.ok === true ? doc : null);
+  const files = (input) => {
+    const request = command(input);
+    if (request.error) return Promise.resolve(request);
+    if (deps.demo) return Promise.resolve(demoFiles(input));
+    return runCommand(deps, request, "The files command", accept);
+  };
+  return { files };
+}
 
 // ---- n24 ---- Main process: `python3 -P -m agentgraph.improve list|show|approve|reject|reopen|revert ... --line` without a shell.
 // The proposals of the active preset's ledger and the live config root (the command's own defaults); a proposal's id is checked
@@ -1180,6 +1285,8 @@ function main(ctx) {
   const outputs = createOutputRunner(commandDeps(SKILL_FILE_MAX_BYTES));
   const setups = createSetupRunner(commandDeps(FLOW_MAX_BYTES)); // n10
   const spends = createSpendRunner(commandDeps(FLOW_MAX_BYTES)); // n10
+  const modes = createModeRunner(commandDeps(FLOW_MAX_BYTES));
+  const fileViews = createFilesRunner(commandDeps(SKILL_FILE_MAX_BYTES));
   const improves = createImproveRunner(commandDeps(FLOW_MAX_BYTES)); // n24
   const loopsRun = createLoopsRunner(commandDeps(FLOW_MAX_BYTES)); // v4
   // The chat is read as the snapshot is: the same time limit and size cap.
@@ -1197,6 +1304,8 @@ function main(ctx) {
     output: (input) => outputs.output(input).then((doc) => JSON.stringify(doc)),
     setup: (input) => setups.setup(input).then((doc) => JSON.stringify(doc)), // n10
     spend: (input) => spends.spend(input).then((doc) => JSON.stringify(doc)), // n10
+    mode: (input) => modes.mode(input).then((doc) => JSON.stringify(doc)),
+    files: (input) => fileViews.files(input).then((doc) => JSON.stringify(doc)),
     improve: (input) => improves.improve(input).then((doc) => JSON.stringify(doc)), // n24
     loops: (input) => loopsRun.loops(input).then((doc) => JSON.stringify(doc)), // v4
     chat: (input) => chats.chat(input).then((doc) => JSON.stringify(doc)),
@@ -1560,11 +1669,26 @@ function renderPanel(ctx, solid, props) {
   // its limit file.
   const setup = async (request) => {
     if (!alive) throw new Error("The panel is closed.");
-    const ops = ["preset-switch", "preset-restore", "save", "restore", "remove", "undo"];
+    const ops = ["preset-switch", "preset-restore", "save", "restore", "remove", "undo", "preset-add", "preset-remove", "model-set"];
     if (!isPlainObject(request) || !ops.includes(request.op)) throw new Error("Bad setup request.");
     const where = sessionRequest();
     if (!where || !where.directory) throw new Error("No session is open.");
     const input = { op: request.op, directory: where.directory, name: "", record: "", replace: "" };
+    // preset-add {name, base}, preset-remove {name}, model-set {agent, model, preset?}: the new fields go only with these.
+    if (request.op === "preset-add" || request.op === "preset-remove" || request.op === "model-set") {
+      const text = (value) => typeof value === "string" && value !== "" && !/\s/.test(value) && !value.startsWith("-");
+      if (request.op === "model-set") {
+        if (!text(request.agent) || !MODEL_SPEC.test(request.model) || (request.preset !== undefined && !(typeof request.preset === "string" && PRESET_NAME.test(request.preset)))) throw new Error("Bad setup request.");
+        Object.assign(input, { agent: request.agent, model: request.model, preset: request.preset || "" });
+      } else {
+        const valid = request.op === "preset-add" ? typeof request.name === "string" && PRESET_ID.test(request.name) && typeof request.base === "string" && PRESET_NAME.test(request.base) : typeof request.name === "string" && PRESET_NAME.test(request.name);
+        if (!valid) throw new Error("Bad setup request.");
+        input.name = request.name;
+        if (request.op === "preset-add") input.base = request.base;
+      }
+      if (request.replace !== undefined || request.record !== undefined || request.expect !== undefined) throw new Error("Bad setup request.");
+      return askMain("setup", input, "setup", (doc) => typeof doc.message === "string");
+    }
     if (request.op === "preset-restore" || request.op === "undo") {
       if (typeof request.record !== "string" || !request.record || request.record.startsWith("-")) throw new Error("Bad setup request.");
       input.record = request.record;
@@ -1620,6 +1744,22 @@ function renderPanel(ctx, solid, props) {
     return askMain("spend", input, "spend", (doc) => isPlainObject(doc.previous));
   };
   // ---- end n10 ----
+  // Auto / Ask mode takes {op: "set", mode: "auto"|"ask"}; files (read only) takes {op: "list"|"read", root: "toolkit"|"project",
+  // path?} and sends the session's folder for the project root.
+  const mode = async (request) => {
+    if (!alive) throw new Error("The panel is closed.");
+    if (!isPlainObject(request) || request.op !== "set" || (request.mode !== "auto" && request.mode !== "ask")) throw new Error("Bad mode request.");
+    return askMain("mode", { op: "set", mode: request.mode }, "mode", (doc) => doc.ok === true && typeof doc.mode === "string");
+  };
+  const files = async (request) => {
+    if (!alive) throw new Error("The panel is closed.");
+    if (!isPlainObject(request) || (request.op !== "list" && request.op !== "read") || (request.root !== "toolkit" && request.root !== "project")
+      || (request.path !== undefined && (typeof request.path !== "string" || request.path.length > 1024 || request.path.includes("\0")))) throw new Error("Bad files request.");
+    const where = sessionRequest();
+    const directory = where && where.directory ? where.directory : "";
+    if (request.root === "project" && !directory) throw new Error("No session is open.");
+    return askMain("files", { op: request.op, root: request.root, path: request.path || "", directory }, "files", (doc) => doc.ok === true);
+  };
   // The chat of an agent's session: read through main (`agentgraph chat`), the page asks for one at a time.
   const chat = async (sessionID, request) => {
     if (!alive) throw new Error("The panel is closed.");
@@ -1707,7 +1847,7 @@ function renderPanel(ctx, solid, props) {
   // The page shows a control only for an action it is given: send and stop only where the host has the call.
   const demoMode = ctx.options && ctx.options.demo === true;
   const hostHas = (name) => typeof sessionClient()?.[name] === "function";
-  const actions = demoMode ? { chat } : { flow, skills, roster, skillfile, team, output, run, chat, side, setup, spend, improve, loops };
+  const actions = demoMode ? { chat, files } : { flow, skills, roster, skillfile, team, output, run, chat, side, setup, spend, improve, loops, mode, files };
   if (!demoMode && hostHas("prompt")) actions.send = send;
   if (!demoMode && hostHas("interrupt")) actions.stop = stop;
 

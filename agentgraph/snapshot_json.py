@@ -791,11 +791,14 @@ def live_document(snapshot: Snapshot, source: str, task: str | None = None, *, s
         outputs.annotate(document)  # each output of the shown graph: rev, size, editable, why
         from . import setups  # setups imports this module
         setups.annotate(document)  # the default preset, its overrides, the saved setups, the newest undo record
+        from . import mode  # mode reads one small file
+        mode.annotate(document)  # Auto / Ask execution mode
         from . import spend  # spend imports sources lazily
         spend.annotate(document, db_path=DB_PATH, root=snapshot.root, sessions=snapshot.sessions, now=snapshot.now)
     elif source == "demo":
-        from .demo import demo_setup, demo_spend
+        from .demo import demo_mode, demo_setup, demo_spend
         document["setup"] = demo_setup()
+        document["mode"] = demo_mode()
         document["spend"] = demo_spend(document)
     if source == "live":
         from . import sidechat  # sidechat imports this module's siblings
