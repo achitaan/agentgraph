@@ -54,6 +54,22 @@ def test_the_council_runs_its_own_debate_and_returns_one_council_response() -> N
     assert "Do not start the councillors yourself" in front_matter("council")["description"]
 
 
+def test_the_council_runs_any_number_of_seat_sessions_and_returns_candidates_in_design_mode() -> None:
+    text = body("council")
+    description = front_matter("council")["description"]
+    # Every council request goes to the council head, with the seat count it asks for.
+    assert "Seats requested: N" in description
+    assert "never stand in for a council with other agents" in description
+    # A seat is a session: seat agents are reused round-robin, in batches, never shrinking N.
+    assert "A seat is a session, not an agent." in text
+    assert "round-robin" in text and "batches of up to 8" in text
+    assert "AA, AB" in text
+    assert "Never refuse or quietly shrink the number asked for" in text
+    # Design mode keeps several candidates for the caller to build and benchmark.
+    assert "**Design mode.**" in text and "**Candidates:**" in text
+    assert "how to benchmark it" in text
+
+
 def test_every_leaf_agent_denies_the_agent_tool_and_says_it_is_a_leaf() -> None:
     for name in LEAVES:
         assert "Agent" in denied(name), f"{name} can start agents"

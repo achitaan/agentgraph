@@ -222,6 +222,12 @@ manager, what it is for, and its members.
     name changes with it (a name you typed yourself is left alone); Save writes `~/.claude/agents/<name>.md`. A preset
     renames unsaved seats the same way; the team's own seats keep the names of their files. **council** reads its
     seats from the graph, so it asks as many as there are.
+  - Ask for more seats than are drawn ("a 23-seat council") and **council** still runs them all: a seat is a session,
+    so it reuses its seat agents in turn, each session with its own angle, labelled Seat A to Z, then AA and on. Every
+    council request goes to **council**; Claude does not stand in for one with other agents.
+  - For new designs or algorithms, ask for design mode: each seat proposes its own candidate, the rounds test them,
+    and the answer lists several **Candidates** (change, expected win, risk, how to benchmark) for you to build and
+    benchmark side by side.
 - A **workforce** gets one piece of work. The manager splits it, the members do the parts at the same time, and the
   manager checks and combines them.
 - The manager is one of the agents, or the main chat itself (**Managed by the main chat**).
