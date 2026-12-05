@@ -1,14 +1,20 @@
 """Teams in the structure folder (the view calls them groups): several agents
 report to one agent, the lead, and the lead sends one report on to the hub.
 
+The lead is a VP: it owns its team's sub-graph the way the Chief of Staff (the hub) owns the whole graph. It hands
+work to its members and to nobody else's, evaluates every result as it returns and at once sends the next, rework
+or follow-up tasks, and reports one verified result up. A member may itself lead a team, so the shape is recursive.
+
 A team is one file in the structure folder's `teams/` folder, `<id>.md`; the id
 is the lead's name (a name that is not a plain id is made into one):
 
     lead: reviewer
     members: impl-openai, impl-claude
 
-    impl-openai and impl-claude report to reviewer. reviewer reconciles their
-    results and sends one report to orchestrator.
+    impl-openai and impl-claude report to reviewer. reviewer is their VP: it owns
+    this team, evaluates each result as it returns and sends the next or rework
+    tasks at once until the work is settled, then sends one verified report to
+    orchestrator.
 
 The text after the blank line is the instruction, free text the user can edit;
 it is generated from a template (never a model) until then. `add` writes a
@@ -56,13 +62,18 @@ class TeamError(StructureError):
 
 # --- the instruction made from a team -----------------------------------------------------------
 
+_OWNS = ("it owns this team, evaluates each result as it returns and sends the next or rework tasks at once "
+         "until the work is settled, then sends one verified report to")
+
+
 def team_text(lead: str, members: list[str], hub: str = "orchestrator") -> str:
-    """B, C and D report to A. A reconciles their results and sends one report to the hub.
-    (One member: B reports to A. A reconciles its result and sends one report to the hub.)"""
+    """B, C and D report to A. A is their VP: it owns this team, evaluates each result as it returns and sends the
+    next or rework tasks at once until the work is settled, then sends one verified report to the hub.
+    (One member: B reports to A. A is its VP: it owns this team, evaluates each result ...)"""
     if len(members) == 1:
-        return f"{members[0]} reports to {lead}. {lead} reconciles its result and sends one report to {hub}."
+        return f"{members[0]} reports to {lead}. {lead} is its VP: {_OWNS} {hub}."
     names = ", ".join(members[:-1]) + " and " + members[-1] if members else ""
-    return f"{names} report to {lead}. {lead} reconciles their results and sends one report to {hub}."
+    return f"{names} report to {lead}. {lead} is their VP: {_OWNS} {hub}."
 
 
 # --- the agents of a structure folder -----------------------------------------------------------

@@ -7,6 +7,7 @@
   "repository": "https://github.com/achitaan/agentgraph",
   "keywords": ["orchestration", "agents", "task-graph", "loops", "verification"],
   "agents": [
+    "./claude/agents/council.md",
     "./claude/agents/designer.md",
     "./claude/agents/explorer.md",
     "./claude/agents/impl-claude.md",

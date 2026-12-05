@@ -15,6 +15,8 @@ from tests.winskip import needs_symlinks
 from agentgraph.structure import StructureError
 
 ROOT = Path(__file__).resolve().parent.parent
+OWNS = ("it owns this team, evaluates each result as it returns and sends the next or rework tasks at once until "
+        "the work is settled, then sends one verified report to orchestrator.")
 
 FILES = {
     "00-hub/orchestrator.md": "The hub.\n",
@@ -68,20 +70,23 @@ class Writing(Base):
         self.assertEqual(tree(self.root)["teams"], "dir")
         self.assertEqual((self.root / "teams" / "reviewer.md").read_bytes(),
                          b"lead: reviewer\nmembers: impl-openai, impl-claude\n\n"
-                         b"impl-openai and impl-claude report to reviewer. reviewer reconciles their results "
-                         b"and sends one report to orchestrator.\n")
+                         b"impl-openai and impl-claude report to reviewer. reviewer is their VP: it owns this team, "
+                         b"evaluates each result as it returns and sends the next or rework tasks at once until "
+                         b"the work is settled, then sends one verified report to orchestrator.\n")
         self.assertEqual(team, {"id": "reviewer", "lead": "reviewer", "members": ["impl-openai", "impl-claude"],
-                                "text": "impl-openai and impl-claude report to reviewer. reviewer reconciles their "
-                                        "results and sends one report to orchestrator.", "generated": True,
+                                "text": "impl-openai and impl-claude report to reviewer. reviewer is their VP: it owns "
+                                        "this team, evaluates each result as it returns and sends the next or "
+                                        "rework tasks at once until the work is settled, then sends one "
+                                        "verified report to orchestrator.", "generated": True,
                                 "rev": agentfiles.rev((self.root / "teams" / "reviewer.md").read_bytes())})
 
     def test_the_generated_instruction_is_grammatical_for_one_two_and_more_members(self):
         self.assertEqual(teams.team_text("A", ["B"]),
-                         "B reports to A. A reconciles its result and sends one report to orchestrator.")
+                         "B reports to A. A is its VP: "+OWNS)
         self.assertEqual(teams.team_text("A", ["B", "C"]),
-                         "B and C report to A. A reconciles their results and sends one report to orchestrator.")
+                         "B and C report to A. A is their VP: "+OWNS)
         self.assertEqual(teams.team_text("A", ["B", "C", "D"]),
-                         "B, C and D report to A. A reconciles their results and sends one report to orchestrator.")
+                         "B, C and D report to A. A is their VP: "+OWNS)
 
     def test_a_given_text_is_kept_verbatim_and_is_not_generated(self):
         text = "First.\n\nlead: not a setting\n\tTabbed."
@@ -288,8 +293,7 @@ class Reading(Base):
 
     def test_a_seat_in_a_file_stands_for_the_council_and_generated_is_compared_with_the_text(self):
         self.put("x.md", "lead: reviewer\nmembers: councillor-a, designer\n\n"
-                         "council and designer report to reviewer. reviewer reconciles their results and sends one "
-                         "report to orchestrator.\n")
+                         "council and designer report to reviewer. reviewer is their VP: " + OWNS + "\n")
         (found,) = teams.teams(self.root)
         self.assertEqual(found["members"], ["council", "designer"])
         self.assertTrue(found["generated"])
@@ -436,7 +440,7 @@ class Command(Base):
         self.assertEqual(code, 0)
         self.assertIn("added team reviewer: impl-openai, impl-claude report to reviewer", out)
         code, out, _ = self.run_main("list")
-        self.assertIn("    impl-openai and impl-claude report to reviewer. reviewer reconciles", out)
+        self.assertIn("    impl-openai and impl-claude report to reviewer. reviewer is their VP: it owns", out)
         text = self.root.parent / (self.root.name + ".txt")
         self.addCleanup(lambda: text.unlink() if text.exists() else None)
         text.write_text("Mine, from a file.", encoding="utf-8", newline="\n")
