@@ -3768,7 +3768,7 @@
     const PRESET_APPLIES = 'It applies at the next start of OpenCode; a session already open keeps its models.';
     let setupAsking = '', setupWhere = '', setupLine = null, setupUndo = null, setupBusy = new Set(), setupDraft = '', limitDraft = '', presetDraft = '', setupRefocus = null;
     // The new-preset form, the model boxes and the drawer's open agent.
-    let presetForm = null, modelCustom = '', modelDraft = '', modelOpen = '';
+    let presetForm = null, modelCustom = '', modelDraft = '', modelOpen = '', modelCardOpen = '';
     const spendOf = () => { const figures = snapshot?.spend; return figures && typeof figures === 'object' ? figures : null; };
     const setupOf = () => { const value = snapshot?.setup; return value && typeof value === 'object' ? value : null; };
     const dollars = value => Number.isInteger(value) ? '$' + value : cost(value);
@@ -3919,17 +3919,20 @@
     const agentModelOf = (setup, name) => setup?.agent_models && typeof setup.agent_models === 'object' && Object.hasOwn(setup.agent_models, name) && typeof setup.agent_models[name] === 'string' ? setup.agent_models[name] : '';
     function modelSet(agent, spec, where, before) {
       if (!setupAction || setupBusy.size) return;
-      setupRefocus = () => [...detailScroll.querySelectorAll('[data-model-pick]')].find(item => item.dataset.modelFor === agent && item.dataset.modelPick === spec);
+      const fromCard = where.startsWith('model:');
+      setupRefocus = () => fromCard
+        ? detailScroll.querySelector('[data-model-toggle]')
+        : [...detailScroll.querySelectorAll('[data-model-agent]')].find(item => item.dataset.modelAgent === agent);
       setupWrite(setupAction, { op: 'model-set', agent, model: spec }, where, reply => {
-        modelCustom = ''; modelDraft = '';
+        modelCustom = ''; modelDraft = ''; modelCardOpen = ''; modelOpen = '';
         const label = shortModelLabel(spec) || spec;
         setupLine = { kind: 'ok', text: reply?.changed === false ? agent + ' already uses ' + label + '.' : agent + ' now uses ' + label + '. ' + PRESET_APPLIES };
         setupUndo = reply?.changed !== false && typeof reply?.record === 'string' && reply.record ? { kind: 'model', what: agent + '’s model changed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => agent + ' is back to ' + (shortModelLabel(before) || before || 'what it was') + '. ' + PRESET_APPLIES } : null;
       });
     }
-    // The model buttons of one agent (the current one pressed) and a Custom… button that opens a one-line box for any other.
+    // The model choices of one agent (shown inside its open dropdown) and a Custom… button for any other model.
     function modelPills(agent, current, list, where) {
-      const wrap = el('div', 'ag-model-pills'), group = el('div', 'ag-pill-group'), key = where;
+      const wrap = el('div', 'ag-model-pills ag-model-menu'), group = el('div', 'ag-pill-group'), key = where;
       group.setAttribute('role', 'group'); group.setAttribute('aria-label', 'Model for ' + agent);
       list.forEach(spec => {
         const on = spec === current, button = setupButton(shortModelLabel(spec) || spec, { modelPick: spec, modelFor: agent }, () => { if (!on) modelSet(agent, spec, where, current); }, 'ag-pill-btn ag-model-pill');
@@ -3959,14 +3962,25 @@
       }
       return wrap;
     }
-    // On an agent's details: its model in the active preset.
+    // On an agent's details: one compact dropdown button showing only its current model until clicked.
     function modelSection(agent) {
       const setup = setupOf(); if (!setup || !setupAction || setup.override) return;
       const own = agentModelOf(setup, agent.name), list = modelList(setup, '');
       const current = own || (list.length && typeof agent.model === 'string' ? agent.model : '');
       if (!current) return;
       const item = el('section', 'ag-detail-section ag-model-section'), where = 'model:' + agent.name;
-      item.dataset.agentModels = agent.name; item.append(el('h3', '', 'Model'), modelPills(agent.name, current, modelList(setup, current), where));
+      const open = modelCardOpen === agent.name;
+      item.dataset.agentModels = agent.name;
+      const trigger = setupButton('', { modelToggle: agent.name, modelCurrent: current }, () => {
+        modelCardOpen = open ? '' : agent.name; forceDetail();
+        detailScroll.querySelector('[data-model-toggle]')?.focus({ preventScroll: true });
+      }, 'ag-model-head ag-model-trigger');
+      trigger.setAttribute('aria-expanded', String(open));
+      trigger.setAttribute('aria-haspopup', 'listbox');
+      trigger.title = current;
+      trigger.append(el('span', 'ag-model-trigger-label', shortModelLabel(current) || current), el('span', 'ag-file-chev', open ? '▴' : '▾'));
+      item.append(el('h3', '', 'Model'), trigger);
+      if (open) item.append(modelPills(agent.name, current, modelList(setup, current), where));
       setupSaid(item, where); detailScroll.append(item);
     }
     // In the run details: every agent of the active preset with its model; an agent opens to its buttons.
@@ -3985,7 +3999,8 @@
           head.setAttribute('aria-expanded', String(open)); head.title = model;
           head.append(el('span', 'ag-file-chev', open ? '▾' : '▸'), el('span', 'ag-model-agent-name', name), el('span', 'ag-model-now', shortModelLabel(model) || model));
           row.append(head);
-          if (open) { row.append(modelPills(name, model, modelList(setup, model), where)); setupSaid(row, where); }
+          if (open) row.append(modelPills(name, model, modelList(setup, model), where));
+          setupSaid(row, where);
           body.append(row);
         });
       });
@@ -8620,7 +8635,7 @@
     // Everything in the details, the + and its menu that would change something is refused in 3D: typing in a field,
     // pressing a control (a button, a choice, a box to tick). Reading stays: closing, the links between agents, opening
     // a session or a skill's text, the notices, the folds.
-    const ORBIT_READING = '.ag-chat, .ag-side, .ag-close, .ag-family-link, .ag-open-session, .ag-skill-open, .ag-spend-row, .ag-run-notices, summary, [data-output-open], .ag-files, [data-model-agent]';
+    const ORBIT_READING = '.ag-chat, .ag-side, .ag-close, .ag-family-link, .ag-open-session, .ag-skill-open, .ag-spend-row, .ag-run-notices, summary, [data-output-open], .ag-files, [data-model-agent], [data-model-toggle]';
     // call()'s part: while anything but the flat view shows no write is asked of the host, whatever started it (a key, a
     // save queued in 2D, the pause after typing, leaving a box, the page hidden, undo); reads are. Refused with the same
     // sentence; whoever asked keeps the typing (marked not saved) and the undo step; back in 2D the usual rules go on.
@@ -9350,7 +9365,7 @@
       // Writes sent before this are not heard (call()); what waited on them starts clean.
       busyFlows = 0; skillPending.clear(); flowsOut.clear(); replyRevs.clear(); writing.clear(); ownMoves.clear(); teamOverride.clear(); textSessions.clear(); agentTexts.clear(); skillDrafts.clear(); outputViews.clear(); outputOpen = '';
       if (draft || failedDraft) { draft = null; failedDraft = null; drawDraft(); }
-      freshRoutes.clear(); flowErrors.clear(); flowHistory.length = 0; routeViews.clear(); teamLines.clear(); agentNotes.clear(); skillView = null; teamDraft = null; pickedMember = ''; pickedFlow = ''; formBusy = false; setupAsking = ''; setupWhere = ''; setupLine = null; setupUndo = null; setupBusy.clear(); setupDraft = ''; limitDraft = ''; presetForm = null; presetDraft = ''; modelCustom = ''; modelDraft = ''; modelOpen = ''; filesReset(); trailStatus.textContent = ''; delete root.dataset.agTrail;
+      freshRoutes.clear(); flowErrors.clear(); flowHistory.length = 0; routeViews.clear(); teamLines.clear(); agentNotes.clear(); skillView = null; teamDraft = null; pickedMember = ''; pickedFlow = ''; formBusy = false; setupAsking = ''; setupWhere = ''; setupLine = null; setupUndo = null; setupBusy.clear(); setupDraft = ''; limitDraft = ''; presetForm = null; presetDraft = ''; modelCustom = ''; modelDraft = ''; modelOpen = ''; modelCardOpen = ''; filesReset(); trailStatus.textContent = ''; delete root.dataset.agTrail;
       selected = null; selectedOrigin = null; initialSelection = ''; highlightedStep = ''; detailSignature = '';
       teamChoice = null; activeTeam = 'main'; teamChoices = []; layoutSignature = ''; renderStamp = '';
       arrangement = root.clientWidth > 0 && root.clientWidth <= 650 ? 'compact' : 'wide';

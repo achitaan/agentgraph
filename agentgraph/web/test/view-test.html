@@ -9639,40 +9639,47 @@
       await uiMount(uiFixture(), async root => { await n10Open(root); assert(!n10Q(root, '[data-preset-remove], [data-preset-new], [data-preset-form]') && !n10Q(root, '[data-run-fold="models"]'), 'a write control shows without an action'); }, { setup: false });
     });
 
-    await test('controls models 1: an agent\'s details show its model as buttons (short labels, the current one pressed); another asks model-set, says it, Undo restores through preset-restore; Custom… takes provider/model#variant and refuses a bad one before asking', async () => {
+    await test('controls models 1: an agent\'s details show one closed Model dropdown button (current model only); opening shows choices, picking asks model-set, closes the dropdown, says it, Undo restores through preset-restore; Custom… takes provider/model#variant and refuses a bad one before asking', async () => {
       await uiMount(uiFixture(), async (root, fakes) => {
         open(root, 'impl-claude'); await settled();
         const section = n10Q(root, '[data-agent-models="impl-claude"]');
         assert(section && section.querySelector('h3').textContent === 'Model', 'no Model section on the agent');
-        const pills = [...section.querySelectorAll('[data-model-pick]')];
+        const trigger = n10Q(root, '[data-model-toggle="impl-claude"]');
+        assert(trigger && trigger.getAttribute('aria-expanded') === 'false' && trigger.dataset.modelCurrent === MODEL_SPECS[0] && uiLabel(root, '[data-model-toggle="impl-claude"] .ag-model-trigger-label') === 'Sonnet 5.5 · high' && !section.querySelector('[data-model-pick]'), 'dropdown should start closed with only current model');
+        await n10Click(root, '[data-model-toggle="impl-claude"]');
+        assert(n10Q(root, '[data-model-toggle="impl-claude"]').getAttribute('aria-expanded') === 'true', 'dropdown did not open');
+        const pills = [...n10Q(root, '[data-agent-models="impl-claude"]').querySelectorAll('[data-model-pick]')];
         assert(pills.map(item => item.textContent).join(' | ') === 'Sonnet 5.5 · high | Opus 5.5 · high | GPT-6.2 Sol Fast · xhigh', 'labels: ' + pills.map(item => item.textContent).join(' | '));
         assert(pills.map(item => item.title).join() === MODEL_SPECS.join() && pills[0].getAttribute('aria-pressed') === 'true' && pills[0].dataset.modelActive === 'true' && pills.slice(1).every(item => item.getAttribute('aria-pressed') === 'false' && !item.dataset.modelActive), 'the pressed one is wrong');
         await n10Click(root, '[data-model-pick="' + MODEL_SPECS[0] + '"]'); assert(!fakes.setup.calls.length, 'the pressed one asked');
         await n10Click(root, '[data-model-pick="' + MODEL_SPECS[1] + '"]');
         assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'model-set', agent: 'impl-claude', model: MODEL_SPECS[1] }]), 'asked ' + JSON.stringify(fakes.setup.calls));
-        const now = n10Q(root, '[data-agent-models="impl-claude"] [data-model-active="true"]');
-        assert(now && now.dataset.modelPick === MODEL_SPECS[1] && /impl-claude now uses Opus 5\.5 · high\. It applies at the next start/.test(n10Said(root)) && document.activeElement === now, 'not pressed, said or focused: ' + n10Said(root));
+        const closed = n10Q(root, '[data-model-toggle="impl-claude"]');
+        assert(closed && closed.getAttribute('aria-expanded') === 'false' && closed.dataset.modelCurrent === MODEL_SPECS[1] && !n10Q(root, '[data-agent-models="impl-claude"] [data-model-pick]') && /impl-claude now uses Opus 5\.5 · high\. It applies at the next start/.test(n10Said(root)) && document.activeElement === closed, 'not closed, updated, said or focused: ' + n10Said(root));
         await n10Click(root, '[data-setup-undo]');
-        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && n10Q(root, '[data-agent-models="impl-claude"] [data-model-active="true"]').dataset.modelPick === MODEL_SPECS[0] && /back to Sonnet 5\.5 · high/.test(n10Said(root)), 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
+        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && n10Q(root, '[data-model-toggle="impl-claude"]').dataset.modelCurrent === MODEL_SPECS[0] && /back to Sonnet 5\.5 · high/.test(n10Said(root)), 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
+        await n10Click(root, '[data-model-toggle="impl-claude"]');
         await n10Click(root, '[data-model-custom]');
         const box = n10Q(root, '[data-model-field="impl-claude"]'); assert(box && box.placeholder === 'provider/model#variant' && document.activeElement === box, 'no Custom box');
         for (const bad of ['', 'justaname', 'two words/here', 'a/b#']) { uiType(root, '[data-model-field]', bad); await n10Click(root, '[data-model-set]'); assert(fakes.setup.calls.length === 2 && n10Q(root, '[data-setup-line]')?.dataset.setupLine === 'error', 'asked or not said for ' + JSON.stringify(bad)); }
         uiType(root, '[data-model-field]', 'acme/new-model#max'); await n10Click(root, '[data-model-set]');
         assert(fakes.setup.calls[2].op === 'model-set' && fakes.setup.calls[2].model === 'acme/new-model#max' && !n10Q(root, '[data-model-field]'), 'custom: ' + JSON.stringify(fakes.setup.calls[2]));
-        const custom = n10Q(root, '[data-agent-models="impl-claude"] [data-model-active="true"]'); assert(custom && custom.textContent === 'New Model · max', 'the custom model is not pressed: ' + custom?.textContent);
-        await n10Click(root, '[data-setup-undo]'); assert(n10Q(root, '[data-agent-models="impl-claude"] [data-model-active="true"]').dataset.modelPick === MODEL_SPECS[0], 'custom undo');
+        assert(uiLabel(root, '[data-model-toggle="impl-claude"] .ag-model-trigger-label') === 'New Model · max' && !n10Q(root, '[data-agent-models="impl-claude"] [data-model-pick]'), 'the custom model is not shown on the closed dropdown');
+        await n10Click(root, '[data-setup-undo]'); assert(n10Q(root, '[data-model-toggle="impl-claude"]').dataset.modelCurrent === MODEL_SPECS[0], 'custom undo');
       });
     });
 
-    await test('controls models 2: no Model section for an agent the preset does not list (no models either), under an override, with no setup action, or in 3D (pressing a button there is refused, nothing asked)', async () => {
+    await test('controls models 2: no Model section for an agent the preset does not list (no models either), under an override, with no setup action, or in 3D (dropdown opens to read, picking a model is refused)', async () => {
       const unlisted = uiFixture(); unlisted.agents.find(item => item.name === 'impl-hard').model = '';
       await uiMount(unlisted, async root => { open(root, 'impl-hard'); await settled(); assert(!n10Q(root, '[data-agent-models]'), 'a Model section for an agent with no model that the preset does not list'); });
-      await uiMount(uiFixture(), async root => { open(root, 'impl-hard'); await settled(); const now = n10Q(root, '[data-agent-models="impl-hard"] [data-model-active="true"]'); assert(now && now.dataset.modelPick === 'Test model' && n10Q(root, '[data-agent-models="impl-hard"] [data-model-pick="' + MODEL_SPECS[0] + '"]'), 'an agent with a model the preset does not list: its own model is not the pressed button'); });
+      await uiMount(uiFixture(), async root => { open(root, 'impl-hard'); await settled(); assert(n10Q(root, '[data-model-toggle="impl-hard"]').dataset.modelCurrent === 'Test model' && !n10Q(root, '[data-agent-models="impl-hard"] [data-model-pick]'), 'closed dropdown on unlisted agent'); await n10Click(root, '[data-model-toggle="impl-hard"]'); const now = n10Q(root, '[data-agent-models="impl-hard"] [data-model-active="true"]'); assert(now && now.dataset.modelPick === 'Test model' && n10Q(root, '[data-agent-models="impl-hard"] [data-model-pick="' + MODEL_SPECS[0] + '"]'), 'an agent with a model the preset does not list: its own model is not the pressed button'); });
       const override = uiFixture(); override.setup.override = 'project';
       await uiMount(override, async root => { open(root, 'impl-claude'); await settled(); assert(!n10Q(root, '[data-agent-models]'), 'a Model section under an override'); });
       await uiMount(uiFixture(), async root => { open(root, 'impl-claude'); await settled(); assert(!n10Q(root, '[data-agent-models]'), 'a Model section without an action'); }, { setup: false });
       await uiMount(uiFixture(), async (root, fakes) => {
         open(root, 'impl-claude'); await settled(); await uiTo3d(root);
+        await n10Click(root, '[data-model-toggle="impl-claude"]');
+        assert(n10Q(root, '[data-model-toggle="impl-claude"]').getAttribute('aria-expanded') === 'true', 'dropdown did not open to read in 3D');
         await n10Click(root, '[data-model-pick="' + MODEL_SPECS[2] + '"]');
         assert(!fakes.setup.calls.length && root.querySelector('.ag-orbit-note').textContent === '3D is for looking: press D to change things in 2D.', 'a model was set in 3D: ' + JSON.stringify(fakes.setup.calls));
       });

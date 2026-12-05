@@ -888,6 +888,10 @@
 .agentgraph .ag-preset-form .ag-form-buttons { margin-top: 6px; }
 .agentgraph .ag-preset-form .ag-setup-line, .agentgraph .ag-model-custom .ag-setup-line { margin-top: 4px; }
 .agentgraph .ag-model-pills { min-width: 0; }
+.agentgraph .ag-model-menu { margin-top: 6px; padding: 8px; border: 1px solid var(--ag-control-border); border-radius: 8px; background: var(--ag-paper-muted, var(--ag-badge-bg)); }
+.agentgraph .ag-model-menu .ag-pill-group { margin-top: 0; }
+.agentgraph .ag-model-trigger { justify-content: space-between; }
+.agentgraph .ag-model-trigger-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .agentgraph .ag-model-pill { text-align: left; }
 .agentgraph .ag-model-custom { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .agentgraph .ag-model-custom .ag-form-buttons { display: flex; gap: 6px; }
