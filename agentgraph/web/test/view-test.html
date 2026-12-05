@@ -11637,6 +11637,50 @@
       });
       assert(!problems.length, problems.slice(0, 8).join('; '));
     });
+    // The checks of view gaps 6 on one settled narrow 3D figure at its home view, whichever way it got to this size.
+    function gapWhole3d(root, label, problems) {
+      const m = gapMeasure(root), moons = new Set([...root.querySelectorAll('.ag-moon-ring[data-moon]')].map(ring => ring.dataset.moon));
+      m.agents.forEach((a, i) => m.agents.slice(i + 1).forEach(b => {
+        if ((moons.has(a.who) && (moons.has(b.who) || b.who === 'council')) || (moons.has(b.who) && a.who === 'council')) return;
+        const ca = gapCircle(a.core), cb = gapCircle(b.core), apart = Math.hypot(ca.x - cb.x, ca.y - cb.y);
+        if (apart < ca.r + cb.r - 1) problems.push(label + 'the discs of ' + a.who + ' and ' + b.who + ' meet (' + Math.round(apart) + ' apart, ' + Math.round(ca.r + cb.r) + ' wanted)');
+      }));
+      const loops = gapIloops(m.agents);
+      if (loops.length !== 6) problems.push(label + loops.length + ' implementer planets, six wanted');
+      loops.forEach(a => {
+        if (!a.label) { problems.push(label + a.who + ' has no name'); return; }
+        if (!gapUnder(a)) problems.push(label + 'the name of ' + a.who + ' is not under its planet');
+        if (!gapInside(a.label, m.view)) problems.push(label + 'the name of ' + a.who + ' is out of the canvas');
+        m.agents.filter(o => o !== a).forEach(o => {
+          const c = gapCircle(o.core), x = Math.max(a.label.left, Math.min(c.x, a.label.right)), y = Math.max(a.label.top, Math.min(c.y, a.label.bottom));
+          if ((x - c.x) ** 2 + (y - c.y) ** 2 < (c.r - 1) ** 2) problems.push(label + 'the name of ' + a.who + ' is over the disc of ' + o.who);
+        });
+      });
+      gapOverlaps(m.agents).forEach(pair => problems.push(label + 'names overlap: ' + pair));
+      gapUnderCovers(m, true).forEach(what => problems.push(label + 'the ' + what + ' is under the figures or the controls'));
+      m.agents.forEach(a => [['disc', a.core], ['ring', a.loop]].forEach(([kind, box]) => { if (box && !gapInside(box, m.view)) problems.push(label + 'the ' + kind + ' of ' + a.who + ' is out of the canvas'); }));
+    }
+    // Shrunk to a narrow canvas by dragging (400 to 260 px: in steps, and in one jump), the settled figure is the whole one a fresh load of that size gives.
+    await test('view gaps 8: dragging a 3D figure from 400 px down to 260 px (in steps, and in one jump) leaves, once settled, what view gaps 6 asks of a fresh load (no discs meeting, six names under their planets, clear of the controls, no panning), and no step stalls', async () => {
+      const problems = [];
+      for (const [how, widths] of [['in steps', [392, 384, 376, 368, 360, 352, 344, 336, 328, 320, 312, 304, 296, 288, 280, 272, 264, 260]], ['in one jump', [260]]]) {
+        for (const height of [700, 900]) {
+          await using(gapData(), async root => {
+            await resizeTo(root, 400, height); await gapSettle();
+            viewportOf(root).focus({ preventScroll: true }); press(viewportOf(root), 'd');
+            if (!await chatUntil(() => root.dataset.agView === '3d' && root.dataset.agBlend === '1', 5000)) { problems.push(how + ' ' + height + ': 3D did not show'); return; }
+            await gapSettle();
+            const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+            let worst = 0, last = performance.now();
+            for (const width of widths) { root.style.width = width + 'px'; await frame(); await frame(); const now = performance.now(); worst = Math.max(worst, now - last); last = now; }
+            if (how === 'in steps' && worst > 600) problems.push(how + ' ' + height + ': a resize step took ' + Math.round(worst) + ' ms');
+            await gapSettle();
+            gapWhole3d(root, how + ' 260x' + height + ': ', problems);
+          });
+        }
+      }
+      assert(!problems.length, problems.slice(0, 8).join('; ') + (problems.length > 8 ? '; and ' + (problems.length - 8) + ' more' : ''));
+    });
     // The chip moves to another side of the sun when a planet comes under it; the picture's bounds change with it.
     const gapStore = places => localStorage.setItem('agentgraph.positions.v1', JSON.stringify({ version: 1, layouts: { 'main:compact': places } }));
     await test('view gaps 5: when the chip moves to another side of the sun the narrow view is fitted again (an automatic view shows the chip and every planet, with no pan), and a view the user placed is not pulled unless none of it is in view', async () => {

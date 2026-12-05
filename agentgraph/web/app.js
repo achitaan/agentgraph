@@ -7904,8 +7904,11 @@
       if (!orbit.shown || !orbit.frame || orbit.frame.size === viewport.clientWidth + 'x' + viewport.clientHeight) return;
       // The figure is fitted for the camera as it is now (the canvas may have moved under the figures and the camera
       // with it): the drawing shows that camera, not the one from before (n119: moons reach the canvas' edges).
-      orbitQuick(); orbit.frame = orbitFrame(); orbit.figure = null; orbitHomeTake(); orbitProject(); transform(); orbit.dirty = true; orbitRequest();
+      orbitQuick(); orbitAutoCamera(); orbit.frame = orbitFrame(); orbit.figure = null; orbitHomeTake(); orbitProject(); transform(); orbit.dirty = true; orbitRequest();
     }
+    // A narrow canvas with the automatic view: the camera is fitted to the 2D places as the 2D rules fit it (else a figure fitted at the scale of
+    // a wider canvas has no room at a small width, which a fresh load of that width has). The user's own view is left as it is.
+    function orbitAutoCamera() { if (orbit.shown && orbitNarrow() && camera.initialized && !camera.own && orbit.base) fitView(false); }
     // The canvas is changing size (the layout it makes in 2D too): spreads are searched for briefly (orbitSpread's `fast`) until the size
     // has not changed for ORBIT_POLISH_MS, when the full spread is made once.
     function orbitQuick() {
@@ -8136,6 +8139,8 @@
       // All of the 2D camera, the canvas size and offset it was placed for included (a Fit or the details in 3D change
       // them); whose view it is and the count of the user's moves are put back as they were, not counted as a move.
       if (saved && camera.initialized) { Object.assign(camera, { x: saved.x, y: saved.y, scale: saved.scale, touched: saved.touched, width: saved.width, height: saved.height, top: saved.top }); ownView = saved.own; userMoves = saved.moves; }
+      if (orbit.polish) { clearTimeout(orbit.polish); timers.delete(orbit.polish); orbit.polish = null; }
+      orbit.fast = false;
       orbit.base = null; orbit.saved = null; orbit.from3d = null; orbit.figure = null; orbit.frame = null; orbit.full = null; orbit.moonOf = null;
       orbitLayer.replaceChildren(); orbitLayer.style.opacity = ''; skyClear(); delete root.dataset.agCameraElevation;
       orbitOrder(false); orbit.dom = null;
@@ -8177,7 +8182,7 @@
         changed = next.size !== orbit.base.size || [...next].some(([name, b]) => { const was = orbit.base.get(name); return !was || Math.abs(was.x - b.x) > .01 || Math.abs(was.y - b.y) > .01 || Math.abs(was.r - b.r) > .01; });
         orbit.base = next;
       } finally { orbit.holding = false; }
-      if (changed) orbit.figure = null;
+      if (changed) { orbit.figure = null; if (orbit.frame) { orbitAutoCamera(); orbit.frame = orbitFrame(); } }
       orbitProject();
       if (changed) { orbit.dirty = true; orbitRequest(); }
       return true;
