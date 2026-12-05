@@ -854,6 +854,69 @@
 .agentgraph .ag-setup-undo { margin: 4px 0 0; font-size: 11px; color: var(--ag-muted); }
 .agentgraph .ag-setup-undo .ag-text-button { padding: 2px 0; }
 .agentgraph .ag-setup-save .ag-form-actions[data-asking="true"] { flex-wrap: wrap; }
+/* Buttons for the mode, the presets, the models and the files: a real surface, a crisp border, a clear pressed state, a focus ring.
+   No transition and no motion: pressing changes colour at once, whatever the motion setting. */
+.agentgraph .ag-mode-pill { pointer-events: auto; flex: none; border: 1px solid var(--ag-control-border); border-radius: 999px; padding: 0 7px; background: var(--ag-paper); color: var(--ag-muted); font: inherit; font-size: 11px; line-height: 16px; cursor: pointer; }
+.agentgraph .ag-mode-pill:hover { background: var(--ag-control-hover); border-color: var(--ag-control-hover-border); color: var(--ag-ink); }
+.agentgraph .ag-seg { display: flex; width: 100%; box-sizing: border-box; gap: 2px; padding: 2px; border: 1px solid var(--ag-control-border); border-radius: 8px; background: var(--ag-badge-bg); }
+.agentgraph .ag-seg-btn { flex: 1 1 0; min-width: 0; box-sizing: border-box; padding: 6px 8px; border: 1px solid transparent; border-radius: 6px; background: none; color: var(--ag-badge-ink); font: inherit; font-size: 12px; line-height: 1.3; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.agentgraph .ag-seg-btn:hover:not(:disabled) { background: var(--ag-control-hover); color: var(--ag-ink); }
+.agentgraph .ag-seg-btn[aria-pressed="true"] { border-color: var(--ag-control-hover-border); background: var(--ag-control-bg); color: var(--ag-ink); font-weight: 600; box-shadow: 0 1px 2px var(--ag-shadow); }
+.agentgraph .ag-seg-btn:disabled { cursor: default; opacity: .65; }
+.agentgraph .ag-mode-help { margin: 6px 0 0; white-space: normal; overflow-wrap: anywhere; }
+.agentgraph .ag-pill-group { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; margin: 6px 0 0; }
+.agentgraph .ag-pill-btn { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; box-sizing: border-box; margin: 0; padding: 4px 10px; border: 1px solid var(--ag-control-border); border-radius: 999px; background: var(--ag-control-bg); color: var(--ag-ink); font: inherit; font-size: 11px; line-height: 1.35; text-align: left; overflow-wrap: anywhere; cursor: pointer; box-shadow: 0 1px 0 var(--ag-shadow); }
+.agentgraph .ag-pill-btn:hover:not(:disabled) { background: var(--ag-control-hover); border-color: var(--ag-control-hover-border); }
+.agentgraph .ag-pill-btn:active:not(:disabled) { box-shadow: inset 0 1px 2px var(--ag-shadow); }
+.agentgraph .ag-pill-btn[aria-pressed="true"] { border-color: var(--ag-work); background: var(--ag-highlight); font-weight: 600; box-shadow: inset 0 0 0 1px var(--ag-work); }
+.agentgraph .ag-pill-primary { border-color: var(--ag-ink); background: var(--ag-ink); color: var(--ag-paper); }
+.agentgraph .ag-pill-primary:hover:not(:disabled) { background: var(--ag-ink); border-color: var(--ag-ink); opacity: .86; }
+.agentgraph .ag-pill-danger { border-color: var(--ag-danger); color: var(--ag-danger); }
+.agentgraph .ag-pill-quiet { color: var(--ag-muted); }
+.agentgraph .ag-pill-add { border-style: dashed; color: var(--ag-muted); }
+.agentgraph .ag-pill-add[aria-expanded="true"] { border-style: solid; color: var(--ag-ink); }
+.agentgraph .ag-pill-btn:focus-visible, .agentgraph .ag-seg-btn:focus-visible, .agentgraph .ag-file-row:focus-visible, .agentgraph .ag-model-head:focus-visible, .agentgraph .ag-file-view:focus-visible { outline: 2px solid var(--ag-work); outline-offset: 1px; }
+.agentgraph .ag-detail-section ul.ag-preset-list { margin-top: 6px; padding-left: 0; }
+.agentgraph .ag-preset-row { align-items: center; margin: 0 0 6px; padding: 6px 8px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-control-bg); }
+.agentgraph .ag-preset-row[data-active="true"] { border-color: var(--ag-work); background: var(--ag-highlight); }
+.agentgraph .ag-preset-row .ag-setup-tag { margin-left: auto; padding: 1px 8px; border-radius: 999px; background: var(--ag-badge-bg); color: var(--ag-badge-ink); }
+.agentgraph .ag-preset-row .ag-pill-group, .agentgraph .ag-preset-row .ag-form-buttons { margin: 0 0 0 auto; gap: 6px; }
+.agentgraph .ag-preset-row[data-asking="true"] .ag-pill-group { margin-left: 0; }
+.agentgraph .ag-preset-form { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; padding: 8px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-control-bg); }
+.agentgraph .ag-preset-form .ag-form-label { margin: 4px 0 0; }
+.agentgraph .ag-preset-form .ag-pill-group { margin-top: 2px; }
+.agentgraph .ag-preset-form .ag-form-buttons { margin-top: 6px; }
+.agentgraph .ag-preset-form .ag-setup-line, .agentgraph .ag-model-custom .ag-setup-line { margin-top: 4px; }
+.agentgraph .ag-model-pills { min-width: 0; }
+.agentgraph .ag-model-pill { text-align: left; }
+.agentgraph .ag-model-custom { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.agentgraph .ag-model-custom .ag-form-buttons { display: flex; gap: 6px; }
+.agentgraph .ag-model-row { margin: 0 0 6px; }
+.agentgraph .ag-model-head, .agentgraph .ag-file-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; box-sizing: border-box; margin: 0; border: 1px solid var(--ag-control-border); border-radius: 6px; background: var(--ag-control-bg); color: var(--ag-ink); font: inherit; font-size: 11px; line-height: 1.35; text-align: left; cursor: pointer; }
+.agentgraph .ag-model-head { padding: 6px 8px; }
+.agentgraph .ag-model-head:hover, .agentgraph .ag-file-row:hover:not(:disabled) { background: var(--ag-control-hover); border-color: var(--ag-control-hover-border); }
+.agentgraph .ag-model-agent-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.agentgraph .ag-model-now { flex: 0 1 55%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ag-muted); text-align: right; }
+.agentgraph .ag-model-row .ag-model-pills { margin: 0 0 4px; padding-left: 4px; }
+.agentgraph .ag-files { min-width: 0; }
+.agentgraph .ag-files-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; }
+.agentgraph .ag-files-bar .ag-seg { flex: 1 1 130px; width: auto; min-width: 0; }
+.agentgraph .ag-files-bar .ag-pill-btn { margin: 0 0 0 auto; }
+.agentgraph .ag-file-tree { display: flex; flex-direction: column; gap: 3px; min-width: 0; max-height: 320px; overflow: auto; box-sizing: border-box; padding: 4px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-paper); }
+.agentgraph .ag-file-children { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.agentgraph .ag-file-row { padding: 5px 8px 5px calc(8px + var(--depth, 0) * 12px); }
+.agentgraph .ag-file-row:disabled { cursor: default; opacity: .65; }
+.agentgraph .ag-file-dir .ag-file-name { font-weight: 600; }
+.agentgraph .ag-file-chev { flex: 0 0 10px; width: 10px; color: var(--ag-muted); text-align: center; }
+.agentgraph .ag-file-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agentgraph .ag-file-size { flex: 0 0 auto; color: var(--ag-muted); font-variant-numeric: tabular-nums; }
+.agentgraph .ag-file-note { margin: 4px 2px; color: var(--ag-muted); white-space: normal; overflow-wrap: anywhere; }
+.agentgraph .ag-file-note.ag-form-error { color: var(--ag-danger); }
+.agentgraph .ag-file-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 6px; }
+.agentgraph .ag-file-meta { display: flex; flex: 1 1 110px; flex-direction: column; min-width: 0; }
+.agentgraph .ag-file-path { overflow-wrap: anywhere; }
+.agentgraph .ag-file-meta .ag-file-size { font-size: 10px; }
+.agentgraph .ag-file-view { display: block; margin: 0; max-width: 100%; max-height: 360px; overflow: auto; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-paper); color: var(--ag-ink); font: inherit; font-size: 11px; line-height: 1.5; white-space: pre; tab-size: 4; }
 /* n24: improvement proposals (Learning area). Additions and removals differ by the gutter sign, not by colour alone; no green; no motion. */
 .agentgraph .ag-proposals-line[data-waiting="true"] { color: var(--ag-work); }
 .agentgraph .ag-proposal-list { margin: 0; }

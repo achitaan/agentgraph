@@ -386,6 +386,31 @@
     return result.length > 24 ? result.slice(0, 22).trim() + '…' : result + (words.length > 3 ? '…' : '');
   }
 
+  // A model spec ("provider/model#variant") as a short label for a button: "Sonnet 5.5 · high", "GPT-6.2 Sol Fast · xhigh".
+  // A spec that does not read as words falls back to its model part as written.
+  function shortModelLabel(spec) {
+    if (typeof spec !== 'string' || !spec.trim()) return '';
+    const [model, ...rest] = spec.trim().split('#'), variant = rest.join('#').trim();
+    const raw = model.split('/').pop() || model;
+    const words = raw.replace(/^claude-/i, '').split('-').filter(part => part && !/^\d{8}$/.test(part));
+    const merged = [];
+    words.forEach(word => {
+      if (/^\d+$/.test(word) && /^\d+(\.\d+)*$/.test(merged.at(-1) || '') && merged.length) merged[merged.length - 1] += '.' + word; else merged.push(word);
+    });
+    const parts = [];
+    merged.forEach(word => {
+      const shown = /^gpt$/i.test(word) ? 'GPT' : /^\d/.test(word) ? word : word.charAt(0).toUpperCase() + word.slice(1);
+      if (/^\d/.test(shown) && parts.length === 1 && parts[0] === 'GPT') parts[0] = 'GPT-' + shown; else parts.push(shown);
+    });
+    const base = parts.join(' ') || raw;
+    return variant ? base + ' · ' + variant : base;
+  }
+  function fileSize(bytes) {
+    const size = Number(bytes);
+    if (!Number.isFinite(size) || size < 0) return '';
+    return size < 1024 ? size + ' B' : size < 1048576 ? (size / 1024).toFixed(size < 10240 ? 1 : 0) + ' KB' : (size / 1048576).toFixed(1) + ' MB';
+  }
+
   function mount(root, options) {
     if (!root || !options || typeof options.fetchSnapshot !== 'function') throw new Error('A root and fetchSnapshot are required');
     let READABLE = readableFor(root.clientWidth); // the smallest scale the automatic view uses; follows the panel's width
@@ -586,7 +611,11 @@
     // shown for a few seconds in the status line, never in the graph. Screen readers hear it from the live region.
     const statusNote = el('span', 'ag-status-note');
     statusNote.hidden = true; statusNote.setAttribute('aria-hidden', 'true');
-    status.append(activity, attention, statusNote);
+    // The execution mode's quiet pill: drawn only while the mode is Auto (nothing in Ask); it opens the run details at the mode.
+    const modePill = el('button', 'ag-mode-pill', 'Auto');
+    modePill.type = 'button'; modePill.hidden = true; modePill.dataset.modePill = 'auto';
+    modePill.setAttribute('aria-label', 'Auto mode is on: open the run details'); modePill.title = 'Auto mode: agents do not pause to ask questions';
+    status.append(activity, attention, modePill, statusNote);
     const usage = el('button', 'ag-usage');
     usage.type = 'button'; usage.hidden = true; usage.setAttribute('aria-label', 'Usage');
     const usageCost = el('span', 'ag-usage-cost'), usageTokens = el('span', 'ag-usage-tokens'), usageContext = el('span', 'ag-usage-context');
@@ -634,6 +663,7 @@
       // The marker says what it counts; its details list them.
       const said = alerts === 1 ? '1 agent needs attention' : alerts + ' agents need attention';
       attention.setAttribute('aria-label', alerts ? said + ': open the run details' : 'Needs attention'); attention.title = alerts ? said : '';
+      renderModePill();
       usage.hidden = !snapshot;
       if (!snapshot) return;
       usageCost.textContent = cost(snapshot.totals?.cost);
@@ -3050,7 +3080,7 @@
     // A write sent before reset() is never answered as far as the view goes: its reply and its refusal are dropped.
     const UNHEARD = () => new Promise(() => {});
     function call(fn, request) {
-      const looking = orbitWriteRefused(request); if (looking) return looking;
+      const looking = fn === filesAction ? null : orbitWriteRefused(request); if (looking) return looking; // the files are only read: 3D allows them
       const [kind, key] = thingOf(fn, request), id = kind ? kind + ':' + key : '', before = id ? writing.get(id) : null, born = generation;
       const send = () => {
         if (born !== generation) return UNHEARD();
@@ -3732,9 +3762,13 @@
     // before it changes anything; every change keeps one Undo; a refusal is shown as the back end said it, and
     // nothing changes. Names and dates are text, never markup.
     const setupAction = action('setup'), spendAction = action('spend');
+    // The execution mode (Auto or Ask) and the read-only file browser (the toolkit's and the project's files).
+    const modeAction = action('mode'), filesAction = action('files');
     const SETUP_NAME = /^[a-z0-9][a-z0-9-]{0,79}$/, LIMIT_TEXT = /^\$?\s*(\d{1,7}(?:\.\d{1,2})?)$/;
     const PRESET_APPLIES = 'It applies at the next start of OpenCode; a session already open keeps its models.';
-    let setupAsking = '', setupWhere = '', setupLine = null, setupUndo = null, setupBusy = new Set(), setupDraft = '', limitDraft = '';
+    let setupAsking = '', setupWhere = '', setupLine = null, setupUndo = null, setupBusy = new Set(), setupDraft = '', limitDraft = '', presetDraft = '', setupRefocus = null;
+    // The new-preset form, the model boxes and the drawer's open agent.
+    let presetForm = null, modelCustom = '', modelDraft = '', modelOpen = '';
     const spendOf = () => { const figures = snapshot?.spend; return figures && typeof figures === 'object' ? figures : null; };
     const setupOf = () => { const value = snapshot?.setup; return value && typeof value === 'object' ? value : null; };
     const dollars = value => Number.isInteger(value) ? '$' + value : cost(value);
@@ -3762,10 +3796,17 @@
     }
     // One write: ask, say the answer, refresh, draw again. `done(reply)` says what happened and what undoes it.
     function setupWrite(fn, request, where, done) {
-      const lane = fn === spendAction ? 'spend' : 'setup';
+      const lane = fn === spendAction ? 'spend' : fn === modeAction ? 'mode' : 'setup';
       if (!fn || setupBusy.has(lane)) return;
+      if (setupWhere !== where) setupUndo = null;
       setupBusy.add(lane); setupLine = null; setupWhere = where;
-      const finish = () => { setupAsking = ''; setupBusy.delete(lane); if (alive) forceDetail(); };
+      const finish = () => {
+        setupAsking = ''; setupBusy.delete(lane);
+        if (!alive) return;
+        forceDetail();
+        const wanted = setupRefocus; setupRefocus = null;
+        if (wanted) wanted()?.focus({ preventScroll: true });
+      };
       ask(fn, request).then(async reply => {
         if (!alive) return;
         done(reply);
@@ -3839,6 +3880,115 @@
       actions.append(buttons); field.append(actions); block.append(field);
       setupSaid(block, 'limit');
     }
+    // ---- the execution mode: Ask (asks before non-trivial plans, changes and unclear choices) or Auto (runs through) ----
+    const MODE_WORDS = { ask: 'Asks before non-trivial plans, changes, or ambiguous choices.', auto: 'Runs end-to-end without pausing to ask questions (stops only for destructive actions or blockers).' };
+    const MODE_SAID = { ask: 'Ask mode on — agents ask before non-trivial plans, changes or unclear choices.', auto: 'Auto mode on — agents will not pause to ask questions.' };
+    function modeNow() { return snapshot?.mode && typeof snapshot.mode === 'object' && snapshot.mode.mode === 'auto' ? 'auto' : 'ask'; }
+    function renderModePill() { modePill.hidden = !snapshot || modeNow() !== 'auto'; }
+    function pickMode(mode) {
+      if (!modeAction || mode === modeNow()) return;
+      setupRefocus = () => [...detailScroll.querySelectorAll('[data-mode-pick]')].find(item => item.dataset.modePick === mode);
+      setupWrite(modeAction, { op: 'set', mode }, 'mode', reply => {
+        const got = reply?.mode === 'auto' ? 'auto' : reply?.mode === 'ask' ? 'ask' : mode;
+        // Shown until the next snapshot says the same.
+        if (snapshot) snapshot.mode = { mode: got, updated: typeof reply?.updated === 'string' ? reply.updated : null };
+        setupLine = { kind: 'ok', text: MODE_SAID[got] }; setupUndo = null;
+        renderModePill();
+      });
+    }
+    function renderModeBlock() {
+      if (!modeAction && !(snapshot?.mode && typeof snapshot.mode === 'object')) return;
+      const block = runSection('Mode', 'mode'), now = modeNow(), seg = el('div', 'ag-seg');
+      seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', 'Execution mode');
+      ['ask', 'auto'].forEach(mode => {
+        const button = setupButton(mode === 'ask' ? 'Ask' : 'Auto', { modePick: mode }, () => pickMode(mode), 'ag-seg-btn');
+        button.setAttribute('aria-pressed', String(mode === now)); if (!modeAction) button.disabled = true;
+        seg.append(button);
+      });
+      block.append(seg);
+      const help = el('p', 'ag-wear-fact ag-mode-help', MODE_WORDS[now]); help.dataset.modeHelp = now; block.append(help);
+      setupSaid(block, 'mode');
+    }
+    // ---- a model per agent, as buttons: on the agent's details and in the run details (Models) ----
+    const MODEL_SPEC = /^[^\s/#]+\/[^\s#]+(#[^\s#]+)?$/;
+    const modelList = (setup, current) => {
+      const list = (Array.isArray(setup?.models) ? setup.models : []).filter(item => typeof item === 'string' && item).slice(0, LIST_LIMIT);
+      return current && !list.includes(current) ? [current, ...list] : list;
+    };
+    const agentModelOf = (setup, name) => setup?.agent_models && typeof setup.agent_models === 'object' && Object.hasOwn(setup.agent_models, name) && typeof setup.agent_models[name] === 'string' ? setup.agent_models[name] : '';
+    function modelSet(agent, spec, where, before) {
+      if (!setupAction || setupBusy.size) return;
+      setupRefocus = () => [...detailScroll.querySelectorAll('[data-model-pick]')].find(item => item.dataset.modelFor === agent && item.dataset.modelPick === spec);
+      setupWrite(setupAction, { op: 'model-set', agent, model: spec }, where, reply => {
+        modelCustom = ''; modelDraft = '';
+        const label = shortModelLabel(spec) || spec;
+        setupLine = { kind: 'ok', text: reply?.changed === false ? agent + ' already uses ' + label + '.' : agent + ' now uses ' + label + '. ' + PRESET_APPLIES };
+        setupUndo = reply?.changed !== false && typeof reply?.record === 'string' && reply.record ? { kind: 'model', what: agent + '’s model changed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => agent + ' is back to ' + (shortModelLabel(before) || before || 'what it was') + '. ' + PRESET_APPLIES } : null;
+      });
+    }
+    // The model buttons of one agent (the current one pressed) and a Custom… button that opens a one-line box for any other.
+    function modelPills(agent, current, list, where) {
+      const wrap = el('div', 'ag-model-pills'), group = el('div', 'ag-pill-group'), key = where;
+      group.setAttribute('role', 'group'); group.setAttribute('aria-label', 'Model for ' + agent);
+      list.forEach(spec => {
+        const on = spec === current, button = setupButton(shortModelLabel(spec) || spec, { modelPick: spec, modelFor: agent }, () => { if (!on) modelSet(agent, spec, where, current); }, 'ag-pill-btn ag-model-pill');
+        button.title = spec; button.setAttribute('aria-pressed', String(on)); if (on) button.dataset.modelActive = 'true';
+        group.append(button);
+      });
+      const custom = modelCustom === key, more = setupButton('Custom…', { modelCustom: key }, () => {
+        modelCustom = custom ? '' : key; forceDetail();
+        (custom ? [...detailScroll.querySelectorAll('[data-model-custom]')].find(item => item.dataset.modelCustom === key) : detailScroll.querySelector('[data-model-field]'))?.focus({ preventScroll: true });
+      }, 'ag-pill-btn ag-pill-add');
+      more.setAttribute('aria-expanded', String(custom)); group.append(more); wrap.append(group);
+      if (custom) {
+        const form = el('div', 'ag-model-custom'), field = el('label', 'ag-field'), box = el('input', 'ag-input');
+        box.type = 'text'; box.autocomplete = 'off'; box.spellcheck = false; box.maxLength = 160; box.placeholder = 'provider/model#variant'; box.value = modelDraft;
+        box.dataset.modelField = agent; box.dataset.saved = '';
+        box.addEventListener('input', () => { modelDraft = box.value; });
+        field.append(el('span', 'ag-form-label', 'Any other model'), box);
+        const set = () => {
+          const spec = box.value.trim();
+          if (!MODEL_SPEC.test(spec)) { setupInvalid(box, where, 'Write the model as provider/model, or provider/model#variant.'); return; }
+          modelSet(agent, spec, where, current);
+        };
+        box.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); set(); } });
+        const buttons = el('div', 'ag-form-buttons');
+        buttons.append(setupButton('Set', { modelSet: agent }, set, 'ag-pill-btn ag-pill-primary'));
+        form.append(field, buttons); wrap.append(form);
+      }
+      return wrap;
+    }
+    // On an agent's details: its model in the active preset.
+    function modelSection(agent) {
+      const setup = setupOf(); if (!setup || !setupAction || setup.override) return;
+      const own = agentModelOf(setup, agent.name), list = modelList(setup, '');
+      const current = own || (list.length && typeof agent.model === 'string' ? agent.model : '');
+      if (!current) return;
+      const item = el('section', 'ag-detail-section ag-model-section'), where = 'model:' + agent.name;
+      item.dataset.agentModels = agent.name; item.append(el('h3', '', 'Model'), modelPills(agent.name, current, modelList(setup, current), where));
+      setupSaid(item, where); detailScroll.append(item);
+    }
+    // In the run details: every agent of the active preset with its model; an agent opens to its buttons.
+    function renderModelsFold() {
+      const setup = setupOf(); if (!setup || !setupAction || setup.override) return;
+      const entries = Object.entries(setup.agent_models && typeof setup.agent_models === 'object' ? setup.agent_models : {}).filter(([name, model]) => name && typeof model === 'string' && model).slice(0, LIST_LIMIT);
+      if (!entries.length) return;
+      runFold('Models', 'models', String(entries.length), body => {
+        entries.forEach(([name, model]) => {
+          const row = el('div', 'ag-model-row'), open = modelOpen === name, where = 'models:' + name;
+          row.dataset.modelRow = name;
+          const head = setupButton('', { modelAgent: name }, () => {
+            modelOpen = open ? '' : name; forceDetail();
+            [...detailScroll.querySelectorAll('[data-model-agent]')].find(item => item.dataset.modelAgent === name)?.focus({ preventScroll: true });
+          }, 'ag-model-head');
+          head.setAttribute('aria-expanded', String(open)); head.title = model;
+          head.append(el('span', 'ag-file-chev', open ? '▾' : '▸'), el('span', 'ag-model-agent-name', name), el('span', 'ag-model-now', shortModelLabel(model) || model));
+          row.append(head);
+          if (open) { row.append(modelPills(name, model, modelList(setup, model), where)); setupSaid(row, where); }
+          body.append(row);
+        });
+      });
+    }
     function renderPresetBlock() {
       const setup = setupOf(); if (!setup) return;
       const block = runSection('Preset', 'preset'), active = typeof setup.preset === 'string' ? setup.preset : '';
@@ -3846,27 +3996,77 @@
       const head = el('p', 'ag-setup-active', active ? 'Active: ' + active : 'No preset is set'); head.dataset.setupActive = active; block.append(head);
       const override = setup.override === 'env' ? 'the environment variable OH_MY_OPENCODE_SLIM_PRESET' : setup.override === 'project' ? 'a project config (.opencode/oh-my-opencode-slim)' : '';
       if (override) { const said = el('p', 'ag-wear-fact ag-setup-override', 'Set by ' + override + '; it overrides the preset, so switching here would change nothing.'); said.dataset.setupOverride = setup.override; block.append(said); }
-      const list = el('ul', 'ag-setup-list'); block.append(list);
+      const list = el('ul', 'ag-setup-list ag-preset-list'); block.append(list);
+      const editable = !!setupAction && !override;
       names.forEach(name => {
-        const row = el('li', 'ag-setup-row'); row.dataset.preset = name; row.dataset.active = String(name === active);
+        const row = el('li', 'ag-setup-row ag-preset-row'); row.dataset.preset = name; row.dataset.active = String(name === active);
         row.append(el('span', 'ag-setup-name', name));
         if (name === active) { const tag = el('span', 'ag-setup-tag', 'active'); row.append(tag); row.setAttribute('aria-current', 'true'); }
-        else if (setupAction && !override) {
+        else if (editable) {
+          const buttons = el('span', 'ag-form-buttons ag-pill-group');
           if (setupAsking === 'preset:' + name) {
             row.dataset.asking = 'true';
             row.append(el('span', 'ag-setup-ask', 'Use ' + name + '? ' + PRESET_APPLIES));
-            const buttons = el('span', 'ag-form-buttons');
             buttons.append(setupButton('Use', { setupConfirm: 'preset', setupName: name }, () => setupWrite(setupAction, { op: 'preset-switch', name }, 'preset', reply => {
               setupLine = { kind: 'ok', text: 'Switched to ' + name + '. ' + PRESET_APPLIES };
               setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'preset', what: 'The preset changed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => 'The preset is back to ' + (active || 'what it was') + '. ' + PRESET_APPLIES } : null;
-            }), 'ag-form-submit'), setupButton('Cancel', { setupCancel: '' }, setupCancel));
-            row.append(buttons);
-          } else row.append(setupButton('Use', { setupUse: name }, () => { if (!setupBusy.size) setupOpenAsk('preset:' + name); }));
+            }), 'ag-pill-btn ag-pill-primary'), setupButton('Cancel', { setupCancel: '' }, setupCancel, 'ag-pill-btn'));
+          } else if (setupAsking === 'premove:' + name) {
+            row.dataset.asking = 'true';
+            row.append(el('span', 'ag-setup-ask', 'Remove the preset ' + name + '? Undo puts it back.'));
+            buttons.append(setupButton('Remove', { setupConfirm: 'preset-remove', setupName: name }, () => setupWrite(setupAction, { op: 'preset-remove', name }, 'preset', reply => {
+              setupLine = { kind: 'ok', text: 'Removed the preset ' + name + '.' };
+              setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'preset-remove', what: name + ' was removed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => 'The preset ' + name + ' is back.' } : null;
+            }), 'ag-pill-btn ag-pill-danger'), setupButton('Cancel', { setupCancel: '' }, setupCancel, 'ag-pill-btn'));
+          } else {
+            buttons.append(setupButton('Use', { setupUse: name }, () => { if (!setupBusy.size) setupOpenAsk('preset:' + name); }, 'ag-pill-btn'));
+            if (names.length > 1) buttons.append(setupButton('Remove', { presetRemove: name }, () => { if (!setupBusy.size) setupOpenAsk('premove:' + name); }, 'ag-pill-btn ag-pill-quiet'));
+          }
+          row.append(buttons);
         }
         list.append(row);
       });
       if (!names.length) block.append(el('p', 'ag-run-empty', 'No presets'));
+      if (editable) {
+        if (!presetForm) block.append(setupButton('+ New preset', { presetNew: '' }, () => {
+          if (setupBusy.size) return;
+          presetForm = { base: active || names[0] || '' }; setupAsking = ''; setupLine = null; forceDetail();
+          detailScroll.querySelector('[data-preset-field]')?.focus({ preventScroll: true });
+        }, 'ag-pill-btn ag-pill-add'));
+        else block.append(presetFormBlock(names, active));
+      }
       setupSaid(block, 'preset');
+    }
+    // + New preset: a name and the preset to copy; the copy is made by the back end (preset-add) and is not made the active one.
+    function presetFormBlock(names, active) {
+      const form = el('div', 'ag-preset-form'), field = el('label', 'ag-field'), box = el('input', 'ag-input');
+      form.dataset.presetForm = '';
+      box.type = 'text'; box.autocomplete = 'off'; box.spellcheck = false; box.maxLength = 80; box.placeholder = 'fast-custom';
+      box.dataset.setupField = 'preset'; box.dataset.presetField = 'name'; box.dataset.saved = ''; box.value = presetDraft;
+      box.addEventListener('input', () => { presetDraft = box.value; });
+      field.append(el('span', 'ag-form-label', 'Name'), box); form.append(field);
+      form.append(el('span', 'ag-form-label', 'Copy from'));
+      const bases = el('div', 'ag-pill-group'); bases.setAttribute('role', 'group'); bases.setAttribute('aria-label', 'Copy from');
+      names.forEach(name => {
+        const button = setupButton(name, { presetBase: name }, () => { presetForm.base = name; forceDetail(); [...detailScroll.querySelectorAll('[data-preset-base]')].find(item => item.dataset.presetBase === name)?.focus({ preventScroll: true }); }, 'ag-pill-btn');
+        button.setAttribute('aria-pressed', String(name === presetForm.base)); bases.append(button);
+      });
+      form.append(bases);
+      const create = () => {
+        const name = box.value.trim(), base = presetForm.base || active;
+        if (!SETUP_NAME.test(name)) { setupInvalid(box, 'preset', 'A preset name uses lowercase letters, digits and "-", starting with a letter or digit (80 characters at most).'); return; }
+        if (names.includes(name)) { setupInvalid(box, 'preset', 'There is already a preset named ' + name + '.'); return; }
+        setupWrite(setupAction, { op: 'preset-add', name, base }, 'preset', reply => {
+          presetDraft = ''; presetForm = null;
+          setupLine = { kind: 'ok', text: 'Created ' + name + (base ? ', a copy of ' + base : '') + '. Use it from the list to make it the active one.' };
+          setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'preset-add', what: name + ' was created.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => 'The preset ' + name + ' is removed again.' } : null;
+        });
+      };
+      box.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); create(); } });
+      const buttons = el('div', 'ag-form-buttons ag-pill-group');
+      buttons.append(setupButton('Create', { presetCreate: '' }, create, 'ag-pill-btn ag-pill-primary'), setupButton('Cancel', { presetCancel: '' }, () => { presetForm = null; presetDraft = ''; forceDetail(); }, 'ag-pill-btn'));
+      form.append(buttons);
+      return form;
     }
     function renderSavedBlock() {
       const setup = setupOf(); if (!setup) return;
@@ -3931,9 +4131,105 @@
       }
       setupSaid(block, 'saved');
     }
-    // The three blocks, below the totals of the run details. Not drawn without the snapshot's field.
-    function renderSetupPlace() { renderLimitBlock(); renderPresetBlock(); renderSavedBlock(); }
+    // The blocks, below the totals of the run details. Not drawn without the snapshot's field or the host's action.
+    function renderSetupPlace() { renderModeBlock(); renderLimitBlock(); renderPresetBlock(); renderModelsFold(); renderSavedBlock(); renderFilesFold(); }
     // ---- end n10 ----
+    // ---- files: a read-only browser of the toolkit's and the project's files (actions.files), in the run details ----
+    // Reading only (so it works in 3D too): { op: 'list', root, path } and { op: 'read', root, path }. A folder opens to its
+    // entries, read when first opened and kept until Refresh; a file opens in a viewer inside the section, its text set as
+    // text, never as markup. Names and contents are the back end's words.
+    const FILES_DEPTH = 8, FILES_ROOTS = [['toolkit', 'Toolkit'], ['project', 'Project']];
+    const files = { root: 'toolkit', cache: new Map(), loading: new Set(), open: new Set(), viewing: null, last: '' };
+    function filesReset() { files.cache.clear(); files.loading.clear(); files.open.clear(); files.viewing = null; files.last = ''; }
+    function filesList(rootName, path) {
+      const key = rootName + ':' + path;
+      if (!filesAction || files.cache.has(key) || files.loading.has(key)) return;
+      files.loading.add(key);
+      ask(filesAction, { op: 'list', root: rootName, path }).then(reply => {
+        if (!alive) return;
+        const entries = (Array.isArray(reply.entries) ? reply.entries : []).filter(item => item && typeof item.name === 'string' && item.name && typeof item.path === 'string' && (item.kind === 'dir' || item.kind === 'file')).slice(0, LIST_LIMIT)
+          .map(item => ({ name: item.name, path: item.path, kind: item.kind, size: item.size })).sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'dir' ? -1 : 1) || a.name.localeCompare(b.name));
+        files.cache.set(key, { entries, label: typeof reply.label === 'string' ? reply.label : '' });
+      }, error => { if (alive) files.cache.set(key, { error: sentence(message(error, 'The files could not be listed')) }); })
+        .then(() => { files.loading.delete(key); if (alive) filesDraw(); });
+    }
+    function filesRead(rootName, path) {
+      if (!filesAction) return;
+      const mine = { root: rootName, path, loading: true }; files.viewing = mine; files.last = path; filesDraw(() => detailScroll.querySelector('[data-file-back]'));
+      ask(filesAction, { op: 'read', root: rootName, path }).then(reply => {
+        if (!alive || files.viewing !== mine) return;
+        Object.assign(mine, { loading: false, size: Number.isFinite(Number(reply.size)) ? Number(reply.size) : null, truncated: reply.truncated === true, text: typeof reply.text === 'string' ? reply.text : text(reply.text) });
+      }, error => { if (alive && files.viewing === mine) Object.assign(mine, { loading: false, error: sentence(message(error, 'The file could not be read')) }); })
+        .then(() => { if (alive && files.viewing === mine) filesDraw(() => detailScroll.querySelector('[data-file-back]')); });
+    }
+    function filesDraw(focus) { const holder = detailScroll.querySelector('[data-files-body]'); if (holder) filesFill(holder, focus); }
+    function filesTree(parent, rootName, path, depth) {
+      const found = files.cache.get(rootName + ':' + path);
+      if (!found) { filesList(rootName, path); const note = el('p', 'ag-file-note', 'Loading…'); note.dataset.filesLoading = ''; parent.append(note); return; }
+      if (found.error) { const note = el('p', 'ag-file-note ag-form-error', found.error); note.setAttribute('role', 'alert'); parent.append(note); return; }
+      if (!found.entries.length) { parent.append(el('p', 'ag-file-note', 'Empty')); return; }
+      found.entries.forEach(entry => {
+        const row = el('button', 'ag-file-row'); row.type = 'button'; row.style.setProperty('--depth', String(depth)); row.title = entry.path;
+        if (entry.kind === 'dir') {
+          const key = rootName + ':' + entry.path, open = files.open.has(key), deep = depth >= FILES_DEPTH;
+          row.classList.add('ag-file-dir'); row.dataset.fileDir = entry.path; row.setAttribute('aria-expanded', String(open && !deep));
+          row.append(el('span', 'ag-file-chev', open && !deep ? '▾' : '▸'), el('span', 'ag-file-name', entry.name));
+          if (deep) row.disabled = true;
+          row.addEventListener('click', () => {
+            if (files.open.has(key)) files.open.delete(key); else files.open.add(key);
+            filesDraw(() => [...detailScroll.querySelectorAll('[data-file-dir]')].find(item => item.dataset.fileDir === entry.path));
+          });
+          parent.append(row);
+          if (open && !deep) { const children = el('div', 'ag-file-children'); children.setAttribute('role', 'group'); children.setAttribute('aria-label', entry.name); filesTree(children, rootName, entry.path, depth + 1); parent.append(children); }
+        } else {
+          row.classList.add('ag-file-leaf'); row.dataset.fileOpen = entry.path;
+          row.append(el('span', 'ag-file-chev', ''), el('span', 'ag-file-name', entry.name));
+          const size = fileSize(entry.size); if (size) row.append(el('span', 'ag-file-size', size));
+          row.addEventListener('click', () => filesRead(rootName, entry.path));
+          parent.append(row);
+        }
+      });
+    }
+    const FILES_KEYS = ['fileDir', 'fileOpen', 'filesRoot', 'filesRefresh', 'fileBack'];
+    function filesFill(holder, focus) {
+      // A control that has the focus keeps it when the section is drawn again (an answer comes after the press).
+      const held = holder.contains(document.activeElement) ? document.activeElement : null, heldKey = held ? FILES_KEYS.find(key => key in held.dataset) : '';
+      const parts = [], bar = el('div', 'ag-files-bar'), seg = el('div', 'ag-seg');
+      seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', 'Files of');
+      FILES_ROOTS.forEach(([name, label]) => {
+        const button = el('button', 'ag-seg-btn', label); button.type = 'button'; button.dataset.filesRoot = name; button.setAttribute('aria-pressed', String(files.root === name));
+        button.addEventListener('click', () => { if (files.root === name) return; files.root = name; files.viewing = null; filesDraw(() => [...detailScroll.querySelectorAll('[data-files-root]')].find(item => item.dataset.filesRoot === name)); });
+        seg.append(button);
+      });
+      const refresh = el('button', 'ag-pill-btn ag-files-refresh', 'Refresh'); refresh.type = 'button'; refresh.dataset.filesRefresh = '';
+      refresh.addEventListener('click', () => {
+        [...files.cache.keys()].filter(key => key.startsWith(files.root + ':')).forEach(key => files.cache.delete(key));
+        files.viewing = null; filesDraw(() => detailScroll.querySelector('[data-files-refresh]'));
+      });
+      bar.append(seg, refresh); parts.push(bar);
+      const view = files.viewing;
+      if (view && view.root === files.root) {
+        const head = el('div', 'ag-file-head'), back = el('button', 'ag-pill-btn', '← Back'); back.type = 'button'; back.dataset.fileBack = '';
+        back.addEventListener('click', () => { const was = files.last; files.viewing = null; filesDraw(() => [...detailScroll.querySelectorAll('[data-file-open]')].find(item => item.dataset.fileOpen === was) || detailScroll.querySelector('[data-files-root]')); });
+        const meta = el('span', 'ag-file-meta'); meta.append(el('span', 'ag-file-path', view.path));
+        if (!view.loading && !view.error) { const size = fileSize(view.size); if (size || view.truncated) meta.append(el('span', 'ag-file-size', [size, view.truncated ? '(truncated)' : ''].filter(Boolean).join(' '))); }
+        head.append(back, meta); parts.push(head);
+        if (view.loading) parts.push(el('p', 'ag-file-note', 'Loading…'));
+        else if (view.error) { const note = el('p', 'ag-file-note ag-form-error', view.error); note.setAttribute('role', 'alert'); parts.push(note); }
+        else { const pre = el('pre', 'ag-file-view', view.text); pre.tabIndex = 0; pre.setAttribute('aria-label', 'Contents of ' + view.path); parts.push(pre); }
+      } else {
+        const tree = el('div', 'ag-file-tree'); tree.setAttribute('role', 'group'); tree.setAttribute('aria-label', 'Files'); tree.dataset.filesRootShown = files.root;
+        filesTree(tree, files.root, '', 0); parts.push(tree);
+      }
+      holder.replaceChildren(...parts);
+      const wanted = focus?.() || (heldKey ? [...holder.querySelectorAll('button')].find(item => item.dataset[heldKey] === held.dataset[heldKey] && heldKey in item.dataset) : null);
+      wanted?.focus({ preventScroll: true });
+    }
+    function renderFilesFold() {
+      if (!filesAction) return;
+      runFold('Files', 'files', '', body => { const holder = el('div', 'ag-files'); holder.dataset.filesBody = ''; body.append(holder); filesFill(holder); });
+    }
+    // ---- end files ----
     // ---- n24: improvement proposals, in the Learning area (actions.improve) ----
     // One row per proposal, newest first; a row opens to why, the evidence, the evaluation, each change as a unified diff,
     // the history and the actions its state allows. Everything shown is what the back end last said: a write's answer is
@@ -6454,6 +6750,7 @@
       if (ownBox && ownBox.dataset.agentText === selected.key && agentsByName.has(selected.key) && (document.activeElement === ownBox || ownBox.value !== ownBox.dataset.saved)) return;
       if (outputHeld()) return; // a step's output being edited
       if (!force && setupFieldHeld()) return; // n10: a limit or a setup name being typed
+      if (!force && [...detailScroll.querySelectorAll('[data-model-field]')].some(box => document.activeElement === box || box.value !== box.dataset.saved)) return; // a model being typed
       if (!force && proposalFieldHeld()) return; // n24: a reason for rejecting being typed
       if (!force && lcFieldHeld()) { lcLate = true; return; } // v4: a loop field being typed in
       if (!force && detailScroll.querySelector('[data-form]')?.dataset.form === selected.type + ':' + selected.key) return;
@@ -6600,6 +6897,7 @@
         if (agent.effort) badges.append(el('span', 'ag-badge', agent.effort + ' effort'));
         if (agent.pool) badges.append(el('span', 'ag-badge', 'Pool of ' + agent.pool));
         detailScroll.append(badges);
+        if (!planet) modelSection(agent);
         stats(detailScroll, usageOf(agent.sessions));
         // The red dot on its circle (and the "! N" above the graph): what it means for this agent.
         const trouble = attentionAgents().get(agent.name);
@@ -8320,7 +8618,7 @@
     // Everything in the details, the + and its menu that would change something is refused in 3D: typing in a field,
     // pressing a control (a button, a choice, a box to tick). Reading stays: closing, the links between agents, opening
     // a session or a skill's text, the notices, the folds.
-    const ORBIT_READING = '.ag-chat, .ag-side, .ag-close, .ag-family-link, .ag-open-session, .ag-skill-open, .ag-spend-row, .ag-run-notices, summary, [data-output-open]';
+    const ORBIT_READING = '.ag-chat, .ag-side, .ag-close, .ag-family-link, .ag-open-session, .ag-skill-open, .ag-spend-row, .ag-run-notices, summary, [data-output-open], .ag-files, [data-model-agent]';
     // call()'s part: while anything but the flat view shows no write is asked of the host, whatever started it (a key, a
     // save queued in 2D, the pause after typing, leaving a box, the page hidden, undo); reads are. Refused with the same
     // sentence; whoever asked keeps the typing (marked not saved) and the undo step; back in 2D the usual rules go on.
@@ -8471,6 +8769,7 @@
     });
     listen(runDetails, 'click', () => select('run', '', runDetails));
     listen(usage, 'click', () => select('run', '', usage));
+    listen(modePill, 'click', () => { select('run', '', modePill); detailScroll.querySelector('[data-run-section="mode"]')?.scrollIntoView({ block: 'start' }); });
     listen(attention, 'click', () => { select('run', '', attention); detailScroll.querySelector('[data-run-section="attention"]')?.scrollIntoView({ block: 'start' }); });
     listen(detailScroll, 'change', event => { if (event.target.matches('[data-run-team]')) switchTeam(event.target.value); });
     listen(detailScroll, 'click', event => {
@@ -9049,7 +9348,7 @@
       // Writes sent before this are not heard (call()); what waited on them starts clean.
       busyFlows = 0; skillPending.clear(); flowsOut.clear(); replyRevs.clear(); writing.clear(); ownMoves.clear(); teamOverride.clear(); textSessions.clear(); agentTexts.clear(); skillDrafts.clear(); outputViews.clear(); outputOpen = '';
       if (draft || failedDraft) { draft = null; failedDraft = null; drawDraft(); }
-      freshRoutes.clear(); flowErrors.clear(); flowHistory.length = 0; routeViews.clear(); teamLines.clear(); agentNotes.clear(); skillView = null; teamDraft = null; pickedMember = ''; pickedFlow = ''; formBusy = false; setupAsking = ''; setupWhere = ''; setupLine = null; setupUndo = null; setupBusy.clear(); setupDraft = ''; limitDraft = ''; trailStatus.textContent = ''; delete root.dataset.agTrail;
+      freshRoutes.clear(); flowErrors.clear(); flowHistory.length = 0; routeViews.clear(); teamLines.clear(); agentNotes.clear(); skillView = null; teamDraft = null; pickedMember = ''; pickedFlow = ''; formBusy = false; setupAsking = ''; setupWhere = ''; setupLine = null; setupUndo = null; setupBusy.clear(); setupDraft = ''; limitDraft = ''; presetForm = null; presetDraft = ''; modelCustom = ''; modelDraft = ''; modelOpen = ''; filesReset(); trailStatus.textContent = ''; delete root.dataset.agTrail;
       selected = null; selectedOrigin = null; initialSelection = ''; highlightedStep = ''; detailSignature = '';
       teamChoice = null; activeTeam = 'main'; teamChoices = []; layoutSignature = ''; renderStamp = '';
       arrangement = root.clientWidth > 0 && root.clientWidth <= 650 ? 'compact' : 'wide';

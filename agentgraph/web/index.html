@@ -48,12 +48,15 @@
       // The default preset and the saved setups, and the project's spend limit (the run details).
       const setup = post('/api/setup', 'The setup could not be changed');
       const spend = post('/api/spend', 'The spend limit could not be changed');
+      // The execution mode (Auto or Ask), and the read-only browser of the toolkit's and the project's files.
+      const mode = post('/api/mode', 'The mode could not be changed');
+      const files = post('/api/files', 'The files could not be read');
       window.AgentGraph.mount(root, {
         // The page is the graph: it takes the keys on load (a host's panel does not pass this).
         autofocus: true,
         // An agent's chat is read from /api/chat (the demo's example chats with demo=1). The page has no way to steer or stop.
         chatUrl: '/api/chat', chatDemo: params.has('demo'),
-        actions: params.has('demo') ? undefined : { flow, skills, roster, skillfile, team, output, setup, spend },
+        actions: params.has('demo') ? undefined : { flow, skills, roster, skillfile, team, output, setup, spend, mode, files },
         fetchSnapshot: async () => {
           const response = await fetch('/api/snapshot' + query, { cache: 'no-store' });
           const body = await response.text();
