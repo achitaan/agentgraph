@@ -88,8 +88,9 @@ Maintainers: after editing `hooks/graph.ts`, run `python3 bin/inline-core.py` (a
       press, as one undo step. **+ Save preset** keeps the models of the agents now under a name; its button applies it,
       **Remove** drops it. Saved presets are kept with the graph (`presets`, by agent name).
     - **Files** (folded at first): a read-only browser with **Project**, **Graph** and **Plugin** roots, folders that open in
-      place (**▸** / **▾**) and a plain-text preview of a file, up to 64 KiB, with **Back**. It never writes, never follows a
-      link out of its root, and hides `.git`, dependency and cache folders, environment, key, certificate, database and
+      place (**▸** / **▾**) and a plain-text preview of a file, up to 64 KiB, with **Back** beside its path, and a **Filter** box (with **Clear**) that
+      narrows the loaded entries by name or path, ignoring case. It never writes, never follows a
+      link out of its root, and hides `.git`, dependency and cache folders, environment, key, certificate (`.pem`, `.p12`, `.pfx`), `.npmrc`, `.netrc`, database and
       credential files, and agent-host config files.
 - A sync that fails is one muted line under the canvas. A sync that works says nothing.
 - When the app is slow to start the canvas (it can be, just after a reload), the panel says "The canvas was slow to

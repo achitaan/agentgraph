@@ -1042,7 +1042,7 @@ def browse(tmp: Path) -> dict:
     (proj / "src" / "a.py").write_text("print('hi')\n")
     (proj / "src" / "deep" / "b.txt").write_text("b\n")
     (proj / "README.md").write_text("# Hi\n")
-    for hid in [".env", ".env.local", "opencode.json", "oh-my-opencode-slim.jsonc", "k.pem", "k.key", "d.sqlite3", "d.db", "my-" + "sec" + "ret.txt", "credentials.json", "id_rsa", "id_ed25519.pub"]:
+    for hid in [".env", ".env.local", "opencode.json", "oh-my-opencode-slim.jsonc", "k.pem", "k.key", ".npmrc", ".netrc", "cert.p12", "cert.pfx", "d.sqlite3", "d.db", "my-" + "sec" + "ret.txt", "credentials.json", "id_rsa", "id_ed25519.pub"]:
         (proj / hid).write_text("x")
     (proj / ".git" / "config").write_text("x")
     return {"root": "project", "cwd": str(proj)}
@@ -1083,7 +1083,7 @@ def test_files_reject_up_absolute_nul_and_hidden_paths(tmp):
         for bad in ["..", "../x", "src/../../x", "/etc/hosts", "src\0a.py", ".git/config", "node_modules", "C:/x", "src\\..\\..\\x"]:
             with pytest.raises(ccbuild.Refused):
                 op({**req, "path": bad})
-    for hid in [".env", ".env.local", "opencode.json", "oh-my-opencode-slim.jsonc", "k.pem", "k.key", "d.sqlite3", "d.db", "my-" + "sec" + "ret.txt", "credentials.json", "id_rsa", "id_ed25519.pub", ".git/config"]:
+    for hid in [".env", ".env.local", "opencode.json", "oh-my-opencode-slim.jsonc", "k.pem", "k.key", ".npmrc", ".netrc", "cert.p12", "cert.pfx", "d.sqlite3", "d.db", "my-" + "sec" + "ret.txt", "credentials.json", "id_rsa", "id_ed25519.pub", ".git/config"]:
         with pytest.raises(ccbuild.Refused):
             ccbuild.files_read({**req, "path": hid})
 

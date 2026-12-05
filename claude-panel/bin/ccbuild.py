@@ -1161,7 +1161,7 @@ FILES_BYTES = 64 * 1024
 PLUGIN_SHOWN = {"agents", "skills", "README.md", "hooks", "bin"}
 HIDDEN_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
 # Names the file browser never lists nor reads, whatever the root (matched on the lower-cased name).
-HIDDEN_NAMES = (".env*", "opencode.json*", "oh-my-opencode-slim.json*", "*.pem", "*.key", "*.sqlite*", "*.db",
+HIDDEN_NAMES = (".env*", "opencode.json*", "oh-my-opencode-slim.json*", "*.pem", "*.key", ".npmrc", ".netrc", "*.p12", "*.pfx", "*.sqlite*", "*.db",
                 "*sec" + "ret*", "*credentials*", "id_rsa*", "id_ed25519*")
 
 

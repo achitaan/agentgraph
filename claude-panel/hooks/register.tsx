@@ -4289,6 +4289,7 @@ const sheetUi = {
   dirs: new Map<string, FileDir | 'loading'>(),
   open: new Set<string>(),
   file: undefined as FileView | undefined,
+  filter: '',
 }
 const resetSheetUi = () => {
   sheetUi.isPresetsOpen = sheetUi.isNaming = sheetUi.isFilesOpen = false
@@ -4296,6 +4297,7 @@ const resetSheetUi = () => {
   sheetUi.dirs.clear()
   sheetUi.open.clear()
   sheetUi.file = undefined
+  sheetUi.filter = ''
 }
 
 /** Asks the builder for one folder of the file browser (read only), then draws again. */
@@ -4380,14 +4382,27 @@ function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
       </Box>
     )
   }
-  /** The rows of one folder, each folder a button that opens it in place. */
+  /** The rows of one folder, each folder a button that opens it in place. A filter keeps what is loaded and matches by name or path. */
+  const needle = sheetUi.filter.trim().toLowerCase()
+  const matches = (row: FileRow) => row.name.toLowerCase().includes(needle) || row.path.toLowerCase().includes(needle)
+  /** A folder stays while the filter is on when it, or a loaded entry below it, matches. */
+  const keeps = (root: FileRoot, row: FileRow, seen = new Set<string>()): boolean => {
+    if (needle === '' || matches(row)) return true
+    const key = `${root}:${row.path}`
+    const got = sheetUi.dirs.get(key)
+    if (row.kind !== 'dir' || got === undefined || got === 'loading' || seen.has(key)) return false
+    seen.add(key)
+    return got.rows.some(r => keeps(root, r, seen))
+  }
   const tree = (root: FileRoot, path: string, depth: number): RenderNode[] => {
     const got = sheetUi.dirs.get(`${root}:${path}`)
     if (got === undefined || got === 'loading') return [<Text key={`files-wait-${root}:${path}`} dimColor>{'Reading…'}</Text>]
     const out: RenderNode[] = []
     if (got.error !== '') out.push(<Text key={`files-error-${root}:${path}`} color={WARN} wrap="wrap">{got.error}</Text>)
     else if (got.rows.length === 0) out.push(<Text key={`files-empty-${root}:${path}`} dimColor>{'Nothing here.'}</Text>)
+    else if (needle !== '' && depth === 0 && !got.rows.some(r => keeps(root, r))) out.push(<Text key="files-nomatch" dimColor>{'No matching files.'}</Text>)
     for (const row of got.rows) {
+      if (!keeps(root, row)) continue
       const key = `${root}:${row.path}`
       if (row.kind === 'file') {
         out.push(
@@ -4398,10 +4413,10 @@ function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
         )
         continue
       }
-      const isOpen = sheetUi.open.has(key)
+      const isOpen = sheetUi.open.has(key) || (needle !== '' && !matches(row))
       out.push(
         <Box key={`dir-${key}`} paddingLeft={depth * 2}>
-          <Button key={`dir-toggle-${key}`} label={`${isOpen ? '▾' : '▸'} ${row.name}/`} plain onPress={() => (isOpen ? sheetUi.open.delete(key) : (sheetUi.open.add(key), void filesLoad($, root, row.path)), bump($))} />
+          <Button key={`dir-toggle-${key}`} label={`${isOpen ? '▾' : '▸'} ${row.name}/`} plain onPress={() => (sheetUi.open.has(key) ? sheetUi.open.delete(key) : (sheetUi.open.add(key), void filesLoad($, root, row.path)), bump($))} />
         </Box>,
       )
       if (isOpen) out.push(...tree(root, row.path, depth + 1))
@@ -4442,6 +4457,10 @@ function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
             ),
           ),
         )}
+        <Box key="files-filter-row" gap={1} alignItems="center" flexWrap="wrap">
+          <Input key="files-filter" label="Filter" value={sheetUi.filter} placeholder="Filter files…" onInput={v => ((sheetUi.filter = v), bump($))} onSubmit={v => ((sheetUi.filter = v), bump($))} />
+          {sheetUi.filter !== '' && k.button('Clear', () => ((sheetUi.filter = ''), bump($)), 'files-filter-clear')}
+        </Box>
         {tree(sheetUi.root, '', 0)}
       </Box>
     )
