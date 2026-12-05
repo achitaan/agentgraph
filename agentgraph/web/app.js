@@ -4177,8 +4177,16 @@
     // entries, read when first opened and kept until Refresh; a file opens in a viewer inside the section, its text set as
     // text, never as markup. Names and contents are the back end's words.
     const FILES_DEPTH = 8, FILES_ROOTS = [['toolkit', 'Toolkit'], ['project', 'Project']];
-    const files = { root: 'toolkit', cache: new Map(), loading: new Set(), open: new Set(), viewing: null, last: '' };
-    function filesReset() { files.cache.clear(); files.loading.clear(); files.open.clear(); files.viewing = null; files.last = ''; }
+    const files = { root: 'toolkit', cache: new Map(), loading: new Set(), open: new Set(), viewing: null, last: '', filter: '' };
+    function filesReset() { files.cache.clear(); files.loading.clear(); files.open.clear(); files.viewing = null; files.last = ''; files.filter = ''; }
+    // The filter: a case-insensitive substring of an entry's name or path, over what is loaded. A folder stays when it
+    // matches or a loaded entry below it does (a folder is not opened by the filter and nothing is read for it).
+    function filesMatch(rootName, entry, needle, depth) {
+      if (entry.name.toLowerCase().includes(needle) || entry.path.toLowerCase().includes(needle)) return true;
+      if (entry.kind !== 'dir' || depth >= FILES_DEPTH) return false;
+      const below = files.cache.get(rootName + ':' + entry.path);
+      return !!below?.entries?.some(item => filesMatch(rootName, item, needle, depth + 1));
+    }
     function filesList(rootName, path) {
       const key = rootName + ':' + path;
       if (!filesAction || files.cache.has(key) || files.loading.has(key)) return;
@@ -4206,7 +4214,9 @@
       if (!found) { filesList(rootName, path); const note = el('p', 'ag-file-note', 'Loading…'); note.dataset.filesLoading = ''; parent.append(note); return; }
       if (found.error) { const note = el('p', 'ag-file-note ag-form-error', found.error); note.setAttribute('role', 'alert'); parent.append(note); return; }
       if (!found.entries.length) { parent.append(el('p', 'ag-file-note', 'Empty')); return; }
-      found.entries.forEach(entry => {
+      const needle = files.filter.trim().toLowerCase(), shown = needle ? found.entries.filter(entry => filesMatch(rootName, entry, needle, depth)) : found.entries;
+      if (!shown.length) { if (!depth) { const note = el('p', 'ag-file-note', 'No matching files'); note.dataset.filesNone = ''; parent.append(note); } return; }
+      shown.forEach(entry => {
         const row = el('button', 'ag-file-row'); row.type = 'button'; row.style.setProperty('--depth', String(depth)); row.title = entry.path;
         if (entry.kind === 'dir') {
           const key = rootName + ':' + entry.path, open = files.open.has(key), deep = depth >= FILES_DEPTH;
@@ -4228,7 +4238,7 @@
         }
       });
     }
-    const FILES_KEYS = ['fileDir', 'fileOpen', 'filesRoot', 'filesRefresh', 'fileBack'];
+    const FILES_KEYS = ['fileDir', 'fileOpen', 'filesRoot', 'filesRefresh', 'fileBack', 'fileCopy', 'filesFilterClear'];
     function filesFill(holder, focus) {
       // A control that has the focus keeps it when the section is drawn again (an answer comes after the press).
       const held = holder.contains(document.activeElement) ? document.activeElement : null, heldKey = held ? FILES_KEYS.find(key => key in held.dataset) : '';
@@ -4246,22 +4256,38 @@
       });
       bar.append(seg, refresh); parts.push(bar);
       const view = files.viewing;
+      // Typing in the filter field draws the list again, never the field itself, so the caret and the focus stay.
+      const filterHeld = held && held.matches?.('[data-files-filter]') ? { start: held.selectionStart, end: held.selectionEnd } : null;
       if (view && view.root === files.root) {
         const head = el('div', 'ag-file-head'), back = el('button', 'ag-pill-btn', '← Back'); back.type = 'button'; back.dataset.fileBack = '';
         back.addEventListener('click', () => { const was = files.last; files.viewing = null; filesDraw(() => [...detailScroll.querySelectorAll('[data-file-open]')].find(item => item.dataset.fileOpen === was) || detailScroll.querySelector('[data-files-root]')); });
         const meta = el('span', 'ag-file-meta'); meta.append(el('span', 'ag-file-path', view.path));
         if (!view.loading && !view.error) { const size = fileSize(view.size); if (size || view.truncated) meta.append(el('span', 'ag-file-size', [size, view.truncated ? '(truncated)' : ''].filter(Boolean).join(' '))); }
-        head.append(back, meta); parts.push(head);
+        const copy = el('button', 'ag-pill-btn ag-file-copy', view.copied ? 'Copied' : 'Copy path'); copy.type = 'button'; copy.dataset.fileCopy = '';
+        copy.addEventListener('click', () => {
+          // The relative path only. A clipboard that is missing or refuses is no error: the state is the same, quietly.
+          try { const writing = navigator.clipboard?.writeText?.(view.path); if (writing && typeof writing.catch === 'function') writing.catch(() => {}); } catch (error) { /* no clipboard */ }
+          view.copied = true; copy.textContent = 'Copied';
+          later(() => { view.copied = false; if (copy.isConnected) copy.textContent = 'Copy path'; }, 1600);
+        });
+        head.append(back, copy, meta); parts.push(head);
         if (view.loading) parts.push(el('p', 'ag-file-note', 'Loading…'));
         else if (view.error) { const note = el('p', 'ag-file-note ag-form-error', view.error); note.setAttribute('role', 'alert'); parts.push(note); }
         else { const pre = el('pre', 'ag-file-view', view.text); pre.tabIndex = 0; pre.setAttribute('aria-label', 'Contents of ' + view.path); parts.push(pre); }
       } else {
-        const tree = el('div', 'ag-file-tree'); tree.setAttribute('role', 'group'); tree.setAttribute('aria-label', 'Files'); tree.dataset.filesRootShown = files.root;
-        filesTree(tree, files.root, '', 0); parts.push(tree);
+        const tree = () => { const box = el('div', 'ag-file-tree'); box.setAttribute('role', 'group'); box.setAttribute('aria-label', 'Files'); box.dataset.filesRootShown = files.root; filesTree(box, files.root, '', 0); return box; };
+        const row = el('div', 'ag-files-filter'), box = el('input', 'ag-input'), clear = el('button', 'ag-pill-btn', 'Clear'), shown = tree();
+        box.type = 'text'; box.value = files.filter; box.placeholder = 'Filter files…'; box.dataset.filesFilter = ''; box.setAttribute('aria-label', 'Filter files'); box.autocomplete = 'off'; box.spellcheck = false;
+        clear.type = 'button'; clear.dataset.filesFilterClear = '';
+        const apply = () => { holder.querySelector('.ag-file-tree')?.replaceWith(tree()); };
+        box.addEventListener('input', () => { files.filter = box.value; apply(); });
+        clear.addEventListener('click', () => { files.filter = ''; box.value = ''; apply(); box.focus({ preventScroll: true }); });
+        row.append(box, clear); parts.push(row, shown);
       }
       holder.replaceChildren(...parts);
-      const wanted = focus?.() || (heldKey ? [...holder.querySelectorAll('button')].find(item => item.dataset[heldKey] === held.dataset[heldKey] && heldKey in item.dataset) : null);
+      const wanted = focus?.() || (filterHeld ? holder.querySelector('[data-files-filter]') : null) || (heldKey ? [...holder.querySelectorAll('button')].find(item => item.dataset[heldKey] === held.dataset[heldKey] && heldKey in item.dataset) : null);
       wanted?.focus({ preventScroll: true });
+      if (filterHeld && wanted?.matches('[data-files-filter]') && filterHeld.start !== null) { try { wanted.setSelectionRange(filterHeld.start, filterHeld.end); } catch (error) { /* not a text field */ } }
     }
     function renderFilesFold() {
       if (!filesAction) return;

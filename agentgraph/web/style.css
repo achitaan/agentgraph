@@ -906,6 +906,8 @@
 .agentgraph .ag-files-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; }
 .agentgraph .ag-files-bar .ag-seg { flex: 1 1 130px; width: auto; min-width: 0; }
 .agentgraph .ag-files-bar .ag-pill-btn { margin: 0 0 0 auto; }
+.agentgraph .ag-files-filter { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; }
+.agentgraph .ag-files-filter .ag-input { flex: 1 1 auto; width: auto; }
 .agentgraph .ag-file-tree { display: flex; flex-direction: column; gap: 3px; min-width: 0; max-height: 320px; overflow: auto; box-sizing: border-box; padding: 4px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-paper); }
 .agentgraph .ag-file-children { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .agentgraph .ag-file-row { padding: 5px 8px 5px calc(8px + var(--depth, 0) * 12px); }
@@ -917,6 +919,7 @@
 .agentgraph .ag-file-note { margin: 4px 2px; color: var(--ag-muted); white-space: normal; overflow-wrap: anywhere; }
 .agentgraph .ag-file-note.ag-form-error { color: var(--ag-danger); }
 .agentgraph .ag-file-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 6px; }
+.agentgraph .ag-file-copy { margin: 0; }
 .agentgraph .ag-file-meta { display: flex; flex: 1 1 110px; flex-direction: column; min-width: 0; }
 .agentgraph .ag-file-path { overflow-wrap: anywhere; }
 .agentgraph .ag-file-meta .ag-file-size { font-size: 10px; }

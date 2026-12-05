@@ -9795,6 +9795,72 @@
       });
     });
 
+    const filesNames = root => uiAll(root, '.ag-file-tree .ag-file-row .ag-file-name').map(item => item.textContent);
+    // Both the 2D and the 3D check of the filter: a case-insensitive substring of name or path over what is loaded.
+    const filesFilterChecks = async (root, fakes) => {
+      await uiFold(root, 'files'); await settled();
+      const box = () => n10Q(root, '[data-files-filter]'), clear = () => n10Q(root, '[data-files-filter-clear]');
+      assert(box() && box().placeholder === 'Filter files…' && clear() && clear().textContent === 'Clear' && !box().value, 'the filter field or Clear is missing: ' + uiLabel(root, '.ag-files-filter'));
+      await n10Click(root, '[data-file-dir="agents"]'); await n10Click(root, '[data-file-dir="agents/nested"]');
+      const asked = fakes.files.calls.length;
+      // Not blocked in 3D: the pointer, the keys and the typing reach the field.
+      for (const name of ['pointerdown', 'mousedown', 'click']) { const event = new MouseEvent(name, { bubbles: true, cancelable: true }); box().dispatchEvent(event); assert(!event.defaultPrevented, name + ' on the filter field was refused'); }
+      const before = new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: 'x', inputType: 'insertText' }); box().dispatchEvent(before); assert(!before.defaultPrevented, 'typing in the filter field was refused');
+      const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }); box().dispatchEvent(enter); assert(!enter.defaultPrevented, 'Enter in the filter field was refused');
+      n10Type(root, '[data-files-filter]', 'SCOUT'); await settled();
+      assert(filesNames(root).join() === 'agents,nested,scout.md' || filesNames(root).join() === 'agents,scout.md', 'a case-insensitive name filter shows ' + filesNames(root));
+      assert(!n10Q(root, '[data-file-open="README.md"]') && n10Q(root, '[data-file-open="agents/scout.md"]') && document.activeElement === box() && box().value === 'SCOUT', 'the list or the focus after typing');
+      n10Type(root, '[data-files-filter]', 'nested/deep'); await settled();
+      assert(n10Q(root, '[data-file-open="agents/nested/deep.txt"]') && !n10Q(root, '[data-file-open="agents/scout.md"]') && n10Q(root, '[data-file-dir="agents"]') && n10Q(root, '[data-file-dir="agents/nested"]'), 'a path filter did not keep the folders above the match: ' + filesNames(root));
+      n10Type(root, '[data-files-filter]', 'zzz-none'); await settled();
+      assert(/^No matching files$/.test(uiLabel(root, '[data-files-none]')) && !n10Q(root, '.ag-file-row') && fakes.files.calls.length === asked, 'no match is not said quietly, or the filter asked the back end: ' + JSON.stringify(fakes.files.calls.slice(asked)));
+      await n10Click(root, '[data-files-filter-clear]');
+      assert(box().value === '' && n10Q(root, '[data-file-open="README.md"]') && n10Q(root, '[data-file-open="big.log"]') && document.activeElement === box(), 'Clear did not empty the field and show every entry: ' + filesNames(root));
+      n10Type(root, '[data-files-filter]', 'BIG'); await settled(); assert(filesNames(root).join() === 'big.log', 'a case-insensitive top-level filter: ' + filesNames(root));
+      await n10Click(root, '[data-file-open="big.log"]'); assert(n10Q(root, 'pre.ag-file-view') && !n10Q(root, '[data-files-filter]'), 'the viewer shows the filter field');
+      await n10Click(root, '[data-file-back]'); assert(box().value === 'BIG' && filesNames(root).join() === 'big.log', 'Back lost the filter: ' + box()?.value);
+      await n10Click(root, '[data-files-filter-clear]');
+      assert(fakes.files.calls.every(call => ['list', 'read'].includes(call.op)), 'a file action was not a read');
+    };
+    await test('controls files 4: the Files filter (Filter files… and Clear) narrows the loaded entries by a case-insensitive part of the name or path, says "No matching files", keeps the focus while typing, and survives the viewer', async () => {
+      await uiMount(uiFixture(), async (root, fakes) => { await n10Open(root); await filesFilterChecks(root, fakes); });
+    });
+    await test('controls files 4b: the Files filter works in 3D (typing, Enter, Clear and the list are not refused), and writes there still are', async () => {
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root); await uiTo3d(root); await filesFilterChecks(root, fakes);
+        await n10Click(root, '[data-mode-pick="auto"]'); assert(!fakes.mode.calls.length, 'a write was asked in 3D');
+      });
+    });
+    await test('controls files 5: Copy path in the file viewer copies the relative path, shows a quiet "Copied" and then Copy path again, and is no error without a clipboard or when it refuses; in 3D too', async () => {
+      const own = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+      const setClipboard = value => Object.defineProperty(navigator, 'clipboard', { configurable: true, value });
+      try {
+        for (const threeD of [false, true]) {
+          await uiMount(uiFixture(), async (root, fakes) => {
+            await n10Open(root); if (threeD) await uiTo3d(root);
+            await uiFold(root, 'files'); await settled();
+            assert(!n10Q(root, '[data-file-copy]'), 'Copy path shows in the tree');
+            await n10Click(root, '[data-file-dir="agents"]'); await n10Click(root, '[data-file-dir="agents/nested"]');
+            const written = []; setClipboard({ writeText: async text => { written.push(text); } });
+            await n10Click(root, '[data-file-open="agents/nested/deep.txt"]');
+            const copy = () => n10Q(root, '[data-file-copy]'), back = n10Q(root, '[data-file-back]');
+            assert(copy() && copy().textContent === 'Copy path' && back.nextElementSibling === copy() && copy().closest('.ag-file-head') === back.closest('.ag-file-head'), 'Copy path is not beside Back: ' + uiLabel(root, '.ag-file-head'));
+            const event = new MouseEvent('click', { bubbles: true, cancelable: true }); copy().dispatchEvent(event); await settled();
+            assert(!event.defaultPrevented && written.join() === 'agents/nested/deep.txt' && copy().textContent === 'Copied' && !n10Q(root, '.ag-files [role="alert"]'), 'the path was not copied quietly: ' + written + ' / ' + copy()?.textContent + ' / prevented ' + event.defaultPrevented + ' / alert ' + uiLabel(root, '.ag-files [role="alert"]'));
+            await n10Click(root, '[data-file-back]'); assert(n10Q(root, '.ag-file-tree') && !n10Q(root, '[data-file-copy]'), 'Back did not return');
+            setClipboard(undefined);
+            await n10Click(root, '[data-file-open="agents/nested/deep.txt"]'); await n10Click(root, '[data-file-copy]');
+            assert(copy().textContent === 'Copied' && !n10Q(root, '.ag-files [role="alert"]') && n10Q(root, 'pre.ag-file-view'), 'no clipboard was an error: ' + uiLabel(root, '.ag-files'));
+            await n10Click(root, '[data-file-back]'); setClipboard({ writeText: () => Promise.reject(new Error('refused')) });
+            await n10Click(root, '[data-file-open="agents/nested/deep.txt"]'); await n10Click(root, '[data-file-copy]'); await settled();
+            assert(!n10Q(root, '.ag-files [role="alert"]') && n10Q(root, 'pre.ag-file-view'), 'a refused clipboard was an error');
+            setClipboard({ writeText: () => { throw new Error('throws'); } });
+            await n10Click(root, '[data-file-copy]'); assert(n10Q(root, 'pre.ag-file-view') && !n10Q(root, '.ag-files [role="alert"]'), 'a throwing clipboard was an error');
+          });
+        }
+      } finally { if (own) Object.defineProperty(navigator, 'clipboard', own); else delete navigator.clipboard; }
+    });
+
     await test('controls wiring: index.html passes actions.mode (/api/mode) and actions.files (/api/files), each posting its body to its own URL, a refusal carrying its message and status; the demo passes none', async () => {
       let options; const posted = [], problems = [];
       let answer = { ok: true, status: 200, json: async () => ({ ok: true }) };

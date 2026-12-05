@@ -59,7 +59,8 @@ class WorkflowTests(unittest.TestCase):
     def test_every_command_it_runs_exists(self):
         commands = ["python tests/ci_run.py"] + re.findall(r"run: (node \S+)", TEXT)
         self.assertEqual(commands[1:], ["node tui-plugin/test/run.mjs", "node desktop-plugin/test/harness.mjs",
-                                        "node rollover-plugin/test.js", "node output-caps-plugin/test.js"])
+                                        "node rollover-plugin/test.js", "node output-caps-plugin/test.js",
+                                        "node mode-plugin/test.js"])
         self.assertIn(commands[0], TEXT)
         self.assertTrue((ROOT / "tests" / "ci_run.py").is_file())
         for command in commands[1:]:

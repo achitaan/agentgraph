@@ -80,6 +80,10 @@ jobs:
         if: ${{ always() && !matrix.no-sh }}
         run: node output-caps-plugin/test.js
 
+      - name: Mode plugin tests
+        if: ${{ always() && !matrix.no-sh }}
+        run: node mode-plugin/test.js
+
       # always() also runs when the job was cancelled (by a person or by the job's time limit), which
       # `success()`, `failure()` and `!cancelled()` do not: the earlier run showed the steps marked always() still
       # ran after the 40-minute cancel. The logs are uploaded on a pass as well, so the timings can be read.
