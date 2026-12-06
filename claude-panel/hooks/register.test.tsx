@@ -5665,9 +5665,13 @@ test('group controls come first on an agent card: a manager\'s team button and +
   expect(keys.indexOf('close')).toBeLessThan(keys.indexOf(`open-team-${crewId}`))
   expect(keys).not.toContain('make-group-lead')
   // A council's manager: its team button, then + Add seat, first.
-  await open('node', 't-councillor-haiku')
+  await open('node', 't-council')
   keys = await controlKeys(ui)
   expect(keys).toContain('open-team-team-council')
+  expect(keys).toContain('council-add-seat')
+  expect(keys.indexOf('council-add-seat')).toBeGreaterThan(keys.indexOf('open-team-team-council'))
+  for (const k of below.filter(x => keys.includes(x))) expect(keys.indexOf('council-add-seat'), k).toBeLessThan(keys.indexOf(k))
+  expect(keys.indexOf('council-add-seat')).toBeLessThan(keys.indexOf('remove'))
   // A member of a team has its team's button on top and can still lead one of its own.
   await open('node', 't-explorer')
   keys = await controlKeys(ui)

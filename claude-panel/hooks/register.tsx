@@ -1706,7 +1706,9 @@ async function makeGroupLead($: Api, id: string) {
   if (d.graph.teams.some(t => t.lead === id)) return say($, `${n.agent} already leads a team.`)
   let i = d.graph.teams.length + 1
   while (d.graph.teams.some(t => t.id === `t-${i}`)) i++
-  const t: Team = { id: `t-${i}`, name: `team-${i}`, lead: id, members: [], text: '', kind: 'workforce' }
+  let j = i
+  while (d.graph.teams.some(t => t.name === `team-${j}`)) j++
+  const t: Team = { id: `t-${i}`, name: `team-${j}`, lead: id, members: [], text: '', kind: 'workforce' }
   if (teamLoops(d.graph.teams, t)) return say($, `${n.agent} cannot lead a team here.`)
   const { node, f } = memberDraft(d, t)
   fields.set(`node:${node.id}:${node.agent}`, f)
