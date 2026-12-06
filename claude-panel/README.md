@@ -230,7 +230,17 @@ manager, what it is for, and its members.
     benchmark side by side.
 - A **workforce** gets one piece of work. The manager splits it, the members do the parts at the same time, and the
   manager checks and combines them.
+  - **+ Add member** (on the manager's own card and on the workforce's sheet) works like **+ Add seat**: a new draft
+    member in one click, implementer-style (it works its part as a work/check loop inside its scope and may not start
+    agents), on sonnet, already a member, and its card open. Its name follows its model: `implementer-<model>`, or
+    `implementer-<model>-2`, `-3` when that is taken, and it changes with the model until you type a name of your own.
+    A preset renames unsaved members the same way.
+  - A member is a session, not an agent: ask for more members than are drawn (`Members requested: 12`) and the manager
+    still runs them all, starting its members in turn, each session on its own part, in batches of up to 8 at a time.
 - The manager is one of the agents, or the main chat itself (**Managed by the main chat**).
+- Every team works the same way, whatever agent manages it. All of a team's work goes to its manager, with
+  `Members requested: N` or `Seats requested: N` when a number is asked for; Claude never calls the members directly
+  and never stands in for a team with other agents.
 
 ### A chain of command
 
@@ -240,6 +250,13 @@ runs it by the same rules the Chief of Staff runs the whole graph by, one level 
 three seats as its team. A member of a team can manage a team of its own (a sub-VP); a circle of managers is refused when
 you make the team, in the sheet or with the `graph` tool.
 
+A manager is the orchestrator of its own chat: not just **council**, but any agent you make the manager of a team. When
+it is started, by the main chat or by a VP above it, the panel puts its team, as the graph reads then, under its brief
+(the same text the `graph` tool's show gives a VP). From that it plans the split, starts its members in parallel, treats
+each one as a work/check loop, checks every return and gives out the next step at once, keeps its own graph of the
+sub-work, never reaches outside its members, never asks whoever started it to drive, and returns one settled, verified
+result.
+
 - The Chief of Staff hands a VP the whole question or piece of work, never the pieces for its members, and does not start
   the members itself. The VP fans out to its members, checks what comes back, runs any rounds, and returns one settled,
   verified result to whoever started it. To consult the council, Claude calls **council**, not the councillors.
@@ -247,7 +264,8 @@ you make the team, in the sheet or with the `graph` tool.
 - An agent with no team under it is a leaf. Its file denies the `Agent` tool, so it does its work and reports to whoever
   started it. An agent that manages a team needs the `Agent` tool: **council** has it, and when you save your own agent
   that manages a team, the panel takes `Agent` out of its denied tools. The team's sheet says so when the manager's file
-  (a team's or the project's, which are not edited here) still denies it.
+  (a team's or the project's, which are not edited here) still denies it, and so does the `graph` tool's answer when
+  Claude makes such a team.
 - Claude Code allows three layers of subagents below the main chat, so keep chains short.
 
 Two rules are told to the Chief of Staff, and to each VP for its own team, in the prompt section and the `graph` tool's

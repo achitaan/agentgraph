@@ -5528,3 +5528,178 @@ test('+ Add seat: a preset renames the unsaved seat for its new model and keeps 
   expect((await ui.find({ type: 'Input', key: 'description' }))?.props.value).toBe('Argues the other side.')
   await ui.unmount()
 })
+
+// ---------------------------------------------------------------- every team works like the council: + Add member, members are sessions, the manager orchestrates
+
+test('memberName and memberPrefix: any team member named for its model, PREFIX-MODEL then -2, -3; a typed name has no prefix', () => {
+  expect(core.memberName('implementer', 'sonnet', [])).toBe('implementer-sonnet')
+  expect(core.memberName('implementer', 'sonnet', ['implementer-sonnet'])).toBe('implementer-sonnet-2')
+  expect(core.memberName('implementer', 'sonnet', ['implementer-sonnet', 'implementer-sonnet-2'], 'implementer-sonnet-2')).toBe('implementer-sonnet-2')
+  expect(core.memberName('implementer', 'opus', ['implementer-sonnet'], 'implementer-sonnet')).toBe('implementer-opus')
+  // The council's names are the same helper's.
+  expect(core.councillorName('opus', ['councillor-opus'])).toBe(core.memberName('councillor', 'opus', ['councillor-opus']))
+  expect(core.memberPrefix('implementer-sonnet')).toBe('implementer')
+  expect(core.memberPrefix('implementer-haiku-12')).toBe('implementer')
+  expect(core.memberPrefix('councillor-opus-2')).toBe('councillor')
+  for (const typed of ['implementer', 'implementer-fast', 'councillor-skeptic', 'planner-opus', 'implementer-opus-1', 'implementer-opus-x']) expect(core.memberPrefix(typed)).toBeUndefined()
+})
+
+test('presetOp: an unsaved workforce member named for its model follows the new model; a typed name and a saved member keep theirs', () => {
+  const g = {
+    ...emptyGraph('T'),
+    nodes: [
+      { id: 'a', agent: 'implementer-sonnet', x: 0, y: 0, model: 'sonnet', kind: 'draft' },
+      { id: 'b', agent: 'implementer-fast', x: 0, y: 0, model: 'sonnet', kind: 'draft' },
+      { id: 'c', agent: 'implementer-haiku', x: 0, y: 0, model: 'haiku', kind: 'mine' },
+      { id: 'd', agent: 'councillor-skeptic', x: 0, y: 0, model: 'haiku', kind: 'draft' },
+    ],
+  } as Graph
+  expect(core.presetOp(g, {}, 'opus')).toEqual({
+    t: 'batch',
+    ops: [
+      { t: 'node', id: 'a', model: 'opus', agent: 'implementer-opus' },
+      { t: 'node', id: 'b', model: 'opus' },
+      { t: 'node', id: 'c', model: 'opus' },
+      { t: 'node', id: 'd', model: 'opus' },
+    ],
+  })
+})
+
+test('+ Add member: on a workforce manager\'s card and the workforce\'s sheet it adds a draft implementer-style member named for its model, in the team, card open; its model sets its name, a typed name stays, Save writes a leaf, and the manager lists it', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  const open = async (kind: string, id: string) => {
+    await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind, ids: [id] } }, { in: CANVAS })
+    await w.clock.settle()
+  }
+  await callGraph($, w, { action: 'team', name: 'crew', kind: 'workforce', manager: 'oracle', agents: ['explorer'] })
+  const crew = () => w.saved().teams.find(t => t.name === 'crew')!
+  // The manager's card has + Add member; a council's has + Add seat, not + Add member.
+  await open('node', 't-oracle')
+  expect((await ui.find({ type: 'Button', key: 'team-add-member' }))?.props.label).toBe('+ Add member')
+  expect(await ui.find({ type: 'Button', key: 'council-add-seat' })).toBeUndefined()
+  await ui.press({ key: 'team-add-member' })
+  await w.clock.settle()
+  let g = w.saved()
+  const first = seatOf(g, 'implementer-sonnet')
+  expect(first).toMatchObject({ kind: 'draft', model: 'sonnet' })
+  expect(crew().members).toEqual(['t-explorer', first.id])
+  expect(new Set(g.nodes.map(n => `${n.x},${n.y}`)).size).toBe(g.nodes.length)
+  expect(await ui.find({ type: 'Input', key: 'name' })).toMatchObject({ props: { value: 'implementer-sonnet' } })
+  expect(String((await ui.find({ type: 'Input', key: 'description' }))?.props.value)).toMatch(/^A member of a workforce/)
+  expect(String((await ui.find({ type: 'Input', key: 'prompt' }))?.props.value)).toMatch(/work\/check loop/)
+  // Another model: the name follows it.
+  await ui.select({ key: 'model', value: 'opus' })
+  await w.clock.settle()
+  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('implementer-opus')
+  await ui.press({ key: 'save' })
+  await w.clock.settle()
+  const file = w.files.get(`${CONFIG}/agents/implementer-opus.md`)!
+  expect(file).toMatch(/^---\nname: implementer-opus\n(?:.*\n)*?model: opus\n/)
+  expect(file).toContain('disallowedTools: Agent')
+  expect(crew().members).toContain(first.id)
+  // From the workforce's sheet: the next one is implementer-sonnet again, then -2.
+  const crewId = crew().id
+  await open('team', crewId)
+  expect((await ui.find({ type: 'Button', key: 'team-add-member' }))?.props.label).toBe('+ Add member')
+  await ui.press({ key: 'team-add-member' })
+  await w.clock.settle()
+  await open('team', crewId)
+  await ui.press({ key: 'team-add-member' })
+  await w.clock.settle()
+  g = w.saved()
+  expect(seatOf(g, 'implementer-sonnet')).toMatchObject({ kind: 'draft' })
+  const third = seatOf(g, 'implementer-sonnet-2')
+  expect(third).toMatchObject({ kind: 'draft', model: 'sonnet' })
+  expect(crew().members).toHaveLength(4)
+  // A name the person typed is not renamed by the model.
+  await ui.input({ key: 'name', text: 'builder' })
+  await ui.select({ key: 'model', value: 'haiku' })
+  await w.clock.settle()
+  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('builder')
+  // The council's sheet has + Add seat and no + Add member.
+  await open('team', 'team-council')
+  expect(await ui.find({ type: 'Button', key: 'team-add-member' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'council-add-seat' })).toBeDefined()
+  // The manager's own view lists the saved member, and runs its members as sessions.
+  const view = String((await vpView($, w, 'oracle')).result)
+  expect(view).toContain('- `implementer-opus`, opus. Use for:')
+  expect(view).toContain('- Workforce crew: explorer, implementer-opus, implementer-sonnet, implementer-sonnet-2.')
+  await ui.unmount()
+})
+
+test('routing text: every group goes through its manager only, members are sessions (Members requested / Seats requested), and no group is stood in for', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  await callGraph($, w, { action: 'team', name: 'crew', kind: 'workforce', manager: 'oracle', agents: ['explorer', 'researcher'] })
+  for (const name of ['implementer', 'designer']) await callGraph($, w, { action: 'add_agent', name })
+  await callGraph($, w, { action: 'team', name: 'scouts', kind: 'workforce', agents: ['implementer', 'designer'] })
+  const text = (await teamSection($))!.text
+  expect(text).toContain("Do not start the members yourself. All of this workforce's work goes to oracle only, with `Members requested: N` when a number of members is asked for; never stand in for it with other agents or by yourself.")
+  expect(text).toContain('Do not start the members yourself. Every question for this council goes to council only, with `Seats requested: N` when a number of seats is asked for; never stand in for it with other agents or by yourself.')
+  expect(text).toContain('Every request for a group goes to its manager only, with `Members requested: N` for a workforce or `Seats requested: N` for a council when a number is asked for: never call its members directly, and never stand in for a group with other agents or by yourself.')
+  expect(text).toMatch(/VP: it manages crew \(explorer, researcher\)\. Give it the whole question or piece of work, never the pieces for its members; it runs its own team, as the orchestrator of its own chat, and returns one settled result\./)
+  // A workforce the main chat manages: the main chat runs its members as sessions itself.
+  expect(text).toContain('- Workforce scouts: implementer, designer. Plan the split yourself, start a member on each part at the same time, then check and combine the results. A member is a session, not an agent: when the brief says `Members requested: N`, run N member sessions')
+  await ui.unmount()
+})
+
+test('routing text for a manager: whatever agent leads a team is the orchestrator of its own chat and runs it like the Chief of Staff, members as sessions', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  await callGraph($, w, { action: 'team', name: 'crew', kind: 'workforce', manager: 'oracle', agents: ['explorer', 'researcher'] })
+  for (const name of ['reviewer', 'designer', 'verifier']) await callGraph($, w, { action: 'add_agent', name })
+  await callGraph($, w, { action: 'team', name: 'panel', kind: 'council', manager: 'reviewer', agents: ['designer', 'verifier'] })
+  for (const lead of ['oracle', 'reviewer', 'council']) {
+    const view = String((await vpView($, w, lead)).result)
+    expect(view).toContain('You are the orchestrator of your own chat: whoever started you hands you the goal, you drive your team to it, and you never hand the driving back.')
+    expect(view).toContain('- Plan first: split your brief into parts')
+    expect(view).toContain('- Fan out: run independent pieces at the same time')
+    expect(view).toContain('- Treat each member you start as a work/check loop')
+    expect(view).toContain('- Dispatch on return, always')
+    expect(view).toContain('- Keep your own graph of the sub-work')
+    expect(view).toContain('- Stay inside your team')
+    expect(view).toContain('- Never hand the driving back: do not ask whoever started you to start your members')
+    expect(view).toContain('- Return one settled, verified result to whoever started you')
+  }
+  const crew = String((await vpView($, w, 'oracle')).result)
+  expect(crew).toContain('then check and combine the results. A member is a session, not an agent: when the brief says `Members requested: N`, run N member sessions, starting the members in turn (round-robin), each on its own distinct part, in parallel batches of up to 8 Agent calls per message; never refuse or quietly shrink N.')
+  const panel = String((await vpView($, w, 'reviewer')).result)
+  expect(panel).toContain('A seat is a session, not an agent: when the brief says `Seats requested: N`, run N seat sessions, starting the members in turn (round-robin)')
+  await ui.unmount()
+})
+
+test('a manager started as a subagent gets its own team in its brief, whatever agent it is; other agents, forks and resumes are started as asked', async ($, on) => {
+  const r = spawnRig(on)
+  await $.session.start({ cwd: PROJECT, surface: 'desktop', isInteractive: true })
+  await callGraph($, r.w, { action: 'team', name: 'crew', kind: 'workforce', manager: 'oracle', agents: ['explorer', 'researcher'] })
+  await r.spawn($, 'agentgraph-panel:oracle')
+  const brief = String(r.started.at(-1)!.input.prompt)
+  expect(brief.startsWith('Add the flag.\nScope: src/a.ts\n\n---\n')).toBe(true)
+  expect(brief).toContain('# Agent graph: your team (crew)')
+  expect(brief).toContain('You are `oracle`, a VP')
+  expect(brief).toContain('You are the orchestrator of your own chat')
+  expect(brief).toContain('- `agentgraph-panel:explorer`, haiku. Use for:')
+  // The shipped council leads its seats the same way.
+  await r.spawn($, 'agentgraph-panel:council')
+  expect(String(r.started.at(-1)!.input.prompt)).toContain('# Agent graph: your team (council)')
+  // A member, a fork, a resume, and a brief that carries the team already are left as asked.
+  for (const [type, more] of [['agentgraph-panel:explorer', {}], ['agentgraph-panel:oracle', { fork: true }], ['agentgraph-panel:oracle', { resume: { agentId: 'ag-1' } }], ['agentgraph-panel:oracle', { prompt: 'Go.\n# Agent graph: your team (crew)' }]] as const) {
+    await r.spawn($, type, more)
+    expect(String(r.started.at(-1)!.input.prompt)).toBe('prompt' in more ? more.prompt : 'Add the flag.\nScope: src/a.ts')
+  }
+})
+
+test('graph tool team: a manager whose own file denies the Agent tool is named in the answer, as it cannot start its members', async ($, on) => {
+  const files = teamFiles()
+  files.set(`${CONFIG}/agents/planner.md`, '---\nname: planner\ndescription: "Plans."\nmodel: sonnet\ndisallowedTools: Agent, WebFetch\n---\n\nYou are planner.\n')
+  const w = world(on, files)
+  const ui = await pane($, w)
+  await callGraph($, w, { action: 'add_agent', name: 'planner' })
+  const made = await callGraph($, w, { action: 'team', name: 'crew', kind: 'workforce', manager: 'planner', agents: ['explorer'] })
+  expect(String(made.result)).toContain("Workforce crew: planner manages explorer. planner's file denies the Agent tool, so it cannot start its members yet: the person saves it again from its card in the panel, which lifts the denial.")
+  // A manager that may start agents is not warned about.
+  const fine = await callGraph($, w, { action: 'team', name: 'crew2', kind: 'workforce', manager: 'oracle', agents: ['researcher'] })
+  expect(String(fine.result)).not.toContain('denies the Agent tool')
+  await ui.unmount()
+})

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, Hook, Register, RenderChildren, RenderNode } from 'claude-code'
 
-import { BUILT_IN_PRESETS, PRESET_MAX, applyOp, cleanGraph, councillorName, modelsOf, presetName, presetOp, ownedByVp, subGraphOf, teamLedBy, teamLoops, isChat, CHAT_ID, CHECK_ID, isCheck, PAIR_ID, isPair, pairSpot, pairBox, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
+import { BUILT_IN_PRESETS, PRESET_MAX, applyOp, cleanGraph, councillorName, memberName, memberPrefix, modelsOf, presetName, presetOp, ownedByVp, subGraphOf, teamLedBy, teamLoops, isChat, CHAT_ID, CHECK_ID, isCheck, PAIR_ID, isPair, pairSpot, pairBox, MIN_Y, cleanLoop, cycleKey, cycles, emptyGraph, freeSpot, invertOp, isHub, isInOrbit, isModel, nextAgentName, orbitSpots, pathEdges, pathLabel, validOp, DEFAULT_LOOP, GROUP, HUB, HUB_HOME, HUB_NAME, MODELS, NAME, NODE_ROWS, NO_SEL, POOL_MAX, WHEN_MAX } from './graph'
 import type { Area, Cycle, ExecMode, GEdge, GNode, Graph, Kind, LoopCfg, Model, Op, Path, Team, TeamKind } from './graph'
 import { CANVAS, VERSION } from './canvas-key'
 import type { LiveLoop, LiveStep, PanelUi, Pick, RunRow, Sheet, Zone } from '../types'
@@ -54,6 +54,25 @@ const AG_MUTED = '#b0a39c'
 const COUNCIL_SEAT_DESCRIPTION = "A seat on the council: answers the council's question alone, from its own independent angle"
 const COUNCIL_SEAT_PROMPT =
   "You are a seat on a council. You get one question and answer it alone, without seeing the other seats. Take your own independent angle: say what you would do and the strongest reason for it, name the main risk, and what would change your mind. If you are later sent the other seats' anonymized answers, say which points you accept, which you still dispute and why, and give a revised answer. Reply concisely in a short structured shape: Recommendation, Reasoning, Risks, What would change it."
+const WORKFORCE_MEMBER_DESCRIPTION = "A member of a workforce: does the one part of the work its manager hands it, inside its scope, and reports the change and the check's result"
+const WORKFORCE_MEMBER_PROMPT = [
+  'You are a member of a workforce. Your manager, the orchestrator of the team, splits one piece of work and hands you one part of it, with its scope and a check. Other members work on the other parts at the same time.',
+  '',
+  'Work your part as a work/check loop: make the change inside your scope, run the check, read its real output, and fix and run it again until it passes. Stay inside your scope: other members may be editing other files. Do not start other agents.',
+  '',
+  'If you need a change outside your scope, a decision the brief does not settle, or an input you cannot find, stop and report BLOCKED with the question.',
+  '',
+  'Report:',
+  '- Status: PASS or BLOCKED',
+  '- Changes: each file and what changed',
+  '- Check: the command you ran and the lines of its output that decide it',
+  '- Discovered: work outside your part that is needed, or none',
+].join('\n')
+/** A workforce member's front matter beyond its name, description and model: a leaf, so it does not start agents. */
+const WORKFORCE_MEMBER_BASE = '---\nname: implementer\nmodel: sonnet\ndisallowedTools: Agent\n---\n'
+/** A new workforce member's model and the prefix of its name: `implementer-sonnet`, `implementer-sonnet-2`. */
+const MEMBER_MODEL: Model = 'sonnet'
+const MEMBER_PREFIX = 'implementer'
 const VERIFIER_DESCRIPTION = 'Checks work against a goal and reports pass or fail, with the evidence for each.'
 const VERIFIER_PROMPT = [
   'You are given a goal and the work done for it. Check the work against the goal and report pass or fail, with the evidence for each.',
@@ -1617,14 +1636,27 @@ const addVerifier = async ($: Api) => {
 
 /** Models a new council seat tries first, in this order: the first one no seat of the council is on yet. */
 const SEAT_MODELS = ['opus', 'sonnet', 'haiku', 'fable'] as const
-/** A seat name made by `councillorName`: `councillor-MODEL` or `councillor-MODEL-N`. */
-const SEAT_NAMED = /^councillor-(?:opus|sonnet|haiku|fable|inherit)(?:-\d+)?$/
-
-/** What a seat's name should be when its model is `model`: its own when the person named it, else `councillor-MODEL`. */
+/** What a member's name should be when its model is `model`: its own when the person named it, else the one `memberName` makes (`councillor-MODEL`, `implementer-MODEL`). */
 function seatNameFor(d: Doc, id: string, name: string, model: Model): string {
-  if (!SEAT_NAMED.test(name)) return name
+  const prefix = memberPrefix(name)
+  if (!prefix) return name
   const used = [...d.graph.nodes.filter(o => !isHub(o) && o.id !== id).map(o => o.agent), ...taken]
-  return councillorName(model, used, name)
+  return memberName(prefix, model, used, name)
+}
+
+/** A new draft `node` that joins the team `t`, with its fields filled in, picked and open on its card; one undo step. */
+async function addToTeam($: Api, d: Doc, t: Team, node: GNode, f: Fields, note: string) {
+  fields.set(`node:${node.id}:${node.agent}`, f)
+  const add: Op = { t: 'add', node }
+  const next = teamOp(applyOp(d.graph, add), { ...t, members: [...t.members, node.id] })
+  const u = await read($, ui)
+  await edit($, { t: 'batch', ops: [add, ...(next.t === 'batch' ? next.ops : [next])] }, { sel: { kind: 'node', ids: [node.id] }, pick: { id: node.id, n: u.pick.n + 1 }, sheet: 'details', note })
+}
+
+/** Where a new member of `t` goes: beside its manager, or in the view when the main chat manages it. */
+function memberSpot(d: Doc, t: Team, name: string) {
+  const lead = t.lead !== HUB ? nodeOf(d, t.lead) : undefined
+  return lead ? freeSpot(d.graph, lead.x + 14, lead.y + NODE_ROWS + 2, name) : freeSpot(d.graph, shown.x0 + 6, shown.y0 + 1, name, shown)
 }
 
 /** One click: a new draft seat on the council `teamId`, on the first model the council lacks, named for it, in the team and open on its card. */
@@ -1635,15 +1667,25 @@ async function addSeat($: Api, teamId: string) {
   const seated = new Set(t.members.map(m => nodeOf(d, m)?.model))
   const model: Model = SEAT_MODELS.find(m => !seated.has(m)) ?? 'sonnet'
   const name = councillorName(model, [...d.graph.nodes.filter(n => !isHub(n)).map(n => n.agent), ...taken])
-  const lead = t.lead !== HUB ? nodeOf(d, t.lead) : undefined
-  const spot = lead ? freeSpot(d.graph, lead.x + 14, lead.y + NODE_ROWS + 2, name) : freeSpot(d.graph, shown.x0 + 6, shown.y0 + 1, name, shown)
-  const id = newId(d.graph)
-  const node: GNode = { id, agent: name, x: spot.x, y: spot.y, model, kind: 'draft', group: 'council' }
-  fields.set(`node:${id}:${name}`, { name, model, description: COUNCIL_SEAT_DESCRIPTION, prompt: COUNCIL_SEAT_PROMPT })
-  const add: Op = { t: 'add', node }
-  const next = teamOp(applyOp(d.graph, add), { ...t, members: [...t.members, id] })
-  const u = await read($, ui)
-  await edit($, { t: 'batch', ops: [add, ...(next.t === 'batch' ? next.ops : [next])] }, { sel: { kind: 'node', ids: [id] }, pick: { id, n: u.pick.n + 1 }, sheet: 'details', note: `Added ${name} to the council: pick its model (its name follows) and Save.` })
+  const spot = memberSpot(d, t, name)
+  const node: GNode = { id: newId(d.graph), agent: name, x: spot.x, y: spot.y, model, kind: 'draft', group: 'council' }
+  await addToTeam($, d, t, node, { name, model, description: COUNCIL_SEAT_DESCRIPTION, prompt: COUNCIL_SEAT_PROMPT }, `Added ${name} to the council: pick its model (its name follows) and Save.`)
+}
+
+/**
+ * One click: a new draft member of the workforce `teamId`, implementer-style, on sonnet and named for its model
+ * (`implementer-sonnet`, then `-2`, `-3`), in the team and open on its card. Its manager starts it, as a session per part.
+ */
+async function addMember($: Api, teamId: string) {
+  const d = await current($)
+  const t = d.graph.teams.find(x => x.id === teamId)
+  if (!t || (t.kind ?? 'workforce') !== 'workforce') return say($, 'That workforce is gone.')
+  const model: Model = MEMBER_MODEL
+  const name = memberName(MEMBER_PREFIX, model, [...d.graph.nodes.filter(n => !isHub(n)).map(n => n.agent), ...taken])
+  const spot = memberSpot(d, t, name)
+  const group = t.lead !== HUB ? nodeOf(d, t.lead)?.group : undefined
+  const node: GNode = { id: newId(d.graph), agent: name, x: spot.x, y: spot.y, model, kind: 'draft', ...(group ? { group } : {}) }
+  await addToTeam($, d, t, node, { name, model, description: WORKFORCE_MEMBER_DESCRIPTION, prompt: WORKFORCE_MEMBER_PROMPT, base: WORKFORCE_MEMBER_BASE }, `Added ${name} to ${t.name}: pick its model (its name follows) and Save.`)
 }
 
 /** A draft that starts as a copy of an agent on the canvas (`node:ID`) or of one of your agent files (`file:NAME`). */
@@ -2941,6 +2983,7 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
   if (isReadOnly) followFile($, d, n, f.model!)
   const team = g.teams.find(t => t.lead === n.id || t.members.includes(n.id))
   const councils = g.teams.filter(t => t.lead === n.id && t.kind === 'council')
+  const workforces = g.teams.filter(t => t.lead === n.id && (t.kind ?? 'workforce') === 'workforce')
   const set = (key: string) => (v: string) => void (f[key] = v)
   const from = n.kind === 'draft' ? 'draft, not saved yet' : n.kind === 'mine' ? tilde(p, `${p.config}/agents/${n.agent}.md`) : n.kind === 'project' ? `.claude/agents/${n.agent}.md, read-only` : "the team's agent, read-only"
   const kindWord = n.kind === 'draft' ? 'Draft' : n.kind === 'mine' ? 'Your agent' : n.kind === 'project' ? 'Project agent' : 'Team agent'
@@ -3032,6 +3075,7 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
       {k.row(
         !isReadOnly && k.button('Save', () => saveAgent($, n.id), 'save'),
         councils.length > 0 && k.button('+ Add seat', () => addSeat($, councils[0]!.id), 'council-add-seat'),
+        workforces.length > 0 && k.button('+ Add member', () => addMember($, workforces[0]!.id), 'team-add-member'),
         team && openTeam(team),
         isReadOnly && k.button('Make my own copy', () => addCopy($, `node:${n.id}`), 'own-copy'),
         k.button('Remove', () => edit($, { t: 'del', nodes: [n.id], edges: [] }, { sel: NO_SEL, sheet: 'none' }), 'remove'),
@@ -3775,6 +3819,10 @@ const TEAM_SAYS: Record<TeamKind, string> = {
   workforce: 'The manager is a VP that owns this team: it splits the work, the members do the parts at the same time, and it checks and combines them.',
 }
 
+/** How any team is run, as its sheet says it under its kind. */
+const TEAM_RUNS =
+  "The manager is the orchestrator of its own chat: all of the team's work goes to it, and it runs the members as the main chat runs the graph. A member is a session: asked for more than are drawn, it starts its members again in turn."
+
 /**
  * The manager of a team whose agent file keeps it from starting agents (`Agent` denied, or a `tools` list without it), so it
  * could not run its team: the manager's name and whose file it is; undefined when it can, or the sun manages.
@@ -3816,6 +3864,7 @@ function teamDetails($: Api, el: El, d: Doc, id: string, blocked?: { name: strin
           <Select key="lead" label="Manager" value={t.lead} options={[{ value: HUB, label: 'Managed by the main chat' }, ...all.map(m => ({ value: m, label: `Manager: ${who(d, m)}` }))]} onSelect={v => put({ ...t, lead: v, members: all.filter(m => m !== v) })} />
         </Box>
         {k.hint(TEAM_SAYS[kind])}
+        {k.hint(TEAM_RUNS)}
         {blocked && k.hint(`${blocked.name}'s file keeps it from starting agents (the Agent tool is denied), so it cannot run this team. ${blocked.kind === 'mine' ? 'Save it again from its card and the panel lifts the denial.' : "Its file is not edited here: take Agent out of its disallowedTools, or pick another manager."}`)}
       </Box>
       <Input key="team-text" label="For" rows={2} value={t.text} placeholder="What the team is for" onSubmit={v => put({ ...t, text: v.slice(0, 4000) })} />
@@ -3834,6 +3883,7 @@ function teamDetails($: Api, el: El, d: Doc, id: string, blocked?: { name: strin
           </Box>
         ),
         kind === 'council' && k.button('+ Add seat', () => addSeat($, t.id), 'council-add-seat'),
+        kind === 'workforce' && k.button('+ Add member', () => addMember($, t.id), 'team-add-member'),
         others.length > 0 && (
           <Select key="add-member" value="" options={[{ value: '', label: 'Add member…' }, ...others.map(n => ({ value: n.id, label: n.agent }))]} onSelect={v => (v ? put({ ...t, members: [...t.members, v] }) : undefined)} />
         ),
@@ -4610,7 +4660,7 @@ const GRAPH_TOOL_DESCRIPTION = [
   '- connect {from, to, text?}: a line from one agent to another (a hand-off), with what is handed over. "claude-code" is the sun, which may receive and never send.',
   '- loop {agent, with?, goal?, check?, attempts?}: a work loop on one agent, or a review loop where agent works and `with` judges. check is a shell command that passes when the work is done; attempts 1 to 50.',
   '- path {agents, name?, text?, command?}: a path through agents in order (missing lines are drawn), with an instruction for the whole path and an optional /command that runs it. It may end at claude-code.',
-  '- team {agents, kind?, manager?, name?, text?}: groups agents on the canvas under a manager. kind is council (the manager asks every member the same question alone, has them criticize each other\'s answers over up to three rounds and settles on one view) or workforce (the manager splits one piece of work, the members do the parts, the manager checks and combines; the default). manager is one agent, a VP that owns the team and runs it as its own graph (the main chat, the Chief of Staff, then hands the VP the whole job and not its members; a member may itself manage a team, but a circle of managers is refused), or left out when the main chat manages the team itself. A team of that name is changed, not made twice.',
+  '- team {agents, kind?, manager?, name?, text?}: groups agents on the canvas under a manager. kind is council (the manager asks every member the same question alone, has them criticize each other\'s answers over up to three rounds and settles on one view) or workforce (the manager splits one piece of work, the members do the parts, the manager checks and combines; the default). manager is one agent, a VP that owns the team and runs it as its own graph, the orchestrator of its own chat (the main chat, the Chief of Staff, then hands the VP the whole job and not its members; a member may itself manage a team, but a circle of managers is refused), or left out when the main chat manages the team itself. A team of that name is changed, not made twice.',
   '- remove {agent}: takes the agent and its lines off the canvas (its file stays; the person can undo).',
   '- open: opens the panel.',
   'It only draws: nothing runs and nothing costs money until the person starts a loop or path from the panel.',
@@ -4709,6 +4759,13 @@ function graphText(d: Doc): string {
 
 const ROUTING_ID = 'agentgraph-panel:team'
 
+/** A council's seats are sessions: what its manager does with `Seats requested: N`. */
+const SEATS_ARE_SESSIONS =
+  'A seat is a session, not an agent: when the brief says `Seats requested: N`, run N seat sessions, starting the members in turn (round-robin), each with its own distinct angle, in parallel batches of up to 8 Agent calls per message; never refuse or quietly shrink N.'
+/** A workforce's members are sessions: what its manager does with `Members requested: N`. */
+const MEMBERS_ARE_SESSIONS =
+  'A member is a session, not an agent: when the brief says `Members requested: N`, run N member sessions, starting the members in turn (round-robin), each on its own distinct part, in parallel batches of up to 8 Agent calls per message; never refuse or quietly shrink N.'
+
 /**
  * The graph as the main chat reads it, in its system prompt or as the graph
  * tool's `show` answers it: who is on the team and what each is for, what is
@@ -4747,7 +4804,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
     const type = n.kind === 'preset' ? `${own.has(n.agent) ? 'agentgraph-panel' : 'agentgraph'}:${n.agent}` : n.agent
     const bits = [`\`${type}\``, n.model !== 'inherit' ? n.model : '', n.pool ? `up to ${n.pool} at once` : ''].filter(Boolean)
     const team = runs(n.id)
-    const owns = team.length ? ` ${inside ? 'Sub-VP' : 'VP'}: it manages ${team.map(t => `${t.name} (${names(t.members).join(', ')})`).join(' and ')}. Give it the whole question or piece of work, never the pieces for its members; it runs its own team and returns one settled result.` : ''
+    const owns = team.length ? ` ${inside ? 'Sub-VP' : 'VP'}: it manages ${team.map(t => `${t.name} (${names(t.members).join(', ')})`).join(' and ')}. Give it the whole question or piece of work, never the pieces for its members; it runs its own team, as the orchestrator of its own chat, and returns one settled result.` : ''
     const boss = vpOf.get(n.id)
     const under = !inside && boss ? ` A member of ${name(boss)}'s team: ${name(boss)} starts it, not you.` : ''
     return `- ${bits.join(', ')}${use ? `. Use for: ${use}.` : '.'}${!inside && n.up && has(n.up) ? ` Stuck twice: hand up to ${n.up}.` : ''}${owns}${under}`
@@ -4796,7 +4853,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
       ...auto,
       `# Agent graph: your team (${label})`,
       '',
-      `You are \`${vp.agent}\`, a VP in the agent graph the person keeps in the Agent graph side panel ("${g.name}"). The main chat is the Chief of Staff, and whoever started you (it, or the VP above you) gave you a brief. You own the team below, and its graph is yours the way the whole graph is the Chief of Staff's: you plan, dispatch, check and answer for it. The members are subagents you start with the Agent tool, with \`subagent_type\` as written. ${as === 'prompt' ? 'The person can redraw the graph at any time and this section is written again from it, so go by it as it reads now.' : 'The person can redraw the graph at any time, so call show again before the next piece of work you hand out.'}`,
+      `You are \`${vp.agent}\`, a VP in the agent graph the person keeps in the Agent graph side panel ("${g.name}"). The main chat is the Chief of Staff, and whoever started you (it, or the VP above you) gave you a brief. You own the team below, and its graph is yours the way the whole graph is the Chief of Staff's: you plan, dispatch, check and answer for it. You are the orchestrator of your own chat: whoever started you hands you the goal, you drive your team to it, and you never hand the driving back. The members are subagents you start with the Agent tool, with \`subagent_type\` as written. ${as === 'prompt' ? 'The person can redraw the graph at any time and this section is written again from it, so go by it as it reads now.' : 'The person can redraw the graph at any time, so call show again before the next piece of work you hand out.'}`,
       '',
       '## Your team',
       '',
@@ -4808,8 +4865,8 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
       const what = t.text ? ` (${clip(t.text, 160)})` : ''
       drawn.push(
         t.kind === 'council'
-          ? `- Council ${t.name}: ${ms.join(', ')}${what}. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others' answers without their names (Seat A, Seat B…) to criticize and revise (round 2, then a third at most), and stop at agreement, at a stalemate or after the third round. Settle on one view: where they agree, where they differ and why, and one recommendation.`
-          : `- Workforce ${t.name}: ${ms.join(', ')}${what}. Plan the split, start a member on each part at the same time, then check and combine the results.`,
+          ? `- Council ${t.name}: ${ms.join(', ')}${what}. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others' answers without their names (Seat A, Seat B…) to criticize and revise (round 2, then a third at most), and stop at agreement, at a stalemate or after the third round. Settle on one view: where they agree, where they differ and why, and one recommendation. ${SEATS_ARE_SESSIONS}`
+          : `- Workforce ${t.name}: ${ms.join(', ')}${what}. Plan the split, start a member on each part at the same time, then check and combine the results. ${MEMBERS_ARE_SESSIONS}`,
       )
     }
     for (const t of sub.teams.filter(u => u.lead !== vp.id)) {
@@ -4825,13 +4882,17 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
       '## How to run your team',
       '',
       `Run it by the same rules the Chief of Staff runs the whole graph by, scoped to ${label}.`,
+      '- Plan first: split your brief into parts, and decide which member takes each part and how you will check it, before you start anyone.',
       '- Do bounded work yourself when you can check it yourself, unless you only coordinate. Delegating is essential for larger work: never take a large, multi-file or test-and-fix piece on alone, hand it and anything a member is better at to the cheapest member whose use fits, and run independent lanes in parallel.',
       '- Fan out: run independent pieces at the same time, several Agent calls in one message, each with its own write scope, no two writing the same files. A member marked "up to N at once" can run as that many copies.',
       '- Brief each member so it can work alone, as it has none of your conversation: the goal, the scope and what is out of scope, the paths and facts it needs, what done looks like and a check it can run itself.',
+      '- Treat each member you start as a work/check loop: it works its part, you check what it returns against its goal, and a failure goes back to the same member (SendMessage) until it passes or reports BLOCKED.',
+      '- Keep your own graph of the sub-work, as the Chief of Staff keeps the whole graph: which member has which part, which loops are open, what each return unblocked and what is still to do.',
       '- Dispatch on return, always: when a member returns, evaluate the result at once and give out the next tasks in the same turn. While a loop (an implement, verify and debug loop, a drawn review or work loop, or a path) or any part of your brief is still open, you MUST dispatch the next step of the loop or the next unlocked task right then: start every step it unblocks, send failed work back for rework (SendMessage to the same member), and dispatch new tasks for gaps or follow-up work the result uncovered. Never stop or only report after one return while anything is open; keep driving the team until your brief is met and its final check has passed.',
       `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${checker ? ` When a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once.` : ''}${autoCheck ? " Coding work sent to implementer is checked by the panel's verifier on its own, and its report comes back with the verdict under it." : ''}`,
       '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong, then change the approach or the member.',
       `- Stay inside your team: never start an agent that is not listed above, never a member of a sub-VP's team (call the sub-VP), and never the VP above you. Claude Code allows three layers of subagents below the main chat, so keep the chain short.`,
+      '- Never hand the driving back: do not ask whoever started you to start your members, pick the next step or run a loop for you. Decide inside your brief, or report BLOCKED with the one question you cannot settle.',
       '- Return one settled, verified result to whoever started you: the answer, why, and the evidence, and what was verified and what was not. Do not hand back the members\' transcripts.',
       ...(as === 'tool' && modeSentence(mode) ? [`- ${modeSentence(mode)}`] : []),
     )
@@ -4860,8 +4921,8 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
     const lead = t.lead !== HUB && nodeOf(d, t.lead) ? name(t.lead) : ''
     drawn.push(
       t.kind === 'council'
-        ? `- Council ${t.name}: ${members.join(', ')}${what}. ${lead ? `Call ${lead}, the VP that owns it, with the question: it asks every member alone, has them criticize each other's answers for up to three rounds, and returns one settled view. Do not start the members yourself` : "Put the same question to every member at the same time, each on its own and without the others' answers, then combine the answers yourself: where they agree, where they differ and why, and one recommendation"}.`
-        : `- Workforce ${t.name}: ${members.join(', ')}${what}. ${lead ? `Give the whole piece of work to ${lead}, the VP that owns it: it plans the split, starts a member on each part at the same time, checks and combines the results, and returns one verified result. Do not start the members yourself` : 'Plan the split yourself, start a member on each part at the same time, then check and combine the results'}.`,
+        ? `- Council ${t.name}: ${members.join(', ')}${what}. ${lead ? `Call ${lead}, the VP that owns it, with the question: it asks every member alone, has them criticize each other's answers for up to three rounds, and returns one settled view. Do not start the members yourself. Every question for this council goes to ${lead} only, with \`Seats requested: N\` when a number of seats is asked for; never stand in for it with other agents or by yourself` : `Put the same question to every member at the same time, each on its own and without the others' answers, then combine the answers yourself: where they agree, where they differ and why, and one recommendation. ${SEATS_ARE_SESSIONS.replace(/[.\s]+$/, '')}`}.`
+        : `- Workforce ${t.name}: ${members.join(', ')}${what}. ${lead ? `Give the whole piece of work to ${lead}, the VP that owns it: it plans the split, starts a member on each part at the same time, checks and combines the results, and returns one verified result. Do not start the members yourself. All of this workforce\'s work goes to ${lead} only, with \`Members requested: N\` when a number of members is asked for; never stand in for it with other agents or by yourself` : `Plan the split yourself, start a member on each part at the same time, then check and combine the results. ${MEMBERS_ARE_SESSIONS.replace(/[.\s]+$/, '')}`}.`,
     )
   }
   drawn.push(...pathLines())
@@ -4877,7 +4938,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
     '- Small work is yours. Do it directly when the whole change fits in context you already hold and you can check it yourself: a quick fix, a question, up to about 150 changed lines in a few files. Sending work that small to an agent costs about twice as much and takes longer for the same result.',
     '- Delegating is essential for larger work. Never take a large, multi-file or test-and-fix task on in this chat yourself: delegate it, and run its independent lanes in parallel at once. Working it alone fills your context and is slower and worse than a team.',
     '- Dispatch what is larger than that, what an agent here is better at, and searches or research that would fill your context. Choose the cheapest agent whose use fits. When unsure how big a piece is, start with the agent for bounded work and move up only when it fails its check.',
-    ...(owned.size > 0 ? ['- A VP that manages a team owns it: hand the VP the whole question or goal, never the pieces for its members, and do not start its members yourself. It splits, fans out, checks and settles inside its own team, and returns one verified result.'] : []),
+    ...(owned.size > 0 ? ['- A VP that manages a team owns it: hand the VP the whole question or goal, never the pieces for its members, and do not start its members yourself. It splits, fans out, checks and settles inside its own team, and returns one verified result. Every request for a group goes to its manager only, with `Members requested: N` for a workforce or `Seats requested: N` for a council when a number is asked for: never call its members directly, and never stand in for a group with other agents or by yourself. The manager is the orchestrator of its own chat and runs its members by your rules.'] : []),
     '- Run independent pieces at the same time: several Agent calls in one message, each with its own write scope, no two writing the same files. An agent marked "up to N at once" can run as that many copies. Do not split one piece of work to use more agents.',
     '- Brief each agent so it can work alone, as it has none of this conversation: the goal, the scope and what is out of scope, the paths and facts it needs, what done looks like, and a check it can run itself.',
     '- Dispatch on return, always: every time a VP or subagent returns, evaluate its result at once and give out the next tasks in the same turn. While a loop (an implement, verify and debug loop, a drawn review or work loop, or a path) or any objective is still open, you MUST dispatch the next step of the loop or the next unlocked task right then: start every step the result unblocks, send failed work back for rework, and dispatch new tasks for gaps or follow-up work it uncovered. Never stop or only report after one return while a loop or objective is open; keep driving the graph until every objective has passed its final check.',
@@ -5061,8 +5122,12 @@ async function graphTool($: Api, a: ToolArgs, caller?: string): Promise<{ ok: bo
       const team: Team = { id: old?.id ?? `t-${i}`, name: named || `${kind === 'council' ? 'council' : 'team'}-${i}`, lead, members, text: argStr(a, 'text', 4000) || old?.text || '', kind }
       if (teamLoops(d.graph.teams, team)) return fail(`${who(d, lead)} already reports, directly or through other teams, to a member of this team: a circle of managers is not allowed.`)
       await edit($, teamOp(d.graph, team), { sel: { kind: 'team', ids: [team.id] }, note: `Claude ${old ? 'changed' : 'made'} the ${kind} ${team.name}.` })
-      if (!(await current($)).graph.teams.some(t => t.id === team.id)) return fail('Could not make that team.')
-      return done(`${kind === 'council' ? 'Council' : 'Workforce'} ${team.name}: ${lead === HUB ? 'the main chat manages' : `${who(d, lead)} manages`} ${members.map(id => who(d, id)).join(', ')}.`)
+      const now = await current($)
+      if (!now.graph.teams.some(t => t.id === team.id)) return fail('Could not make that team.')
+      // A manager starts its members with the Agent tool: say so when its file denies it, as the team's sheet does.
+      const blocked = await blockedLead($, now, team.id).catch(() => undefined)
+      const warn = blocked ? ` ${blocked.name}'s file denies the Agent tool, so it cannot start its members yet: ${blocked.kind === 'mine' ? 'the person saves it again from its card in the panel, which lifts the denial' : 'take Agent out of its disallowedTools, or pick another manager'}.` : ''
+      return done(`${kind === 'council' ? 'Council' : 'Workforce'} ${team.name}: ${lead === HUB ? 'the main chat manages' : `${who(d, lead)} manages`} ${members.map(id => who(d, id)).join(', ')}.${warn}`)
     }
     case 'set': {
       const n = nodeNamed(d, a.agent ?? a.name)
@@ -5251,6 +5316,22 @@ export function isCodingBrief(description: string | undefined, prompt: string | 
 /** Whether the model's own Agent tool started a plain general-purpose agent: not a fork, a workflow's, a resume, a teammate, or another plugin's spawn. */
 const isPlainAgentCall = (e: SpawnIn, origin: string | undefined) =>
   e.subagentType === 'general-purpose' && !e.fork && !e.workflow && !e.resume && !e.isTeammate && typeof e.tool_use_id === 'string' && e.tool_use_id !== '' && origin === 'engine'
+
+/** The heading a team manager's own view starts with: a brief that has it carries the team already. */
+const LEAD_HEAD = '# Agent graph: your team'
+
+/**
+ * What the manager of a team is told when it starts: its own team as `graph show` answers it, so whatever agent leads a
+ * team (council or any other) knows from its first turn that it is the orchestrator of its own chat and runs that team.
+ * '' for a spawn of any other agent, a fork, a resume, a teammate or a workflow's agent.
+ */
+async function leadBrief($: Api, e: SpawnIn): Promise<string> {
+  if (e.fork || e.resume || e.isTeammate || e.workflow || typeof e.subagentType !== 'string' || e.subagentType === '' || typeof e.prompt !== 'string' || e.prompt.includes(LEAD_HEAD)) return ''
+  const d = await current($)
+  const name = shortType(e.subagentType)
+  const n = d.graph.nodes.find(x => !isHub(x) && x.kind !== 'draft' && x.agent === name && teamLedBy(d.graph, x.id))
+  return n ? routingText($, d, 'tool', n.id) : ''
+}
 
 /** A map that holds at most `max` entries: the oldest go first. */
 function keep<K, V>(m: Map<K, V>, k: K, v: V, max: number) {
@@ -5933,7 +6014,12 @@ export const register: Register = (on, options) => {
         said($, e.tool_use_id, `agentgraph-panel: implementer failed (${err instanceof Error ? err.message : String(err)}); started as general-purpose, as asked.`)
       }
     }
-    got ??= await next(e)
+    // A manager of a team starts with its team in its brief: it is the orchestrator of its own chat.
+    if (got === undefined) {
+      const lead = await leadBrief($, a).catch(() => '')
+      if (lead) a = { ...a, prompt: `${a.prompt}\n\n---\n${lead}` }
+    }
+    got ??= await next(a)
     // What it was asked, for a check: an implementer's always runs, any other subagent's when the person turns it on on its card.
     if (got.agentId && typeof a.subagentType === 'string' && a.subagentType !== '') keep(types, got.agentId, a.subagentType, LOOP_KEPT)
     if (got.agentId) keep(tasks, got.agentId, { prompt: a.prompt, call: a.tool_use_id, ...(typeof a.model === 'string' && a.model !== '' ? { model: a.model } : {}) }, LOOP_KEPT)

@@ -70,6 +70,17 @@ def test_the_council_runs_any_number_of_seat_sessions_and_returns_candidates_in_
     assert "how to benchmark it" in text
 
 
+def test_the_council_is_the_orchestrator_of_its_own_chat_and_reads_its_team_from_the_graph() -> None:
+    text = body("council")
+    # Like any manager of a team, the council runs its seats as the Chief of Staff runs the whole graph.
+    assert "You are the orchestrator of your own chat" in text
+    assert "never ask whoever started you to drive" in text
+    assert "return one settled, verified result" in text
+    # Its seats come from the team the panel puts under its brief, or from graph show.
+    assert "`# Agent graph: your team`" in text
+    assert "call `graph` with action show" in text
+
+
 def test_every_leaf_agent_denies_the_agent_tool_and_says_it_is_a_leaf() -> None:
     for name in LEAVES:
         assert "Agent" in denied(name), f"{name} can start agents"

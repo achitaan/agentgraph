@@ -53,7 +53,10 @@ export type LoopCfg = {
 }
 /**
  * How a team works. A `council` gets one question: every member answers it alone and the manager combines the
- * answers. A `workforce` gets one piece of work: the manager splits it and each member takes a part.
+ * answers. A `workforce` gets one piece of work: the manager splits it and each member takes a part. Either way the
+ * manager (`lead`) is the orchestrator of its own chat: it runs its members as the main chat runs the whole graph, and
+ * all of the team's work goes through it. A member is a session, not an agent: asked for more seats or members than
+ * are drawn, the manager reuses its members in turn.
  */
 export type TeamKind = 'council' | 'workforce'
 /** Agents grouped under a manager (`lead`): one of them, or the sun (`HUB`) when the main chat manages the team itself. */
@@ -381,11 +384,11 @@ export const BUILT_IN_PRESETS: readonly { id: string; label: string; models: Rec
 ]
 
 /**
- * The name of a council seat on `model`: `councillor-MODEL`, or `councillor-MODEL-N` from 2 when that is taken.
- * `current` is kept when it is already such a name and no one else holds it, so a seat is not renamed for nothing.
+ * The name of a team member made for its model: `PREFIX-MODEL`, or `PREFIX-MODEL-N` from 2 when that is taken.
+ * `current` is kept when it is already such a name and no one else holds it, so a member is not renamed for nothing.
  */
-export function councillorName(model: Model, taken: Iterable<string>, current?: string): string {
-  const base = `councillor-${model}`
+export function memberName(prefix: string, model: Model, taken: Iterable<string>, current?: string): string {
+  const base = `${prefix}-${model}`
   const used = new Set(taken)
   if (current !== undefined) {
     used.delete(current)
@@ -397,7 +400,19 @@ export function councillorName(model: Model, taken: Iterable<string>, current?: 
   return `${base}-${i}`
 }
 
-/** The op that puts `models` on the agents of the graph by name (and `fallback` on the rest, when given); one undo step. Unsaved council seats are named for their new model. Undefined when nothing changes. */
+/** The name of a council seat on `model`: `councillor-MODEL`, or `councillor-MODEL-N` from 2 when that is taken (see `memberName`). */
+export const councillorName = (model: Model, taken: Iterable<string>, current?: string): string => memberName('councillor', model, taken, current)
+
+/** The prefixes of names made for a model: a council seat's (`councillor-opus`) and a workforce member's (`implementer-sonnet-2`). */
+export const MEMBER_PREFIXES = ['councillor', 'implementer'] as const
+
+/** The prefix of a name `memberName` made (`councillor-opus-2` → `councillor`); undefined for a name someone chose. */
+export function memberPrefix(name: string): string | undefined {
+  const m = /^([a-z]+)-([a-z]+)(?:-([2-9]|[1-9][0-9]+))?$/.exec(name)
+  return m && (MEMBER_PREFIXES as readonly string[]).includes(m[1]!) && isModel(m[2]) ? m[1] : undefined
+}
+
+/** The op that puts `models` on the agents of the graph by name (and `fallback` on the rest, when given); one undo step. Unsaved members named for their model (council seats, workforce members) are named for their new model. Undefined when nothing changes. */
 export function presetOp(g: Graph, models: Record<string, Model>, fallback?: Model): Op | undefined {
   const ops: Op[] = []
   const names = new Set(g.nodes.filter(n => !isHub(n)).map(n => n.agent))
@@ -406,9 +421,10 @@ export function presetOp(g: Graph, models: Record<string, Model>, fallback?: Mod
     const m = models[n.agent] ?? fallback
     if (!m || m === n.model) continue
     const op: Op = { t: 'node', id: n.id, model: m }
-    // A draft council seat has no file yet, so its name is free to follow its model.
-    if (n.kind === 'draft' && n.agent.startsWith('councillor-') && isModel(m)) {
-      const name = councillorName(m, names, n.agent)
+    // A draft member named for its model has no file yet, so its name is free to follow its model.
+    const prefix = n.kind === 'draft' ? memberPrefix(n.agent) : undefined
+    if (prefix && isModel(m)) {
+      const name = memberName(prefix, m, names, n.agent)
       if (name !== n.agent) {
         names.delete(n.agent)
         names.add(name)
