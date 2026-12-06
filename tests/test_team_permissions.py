@@ -8,6 +8,7 @@ import json
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from agentgraph import setups, teams
@@ -86,6 +87,25 @@ class Sync(Base):
         self.assertNotEqual(self.config.read_bytes(), self.original)
         setups.restore_preset(result["record"], **self.where)
         self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_after_a_preset_restore_a_removal_gives_back_quietly(self):
+        # `preset restore` puts the preset file back but not the record of old values: the former lead's value is
+        # already its old one, so the removal has nothing to give back and is no hand edit.
+        teams.add("reviewer", ["impl-openai"], structure_dir=self.structure)
+        result = self.sync()
+        setups.restore_preset(result["record"], **self.where)
+        teams.remove("reviewer", self.structure)
+        after = self.sync()
+        self.assertEqual(after["notes"], [])
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertFalse((self.config.parent / setups.TEAM_STATE_NAME).exists())
+
+    def test_after_a_preset_restore_a_lead_that_still_leads_gets_its_members_again(self):
+        teams.add("reviewer", ["impl-openai"], structure_dir=self.structure)
+        setups.restore_preset(self.sync()["record"], **self.where)
+        self.assertEqual(task_of(self.config, "reviewer"), "deny")
+        self.assertTrue(self.sync()["changed"])
+        self.assertEqual(task_of(self.config, "reviewer"), {"*": "deny", "impl-openai": "allow"})
 
     def test_a_lead_keeps_the_patterns_it_allowed(self):
         teams.add("council", ["researcher"], structure_dir=self.structure)
@@ -178,6 +198,25 @@ class Command(Base):
         self.assertEqual(task_of(self.config, "reviewer"), {"*": "deny", "impl-openai": "allow"})
         code, out, _ = self.run_main("sync-permissions", "--config", str(self.config), "--json")
         self.assertFalse(json.loads(out)["permissions"]["changed"])
+
+    def test_sync_permissions_on_a_structure_copy_without_config_is_refused_and_touches_no_preset_file(self):
+        # The default preset file is a scratch one here, so a wrong write would show in it (never in the real one).
+        default = self.tmp / "default" / "oh-my-opencode-slim.json"
+        default.parent.mkdir()
+        shutil.copyfile(TEMPLATE, default)
+        before = default.read_bytes()
+        teams.add("reviewer", ["impl-openai"], structure_dir=self.structure)
+        with unittest.mock.patch.object(setups.skillset, "CONFIG", default), \
+                unittest.mock.patch.object(setups.skillset, "BACKUPS", self.tmp / "default" / "backups"):
+            code, out, _ = self.run_main("sync-permissions", "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("--config", json.loads(out)["error"])
+            code, _, err = self.run_main("sync-permissions")
+            self.assertEqual(code, 1)
+            self.assertIn("--config", err)
+        self.assertEqual(default.read_bytes(), before)
+        self.assertFalse((default.parent / setups.TEAM_STATE_NAME).exists())
+        self.assertEqual(self.config.read_bytes(), self.original)
 
     def test_a_refused_sync_leaves_the_group_change_standing(self):
         self.config.write_text("{ not json", encoding="utf-8")

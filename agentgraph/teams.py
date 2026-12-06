@@ -34,7 +34,8 @@ start exactly its members (`setups.sync_team_permissions`: its `permission.task`
 in each preset becomes deny-all plus its members; an agent that leads no group
 any more gets its old value back). The command's add, members and remove do
 that for the orchestration's own structure folder and preset file (or for the
-preset file `--config` names); `sync-permissions` does it on its own.
+preset file `--config` names); `sync-permissions` does it on its own (with
+`--structure` it needs `--config`, refused otherwise).
 Command: `python3 -m agentgraph.teams list|add|text|members|remove|sync-permissions`;
 exits 0 on success, 1 when the request is refused, 2 on a usage error.
 
@@ -686,6 +687,16 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--expect", metavar="REV", help="refuse, changing nothing, unless the team's rev is REV "
                                                              "(the rev the caller last read)")
     args = parser.parse_args(argv)
+    if args.command == "sync-permissions" and args.structure is not None and args.config is None:
+        # A structure folder named with --structure (a copy, a test) never goes with OpenCode's own preset file: its
+        # groups would give real leads their old permission back. Refused, nothing read or written.
+        message = ("sync-permissions with --structure needs --config F, the preset file those groups go with; "
+                   "OpenCode's own preset file goes only with the orchestration's own structure folder")
+        if args.json:
+            print(json.dumps({"error": message}))
+        else:
+            print(f"agentgraph teams: {message}", file=sys.stderr)
+        return 1
     notes: list[str] = []
     result: dict = {}
     try:

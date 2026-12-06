@@ -1478,6 +1478,18 @@ def _unset_task(text: str, base: tuple, original: dict) -> str:
     return _remove_member(text, (*base, "permission"))
 
 
+def _as_before(entry: dict, original: dict) -> bool:
+    """Whether an agent entry's `task` permission is already what it was before the toolkit changed it."""
+    permission = entry.get("permission")
+    if not original["permission"]:
+        return "permission" not in entry
+    if not isinstance(permission, dict):
+        return False
+    if not original["task"]:
+        return "task" not in permission
+    return "task" in permission and permission["task"] == original.get("value")
+
+
 def _team_leads(groups) -> dict:
     """{lead: [members]} of a list of groups (`{"lead", "members"}`); names that are not agent names are dropped."""
     leads: dict = {}
@@ -1536,6 +1548,8 @@ def sync_team_permissions(groups, **paths) -> dict:
                 if not isinstance(entry, dict):
                     continue  # the agent is no longer in this preset: nothing to give back
                 permission = entry.get("permission")
+                if _as_before(entry, original):
+                    continue  # already its old value (a `preset restore` put it back): nothing to give back
                 if not isinstance(permission, dict) or permission.get("task") != original["applied"]:
                     notes.append(f"{agent} leads no group any more, but its task permission in preset {preset} was "
                                  "changed by hand; it was left as it is")
