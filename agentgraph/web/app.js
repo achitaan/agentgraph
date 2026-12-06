@@ -476,6 +476,8 @@
     const flowErrors = new Map(), flowHistory = [], routeViews = new Map(), freshRoutes = new Set(), timers = new Set();
     // Whether the details were open at the last resize, and the automatic view from before they opened (n103).
     let detailsWere = false, closedView = null;
+    // (each council's senate as the layout made it: its seats' tiers and the seats of its seats' further sessions, see senateOf)
+    let senates = new Map();
     let layoutSignature = '', layoutFrame = null, resizeFrame = null, generation = 0, renderStamp = '', layoutChange = { changed: [], steady: false };
     let arrangement = root.clientWidth > 0 && root.clientWidth <= 650 ? 'compact' : 'wide';
     let agentsByName = new Map(), stepsByAgent = new Map(), stepsById = new Map(), nodeOwners = new Map(), shownAgents = new Map();
@@ -548,6 +550,8 @@
     const spokeLayer = svg('g'), escalationLayer = svg('g'), flowLayer = svg('g');
     edgeLayer.append(spokeLayer, escalationLayer, flowLayer);
     const nodeLayer = svg('g', { class: 'ag-nodes' });
+    // A council's senate (renderSenates): its benches and the seats of its seats' further sessions, under the agents.
+    const senateLayer = svg('g', { class: 'ag-senates' });
     const loopLayer = svg('g', { class: 'ag-loops' });
     const routeLayer = svg('g', { class: 'ag-routes' });
     // A group's lead joined to each member (WEB_API.md): drawn under the flows, picked by a left click like a flow.
@@ -573,7 +577,7 @@
     // hidden then): nothing is ever drawn over the chip's text.
     const chipLayer = svg('g', { class: 'ag-chips', 'aria-hidden': 'true' });
     chipLayer.style.pointerEvents = 'none';
-    stage.append(flareLayer, edgeLayer, teamLayer, loopLayer, routeLayer, trailLayer, wire, sideBack, nodeLayer, sideLayer, chipLayer, draftLayer); drawing.append(defs, stage);
+    stage.append(flareLayer, edgeLayer, teamLayer, loopLayer, routeLayer, trailLayer, wire, sideBack, senateLayer, nodeLayer, sideLayer, chipLayer, draftLayer); drawing.append(defs, stage);
     const teamLines = new Map(); // "id\nmember" -> { group, hit, line, team, member }
     const empty = el('div', 'ag-empty', 'Loading');
     viewport.append(drawing, empty);
@@ -731,6 +735,8 @@
     }
     // What an agent takes up round its centre: its circle, its name and its busy count (top right).
     function extentOf(p) {
+      // A seat of a crowded senate has no name drawn (only on hover or focus): its circle alone.
+      if (p.crowd) return { left: -p.r - 4, right: p.r + 4, top: -p.r - 4, bottom: p.r + 4 };
       // An implementer's planet carries its loop's ring round it and its name under it.
       const loop = p.looped ? p.r + 13 : 0;
       return { left: Math.min(-p.r - 14, p.labelMin ?? -40, -loop), right: Math.max(p.r + 14, p.labelMax ?? 40, loop), top: Math.min(-p.r - (p.labelUp ? 26 : 16), -loop), bottom: Math.max(p.r + (p.labelUp ? 16 : 28), loop, loop ? (p.labelBottom ?? 0) + 5 : 0) };
@@ -752,6 +758,8 @@
       const points = visibleAgents.map(a => finalOf(a.name)).filter(Boolean);
       if (!points.length) return null;
       const spans = points.map(p => { const e = extentOf(p); return { left: p.x + e.left, right: p.x + e.right, top: p.y + e.top, bottom: p.y + e.bottom }; });
+      // And the seats of a senate's further sessions, round their council.
+      senates.forEach((senate, lead) => { const p = finalOf(lead); if (p) senate.extras.forEach(extra => spans.push({ left: p.x + extra.dx - senate.r - 4, right: p.x + extra.dx + senate.r + 4, top: p.y + extra.dy - senate.r - 4, bottom: p.y + extra.dy + senate.r + 4 })); });
       // The hub's chip and trail hang off its circle (below it, above it or beside it): the view keeps room for them, so a chip
       // that has moved off the bottom is not cut at the panel's edge.
       const hubPoint = hubName ? finalOf(hubName) : null, wing = hubPoint && chipReach(hubPoint);
@@ -1100,7 +1108,7 @@
     function rememberTeam(team) {
       orbitSuspend();
       if (!camera.initialized) return;
-      teamViews.set(team + ':' + arrangement, { positions: Array.from(positions, ([key, point]) => [key, { ...point }]), camera: { ...camera }, signature: layoutSignature });
+      teamViews.set(team + ':' + arrangement, { positions: Array.from(positions, ([key, point]) => [key, { ...point }]), camera: { ...camera }, signature: layoutSignature, senates });
     }
     function restoreTeam(team) {
       stopLayout(); positions.clear();
@@ -1109,7 +1117,7 @@
         saved.positions.forEach(([key, point]) => positions.set(key, { ...point }));
         Object.assign(camera, saved.camera);
         camera.x += (rect.width - camera.width) / 2; camera.y += (rect.height - camera.height) / 2;
-        layoutSignature = saved.signature;
+        layoutSignature = saved.signature; senates = saved.senates || new Map();
       } else {
         Object.assign(camera, { x: 0, y: 0, scale: 1, initialized: false, touched: false });
         layoutSignature = '';
@@ -1521,6 +1529,66 @@
       const start = -Math.PI / 2 + (count % 2 ? 0 : Math.PI / count);
       return Array.from({ length: count }, (_, i) => ({ dx: Math.cos(start + i * Math.PI * 2 / count) * distance, dy: Math.sin(start + i * Math.PI * 2 / count) * distance, distance }));
     }
+    // A council's seats sit as a Roman senate round it: small circles (smaller as there are more) on concentric curved
+    // benches (tiers) over the council's top and sides, open at the bottom where the council's name is. A tier holds as
+    // many seats as its arc has room for; the seats are shared over the fewest tiers that hold them all, in proportion to
+    // each tier's length, and spaced evenly along it. Returns the seat radius, the tiers (radius and seat count), the arc
+    // (from `start`, `span` radians clockwise) and each seat's offset from the council (tier by tier, left to right).
+    function seatRadius(count) { return count <= 4 ? 12 : count <= 9 ? 9.5 : count <= 18 ? 7.5 : 6; }
+    function seatSpark(r) { return Math.max(1.8, r * .22); }
+    function seatHalo(r) { return r + Math.max(3, Math.round(r * .4)); }
+    function romanSeatLayout(count, near = false) {
+      // (the arc: 240 degrees for three seats, the ends a third of the way below the sides, up to 249 for a crowded senate)
+      const r = seatRadius(count), span = Math.PI * (4 / 3 + .05 * Math.min(1, Math.max(0, count - 3) / 9)), start = -Math.PI / 2 - span / 2;
+      // A small senate (up to five seats) reaches as far round the council as its seats always did (87, or 73 when packed tight), so the
+      // rest of the picture stays where it was and its seats' lines show; a crowded one sits close (its lines are faint). No two
+      // seats' halos (their pick targets), nor a seat's and the council's (its circle + 8), ever meet: the gaps are at least the halos' rims.
+      const rim = seatHalo(r) - r, pitch = 2 * r + Math.max(count <= 6 ? 7 : count <= 16 ? 4.5 : 3.2, 2 * rim + .5);
+      const inner = Math.max(count <= 5 ? (near ? 73 : 87) - r : 29 + r + (near ? 8 : 11), 29 + 8 + seatHalo(r) + .5), step = Math.max(2 * r + (count <= 6 ? 7 : count <= 16 ? 5 : 4), 2 * seatHalo(r) + .5);
+      const radii = [], caps = [];
+      // (a tier of k seats from one end of its arc to the other has its neighbours a chord of span / (k - 1) apart)
+      for (let t = 0, held = 0; held < count; t++) { const R = inner + t * step, cap = Math.max(1, Math.floor(span / (2 * Math.asin(Math.min(1, pitch / (2 * R)))) + 1e-9) + 1); radii.push(R); caps.push(cap); held += cap; }
+      // In proportion to each tier's radius (its length), never over a tier's room.
+      const total = radii.reduce((sum, R) => sum + R, 0), counts = radii.map((R, t) => Math.min(caps[t], Math.floor(count * R / total)));
+      for (let left = count - counts.reduce((sum, k) => sum + k, 0); left > 0; left--) {
+        let best = -1, most = -Infinity;
+        radii.forEach((R, t) => { const want = count * R / total - counts[t]; if (counts[t] < caps[t] && want > most) { most = want; best = t; } });
+        counts[best]++;
+      }
+      const offsets = [];
+      // Each tier's seats from one end of the arc to the other, evenly; one seat at the top, two a third of a turn apart over the council.
+      counts.forEach((k, t) => { const wide = Math.min(span, (k - 1) * Math.PI * 2 / 3); for (let i = 0; i < k; i++) { const angle = k === 1 ? -Math.PI / 2 : -Math.PI / 2 - wide / 2 + wide * i / (k - 1); offsets.push({ dx: Math.cos(angle) * radii[t], dy: Math.sin(angle) * radii[t], tier: t, angle, distance: radii[t] }); } });
+      // (its reach: to the outer seats' edge; in a tight canvas with room for the top seat's name too, a crowded senate a little more)
+      const reach = radii[radii.length - 1] + r + (count <= 5 ? (near ? 10 : 0) : 6);
+      return { r, start, span, tiers: radii.map((R, t) => ({ R, count: counts[t] })).filter(tier => tier.count > 0), offsets, reach, crowd: count >= 6 };
+    }
+    // How many seats a council seat fills now: one for each of its sessions working at once (at least its own).
+    function seatSlots(agent) {
+      const sessions = (Array.isArray(agent?.sessions) ? agent.sessions : []).filter(session => session && session.busy).length;
+      return Math.max(1, Number(agent?.busy) || 0, sessions);
+    }
+    // A council's senate: its seats (by name) and one more seat for each further session of a seat working now (at most
+    // SENATE_MAX seats in all). Each seat agent has a wedge of the benches of its own, left to right in name order; the
+    // seat agent itself sits in its wedge's innermost seat nearest the wedge's middle, its other sessions round it.
+    const SENATE_MAX = 48;
+    function senateOf(seats, near) {
+      let room = Math.max(0, SENATE_MAX - seats.length);
+      const slots = seats.map(seat => { const more = Math.min(room, seatSlots(seat) - 1); room -= more; return 1 + more; });
+      const count = slots.reduce((sum, k) => sum + k, 0), layout = romanSeatLayout(count, near);
+      // (seats alone, one each, go round from the top as they always did: the first at the top, then clockwise)
+      const round = count === seats.length, from = angle => ((angle + Math.PI / 2) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);
+      const order = layout.offsets.map((offset, i) => ({ ...offset, i })).sort((a, b) => round ? from(a.angle) - from(b.angle) || a.tier - b.tier : a.angle - b.angle || a.tier - b.tier);
+      const offsets = [], extras = [];
+      let cursor = 0;
+      seats.forEach((seat, s) => {
+        const wedge = order.slice(cursor, cursor + slots[s]); cursor += slots[s];
+        const middle = (wedge[0].angle + wedge[wedge.length - 1].angle) / 2;
+        const own = wedge.reduce((best, item) => !best || item.tier < best.tier || (item.tier === best.tier && Math.abs(item.angle - middle) < Math.abs(best.angle - middle)) ? item : best, null);
+        offsets.push(own);
+        wedge.filter(item => item !== own).forEach((item, j) => extras.push({ agent: seat.name, slot: j + 1, slots: slots[s], dx: item.dx, dy: item.dy }));
+      });
+      return { ...layout, count, offsets, extras };
+    }
     function reseat() {
       if (orbitHold(reseat)) return;
       positions.forEach(point => {
@@ -1547,14 +1615,15 @@
       const open = (rect.width - DETAIL_WIDTH) / rect.height, tall = open < 1;
       const aspect = Math.round(clamp(open, 1, 1.3) * 20) / 20;
       const byAgent = new Map(agents.map(a => [a.name, a])), orbit = satellites(byAgent), rings = loopRings(byAgent, orbit);
-      const base = JSON.stringify([arrangement, compact ? [Math.round(rect.width), canvasHeight] : tall ? ['tall', Math.round(rect.width), Math.round(rect.height)] : aspect, hubName, snapshot?.structure?.source === 'folder' ? (snapshot.groups || []).map(group => group.id) : null, agents.map(a => [a.name, a.group, a.parent]).sort(), [...orbit].sort()]);
+      const isSeat = a => { const lead = a.parent && a.parent !== a.name && a.parent !== hubName && byAgent.get(a.parent); return !!lead && !(lead.parent && byAgent.has(lead.parent)); };
+      // (a council seat with sessions working at once fills a seat for each: the senate is laid out again as that number changes)
+      const base = JSON.stringify([arrangement, compact ? [Math.round(rect.width), canvasHeight] : tall ? ['tall', Math.round(rect.width), Math.round(rect.height)] : aspect, hubName, snapshot?.structure?.source === 'folder' ? (snapshot.groups || []).map(group => group.id) : null, agents.map(a => isSeat(a) ? [a.name, a.group, a.parent, seatSlots(a)] : [a.name, a.group, a.parent]).sort(), [...orbit].sort()]);
       const signature = JSON.stringify([base, rings.map(ring => [ring.key, ring.names, ring.movable])]);
       if (signature === layoutSignature) return;
       // Only the loops changed: the agents that move glide to their places (once, briefly).
       const glide = !!layoutSignature && JSON.parse(layoutSignature)[0] === base && !reducedMotion();
       layoutSignature = signature;
       stopLayout();
-      const isSeat = a => { const lead = a.parent && a.parent !== a.name && a.parent !== hubName && byAgent.get(a.parent); return !!lead && !(lead.parent && byAgent.has(lead.parent)); };
       const seatsOf = new Map();
       agents.filter(isSeat).sort((a, b) => a.name.localeCompare(b.name)).forEach(a => { if (!seatsOf.has(a.parent)) seatsOf.set(a.parent, []); seatsOf.get(a.parent).push(a); });
       // A group's members sit round their lead as seats sit round the council (and leave the ring).
@@ -1573,11 +1642,12 @@
       const slot = compact ? (tight ? COMPACT_SLOT : 100) : SLOT, gapBetween = tight ? COMPACT_GROUP_GAP : GROUP_GAP;
       const groups = [...lead, ...order.filter(key => keys.includes(key)), ...(listed ? keys.filter(key => !listed.includes(key)).sort() : [])].map(key => {
         const units = ring.filter(a => a.group === key).sort((a, b) => a.name.localeCompare(b.name)).map(agent => {
-          const seats = seatsOf.get(agent.name) || [], members = seats.some(seat => orbit.has(seat.name)), offsets = seatOffsets(seats.length, members, tight);
+          const seats = seatsOf.get(agent.name) || [], members = seats.some(seat => orbit.has(seat.name));
+          const senate = seats.length && !members ? senateOf(seats, tight) : null, offsets = senate ? senate.offsets : seatOffsets(seats.length, members, tight);
           // An implementer's planet carries its loop's markers (IMPL_REACH round its centre) and a long name: it takes a wider slot,
           // so two never overlap or stand on one another.
-          const looped = !seats.length && !!implLoopOf(agent.name), reach = seats.length ? offsets[0].distance + (members ? MEMBER_REACH : 19) : looped ? IMPL_REACH : 23, labelW = looped ? implLabelWidth(agent) : 0;
-          return { agent, seats, members, offsets, reach, looped, labelW, width: seats.length ? Math.max(slot, 2 * reach + (tight ? COMPACT_GROUP_GAP : 34)) : looped ? Math.max(slot, compact ? COMPACT_IMPL_SLOT : IMPL_SLOT) : slot };
+          const looped = !seats.length && !!implLoopOf(agent.name), reach = senate ? senate.reach : seats.length ? offsets[0].distance + MEMBER_REACH : looped ? IMPL_REACH : 23, labelW = looped ? implLabelWidth(agent) : 0;
+          return { agent, seats, members, offsets, senate, reach, looped, labelW, width: seats.length ? Math.max(slot, 2 * reach + (tight ? COMPACT_GROUP_GAP : 34)) : looped ? Math.max(slot, compact ? COMPACT_IMPL_SLOT : IMPL_SLOT) : slot };
         });
         return { key, units, width: units.reduce((sum, unit) => sum + unit.width, 0) };
       });
@@ -1657,13 +1727,16 @@
       groups.forEach(group => { group.units.forEach(unit => { unit.width *= spread; }); group.width *= spread; });
       const gap = groups.length ? (path.length - filled * spread) / groups.length : 0;
       const seeds = new Map();
+      senates = new Map();
       let cursor = groups.length ? -groups[0].width / 2 : 0;
       groups.forEach(group => {
         group.units.forEach(unit => {
           const point = path.at(cursor + unit.width / 2);
           cursor += unit.width;
           seeds.set(unit.agent.name, { x: point.x, y: point.y, r: unit.seats.length ? 29 : 23, reach: unit.reach, looped: unit.looped, labelW: unit.labelW, group: unit.agent.group, parent: '', dx: 0, dy: 0 });
-          unit.seats.forEach((seat, i) => seeds.set(seat.name, { x: 0, y: 0, r: unit.members ? 23 : 19, reach: unit.members ? 23 : 19, group: seat.group, parent: unit.agent.name, dx: unit.offsets[i].dx, dy: unit.offsets[i].dy }));
+          const r = unit.senate ? unit.senate.r : 23;
+          unit.seats.forEach((seat, i) => seeds.set(seat.name, { x: 0, y: 0, r, reach: r, group: seat.group, parent: unit.agent.name, dx: unit.offsets[i].dx, dy: unit.offsets[i].dy, seat: !!unit.senate, crowd: !!unit.senate?.crowd }));
+          if (unit.senate) senates.set(unit.agent.name, unit.senate);
         });
         cursor += gap;
       });
@@ -1741,7 +1814,7 @@
         if (target.parent) { const owner = placed.get(target.parent); target.x = owner.x + target.dx; target.y = owner.y + target.dy; }
         const point = positions.get(target.name) || {}, was = before.get(target.name);
         if (!was || Math.hypot(was.x - target.x, was.y - target.y) > .5) { changed.push(target.name); if (was && !target.ring && !point.ring && !(target.parent && placed.get(target.parent)?.ring)) steady = false; }
-        positions.set(target.name, Object.assign(point, { x: target.x, y: target.y, r: target.r, reach: target.reach, group: target.group, parent: target.parent, dx: target.dx, dy: target.dy, fixed: target.pinned, ring: target.ring || '' }));
+        positions.set(target.name, Object.assign(point, { x: target.x, y: target.y, r: target.r, reach: target.reach, group: target.group, parent: target.parent, dx: target.dx, dy: target.dy, fixed: target.pinned, ring: target.ring || '', seat: !!target.seat, crowd: !!target.crowd }));
       });
       layoutChange = { changed, steady: steady && before.size > 0 };
       // A re-laid-out picture (not only a loop or a new agent) has no view to go back to when the details close.
@@ -1810,6 +1883,90 @@
       if (!node || !p) return;
       node.setAttribute('transform', 'translate(' + p.x + ' ' + p.y + ')' + orbitNode(node, name));
       if (name === hubName) { flareLayer.setAttribute('transform', node.getAttribute('transform')); sidePaint(); }
+      if (senateViews.has(name)) placeSenate(name);
+    }
+    // A council's senate as drawn (senateOf): its benches (a hairline arc along each tier, from four seats up) and a small
+    // circle for each further session of a seat working now, in its seat agent's colours; a click on one opens its seat
+    // agent's details at that session. They are not agents: no name, no line, no count; they follow their council.
+    const senateViews = new Map(); // council -> { group, tiers, seats: Map(key -> element), stamp }
+    let pickedSession = null; // { agent, id }: the session a click on a senate seat asked for (marked in the details)
+    function senateSessions(agent) { return (Array.isArray(agent?.sessions) ? agent.sessions : []).filter(session => session && session.busy && typeof session.id === 'string'); }
+    function renderSenates() {
+      const seen = new Set();
+      senates.forEach((senate, lead) => {
+        if (!positions.has(lead) || !nodes.has(lead)) return;
+        seen.add(lead);
+        let view = senateViews.get(lead);
+        if (!view) {
+          const group = svg('g', { class: 'ag-senate', 'data-council': lead }), tiers = svg('g', { class: 'ag-council-tiers', 'aria-hidden': 'true' });
+          group.append(tiers); senateLayer.append(group);
+          view = { group, tiers, seats: new Map(), stamp: '' }; senateViews.set(lead, view);
+        }
+        const stamp = JSON.stringify([senate.count, senate.start, senate.span, senate.tiers]);
+        if (view.stamp !== stamp) {
+          view.stamp = stamp; view.group.dataset.seats = String(senate.count);
+          const arc = R => { const a = senate.start, b = senate.start + senate.span; return 'M ' + (Math.cos(a) * R).toFixed(2) + ' ' + (Math.sin(a) * R).toFixed(2) + ' A ' + R.toFixed(2) + ' ' + R.toFixed(2) + ' 0 ' + (senate.span > Math.PI ? 1 : 0) + ' 1 ' + (Math.cos(b) * R).toFixed(2) + ' ' + (Math.sin(b) * R).toFixed(2); };
+          view.tiers.replaceChildren(...(senate.count >= 4 ? senate.tiers.map(tier => svg('path', { class: 'ag-council-tier', d: arc(tier.R), 'data-radius': tier.R.toFixed(2) })) : []));
+        }
+        const keys = new Set();
+        senate.extras.forEach(extra => {
+          const key = extra.agent + '#' + extra.slot;
+          keys.add(key);
+          let item = view.seats.get(key);
+          if (!item) {
+            item = svg('g', { class: 'ag-seat-extra', role: 'button', 'data-seat-agent': extra.agent, 'data-seat-slot': String(extra.slot), 'data-busy': '1' });
+            item.append(svg('circle', { class: 'ag-halo' }), svg('circle', { class: 'ag-core' }), svg('circle', { class: 'ag-spark' }), svg('title'));
+            view.group.append(item); view.seats.set(key, item);
+          }
+          item.senateSeat = extra;
+          const agent = shownAgents.get(extra.agent), session = senateSessions(agent)[extra.slot] || null, name = agent ? fullName(agent) : extra.agent;
+          const said = name + (session?.title ? ' · ' + text(session.title) : '');
+          item.dataset.seatSession = session?.id || ''; item.dataset.group = agent?.group || 'council';
+          item.querySelector('title').textContent = said; item.setAttribute('aria-label', said + ', working');
+        });
+        view.seats.forEach((item, key) => { if (!keys.has(key)) { item.remove(); view.seats.delete(key); } });
+        placeSenate(lead);
+      });
+      senateViews.forEach((view, lead) => { if (!seen.has(lead)) { view.group.remove(); senateViews.delete(lead); } });
+    }
+    // Where a senate is drawn: round its council in 2D; in 3D each further session's seat goes round on its seat agent's own
+    // moon orbit (spaced evenly along it from the seat agent), sized and shrunk as a moon, the benches fading out with the morph.
+    function placeSenate(lead) {
+      const view = senateViews.get(lead), senate = senates.get(lead), p = positions.get(lead);
+      if (!view || !senate || !p) return;
+      const in3d = orbit.shown && !!orbit.base?.has(lead) && !!orbit.view, e = in3d ? orbit.k : 0;
+      view.tiers.setAttribute('transform', 'translate(' + p.x + ' ' + p.y + ')');
+      view.tiers.style.opacity = e > .001 ? Math.max(0, 1 - e).toFixed(3) : '';
+      view.seats.forEach(item => {
+        const extra = item.senateSeat;
+        let x = p.x + extra.dx, y = p.y + extra.dy, s = 1, r = senate.r;
+        if (in3d) {
+          const b = orbit.base.get(lead), fx = b.x + extra.dx, fy = b.y + extra.dy, q = orbitSenateSeat(lead, extra, b);
+          x = fx + (q.x - fx) * e; y = fy + (q.y - fy) * e; s = 1 + e * .3 * (q.depth + 1) / 2; r = senate.r * (1 - (1 - MOON_DISC) * e);
+        }
+        item.setAttribute('transform', 'translate(' + x.toFixed(2) + ' ' + y.toFixed(2) + ')' + (s > 1.0005 ? ' scale(' + s.toFixed(4) + ')' : ''));
+        const k = r / senate.r;
+        item.querySelector('.ag-core').setAttribute('r', r.toFixed(2));
+        item.querySelector('.ag-spark').setAttribute('r', (seatSpark(senate.r) * k).toFixed(2));
+        item.querySelector('.ag-halo').setAttribute('r', (in3d ? Math.max(seatHalo(r), MOON_PICK / ((camera.scale || 1) * s)) : seatHalo(r)).toFixed(2));
+      });
+    }
+    // A further session's seat in the 3D figure: on its seat agent's moon orbit, `slot` of `slots` of a turn ahead of it.
+    function orbitSenateSeat(lead, extra, b) {
+      const at = orbit.full?.get(lead), moon = orbit.moonOf?.get(extra.agent);
+      if (!at) return { x: b.x + extra.dx, y: b.y + extra.dy, depth: 0 };
+      const size = 1 + .3 * (at.depth + 1) / 2;
+      if (!moon) return { x: at.x + extra.dx * size, y: at.y + extra.dy * size, depth: at.depth };
+      const o = orbitAim(orbitMoonDir(moon.orb, moon.orb.phase + orbit.moon + 2 * Math.PI * extra.slot / extra.slots), orbit.view.turn, orbit.view.elevation), R = moon.ring.radius * moon.orb.grow;
+      return { x: at.x + o.x * R * size, y: at.y - o.up * R * size, depth: at.depth + o.depth * MOON_DEPTH };
+    }
+    // A click on a senate seat: its seat agent's details, at that session.
+    function openSenateSeat(item) {
+      const name = item?.dataset.seatAgent;
+      if (!name || !agentsByName.has(name)) return;
+      pickedSession = item.dataset.seatSession ? { agent: name, id: item.dataset.seatSession } : null;
+      select('agent', name, nodes.get(name));
+      if (pickedSession) detailScroll.querySelector('[data-session="' + CSS.escape(pickedSession.id) + '"]')?.scrollIntoView({ block: 'nearest' });
     }
     // Move one agent to (x, y) on the stage, as far as it goes without landing on another. A lead carries its
     // seats; a seat moves on its own and keeps its new place beside its lead. The place is remembered.
@@ -1843,7 +2000,9 @@
           const member = positions.get(key);
           for (const [otherName, other] of positions) {
             if (moving.has(otherName)) continue;
-            const room = member.r + other.r + 14, after = Math.hypot(member.x + dx - other.x, member.y + dy - other.y);
+            // (a senate's seats sit closer to one another and to their council: their halos are their room)
+            const senate = (member.seat && (other.parent === member.parent || otherName === member.parent)) || (other.seat && key === other.parent);
+            const room = member.r + other.r + (senate ? 4 : 14), after = Math.hypot(member.x + dx - other.x, member.y + dy - other.y);
             if (after < room && after < Math.hypot(member.x - other.x, member.y - other.y) - .001) return false;
           }
         }
@@ -1998,8 +2157,15 @@
       nodes.forEach((node, name) => {
         const p = positions.get(name), label = node.querySelector(':scope > .ag-agent-name');
         if (!p || !label || !node.isConnected) return;
+        // A seat of a crowded senate (six seats or more) shows its name only while it is pointed at, focused or open.
+        const quiet = !!p.crowd && !((selected?.type === 'agent' && selected.key === name) || labelHover === name || labelFocus === name);
+        if (quiet) {
+          if (label.style.opacity !== '0') label.style.opacity = '0';
+          label.dataset.shown = '0'; label.dataset.quiet = '1'; p.placedBox = null; labelState.delete(name);
+          const cost = node.querySelector(':scope > .ag-agent-cost'); if (cost && cost.style.opacity !== '0') cost.style.opacity = '0';
+        } else delete label.dataset.quiet;
         const d = in3d ? orbit.depth.get(name) : null, s = d ? d.s : 1;
-        things.push({ id: name, node, p, label, s, z: d ? d.z : 0, kind: name === hubName ? 'hub' : node.classList.contains('ag-council-lead') || node.classList.contains('ag-team-lead') ? 'lead' : '' });
+        things.push({ id: name, node, p, label, s, quiet, z: d ? d.z : 0, kind: name === hubName ? 'hub' : node.classList.contains('ag-council-lead') || node.classList.contains('ag-team-lead') ? 'lead' : '' });
       });
       const pose = side.pose, moon = side.node?.isConnected && pose ? side.node : null;
       // The chip first: below the sun or above it, whichever covers fewer planets.
@@ -2031,7 +2197,7 @@
         chipLayer.querySelector(':scope > .ag-live')?.remove();
       } else { labelChip = null; chipLayer.querySelector(':scope > .ag-live')?.remove(); }
       const items = things.map(t => {
-        const size = labelSize(t.label, t.kind);
+        const size = !t.quiet && labelSize(t.label, t.kind);
         if (!size) return null;
         const { node, p, s } = t, busy = node.dataset.busy !== '0' && node.dataset.busy !== undefined, needs = node.dataset.attention === 'true';
         const chosen = (selected?.type === 'agent' && selected.key === t.id) || labelHover === t.id || labelFocus === t.id;
@@ -2198,8 +2364,10 @@
           const face = Array.from({ length: 64 }, (_, i) => (p.r * Math.cos(i * Math.PI / 32)).toFixed(2) + ',' + (p.r * Math.sin(i * Math.PI / 32)).toFixed(2)).join(' ');
           ball.querySelectorAll('polygon').forEach(item => item.setAttribute('points', face));
         }
-        node.querySelector('.ag-halo').setAttribute('r', p.r + 8);
-        node.querySelector('.ag-spark').setAttribute('r', isHub ? 6 : 4);
+        // (a council's seat is small, its halo and inner dot with it)
+        node.querySelector('.ag-halo').setAttribute('r', p.seat ? seatHalo(p.r) : p.r + 8);
+        node.querySelector('.ag-spark').setAttribute('r', isHub ? 6 : p.seat ? seatSpark(p.r).toFixed(2) : 4);
+        node.classList.toggle('ag-seat-node', !!p.seat); node.classList.toggle('ag-seat-crowded', !!p.crowd);
         const orbit = node.querySelector('.ag-hub-orbit');
         orbit.setAttribute('r', p.r + 11); orbit.dataset.active = String(busy > 0);
         const wake = node.querySelector('.ag-hub-wake'); wake.setAttribute('r', p.r + 17); wake.dataset.active = String(busy > 0);
@@ -2213,7 +2381,9 @@
         node.querySelector('.ag-agent-name').setAttribute('y', p.labelUp ? -p.r - 8 : p.r + 20);
         const badge = node.querySelector('.ag-busy-count'), corner = (p.r + 10) * Math.SQRT1_2;
         badge.setAttribute('x', corner); badge.setAttribute('y', -corner);
-        badge.textContent = busy >= 2 ? '×' + busy : ''; badge.dataset.shown = String(busy >= 2);
+        // A council's seat shows its sessions working at once as seats of their own round the council (renderSenates), never as a count.
+        const counted = busy >= 2 && !p.seat;
+        badge.textContent = counted ? '×' + busy : ''; badge.dataset.shown = String(counted);
         node.classList.toggle('ag-hub', isHub);
         const council = visibleAgents.some(a => a.parent === agent.name);
         node.classList.toggle('ag-council-lead', council);
@@ -2234,6 +2404,7 @@
         positionNode(agent.name);
         labelsChanged = measureLabels(node, p) || labelsChanged;
       });
+      renderSenates();
       empty.hidden = agents.length > 0;
       labelsLive = true;
       sunFlare();
@@ -2329,12 +2500,16 @@
         const reverse = directions.has(JSON.stringify([edge.to, edge.from]));
         const shift = work && (reverse || edge.from === hubName || edge.to === hubName) ? 5 : 0;
         const lead = pair.line.dataset.loop === 'done' ? 16 : 0; // a finished loop's arrowhead stands clear of the sun's flames
-        const coordinates = { x1: a.x + ux * (a.r + 5 + lead) - uy * shift, y1: a.y + uy * (a.r + 5 + lead) + ux * shift, x2: b.x - ux * (b.r + 6) - uy * shift, y2: b.y - uy * (b.r + 6) + ux * shift };
+        // A council's seat sits close by it (the senate): its line is a short stub between the two circles; in a crowded senate
+        // (six seats or more) its benches say whose seats they are, so the lines are faint.
+        const senate = edge.relation === 'membership' && !!b.seat, from = senate ? 2 : 5 + lead, to = senate ? 2 : 6;
+        pair.line.dataset.crowd = String(senate && !!b.crowd);
+        const coordinates = { x1: a.x + ux * (a.r + from) - uy * shift, y1: a.y + uy * (a.r + from) + ux * shift, x2: b.x - ux * (b.r + to) - uy * shift, y2: b.y - uy * (b.r + to) + ux * shift };
         pair.line.dataset.active = String(!!edge.active);
         // A line moves only while work is travelling along it to an agent that is working.
         const moving = edge.active && edge.kind !== 'escalation' && (edge.kind !== 'feedback' || shownAgents.get(edge.to)?.busy > 0);
         pair.flow.style.display = moving ? '' : 'none';
-        queue.push({ from: edge.from, to: edge.to, offset: edge.from < edge.to ? shift : -shift, gaps: [a.r + 5, b.r + 6], segment: [coordinates.x1, coordinates.y1, coordinates.x2, coordinates.y2],
+        queue.push({ from: edge.from, to: edge.to, offset: edge.from < edge.to ? shift : -shift, gaps: [a.r + from, b.r + to], segment: [coordinates.x1, coordinates.y1, coordinates.x2, coordinates.y2],
           straight: () => { pair.line = shapeAs(pair.line, 'line'); pair.flow = shapeAs(pair.flow, 'line'); [pair.line, pair.flow].forEach(line => Object.entries(coordinates).forEach(([key, value]) => line.setAttribute(key, value))); },
           curve: d => { pair.line = shapeAs(pair.line, 'path'); pair.flow = shapeAs(pair.flow, 'path'); [pair.line, pair.flow].forEach(line => line.setAttribute('d', d)); } });
       });
@@ -2363,6 +2538,8 @@
       const list = [];
       positions.forEach((p, name) => {
         if (ends.includes(name) || !nodes.has(name) || !shownAgents.has(name)) return;
+        // (a senate's seats are part of their council: a line to the council passes among them, under them)
+        if (p.seat && ends.includes(p.parent)) return;
         const own = ends.includes(p.parent), r = p.r + (own ? 0 : CLEAR), pad = own ? 0 : NAME_CLEAR;
         // The name where labelsPlace put it (none when it is hidden); the layout's own box before it has placed any.
         const named = p.placedBox !== undefined ? p.placedBox : Number.isFinite(p.labelTop) && Number.isFinite(p.labelLeft) ? { left: p.labelLeft, right: p.labelRight, top: p.labelTop, bottom: p.labelBottom } : null;
@@ -2551,7 +2728,10 @@
     function ringStep(names, points, i) {
       const ends = [names[i], names[(i + 1) % names.length]], first = ringCurve(points, i), obstacles = obstaclesFor(ends);
       if (!obstacles.length || !blockedAt(first.points, obstacles)) return first.d;
-      for (const scale of [1.3, 1.6, 2, 2.5, .75, .5]) { const shape = ringCurve(points, i, scale); if (!blockedAt(shape.points, obstacles)) return shape.d; }
+      // A step that has to bow round a circle bows, when it can, far enough to keep RING_CLEAR from it (the loops' ruled clearance).
+      const roomy = obstacles.map(o => o.r !== undefined ? { ...o, r: o.r + RING_CLEAR - CLEAR } : o), scales = [1.3, 1.6, 2, 2.5, .75, .5];
+      for (const scale of scales) { const shape = ringCurve(points, i, scale); if (!blockedAt(shape.points, roomy)) return shape.d; }
+      for (const scale of scales) { const shape = ringCurve(points, i, scale); if (!blockedAt(shape.points, obstacles)) return shape.d; }
       return first.d;
     }
     // An agent's loop on itself: a small round loop (↻) just off its outer side (away from the hub), never over its name
@@ -2599,11 +2779,13 @@
       return { offset: side > 0 ? band.hi + 6 + index * 8 : band.lo - 6 - index * 8, side };
     }
     // A forward step: straight, offset sideways in the pair's own frame (bendLines may bend it round an agent).
+    // The room between a step and the circle it starts or ends at (`gap`); a senate's small seat has a smaller one.
+    function stepGap(p, gap) { return p?.seat ? gap - 2 : gap; }
     function straightStep(a, b, from, to, lane) {
       const p = from < to ? a : b, q = from < to ? b : a;
       const distance = Math.hypot(q.x - p.x, q.y - p.y) || 1, nx = -(q.y - p.y) / distance, ny = (q.x - p.x) / distance;
       const offset = lane.offset, ux = (b.x - a.x) / distance, uy = (b.y - a.y) / distance;
-      const segment = [a.x + ux * (a.r + 6) + nx * offset, a.y + uy * (a.r + 6) + ny * offset, b.x - ux * (b.r + 9) + nx * offset, b.y - uy * (b.r + 9) + ny * offset];
+      const segment = [a.x + ux * (a.r + stepGap(a, 6)) + nx * offset, a.y + uy * (a.r + stepGap(a, 6)) + ny * offset, b.x - ux * (b.r + stepGap(b, 9)) + nx * offset, b.y - uy * (b.r + stepGap(b, 9)) + ny * offset];
       return { d: 'M ' + segment[0] + ' ' + segment[1] + ' L ' + segment[2] + ' ' + segment[3], segment };
     }
     function updateRoutes() {
@@ -2641,7 +2823,7 @@
           if (self) { set(selfLoopPath(points[0], flow.path[0])); return; }
           if (ring) { set(ringStep(ringNames, ringPoints, i - start)); return; }
           const line = straightStep(points[i], points[i + 1], flow.path[i], flow.path[i + 1], lane);
-          bendQueue.push({ from: flow.path[i], to: flow.path[i + 1], offset: lane.offset, gaps: [points[i].r + 6, points[i + 1].r + 9], segment: line.segment, straight: () => set(line.d), curve: set });
+          bendQueue.push({ from: flow.path[i], to: flow.path[i + 1], offset: lane.offset, gaps: [points[i].r + stepGap(points[i], 6), points[i + 1].r + stepGap(points[i + 1], 9)], segment: line.segment, straight: () => set(line.d), curve: set });
         });
         view.group.setAttribute('aria-label', 'Flow ' + flow.path.join(' → ')); view.title.textContent = flow.path.join(' → ');
         if (freshRoutes.has(flow.id)) {
@@ -2673,7 +2855,7 @@
         const line = straightStep(a, b, trail[i], to, lane);
         const step = svg('path', { class: 'ag-trail-step', 'data-step': back ? 'return' : 'forward', d: line.d, 'marker-end': 'url(#' + uid + '-route)' });
         trailLayer.append(step);
-        queue.push({ from: trail[i], to, offset: lane.offset, gaps: [a.r + 6, b.r + 9], segment: line.segment, straight: () => step.setAttribute('d', line.d), curve: d => step.setAttribute('d', d) });
+        queue.push({ from: trail[i], to, offset: lane.offset, gaps: [a.r + stepGap(a, 6), b.r + stepGap(b, 9)], segment: line.segment, straight: () => step.setAttribute('d', line.d), curve: d => step.setAttribute('d', d) });
       });
       bendLines(queue);
     }
@@ -2769,7 +2951,7 @@
     function closeDetails() {
       failedDraft = null; agentTexts.clear();
       if (draft && !draft.pending) { draft = null; drawDraft(); }
-      selected = null; highlightedStep = ''; detail.hidden = true; root.classList.remove('ag-details-open'); detailSignature = ''; chatSync(); updateEdges(); scheduleResize();
+      selected = null; highlightedStep = ''; pickedSession = null; detail.hidden = true; root.classList.remove('ag-details-open'); detailSignature = ''; chatSync(); updateEdges(); scheduleResize();
       if (selectedOrigin && selectedOrigin.isConnected) selectedOrigin.focus({ preventScroll: true });
       else viewport.focus({ preventScroll: true });
     }
@@ -7169,6 +7351,8 @@
         if (!agent.sessions.length) sessions.append(el('p', '', 'None'));
         appendList(sessions, agent.sessions, session => {
           const row = el('div', 'ag-session');
+          row.dataset.session = session.id;
+          if (pickedSession && pickedSession.agent === agent.name && pickedSession.id === session.id) row.dataset.picked = 'true';
           row.append(el('div', 'ag-session-title', (session.busy ? '● Active · ' : '') + session.title));
           row.append(el('div', 'ag-session-meta', [session.model, session.effort ? session.effort + ' effort' : '', cost(session.cost), amount(session.tokens_in) + '↑ ' + amount(session.tokens_out) + '↓', session.context ? 'ctx ' + amount(session.context) : ''].filter(Boolean).join(' · ')));
           row.append(el('div', 'ag-session-meta', session.id)); sessions.append(row);
@@ -7292,6 +7476,9 @@
       if (iring && loopLayer.contains(iring) && agentsByName.has(iring.dataset.iloopRing) && implLoopOf(iring.dataset.iloopRing)) return { type: 'iloop', key: iring.dataset.iloopRing, origin: iring };
       const node = element.closest('[data-agent]');
       if (node && nodeLayer.contains(node)) return { type: 'agent', key: node.dataset.agent, origin: node };
+      // (a senate seat stands for its seat agent)
+      const seat = element.closest('[data-seat-agent]');
+      if (seat && senateLayer.contains(seat) && agentsByName.has(seat.dataset.seatAgent)) return { type: 'agent', key: seat.dataset.seatAgent, origin: nodes.get(seat.dataset.seatAgent) || seat };
       const moon = element.closest('[data-sidechat]');
       if (moon && (sideLayer.contains(moon) || sideBack.contains(moon))) return { type: 'sidechat', key: '', origin: moon };
       const route = element.closest('[data-route]');
@@ -8545,8 +8732,8 @@
       const r = p.r, was = orbit.base.get(node.dataset.agent)?.r || r, k = r / was;
       node.querySelector(':scope > .ag-core')?.setAttribute('r', r);
       node.querySelector(':scope > .ag-ping')?.setAttribute('r', r);
-      node.querySelector(':scope > .ag-halo')?.setAttribute('r', Math.max(r + 8, MOON_PICK / ((camera.scale || 1) * d.s)).toFixed(2));
-      node.querySelector(':scope > .ag-spark')?.setAttribute('r', (4 * k).toFixed(2));
+      node.querySelector(':scope > .ag-halo')?.setAttribute('r', Math.max(p.seat ? seatHalo(r) : r + 8, MOON_PICK / ((camera.scale || 1) * d.s)).toFixed(2));
+      node.querySelector(':scope > .ag-spark')?.setAttribute('r', ((p.seat ? seatSpark(was) : 4) * k).toFixed(2));
       const zoneMark = node.querySelector(':scope > .ag-zone-mark');
       if (zoneMark) { if (Math.abs(k - 1) > .005) zoneMark.setAttribute('transform', 'scale(' + k.toFixed(3) + ')'); else zoneMark.removeAttribute('transform'); }
       const mark = node.querySelector(':scope > .ag-alert'); if (mark) { mark.setAttribute('cx', -r * .72); mark.setAttribute('cy', -r * .72); }
@@ -9336,8 +9523,8 @@
         press = { id: event.pointerId, key, startX: event.clientX, startY: event.clientY, x: p ? p.x : 0, y: p ? p.y : 0, moved: false, before: null };
         node.focus({ preventScroll: true });
       } else if (pointers.size === 1) {
-        const loop = lineAt(event.clientX, event.clientY, event.target);
-        drag = { id: event.pointerId, route: loop?.dataset.route || '', member: loop?.dataset.teamLine || '', startX: event.clientX, startY: event.clientY, x: camera.x, y: camera.y, moved: false };
+        const seat = event.target.closest?.('[data-seat-agent]'), loop = seat ? null : lineAt(event.clientX, event.clientY, event.target);
+        drag = { id: event.pointerId, route: loop?.dataset.route || '', member: loop?.dataset.teamLine || '', seat: seat && senateLayer.contains(seat) ? seat : null, startX: event.clientX, startY: event.clientY, x: camera.x, y: camera.y, moved: false };
         suppressClick = false;
         if (loop) loop.focus({ preventScroll: true });
       }
@@ -9403,7 +9590,8 @@
       // A click on empty canvas (or on a line) while a path is pending drops the whole path. Otherwise a click
       // on a drawn flow picks it (Delete removes it), and anywhere else lets it go.
       if (event.type === 'pointerup' && drag && !drag.moved && !pinch && !held) {
-        if (trail.length) dropTrail();
+        if (drag.seat) openSenateSeat(drag.seat);
+        else if (trail.length) dropTrail();
         else if (drag.member && teamLines.has(drag.member)) pickMember(drag.member);
         else pickFlow(drag.route && routeById(drag.route) ? drag.route : '');
       }

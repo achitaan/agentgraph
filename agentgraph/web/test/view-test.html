@@ -1154,20 +1154,28 @@
         }
       });
     });
-    await test('council seats always sit evenly on a circle round their lead', async () => {
+    await test('council seats sit as a Roman senate round their lead (small seats on curved benches, symmetric, open below its name, evenly spaced on each bench)', async () => {
       for (const seats of [1, 2, 3, 5, 8]) {
         const data = fixture(); data.agents = data.agents.filter(a => a.team === 'main' && a.name !== 'councillor-claude');
         data.agents.push(agent('explorer', 'understand'), agent('researcher', 'understand'), agent('oracle', 'decide'), agent('oracle-lite', 'decide'), agent('designer', 'build'));
         for (let i = 0; i < seats; i++) data.agents.push(agent('councillor-' + String.fromCharCode(97 + i), 'council', { parent: 'council' }));
         await using(data, async (root, app) => {
           const centre = node => { const b = node.querySelector('.ag-core').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; };
+          // As a Roman senate: small seats (smaller than the council) on curved benches over the council, symmetric about it, open
+          // below where its name is; the seats on one bench are evenly spaced along it.
           const circle = label => {
-            const lead = centre(root.querySelector('[data-agent="council"]'));
-            const around = [...root.querySelectorAll('[data-agent]')].filter(node => node.dataset.parent === 'council').map(node => { const p = centre(node); return { d: Math.hypot(p.x - lead.x, p.y - lead.y), a: Math.atan2(p.y - lead.y, p.x - lead.x) }; });
+            const leadNode = root.querySelector('[data-agent="council"]'), lead = centre(leadNode), leadR = leadNode.querySelector('.ag-core').getBoundingClientRect().width / 2, name = leadNode.querySelector('.ag-agent-name').getBoundingClientRect();
+            const around = [...root.querySelectorAll('[data-agent]')].filter(node => node.dataset.parent === 'council').map(node => { const p = centre(node), r = node.querySelector('.ag-core').getBoundingClientRect().width / 2; return { x: p.x - lead.x, y: p.y - lead.y, r, d: Math.hypot(p.x - lead.x, p.y - lead.y), a: Math.atan2(p.x - lead.x, lead.y - p.y) /* (from straight up: the benches never cross it) */ }; });
             assert(around.length === seats, label + ': a seat is missing');
-            around.forEach(seat => assert(Math.abs(seat.d - around[0].d) <= 2, label + ': seats are not at one distance from the lead'));
-            const angles = around.map(seat => seat.a).sort((a, b) => a - b), gaps = angles.map((a, i) => (i ? a - angles[i - 1] : a + 2 * Math.PI - angles[angles.length - 1]) * 180 / Math.PI);
-            if (seats > 1) gaps.forEach(gap => assert(Math.abs(gap - 360 / seats) <= 3, label + ': seats are not evenly spaced (' + gap.toFixed(1) + ')'));
+            around.forEach(seat => assert(seat.r < leadR - 4 && seat.r <= 12.5 * leadR / 29, label + ': a seat is not small beside its council (' + seat.r.toFixed(1) + ' / ' + leadR.toFixed(1) + ')'));
+            around.forEach(seat => assert(around.some(other => Math.hypot(other.x + seat.x, other.y - seat.y) <= 2), label + ': the senate is not symmetric about its council'));
+            around.forEach(seat => assert(seat.y + lead.y + seat.r < name.top || seat.x + lead.x + seat.r < name.left || seat.x + lead.x - seat.r > name.right, label + ': a seat is on the council\'s name'));
+            const benches = [];
+            around.forEach(seat => { const bench = benches.find(list => Math.abs(list[0].d - seat.d) <= 2); if (bench) bench.push(seat); else benches.push([seat]); });
+            benches.forEach(bench => {
+              const angles = bench.map(seat => seat.a).sort((a, b) => a - b), gaps = angles.slice(1).map((a, i) => (a - angles[i]) * 180 / Math.PI);
+              gaps.forEach(gap => assert(Math.abs(gap - gaps[0]) <= 3, label + ': the seats on a bench are not evenly spaced (' + gaps.map(g => g.toFixed(1)).join() + ')'));
+            });
             const lines = [...root.querySelectorAll('line[data-edge]')].map(line => line.dataset.edge).filter(name => name.includes('councillor-'));
             assert(lines.length === seats && lines.every(name => name.startsWith('council->')), label + ': a seat connects to something other than its lead');
           };
@@ -12501,6 +12509,151 @@
       assert(!problems.length, problems.slice(0, 8).join('; '));
     });
     // ==== calm rows and the preset builder: end ====
+
+    // ==== roman council: a council's seats as a Roman senate ====
+    // The council's seats are small circles on curved benches over the council, open below where its name is, smaller and closer
+    // together as there are more. A seat agent with several sessions working at once fills a seat for each (no "×N" count on a
+    // seat); an ordinary agent still shows its count. The further sessions' seats open their seat agent's details at that session.
+    {
+      const SENATE_SEATS = ['councillor-astra', 'councillor-fable', 'councillor-haiku'];
+      const senateData = (busy = 0) => {
+        const data = fixture(); data.agents = data.agents.filter(a => a.team === 'main' && a.name !== 'councillor-claude');
+        data.agents.push(agent('explorer', 'understand'), agent('oracle', 'decide'), agent('designer', 'build'));
+        Object.assign(data.agents.find(a => a.name === 'impl-openai'), { busy: 3, sessions: [1, 2, 3].map(i => ({ id: 's' + i, title: 'Work ' + i, busy: true, model: 'Test model', cost: 0 })) });
+        SENATE_SEATS.forEach(name => data.agents.push(agent(name, 'council', { parent: 'council', busy, sessions: Array.from({ length: busy }, (_, i) => ({ id: name + '-s' + i, title: 'Angle ' + (i + 1), busy: true, model: 'Test model', cost: 0 })) })));
+        return data;
+      };
+      const senateBusy = (data, busy) => SENATE_SEATS.forEach(name => Object.assign(data.agents.find(a => a.name === name), { busy, sessions: Array.from({ length: busy }, (_, i) => ({ id: name + '-s' + i, title: 'Angle ' + (i + 1), busy: true, model: 'Test model', cost: 0 })) }));
+      const discOf = element => { const b = element.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, r: b.width / 2 }; };
+      // Every seat circle round the council (the seat agents and their further sessions' seats), on screen.
+      const senateSeats = root => [...root.querySelectorAll('[data-agent][data-parent="council"] > .ag-core, .ag-seat-extra > .ag-core')].map(core => ({ ...discOf(core), who: core.parentNode.dataset.agent || core.parentNode.dataset.seatAgent + '#' + core.parentNode.dataset.seatSlot, extra: !core.parentNode.dataset.agent }));
+      const senateBadge = (root, name) => { const t = root.querySelector('[data-agent="' + name + '"] .ag-busy-count'); return t && getComputedStyle(t).display !== 'none' ? t.textContent : ''; };
+      const until3d = async root => { const end = performance.now() + 4000; while (!(root.dataset.agView === '3d' && root.dataset.agBlend === '1') && performance.now() < end) await sleep(15); return root.dataset.agView === '3d' && root.dataset.agBlend === '1'; };
+      // Checks the senate as drawn: no two seat circles overlap, each is smaller than the council and ordinary agents, none lies on
+      // the council's name, the benches are symmetric about the council; returns the seats with their distance from the council.
+      function senateShape(root, label, problems) {
+        const lead = discOf(root.querySelector('[data-agent="council"] > .ag-core')), name = root.querySelector('[data-agent="council"] > .ag-agent-name').getBoundingClientRect();
+        const plain = discOf(root.querySelector('[data-agent="impl-claude"] > .ag-core')), seats = senateSeats(root).map(seat => ({ ...seat, d: Math.hypot(seat.x - lead.x, seat.y - lead.y), dx: seat.x - lead.x, dy: seat.y - lead.y }));
+        seats.forEach((a, i) => seats.slice(i + 1).forEach(b => { if (Math.hypot(a.x - b.x, a.y - b.y) < a.r + b.r - .5) problems.push(label + ': ' + a.who + ' and ' + b.who + ' overlap'); }));
+        seats.forEach(seat => {
+          if (!(seat.r < 16 * lead.r / 29 && seat.r < plain.r - 4)) problems.push(label + ': ' + seat.who + ' is not small (' + seat.r.toFixed(1) + ' beside ' + plain.r.toFixed(1) + ')');
+          if (seat.d < lead.r + seat.r) problems.push(label + ': ' + seat.who + ' is on the council');
+          if (!(seat.y + seat.r < name.top || seat.x + seat.r < name.left || seat.x - seat.r > name.right)) problems.push(label + ': ' + seat.who + ' is on the council\'s name');
+          if (!seats.some(other => Math.hypot(other.dx + seat.dx, other.dy - seat.dy) <= 2.5)) problems.push(label + ': the senate is not symmetric at ' + seat.who);
+        });
+        return { seats, lead };
+      }
+      await test('roman council 1: the default three council seats are small (smaller than an ordinary agent and the council) and sit on one curved bench over the council, symmetric, clear of its name below; their names are shown and joined to the council', async () => {
+        const problems = [];
+        await using(senateData(), async root => {
+          for (const [width, height] of [[1100, 760], [440, 800]]) {
+            await resizeTo(root, width, height); await settled();
+            const label = width + 'x' + height, { seats } = senateShape(root, label, problems);
+            if (seats.length !== 3 || seats.some(seat => seat.extra)) problems.push(label + ': ' + seats.length + ' seats');
+            const plain = discOf(root.querySelector('[data-agent="impl-claude"] > .ag-core'));
+            if (!seats.every(seat => seat.r < 16 * plain.r / 23 && 16 * plain.r / 23 < plain.r)) problems.push(label + ': the seats are not under 16 (drawing units) beside an agent of 23');
+            if (Math.max(...seats.map(seat => seat.d)) - Math.min(...seats.map(seat => seat.d)) > 2) problems.push(label + ': three seats are not on one bench');
+            const name = root.querySelector('[data-agent="council"] > .ag-agent-name').getBoundingClientRect();
+            if (!seats.some(seat => Math.abs(seat.dx) < 2 && seat.dy < 0) || !seats.every(seat => seat.y < name.bottom)) problems.push(label + ': the bench is not over the council, open below its name');
+            if (root.querySelector('.ag-council-tier, .ag-seat-extra')) problems.push(label + ': benches or extra seats drawn for three seats');
+            SENATE_SEATS.forEach(name => { const text = root.querySelector('[data-agent="' + name + '"] > .ag-agent-name'); if (text.dataset.shown !== '1') problems.push(label + ': the name of ' + name + ' is hidden'); });
+            assertFits(root);
+          }
+          const lines = [...root.querySelectorAll('line[data-edge^="council->"]')];
+          if (lines.length !== 3 || lines.some(line => line.dataset.crowd === 'true')) problems.push('the three seats are not joined to the council by plain lines');
+        });
+        assert(!problems.length, problems.slice(0, 8).join('; '));
+      });
+      await test('roman council 2: three seat agents with eight sessions each at work fill 24 seats (no ×N on a seat) on two or more curved benches, smaller than the three-seat ones, none overlapping, all clear of the council\'s name; benches drawn as hairline arcs; an ordinary agent keeps its ×3', async () => {
+        const problems = [];
+        const small = await (async () => { let r = 0; await using(senateData(), async root => { await settled(); r = senateSeats(root)[0].r; }); return r; })();
+        await using(senateData(8), async root => {
+          await resizeTo(root, 1100, 760); await settled();
+          const { seats } = senateShape(root, '24 seats', problems);
+          if (seats.length !== 24 || seats.filter(seat => seat.extra).length !== 21) problems.push(seats.length + ' seats (' + seats.filter(seat => seat.extra).length + ' extra), 24 (21) wanted');
+          SENATE_SEATS.forEach(name => { if (senateBadge(root, name)) problems.push(name + ' shows ' + senateBadge(root, name)); if (root.querySelectorAll('.ag-seat-extra[data-seat-agent="' + name + '"]').length !== 7) problems.push(name + ' does not have seven further seats'); });
+          if (senateBadge(root, 'impl-openai') !== '×3') problems.push('impl-openai shows "' + senateBadge(root, 'impl-openai') + '", not ×3');
+          const radii = [...new Set(seats.map(seat => Math.round(seat.d / 4)))];
+          if (radii.length < 2) problems.push('one bench for 24 seats');
+          if (!seats.every(seat => seat.r < small - 2)) problems.push('the 24 seats are not smaller than three (' + seats[0].r.toFixed(1) + ' / ' + small.toFixed(1) + ')');
+          const tiers = [...root.querySelectorAll('.ag-senate[data-council="council"] .ag-council-tier')];
+          if (tiers.length < 2 || tiers.some(tier => getComputedStyle(tier).fill !== 'none' || getComputedStyle(tier).pointerEvents !== 'none' || !(parseFloat(getComputedStyle(tier).opacity) < .5))) problems.push('the benches are not hairline arcs: ' + tiers.length);
+          if (root.querySelector('.ag-seat-extra text') || [...root.querySelectorAll('.ag-seat-extra')].some(item => !item.querySelector('title').textContent.startsWith(item.dataset.seatAgent) || item.dataset.busy !== '1')) problems.push('an extra seat has text, or no title naming its seat agent, or is not working');
+          SENATE_SEATS.forEach(name => { if (root.querySelector('[data-agent="' + name + '"] > .ag-agent-name').dataset.shown === '1') problems.push('the crowded senate shows the name of ' + name); });
+          if (![...root.querySelectorAll('line[data-edge^="council->"]')].every(line => line.dataset.crowd === 'true')) problems.push('the crowded senate\'s lines are not faint');
+          assertFits(root);
+          // The pointer on a seat shows its name.
+          const node = root.querySelector('[data-agent="councillor-fable"]'); node.dispatchEvent(new PointerEvent('pointerover', { bubbles: true })); await settled();
+          if (node.querySelector('.ag-agent-name').dataset.shown !== '1') problems.push('a crowded seat does not show its name on hover');
+          node.dispatchEvent(new PointerEvent('pointerout', { bubbles: true })); await settled();
+        });
+        assert(!problems.length, problems.slice(0, 8).join('; '));
+      });
+      await test('roman council 3: a click on a further session\'s seat opens its seat agent\'s details at that session; when the sessions finish the further seats go and the council is back to its three seats', async () => {
+        const problems = [], data = senateData(5);
+        await using(data, async (root, app) => {
+          await resizeTo(root, 1100, 760); await settled();
+          if (senateSeats(root).length !== 15) problems.push(senateSeats(root).length + ' seats for 3 x 5 sessions');
+          const item = root.querySelector('.ag-seat-extra[data-seat-agent="councillor-haiku"]'), c = discOf(item.querySelector('.ag-core')), session = item.dataset.seatSession;
+          if (!/^councillor-haiku-s[1-4]$/.test(session)) problems.push('the seat stands for no session of its agent: ' + session);
+          pointerAt(item.querySelector('.ag-core'), 'pointerdown', c); pointerAt(viewportOf(root), 'pointerup', c); await settled();
+          const detail = root.querySelector('.ag-detail');
+          if (detail.hidden || detail.querySelector('.ag-detail-title')?.textContent !== 'councillor-haiku') problems.push('the click did not open councillor-haiku: ' + detail.querySelector('.ag-detail-title')?.textContent);
+          if (!detail.querySelector('[data-session="' + session + '"][data-picked="true"]')) problems.push('the session is not marked in the details');
+          if (root.dataset.agTrail) problems.push('the click started a path: ' + root.dataset.agTrail);
+          root.querySelector('.ag-close').click(); await settled();
+          senateBusy(data, 0); await app.refresh(); await settled();
+          const seats = senateSeats(root);
+          if (seats.length !== 3 || root.querySelector('.ag-seat-extra, .ag-council-tier')) problems.push('the further seats did not go: ' + seats.length);
+          senateShape(root, 'back to three', problems);
+          senateBusy(data, 8); await app.refresh(); await settled();
+          if (senateSeats(root).length !== 24) problems.push('the senate did not grow again: ' + senateSeats(root).length);
+          senateBusy(data, 1); await app.refresh(); await settled();
+          if (senateSeats(root).length !== 3 || root.querySelector('.ag-seat-extra')) problems.push('one session each leaves further seats: ' + senateSeats(root).length);
+          assertFits(root);
+        });
+        assert(!problems.length, problems.slice(0, 8).join('; '));
+      });
+      await test('roman council 4: at 300, 360 and 440 px and in 3D the 24-seat senate is whole: every seat inside the canvas, none overlapping in 2D, no error; in 3D the further seats go round as moons and come back to their 2D seats', async () => {
+        // (synthetic pointers have no capture to set: assertFits' pans say so in the console, which is not the view's error)
+        const problems = [], errors = [], onError = event => { const said = String(event.message || event.reason); if (!/setPointerCapture/.test(said)) errors.push(said); };
+        window.addEventListener('error', onError); window.addEventListener('unhandledrejection', onError);
+        try {
+          for (const width of [300, 360, 440]) {
+            await using(senateData(8), async root => {
+              await resizeTo(root, width, 800); await settled();
+              const label = width + ' px', view = viewportOf(root).getBoundingClientRect();
+              senateShape(root, label, problems);
+              const seats = senateSeats(root);
+              if (seats.length !== 24) problems.push(label + ': ' + seats.length + ' seats');
+              seats.forEach(seat => { if (seat.x - seat.r < view.left - .5 || seat.x + seat.r > view.right + .5 || seat.y - seat.r < view.top - .5 || seat.y + seat.r > view.bottom + .5) problems.push(label + ': ' + seat.who + ' is cut off'); });
+              assertFits(root);
+              if (width === 440) {
+                const flat = seats.filter(seat => seat.extra).map(seat => seat.x.toFixed(1) + ',' + seat.y.toFixed(1)).join('|');
+                viewportOf(root).focus({ preventScroll: true }); press(viewportOf(root), 'd');
+                if (!await until3d(root)) { problems.push('3D did not show'); return; }
+                await settled();
+                const turned = senateSeats(root), view3 = viewportOf(root).getBoundingClientRect();
+                if (turned.length !== 24) problems.push('3D: ' + turned.length + ' seats');
+                turned.forEach(seat => { if (!(seat.r > 0) || seat.x < view3.left || seat.x > view3.right || seat.y < view3.top || seat.y > view3.bottom) problems.push('3D: ' + seat.who + ' is outside the canvas'); });
+                SENATE_SEATS.forEach(name => { if (senateBadge(root, name)) problems.push('3D: ' + name + ' shows ' + senateBadge(root, name)); });
+                if (senateBadge(root, 'impl-openai') !== '×3') problems.push('3D: impl-openai lost its ×3');
+                const tiers = root.querySelector('.ag-council-tiers');
+                if (tiers && parseFloat(tiers.style.opacity || '1') > .05) problems.push('3D: the benches are still drawn');
+                press(viewportOf(root), 'd');
+                const end = performance.now() + 4000; while (root.dataset.agView !== '2d' && performance.now() < end) await sleep(15);
+                await sleep(900); await settled();
+                const back = senateSeats(root).filter(seat => seat.extra).map(seat => seat.x.toFixed(1) + ',' + seat.y.toFixed(1)).join('|');
+                if (back !== flat) problems.push('back in 2D the further seats are not on their seats');
+              }
+            });
+          }
+        } finally { window.removeEventListener('error', onError); window.removeEventListener('unhandledrejection', onError); }
+        if (errors.length) problems.push('errors: ' + errors.join('; '));
+        assert(!problems.length, problems.slice(0, 8).join('; '));
+      });
+    }
+    // ==== roman council: end ====
 
 
     // ==== implementer loops: end ====
