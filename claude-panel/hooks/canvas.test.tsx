@@ -3,7 +3,7 @@ import type { Mounted as Drawing } from 'claude-code/testing'
 
 import Canvas from './canvas'
 import { CANVAS } from './canvas-key'
-import { clash, emptyGraph, footprint } from './graph'
+import { CELL_H, CELL_W, clash, emptyGraph, footprint, nodeAt, PLANET_R, seatRadius, seatsOf, senateOffsets, senateTiers } from './graph'
 import type { Graph } from './graph'
 
 /** The test runner's own, for the sizes the tests measure. */
@@ -2781,4 +2781,122 @@ test('with no room beside the planet, nothing moves and the status says so', asy
   expect(kindsSent(c)).toEqual([])
   expect(movesIn(c)).toEqual([])
   expect(await said(c)).toContain('no room beside a12')
+})
+
+// ---- a council: small seats in the tiers of a Roman senate round its manager, smaller as more take a seat
+
+/** A council of `seats` seats round its manager `lead` at (60, 12), in the senate `senateOffsets` makes, and a planet of no council beside it. */
+const councilOf = (seats: number, more: (n: ReturnType<typeof node>, i: number) => Record<string, unknown> = () => ({})) => {
+  const lead = { ...node('lead', 'council', 60, 12), model: 'opus' }
+  const places = senateOffsets(seats, Math.PI / 2)
+  const members = Array.from({ length: seats }, (_, i) => ({ ...node(`s${i}`, `seat-${i}`, lead.x + places[i]!.dx, lead.y + places[i]!.dy), ...more(node(`s${i}`, `seat-${i}`, 0, 0), i) }))
+  return {
+    ...emptyGraph('Test'),
+    nodes: [lead, ...members, { ...node('plain', 'plain', 12, 4), pool: 3 }, sun(60, 2)],
+    teams: [{ id: 'tc', name: 'council', lead: 'lead', members: members.map(m => m.id), text: '', kind: 'council' }],
+  } as unknown as Graph
+}
+const councilOn = (g: Graph) => canvasOn({ graph: g, ack: { nonce: '', seq: 0 }, taken: [], pick: { id: '', n: 0 }, running: [], slug: 'test', fine: true, vector: true }, 220, 70)
+/** The radius each planet of the scene is drawn with, by where it is: its first disc, inside the scene's scale when it has one. */
+const discsIn = (svg: string) => [...svg.matchAll(/<g transform="translate\(([\d.-]+) ([\d.-]+)\)"[^>]*>(?:<g transform="scale\(([\d.]+)\)">)?<circle r="([\d.]+)"/g)].map(m => ({ x: Number(m[1]), y: Number(m[2]), r: Number(m[4]) * Number(m[3] ?? 1) }))
+
+test('council seats are drawn smaller than a planet, and smaller as the council grows: 3 seats, 8 and 20', async () => {
+  expect([1, 4, 5, 9, 10, 18, 19, 40].map(seatRadius)).toEqual([11, 11, 9, 9, 7, 7, 6, 6])
+  expect(seatRadius(3)).toBeLessThan(PLANET_R)
+  const seen: number[] = []
+  for (const n of [3, 8, 20]) {
+    const g = councilOn(councilOf(n))
+    const svg = await g.scene()
+    const discs = discsIn(svg)
+    // One planet of no council has the full size; all the seats of the council have the one size for its seats.
+    const plain = discs.find(d => Math.abs(d.x - (12 + 0.5) * CELL_W) < 1.5 && Math.abs(d.y - (4 + 1) * CELL_H) < 1.5)!
+    const seats = discs.filter(d => Math.abs(d.r - seatRadius(n) * (plain.r / PLANET_R)) < 0.2)
+    expect(plain.r / PLANET_R).toBeGreaterThan(0.45)
+    expect(seats.length).toBeGreaterThanOrEqual(n)
+    seen.push(seatRadius(n))
+    expect(seatRadius(n) * (plain.r / PLANET_R)).toBeLessThan(plain.r)
+  }
+  expect(seen[0]!).toBeGreaterThan(seen[1]!)
+  expect(seen[1]!).toBeGreaterThan(seen[2]!)
+  // A seat is hit by its small disc, not by a planet's: a point 22 px out of its middle is on no seat, and 15 px out of a planet's is on it.
+  const g = councilOf(3)
+  const seat = g.nodes.find(n => n.id === 's1')!
+  const c = { x: seat.x + 0.5, y: seat.y + 1 }
+  expect(nodeAt(g, c.x, c.y)?.node.id).toBe('s1')
+  expect(nodeAt(g, c.x + 22 / CELL_W, c.y)?.node.id).not.toBe('s1')
+  const plainAt = { x: 12 + 0.5, y: 4 + 1 }
+  expect(nodeAt(g, plainAt.x + 15 / CELL_W, plainAt.y)?.node.id).toBe('plain')
+})
+
+test('a council seat never shows a pool ×N, and a planet of no council still does', async () => {
+  const g = councilOf(4, (_, i) => ({ pool: i === 0 ? 3 : undefined }))
+  const svg = await councilOn(g).scene()
+  expect(svg.match(/ ×\d/g)).toEqual([' ×3'])
+  expect(svg).toContain('>plain<tspan class="co"> ×3</tspan>')
+  expect(svg).toContain('>seat-0<')
+  expect(svg).not.toContain('>seat-0<tspan')
+})
+
+test('a council of six or more is drawn without its seats\' names, still clickable; four or more sit on curved benches', async () => {
+  const few = councilOn(councilOf(3))
+  const fewSvg = await few.scene()
+  for (const i of [0, 1, 2]) expect(fewSvg).toContain(`>seat-${i}<`)
+  // Three seats: no benches.
+  expect(fewSvg).not.toContain('stroke-linecap="round" opacity=".13"')
+  expect(fewSvg).toContain('>council<')
+  const five = await councilOn(councilOf(5)).scene()
+  for (const i of [0, 1, 2, 3, 4]) expect(five).toContain(`>seat-${i}<`)
+  expect(five.match(/stroke-linecap="round" opacity="\.13"/g)!.length).toBeGreaterThanOrEqual(1)
+  for (const n of [6, 12, 24]) {
+    const c = councilOn(councilOf(n))
+    const svg = await c.scene()
+    expect(svg).not.toContain('>seat-')
+    expect(svg).toContain('>council<')
+    expect(svg.match(/stroke-linecap="round" opacity="\.13"/g)!.length).toBeGreaterThanOrEqual(senateTiers(n))
+    expect(svg.length).toBeLessThan(131072)
+    // The seats are there to click: each a disc of its own, and a tap on one picks it.
+    const seatDiscs = discsIn(svg).filter(d => d.r < PLANET_R * 0.8)
+    expect(seatDiscs.length).toBeGreaterThanOrEqual(n)
+  }
+  const c = councilOn(councilOf(12))
+  await c.scene()
+  const g = councilOf(12)
+  const seat = g.nodes.find(n => n.id === 's3')!
+  c.tap({ x: seat.x + 0.5, y: seat.y + 1 })
+  expect(c.posted.filter(p => p.sel).at(-1)!.sel).toEqual({ kind: 'node', ids: ['s3'] })
+  // Picked, its name is drawn.
+  expect(await c.scene()).toContain('>seat-3<')
+})
+
+test('a senate of any size is symmetric, packed round its manager on every side it faces, its seats clear of each other and of the manager\'s name', () => {
+  for (const facing of [0, 1, 2, 3].map(k => (k * Math.PI) / 2)) {
+    for (let n = 1; n <= 30; n++) {
+      const spots = senateOffsets(n, facing)
+      expect(spots.length).toBe(n)
+      const px = spots.map(o => ({ x: o.dx * CELL_W, y: o.dy * CELL_H }))
+      const r = seatRadius(n)
+      // No two seats touch, and the manager's name (a box under its planet) is clear.
+      px.forEach((a, i) => {
+        px.slice(i + 1).forEach(b => expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(2 * r + 2))
+        expect(Math.hypot(a.x, a.y)).toBeGreaterThan(PLANET_R + r)
+        expect(Math.abs(a.x) < 8 * CELL_W && a.y > CELL_H * 1.5 && a.y < CELL_H * 3.5).toBe(false)
+        // Grouped: even 30 seats stay within three tiers of the manager.
+        expect(Math.hypot(a.x, a.y)).toBeLessThan(230)
+      })
+      // Mirrored about the line it faces: the seats at the same distance along it are as far to either side.
+      const along = (o: { dx: number; dy: number }) => (facing === 0 ? o.dx : facing === Math.PI ? -o.dx : facing === Math.PI / 2 ? o.dy : -o.dy)
+      const across = (o: { dx: number; dy: number }) => (facing === 0 || facing === Math.PI ? o.dy : o.dx)
+      const key = (a: number, b: number) => `${a}:${b}`
+      const have = new Set(spots.map(o => key(along(o), across(o))))
+      for (const o of spots) expect(have.has(key(along(o), -across(o)))).toBe(true)
+      // Tiers: the seats of one row are about as far from the manager as one another, never more rows than the size allows.
+      const rows = [...new Set(px.map(a => Math.round(Math.hypot(a.x, a.y) / (2 * r + 8))))]
+      expect(rows.length).toBeLessThanOrEqual(senateTiers(n) + 2)
+    }
+  }
+  expect([1, 6, 7, 15, 16, 30].map(senateTiers)).toEqual([1, 1, 2, 2, 3, 3])
+  // Three seats face a straight row below the manager, the middle one under it.
+  expect(senateOffsets(3, Math.PI / 2).map(o => o.dx)).toEqual([-6, 0, 6])
+  expect(seatsOf(councilOf(5)).get('s2')).toBe(5)
+  expect(seatsOf(councilOf(5)).has('lead')).toBe(false)
 })

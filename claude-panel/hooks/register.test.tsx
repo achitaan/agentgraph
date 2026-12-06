@@ -1684,9 +1684,9 @@ const PLACES: [string, number, number, string][] = [
   ['researcher', 0, -12, 'understand'],
   ['oracle', 21, -9, 'decide'],
   ['council', 0, 11, 'council'],
-  ['councillor-haiku', 0, 19, 'council'],
-  ['councillor-haiku-2', -14, 7, 'council'],
-  ['councillor-haiku-3', 14, 7, 'council'],
+  ['councillor-haiku', -6, 17, 'council'],
+  ['councillor-haiku-2', 0, 17, 'council'],
+  ['councillor-haiku-3', 6, 17, 'council'],
 ]
 /** The Add sheet's Bring in…: opens the sheet (each ask its own nonce) and picks one of the bench. */
 let asks = 0
@@ -2933,6 +2933,35 @@ test('one planet per subagent: several of one agent at once are a planet each, t
   await w.clock.settle()
   props = await canvasProps(ui)
   expect(twins()).toEqual([])
+  await ui.unmount()
+})
+
+test('council seats at work twice over: each extra session of a seat is a small seat of its own in the council\'s senate, busy, with no pool badge; the saved seats stay put', async ($, on) => {
+  const w = world(on, teamFiles())
+  const at = w.clock.now()
+  const ui = await pane($, w)
+  const before = (await canvasProps(ui)).graph
+  const run = (id: string, type: string, n: number) => ({ id, type, status: 'running', description: '', label: type, startTime: at + n })
+  w.loops.push(run('a-1', 'councillor-haiku', 0), run('a-2', 'councillor-haiku', 1), run('a-3', 'councillor-haiku', 2), run('a-4', 'councillor-haiku-2', 3))
+  await w.clock.advance(6000)
+  await w.clock.settle()
+  const props = await canvasProps(ui)
+  const g = props.graph
+  const twins = g.nodes.filter(n => n.id.startsWith('sub-'))
+  expect(twins.map(n => n.id)).toEqual(['sub-a-2', 'sub-a-3'])
+  const council = g.teams.find(t => t.id === 'team-council')!
+  // Both twins are seats of the council in the drawing, so five seats in all, drawn small and busy, in one senate.
+  expect(council.members.length).toBe(5)
+  expect(twins.every(n => council.members.includes(n.id) && props.running.includes(n.id))).toBe(true)
+  const seats = council.members.map(id => g.nodes.find(n => n.id === id)!)
+  const lead = g.nodes.find(n => n.id === council.lead)!
+  const off = seats.map(n => ({ x: (n.x - lead.x) * core.CELL_W, y: (n.y - lead.y) * core.CELL_H }))
+  off.forEach((a, i) => off.slice(i + 1).forEach(b => expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(2 * core.seatRadius(5) + 2)))
+  for (const n of seats) expect(core.nodeRadius(g, n)).toBe(core.seatRadius(5))
+  expect(core.isInOrbit(g, council)).toBe(true)
+  // Drawing only: the seats the graph saved are where they were when nothing worked.
+  expect(w.saved()?.nodes.some(n => n.id.startsWith('sub-')) ?? false).toBe(false)
+  expect(before.teams.find(t => t.id === 'team-council')!.members.length).toBe(3)
   await ui.unmount()
 })
 
@@ -5474,6 +5503,44 @@ test('+ Add seat: on the council card it adds a draft seat on the first model th
   await ui.press({ key: 'council-add-seat' })
   await w.clock.settle()
   expect(seatOf(w.saved(), 'councillor-sonnet')).toMatchObject({ kind: 'draft', model: 'sonnet' })
+  await ui.unmount()
+})
+
+test('+ Add seat: the seats sit in a Roman senate round the council, mirrored, grouped, never touching, smaller and in more tiers as the council grows', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  const open = async () => {
+    await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind: 'team', ids: ['team-council'] } }, { in: CANVAS })
+    await w.clock.settle()
+  }
+  const radii: number[] = []
+  for (const total of [3, 4, 8, 16, 20]) {
+    while ((await canvasProps(ui)).graph.teams[0]!.members.length < total) {
+      await open()
+      await ui.press({ key: 'council-add-seat' })
+      await w.clock.settle()
+    }
+    const g = (await canvasProps(ui)).graph
+    const team = g.teams[0]!
+    const lead = g.nodes.find(n => n.id === team.lead)!
+    const seats = team.members.map(id => g.nodes.find(n => n.id === id)!)
+    expect(seats.length).toBe(total)
+    const r = core.seatRadius(total)
+    radii.push(r)
+    const off = seats.map(n => ({ x: (n.x - lead.x) * core.CELL_W, y: (n.y - lead.y) * core.CELL_H }))
+    // Mirrored about the line from the sun through the council (straight down on the starting graph), and no two seats touch.
+    const cells = new Set(seats.map(n => `${n.x - lead.x},${n.y - lead.y}`))
+    for (const n of seats) expect(cells.has(`${-(n.x - lead.x)},${n.y - lead.y}`)).toBe(true)
+    off.forEach((a, i) => off.slice(i + 1).forEach(b => expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(2 * r + 2)))
+    // Grouped round the council, below its name, not scattered; every seat is a seat of the council in the drawing's sizes.
+    for (const a of off) expect(Math.hypot(a.x, a.y)).toBeLessThan(230)
+    expect(core.isInOrbit(g, team)).toBe(true)
+    for (const n of seats) expect(core.nodeRadius(g, n)).toBe(r)
+    expect(core.nodeRadius(g, lead)).toBe(PLANET_R)
+    expect(core.seatsOf(g).size).toBe(total)
+  }
+  // Smaller as more sit: 3 and 4 seats at 11, 8 at 9, 16 at 7, 20 at 6.
+  expect(radii).toEqual([11, 11, 9, 7, 6])
   await ui.unmount()
 })
 

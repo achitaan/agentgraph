@@ -175,6 +175,38 @@ export const SUN_R = 28
 export const NODE_ROWS = 5
 /** A node's radius in pixels. Its centre is `centreOf(n)` either way. */
 export const radiusOf = (n: { id: string }) => (n.id === HUB ? SUN_R : PLANET_R)
+
+/**
+ * A council seat's radius in pixels, by how many seats the council has: small, and smaller as more take their places,
+ * so a council of 24 is a tight crowd round its manager, not a ring of full planets.
+ */
+export const seatRadius = (count: number) => (count <= 4 ? 11 : count <= 9 ? 9 : count <= 18 ? 7 : 6)
+/** From this many seats on, a council's seats are drawn without their names (a pick, a hover or the card still names one). */
+export const SEAT_NAMES_MAX = 5
+
+const seatCache = new WeakMap<Graph, ReadonlyMap<string, number>>()
+/**
+ * The council seats of a graph, by node id, each with how many seats its council has: the members of a council other than
+ * its manager that are on the canvas, the sun excluded. A node that sits in two councils belongs to the first.
+ */
+export function seatsOf(g: Graph): ReadonlyMap<string, number> {
+  const hit = seatCache.get(g)
+  if (hit) return hit
+  const have = new Set(g.nodes.filter(n => n.id !== HUB).map(n => n.id))
+  const out = new Map<string, number>()
+  for (const t of g.teams) {
+    if (t.kind !== 'council') continue
+    const ids = [...new Set(t.members)].filter(id => id !== t.lead && have.has(id))
+    for (const id of ids) if (!out.has(id)) out.set(id, ids.length)
+  }
+  seatCache.set(g, out)
+  return out
+}
+/** A node's radius in pixels in the graph `g`: a council seat's by the size of its council, else `radiusOf`. */
+export const nodeRadius = (g: Graph, n: { id: string }) => {
+  const seats = seatsOf(g).get(n.id)
+  return seats === undefined ? radiusOf(n) : seatRadius(seats)
+}
 /** The row a node's name starts on: under its planet; the sun's is half a row lower, under its bigger disc. */
 export const labelTop = (n: { id: string; y: number }) => n.y + (n.id === HUB ? 3.25 : 2.5)
 
@@ -890,10 +922,12 @@ export function nodeAt(g: Graph, fx: number, fy: number): { node: GNode; part: P
     const c = centreOf(n)
     const dx = (fx - c.x) * CELL_W
     const dy = (fy - c.y) * CELL_H
-    const r = radiusOf(n)
+    const r = nodeRadius(g, n)
     const d = Math.hypot(dx, dy)
     if (n.id !== HUB && dx > 0 && Math.abs(dy) <= dx && d > r - 3 && d <= r + 7) return { node: n, part: 'port' }
     if (d <= r + 2) return { node: n, part: 'planet' }
+    // A crowded council's seats are drawn without names, so there is no name to hit.
+    if ((seatsOf(g).get(n.id) ?? 0) > SEAT_NAMES_MAX) continue
     const rows = n.id === HUB ? 1 : 2
     const half = Math.max(labelOf(n).length, n.id === HUB ? 0 : n.model.length) / 2
     const top = labelTop(n)
@@ -925,8 +959,8 @@ export function inRect(g: Graph, x0: number, y0: number, x1: number, y1: number)
   return g.nodes
     .filter(n => {
       const c = centreOf(n)
-      const rx = radiusOf(n) / CELL_W
-      const ry = radiusOf(n) / CELL_H
+      const rx = nodeRadius(g, n) / CELL_W
+      const ry = nodeRadius(g, n) / CELL_H
       return c.x - rx < r && c.x + rx > l && c.y - ry < b && c.y + ry > t
     })
     .map(n => n.id)
@@ -1029,7 +1063,8 @@ const orbiting = (g: Graph, team: Team): { lead: GNode; members: GNode[] } | und
  * Where a team's members go to circle their manager: evenly round it, `orbitR`
  * from it, the first on the side away from the sun; an even number is turned
  * half a step, so none sits between the manager and the sun. Each lands on the
- * free place nearest its own. Empty for a team the sun manages.
+ * free place nearest its own. Empty for a team the sun manages. A council's seats do not circle: they sit in
+ * the tiers of a Roman senate round the manager (`senateOffsets`), on the side away from the sun.
  */
 export function orbitSpots(g: Graph, team: Team): { id: string; x: number; y: number }[] {
   const o = orbiting(g, team)
@@ -1037,6 +1072,7 @@ export function orbitSpots(g: Graph, team: Team): { id: string; x: number; y: nu
   const { lead, members } = o
   const sun = g.nodes.find(isHub)
   const away = sun && (sun.x !== lead.x || sun.y !== lead.y) ? Math.atan2((lead.y - sun.y) * CELL_H, (lead.x - sun.x) * CELL_W) : Math.PI / 2
+  if (team.kind === 'council') return senateSpots(g, lead, members.filter(n => n.id !== lead.id), away)
   const r = orbitR(members.length)
   const turn = members.length % 2 === 0 ? Math.PI / members.length : 0
   let placed: Graph = { ...g, nodes: g.nodes.filter(n => !members.includes(n)) }
@@ -1046,6 +1082,72 @@ export function orbitSpots(g: Graph, team: Team): { id: string; x: number; y: nu
     placed = { ...placed, nodes: [...placed.nodes, { ...n, ...at }] }
     return { id: n.id, ...at }
   })
+}
+
+/** How many tiers a council of `count` seats sits in: one for up to 6, two for up to 15, three beyond. */
+export const senateTiers = (count: number) => (count <= 6 ? 1 : count <= 15 ? 2 : 3)
+/** The arc a senate's tiers span, in radians: a horseshoe, 200 degrees, open on the side towards the sun. */
+const SENATE_SPAN = (Math.PI * 10) / 9
+/** How far the first tier is from the manager, in pixels: clear of the manager's name under it. */
+const SENATE_R0 = 100
+/** Half of the manager's name box under it, and the rows it takes, in pixels from the manager's centre. */
+const SENATE_NAME = { half: 8 * CELL_W, top: CELL_H * 1.5, bottom: CELL_H * 3.5 }
+/** A whole number of cells for `v` pixels that is the same size for `-v`, so a senate mirrors itself. */
+const cellsOf = (v: number, cell: number) => Math.sign(v) * Math.round(Math.abs(v) / cell)
+
+/**
+ * Where `count` seats sit round a manager, as whole cells across and down from it, in the tiers of a Roman senate:
+ * curved rows round the manager, spread over a horseshoe centred on the direction `facing` (radians, 0 to the right,
+ * a quarter turn down), the first tier close in and the next ones behind it, a seat's size from the row before. The
+ * rows are mirrored about the line `facing` points along, seats of a row evenly apart, the first on the left of that
+ * line, each a seat's width and a little more from the next in the pixels the cells make, and none on the manager's name.
+ */
+export function senateOffsets(count: number, facing: number): { dx: number; dy: number }[] {
+  if (count < 1) return []
+  const r = seatRadius(count)
+  const tiers = senateTiers(count)
+  let out: { dx: number; dy: number }[] = []
+  for (let extra = 0; extra < 60; extra++) {
+    const gap = 2 * r + 8 + 2 * extra
+    const radii = Array.from({ length: tiers }, (_, t) => SENATE_R0 + 3 * extra + t * (2 * r + 12 + extra))
+    const weight = radii.reduce((a, b) => a + b, 0)
+    // Each tier takes seats as its length does; what the rounding leaves goes to the outer tiers first.
+    const per = radii.map(v => Math.floor((count * v) / weight))
+    for (let left = count - per.reduce((a, b) => a + b, 0), t = tiers - 1; left > 0; left--, t = (t + tiers - 1) % tiers) per[t]!++
+    out = radii.flatMap((R, t) => {
+      const m = per[t]!
+      const step = m > 1 ? Math.min(SENATE_SPAN / (m - 1), (1.5 * gap) / R) : 0
+      return Array.from({ length: m }, (_, i) => {
+        const a = facing - (i - (m - 1) / 2) * step
+        return { dx: cellsOf(R * Math.cos(a), CELL_W), dy: cellsOf(R * Math.sin(a), CELL_H) }
+      })
+    })
+    const px = out.map(o => ({ x: o.dx * CELL_W, y: o.dy * CELL_H }))
+    const apart = px.every((a, i) => px.every((b, j) => j <= i || Math.hypot(a.x - b.x, a.y - b.y) >= 2 * r + 3))
+    // Clear of the manager's name: the box under its planet, a seat's width out on every side.
+    const name = px.every(a => !(Math.abs(a.x) < SENATE_NAME.half + r + 2 && a.y > SENATE_NAME.top - r - 2 && a.y < SENATE_NAME.bottom + r + 2))
+    if (apart && name) break
+  }
+  return out
+}
+
+/**
+ * The places of a council's seats round `lead`: the tiers of a Roman senate on the side `away` (radians) points to, taken
+ * to the nearest side of the four, so the rows are the same on both hands. Where that side has no room (the edge of the
+ * view, another planet) the next of the four is tried. The seats are given their places in order, the first at the left.
+ */
+function senateSpots(g: Graph, lead: GNode, seats: GNode[], away: number): { id: string; x: number; y: number }[] {
+  if (seats.length === 0) return []
+  const ids = new Set(seats.map(n => n.id))
+  const others = g.nodes.filter(n => n.id !== lead.id && !ids.has(n.id)).map(footprint)
+  const quarter = Math.PI / 2
+  const first = Math.round(away / quarter)
+  const tries = [0, 1, -1, 2].map(k => (first + k) * quarter)
+  const place = (facing: number) => senateOffsets(seats.length, facing).map(o => ({ x: lead.x + o.dx, y: lead.y + o.dy }))
+  const fits = (spots: { x: number; y: number }[]) =>
+    spots.every(p => p.x >= MIN_X && p.y >= MIN_Y && p.x <= MAX_XY && p.y <= MAX_XY && !others.some(f => clash(f, { x0: p.x, x1: p.x + 1, y0: p.y, y1: p.y + 2 })))
+  const spots = tries.map(place).find(fits) ?? place(tries[0]!).map(p => ({ x: Math.min(MAX_XY, Math.max(MIN_X, p.x)), y: Math.min(MAX_XY, Math.max(MIN_Y, p.y)) }))
+  return seats.map((n, i) => ({ id: n.id, ...spots[i]! }))
 }
 
 /**
@@ -1059,10 +1161,19 @@ export function orbitOf(g: Graph, team: Team): { lead: GNode; min: number; max: 
   return { lead: o.lead, min: Math.min(...far), max: Math.max(...far), mean: far.reduce((a, b) => a + b, 0) / far.length }
 }
 
-/** True when a team's members circle their manager: each about as far from it as the others, and none far off or on top of it. */
+/**
+ * True when a team's members circle their manager: each about as far from it as the others, and none far off or on top of
+ * it. A council's seats are in its senate when none is nearer than the first tier allows or far past its last.
+ */
 export function isInOrbit(g: Graph, team: Team): boolean {
   const o = orbitOf(g, team)
   if (!o) return true
+  if (team.kind === 'council') {
+    const seats = team.members.filter(id => id !== team.lead && g.nodes.some(n => n.id === id)).length
+    const tiers = senateTiers(seats)
+    const last = SENATE_R0 + (tiers - 1) * (2 * seatRadius(seats) + 12)
+    return o.min >= SENATE_R0 * 0.6 && o.max <= last * 1.8 + 60
+  }
   const r = orbitR(team.members.length)
   return o.max <= o.min * 1.35 && o.min >= r * 0.6 && o.max <= r * 1.8
 }

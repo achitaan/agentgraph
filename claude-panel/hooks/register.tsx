@@ -1119,7 +1119,7 @@ type Seat = { name: string; group: string; pool?: number; up?: string; when: str
 /**
  * The team a graph starts with: the advisers above the sun and a council under
  * it, each `at` its cells across and rows down from the sun; the councillors'
- * are their places round the council, where `orbitSpots` puts them. The agents that do
+ * are their places in the senate round the council, where `orbitSpots` puts them. The agents that do
  * the work are not here: they join when the main chat starts one, or the person
  * brings one in.
  */
@@ -1128,9 +1128,9 @@ const TEAM: readonly (Seat & { at: readonly [number, number] })[] = [
   { name: 'researcher', group: 'understand', at: [0, -12], when: 'Judgment about papers, published techniques or public writeups; a bounded research question with sources' },
   { name: 'oracle', group: 'decide', at: [21, -9], when: 'Hard design, algorithm, mathematics and debugging questions when a wrong plan is costly; a cause two attempts could not find' },
   { name: 'council', group: 'council', at: [0, 11], when: "Only for high-stakes decisions, or when the person wants ideas from several angles: combines the councillors' answers into one view" },
-  { name: 'councillor-haiku', group: 'council', at: [0, 19], when: "A seat on the council: answers the council's question alone, arguing the strongest version of the idea" },
-  { name: 'councillor-haiku-2', group: 'council', at: [-14, 7], when: "A seat on the council: answers the council's question alone, looking for the risk" },
-  { name: 'councillor-haiku-3', group: 'council', at: [14, 7], when: "A seat on the council: answers the council's question alone, looking for the practical route" },
+  { name: 'councillor-haiku', group: 'council', at: [-6, 17], when: "A seat on the council: answers the council's question alone, arguing the strongest version of the idea" },
+  { name: 'councillor-haiku-2', group: 'council', at: [0, 17], when: "A seat on the council: answers the council's question alone, looking for the risk" },
+  { name: 'councillor-haiku-3', group: 'council', at: [6, 17], when: "A seat on the council: answers the council's question alone, looking for the practical route" },
 ]
 /** The council the team starts with: its manager and the seats whose answers it combines. */
 const COUNCIL = { id: 'team-council', name: 'council', lead: 'council', members: ['councillor-haiku', 'councillor-haiku-2', 'councillor-haiku-3'] } as const
@@ -2471,7 +2471,9 @@ async function canvasProps($: Api, d: Doc) {
   sidesShown = new Map(circling.map(side => [moonId(side), side]))
   helpersShown = new Map()
   if (around.length) {
-    const placed: Graph = { ...graph, nodes: [...graph.nodes] }
+    const placed: Graph = { ...graph, nodes: [...graph.nodes], teams: [...graph.teams] }
+    const crowd = new Set<string>()
+    const seatTwins = new Set<string>()
     for (const h of around) {
       const key = subId(h)
       const agent = chatName(h.label)
@@ -2483,12 +2485,30 @@ async function canvasProps($: Api, d: Doc) {
       const model = home ? home.model : h.type === 'fork' ? 'helper' : shortType(h.type).toLowerCase().slice(0, 24)
       placed.nodes.push({ id: key, agent, x: at.x, y: at.y, model, kind: 'preset' })
       helpersShown.set(key, h)
+      // A twin of a council's seat sits in the council's senate with the seats, not beside its planet: one small seat of its own.
+      const bench = home ? placed.teams.find(t => t.kind === 'council' && t.lead !== HUB && t.members.includes(home.id)) : undefined
+      if (bench) {
+        placed.teams = placed.teams.map(t => (t.id === bench.id ? { ...t, members: [...t.members, key] } : t))
+        crowd.add(bench.id)
+        seatTwins.add(key)
+      }
       if (!h.busy) continue
       running.push(key)
       const l = lv.by[h.id]
       if (l) doing[key] = l
     }
-    graph = placed
+    // The councils that have twins: every seat, twins too, takes its place in the senate of the whole (a drawing only; the saved seats stay where they are).
+    let drawn: Graph = placed
+    for (const id of crowd) {
+      const team = drawn.teams.find(t => t.id === id)
+      const to = team ? orbitSpots(drawn, team) : []
+      if (to.length > 0) drawn = applyOp(drawn, { t: 'move', to })
+    }
+    for (const h of around) {
+      const spot = seatTwins.has(subId(h)) ? drawn.nodes.find(n => n.id === subId(h)) : undefined
+      if (spot) [h.x, h.y] = [spot.x, spot.y]
+    }
+    graph = drawn
   }
   // The verifier loop at work, a loop between the implementer's planet and its verifier's, drawn only: a finished check
   // stays a short while, lit as it ended, then drops. The lines of an existing pair are the ones lit; where one is

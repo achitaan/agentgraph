@@ -181,6 +181,38 @@ export const SUN_R = 28
 export const NODE_ROWS = 5
 /** A node's radius in pixels. Its centre is `centreOf(n)` either way. */
 export const radiusOf = (n: { id: string }) => (n.id === HUB ? SUN_R : PLANET_R)
+
+/**
+ * A council seat's radius in pixels, by how many seats the council has: small, and smaller as more take their places,
+ * so a council of 24 is a tight crowd round its manager, not a ring of full planets.
+ */
+export const seatRadius = (count: number) => (count <= 4 ? 11 : count <= 9 ? 9 : count <= 18 ? 7 : 6)
+/** From this many seats on, a council's seats are drawn without their names (a pick, a hover or the card still names one). */
+export const SEAT_NAMES_MAX = 5
+
+const seatCache = new WeakMap<Graph, ReadonlyMap<string, number>>()
+/**
+ * The council seats of a graph, by node id, each with how many seats its council has: the members of a council other than
+ * its manager that are on the canvas, the sun excluded. A node that sits in two councils belongs to the first.
+ */
+export function seatsOf(g: Graph): ReadonlyMap<string, number> {
+  const hit = seatCache.get(g)
+  if (hit) return hit
+  const have = new Set(g.nodes.filter(n => n.id !== HUB).map(n => n.id))
+  const out = new Map<string, number>()
+  for (const t of g.teams) {
+    if (t.kind !== 'council') continue
+    const ids = [...new Set(t.members)].filter(id => id !== t.lead && have.has(id))
+    for (const id of ids) if (!out.has(id)) out.set(id, ids.length)
+  }
+  seatCache.set(g, out)
+  return out
+}
+/** A node's radius in pixels in the graph `g`: a council seat's by the size of its council, else `radiusOf`. */
+export const nodeRadius = (g: Graph, n: { id: string }) => {
+  const seats = seatsOf(g).get(n.id)
+  return seats === undefined ? radiusOf(n) : seatRadius(seats)
+}
 /** The row a node's name starts on: under its planet; the sun's is half a row lower, under its bigger disc. */
 export const labelTop = (n: { id: string; y: number }) => n.y + (n.id === HUB ? 3.25 : 2.5)
 
@@ -896,10 +928,12 @@ export function nodeAt(g: Graph, fx: number, fy: number): { node: GNode; part: P
     const c = centreOf(n)
     const dx = (fx - c.x) * CELL_W
     const dy = (fy - c.y) * CELL_H
-    const r = radiusOf(n)
+    const r = nodeRadius(g, n)
     const d = Math.hypot(dx, dy)
     if (n.id !== HUB && dx > 0 && Math.abs(dy) <= dx && d > r - 3 && d <= r + 7) return { node: n, part: 'port' }
     if (d <= r + 2) return { node: n, part: 'planet' }
+    // A crowded council's seats are drawn without names, so there is no name to hit.
+    if ((seatsOf(g).get(n.id) ?? 0) > SEAT_NAMES_MAX) continue
     const rows = n.id === HUB ? 1 : 2
     const half = Math.max(labelOf(n).length, n.id === HUB ? 0 : n.model.length) / 2
     const top = labelTop(n)
@@ -931,8 +965,8 @@ export function inRect(g: Graph, x0: number, y0: number, x1: number, y1: number)
   return g.nodes
     .filter(n => {
       const c = centreOf(n)
-      const rx = radiusOf(n) / CELL_W
-      const ry = radiusOf(n) / CELL_H
+      const rx = nodeRadius(g, n) / CELL_W
+      const ry = nodeRadius(g, n) / CELL_H
       return c.x - rx < r && c.x + rx > l && c.y - ry < b && c.y + ry > t
     })
     .map(n => n.id)
@@ -1035,7 +1069,8 @@ const orbiting = (g: Graph, team: Team): { lead: GNode; members: GNode[] } | und
  * Where a team's members go to circle their manager: evenly round it, `orbitR`
  * from it, the first on the side away from the sun; an even number is turned
  * half a step, so none sits between the manager and the sun. Each lands on the
- * free place nearest its own. Empty for a team the sun manages.
+ * free place nearest its own. Empty for a team the sun manages. A council's seats do not circle: they sit in
+ * the tiers of a Roman senate round the manager (`senateOffsets`), on the side away from the sun.
  */
 export function orbitSpots(g: Graph, team: Team): { id: string; x: number; y: number }[] {
   const o = orbiting(g, team)
@@ -1043,6 +1078,7 @@ export function orbitSpots(g: Graph, team: Team): { id: string; x: number; y: nu
   const { lead, members } = o
   const sun = g.nodes.find(isHub)
   const away = sun && (sun.x !== lead.x || sun.y !== lead.y) ? Math.atan2((lead.y - sun.y) * CELL_H, (lead.x - sun.x) * CELL_W) : Math.PI / 2
+  if (team.kind === 'council') return senateSpots(g, lead, members.filter(n => n.id !== lead.id), away)
   const r = orbitR(members.length)
   const turn = members.length % 2 === 0 ? Math.PI / members.length : 0
   let placed: Graph = { ...g, nodes: g.nodes.filter(n => !members.includes(n)) }
@@ -1052,6 +1088,72 @@ export function orbitSpots(g: Graph, team: Team): { id: string; x: number; y: nu
     placed = { ...placed, nodes: [...placed.nodes, { ...n, ...at }] }
     return { id: n.id, ...at }
   })
+}
+
+/** How many tiers a council of `count` seats sits in: one for up to 6, two for up to 15, three beyond. */
+export const senateTiers = (count: number) => (count <= 6 ? 1 : count <= 15 ? 2 : 3)
+/** The arc a senate's tiers span, in radians: a horseshoe, 200 degrees, open on the side towards the sun. */
+const SENATE_SPAN = (Math.PI * 10) / 9
+/** How far the first tier is from the manager, in pixels: clear of the manager's name under it. */
+const SENATE_R0 = 100
+/** Half of the manager's name box under it, and the rows it takes, in pixels from the manager's centre. */
+const SENATE_NAME = { half: 8 * CELL_W, top: CELL_H * 1.5, bottom: CELL_H * 3.5 }
+/** A whole number of cells for `v` pixels that is the same size for `-v`, so a senate mirrors itself. */
+const cellsOf = (v: number, cell: number) => Math.sign(v) * Math.round(Math.abs(v) / cell)
+
+/**
+ * Where `count` seats sit round a manager, as whole cells across and down from it, in the tiers of a Roman senate:
+ * curved rows round the manager, spread over a horseshoe centred on the direction `facing` (radians, 0 to the right,
+ * a quarter turn down), the first tier close in and the next ones behind it, a seat's size from the row before. The
+ * rows are mirrored about the line `facing` points along, seats of a row evenly apart, the first on the left of that
+ * line, each a seat's width and a little more from the next in the pixels the cells make, and none on the manager's name.
+ */
+export function senateOffsets(count: number, facing: number): { dx: number; dy: number }[] {
+  if (count < 1) return []
+  const r = seatRadius(count)
+  const tiers = senateTiers(count)
+  let out: { dx: number; dy: number }[] = []
+  for (let extra = 0; extra < 60; extra++) {
+    const gap = 2 * r + 8 + 2 * extra
+    const radii = Array.from({ length: tiers }, (_, t) => SENATE_R0 + 3 * extra + t * (2 * r + 12 + extra))
+    const weight = radii.reduce((a, b) => a + b, 0)
+    // Each tier takes seats as its length does; what the rounding leaves goes to the outer tiers first.
+    const per = radii.map(v => Math.floor((count * v) / weight))
+    for (let left = count - per.reduce((a, b) => a + b, 0), t = tiers - 1; left > 0; left--, t = (t + tiers - 1) % tiers) per[t]!++
+    out = radii.flatMap((R, t) => {
+      const m = per[t]!
+      const step = m > 1 ? Math.min(SENATE_SPAN / (m - 1), (1.5 * gap) / R) : 0
+      return Array.from({ length: m }, (_, i) => {
+        const a = facing - (i - (m - 1) / 2) * step
+        return { dx: cellsOf(R * Math.cos(a), CELL_W), dy: cellsOf(R * Math.sin(a), CELL_H) }
+      })
+    })
+    const px = out.map(o => ({ x: o.dx * CELL_W, y: o.dy * CELL_H }))
+    const apart = px.every((a, i) => px.every((b, j) => j <= i || Math.hypot(a.x - b.x, a.y - b.y) >= 2 * r + 3))
+    // Clear of the manager's name: the box under its planet, a seat's width out on every side.
+    const name = px.every(a => !(Math.abs(a.x) < SENATE_NAME.half + r + 2 && a.y > SENATE_NAME.top - r - 2 && a.y < SENATE_NAME.bottom + r + 2))
+    if (apart && name) break
+  }
+  return out
+}
+
+/**
+ * The places of a council's seats round `lead`: the tiers of a Roman senate on the side `away` (radians) points to, taken
+ * to the nearest side of the four, so the rows are the same on both hands. Where that side has no room (the edge of the
+ * view, another planet) the next of the four is tried. The seats are given their places in order, the first at the left.
+ */
+function senateSpots(g: Graph, lead: GNode, seats: GNode[], away: number): { id: string; x: number; y: number }[] {
+  if (seats.length === 0) return []
+  const ids = new Set(seats.map(n => n.id))
+  const others = g.nodes.filter(n => n.id !== lead.id && !ids.has(n.id)).map(footprint)
+  const quarter = Math.PI / 2
+  const first = Math.round(away / quarter)
+  const tries = [0, 1, -1, 2].map(k => (first + k) * quarter)
+  const place = (facing: number) => senateOffsets(seats.length, facing).map(o => ({ x: lead.x + o.dx, y: lead.y + o.dy }))
+  const fits = (spots: { x: number; y: number }[]) =>
+    spots.every(p => p.x >= MIN_X && p.y >= MIN_Y && p.x <= MAX_XY && p.y <= MAX_XY && !others.some(f => clash(f, { x0: p.x, x1: p.x + 1, y0: p.y, y1: p.y + 2 })))
+  const spots = tries.map(place).find(fits) ?? place(tries[0]!).map(p => ({ x: Math.min(MAX_XY, Math.max(MIN_X, p.x)), y: Math.min(MAX_XY, Math.max(MIN_Y, p.y)) }))
+  return seats.map((n, i) => ({ id: n.id, ...spots[i]! }))
 }
 
 /**
@@ -1065,10 +1167,19 @@ export function orbitOf(g: Graph, team: Team): { lead: GNode; min: number; max: 
   return { lead: o.lead, min: Math.min(...far), max: Math.max(...far), mean: far.reduce((a, b) => a + b, 0) / far.length }
 }
 
-/** True when a team's members circle their manager: each about as far from it as the others, and none far off or on top of it. */
+/**
+ * True when a team's members circle their manager: each about as far from it as the others, and none far off or on top of
+ * it. A council's seats are in its senate when none is nearer than the first tier allows or far past its last.
+ */
 export function isInOrbit(g: Graph, team: Team): boolean {
   const o = orbitOf(g, team)
   if (!o) return true
+  if (team.kind === 'council') {
+    const seats = team.members.filter(id => id !== team.lead && g.nodes.some(n => n.id === id)).length
+    const tiers = senateTiers(seats)
+    const last = SENATE_R0 + (tiers - 1) * (2 * seatRadius(seats) + 12)
+    return o.min >= SENATE_R0 * 0.6 && o.max <= last * 1.8 + 60
+  }
   const r = orbitR(team.members.length)
   return o.max <= o.min * 1.35 && o.min >= r * 0.6 && o.max <= r * 1.8
 }
@@ -1548,7 +1659,7 @@ const MINI_FLAME_K = 1.45
 /** The line from the sun to a chat it started: the suns' own warm ink. */
 const CHAT_LINE = '#d9a98c'
 /** A node's radius as drawn at full size, in pixels: a chat's is a small sun's. */
-const ballOf = (n: { id: string }) => (isChat(n) ? MINI_R : radiusOf(n))
+const ballOf = (g: Graph, n: GNode) => (isChat(n) ? MINI_R : nodeRadius(g, n))
 // ---- the squeeze: where the pane is smaller than the graph the flat view pulls everything in toward the middle,
 // one scale for the distances, the balls and the names, down to Z_MIN; a name's type goes no smaller than NAME_MIN
 // of its size, and is cut shorter below that. A graph that does not fit even so is shown in the planets view, which
@@ -2022,17 +2133,17 @@ function ringStrokes(p: Pt, r: number, t: number, c: string): Stroke[] {
  * The cells a node is drawn over, with its fractions: its planet (and the sun's
  * ring) and its name and model rows. What the view is fitted to.
  */
-function drawnArea(n: GNode): Area {
+function drawnArea(g: Graph, n: GNode): Area {
   const c = centreOf(n)
-  const r = radiusOf(n) + (isHub(n) ? HALO_GAP : 0)
+  const r = nodeRadius(g, n) + (isHub(n) ? HALO_GAP : 0)
   const half = Math.max(r / CELL_W, labelOf(n).length / 2, isHub(n) ? 0 : n.model.length / 2)
   return { x0: c.x - half, x1: c.x + half, y0: c.y - r / CELL_H, y1: labelTop(n) + (isHub(n) ? 1 : 2) }
 }
 
 /** The whole cells all the nodes are drawn over. */
-function drawnBounds(nodes: GNode[]): Area | undefined {
-  if (nodes.length === 0) return undefined
-  const a = nodes.map(drawnArea)
+function drawnBounds(g: Graph): Area | undefined {
+  if (g.nodes.length === 0) return undefined
+  const a = g.nodes.map(n => drawnArea(g, n))
   return { x0: Math.floor(Math.min(...a.map(b => b.x0))), x1: Math.ceil(Math.max(...a.map(b => b.x1))), y0: Math.floor(Math.min(...a.map(b => b.y0))), y1: Math.ceil(Math.max(...a.map(b => b.y1))) }
 }
 
@@ -2041,10 +2152,10 @@ function drawnBounds(nodes: GNode[]): Area | undefined {
  * rows of words under it, and the moons' circle round the sun with their names, and each manager's orbit ring (from
  * the top and left edge of the graph at most, which is where the pane starts). What the squeeze fits to the pane.
  */
-function sceneBounds(nodes: GNode[], hasMinis: (id: string) => boolean, hasMoons: boolean, rings: { lead: GNode; mean: number }[] = []): Area | undefined {
-  if (nodes.length === 0) return undefined
-  const a = nodes.map(n => {
-    const b = drawnArea(n)
+function sceneBounds(g: Graph, hasMinis: (id: string) => boolean, hasMoons: boolean, rings: { lead: GNode; mean: number }[] = []): Area | undefined {
+  if (g.nodes.length === 0) return undefined
+  const a = g.nodes.map(n => {
+    const b = drawnArea(g, n)
     const c = centreOf(n)
     if (isChat(n) && hasMinis(n.id)) {
       const r = MINI_ORBIT + MINI_BALL + 2
@@ -2061,6 +2172,35 @@ function sceneBounds(nodes: GNode[], hasMinis: (id: string) => boolean, hasMoons
     a.push({ x0: Math.max(0, c.x - mean / CELL_W), x1: c.x + mean / CELL_W, y0: Math.max(0, c.y - mean / CELL_H), y1: c.y + mean / CELL_H })
   }
   return { x0: Math.min(...a.map(b => b.x0)), x1: Math.max(...a.map(b => b.x1)), y0: Math.min(...a.map(b => b.y0)), y1: Math.max(...a.map(b => b.y1)) }
+}
+
+/**
+ * The benches of a council's senate, as arcs in pixels: seats about as far from the manager `c` as one another are a tier,
+ * and each tier of two or more seats is an arc through them, a seat's size past the first and last, with the width of
+ * a seat. A tier's seats are told from the next tier's by a gap in their distances wider than a seat.
+ */
+function benchArcs(c: Pt, seats: { x: number; y: number; r: number }[]): { d: string; w: number }[] {
+  const far = seats.map(q => ({ ...q, d: Math.hypot(q.x - c.x, q.y - c.y), a: Math.atan2(q.y - c.y, q.x - c.x) })).sort((p, q) => p.d - q.d)
+  const tiers: (typeof far)[] = []
+  for (const q of far) {
+    const row = tiers.at(-1)
+    if (row && q.d - row[row.length - 1]!.d < q.r * 1.2) row.push(q)
+    else tiers.push([q])
+  }
+  const out: { d: string; w: number }[] = []
+  for (const row of tiers) {
+    if (row.length < 2) continue
+    const R = row.reduce((t, q) => t + q.d, 0) / row.length
+    const r = Math.max(...row.map(q => q.r))
+    // Angles measured from the row's own middle, so a row across the half turn of the circle is not split.
+    const mid = Math.atan2(row.reduce((t, q) => t + Math.sin(q.a), 0), row.reduce((t, q) => t + Math.cos(q.a), 0))
+    const rel = row.map(q => Math.atan2(Math.sin(q.a - mid), Math.cos(q.a - mid)))
+    const a0 = Math.min(...rel) - r / R
+    const a1 = Math.max(...rel) + r / R
+    const at = (a: number) => `${f1(c.x + R * Math.cos(mid + a))} ${f1(c.y + R * Math.sin(mid + a))}`
+    out.push({ d: `M${at(a0)}A${f1(R)} ${f1(R)} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${at(a1)}`, w: 2 * r })
+  }
+  return out
 }
 
 const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
@@ -2267,7 +2407,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
 
     /** Pans so the whole graph is in the middle of the view; from its top left when it is bigger. */
     const fitView = () => {
-      const b = drawnBounds(m.view.nodes)
+      const b = drawnBounds(m.view)
       if (!b || m.cols <= 0) return
       // The squeeze is worked out afresh, for the pane as it is now, at the next draw; the person's zoom is given up.
       m.zKey = ''
@@ -3089,7 +3229,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   // ---- the squeeze, where the desktop draws the scene: worked out afresh for a new width or graph, for a pane taller
   // than it has been at them, and when planets have come to be out of view; not when only its height shrinks, as when
   // a sheet opens under the canvas (the view stays where it was then), and not while the person pans or drags.
-  const bounds = vector && !isEmpty ? sceneBounds(view.nodes, id => minis.has(id), moons.length > 0, view.teams.flatMap(t => orbitOf(view, t) ?? [])) : undefined
+  const bounds = vector && !isEmpty ? sceneBounds(view, id => minis.has(id), moons.length > 0, view.teams.flatMap(t => orbitOf(view, t) ?? [])) : undefined
   const zKey = `${cols}:${drawn}`
   const bKey = bounds ? [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(r2).join(',') : ''
   // The pane's own height, when the panel says it: the canvas's rows with no sheet under it, less the status row. The
@@ -3197,7 +3337,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       m.ox = clampXY(Math.round(hub.x + 0.5 - cols / 2))
       m.oy = clampXY(hub.y - sunRow)
     } else {
-      const b = drawnBounds(view.nodes)!
+      const b = drawnBounds(view)!
       if (m.z < 1) {
         // Pulled in, the view is the squeeze's: the whole graph in the middle.
       } else {
@@ -3218,6 +3358,10 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     }
   }
   const byId = new Map(shown.nodes.map(n => [n.id, n]))
+  /** The council seats, each with the size of its council: small, with no `×N`, and in a crowded council no name drawn. */
+  const seatN = seatsOf(shown)
+  const poolIn = (n: GNode) => (seatN.has(n.id) ? '' : poolOf(n))
+  const crowded = (n: GNode) => (seatN.get(n.id) ?? 0) > SEAT_NAMES_MAX
   const inLoop = new Map<string, Cycle>()
   for (const c of loops) for (const id of c.edges) if (!inLoop.has(id)) inLoop.set(id, c)
   const selLoop = m.sel.kind === 'loop' ? loops.find(l => l.key === m.sel.ids[0]) : undefined
@@ -3415,16 +3559,16 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     const centre = hub ?? (agents[0] as GNode | undefined)
     /** What is drawn round an agent's middle at the scale `k`: its ball (a small sun's planets with it), and its name unless the figure is `bare`. */
     const reachOf = (n: GNode, k: number, bare: boolean): Reach => {
-      const R = (isChat(n) ? (minis.has(n.id) ? MINI_ORBIT + MINI_BALL : MINI_RING) : radiusOf(n)) * k
+      const R = (isChat(n) ? (minis.has(n.id) ? MINI_ORBIT + MINI_BALL : MINI_RING) : nodeRadius(shown, n)) * k
       const ts = k < 1 ? Math.max(k, NAME_MIN) : 1
       // A manager's moons go round it: they are room it needs, too.
       const moons = systemR(n.id) * k
       const edge = Math.max(R, moons) + (HALO_GAP + 2) * k
       if (bare) return { l: -edge, r: edge, t: -edge, b: edge }
-      const half = Math.max(edge, ((Math.min(nameMax(k), labelOf(n).length) + poolOf(n).length + (costOf(n.id) !== undefined ? 8 : 0)) * CELL_W * ts) / 2)
+      const half = Math.max(edge, ((Math.min(nameMax(k), labelOf(n).length) + poolIn(n).length + (costOf(n.id) !== undefined ? 8 : 0)) * CELL_W * ts) / 2)
       return { l: -half, r: half, t: -edge, b: Math.max(R, moons) + (6 + CELL_H + (isChat(n) ? 13 : 0)) * ts }
     }
-    const key = `${vector ? 'v' : 'p'}${W}x${HP}:${centre ? `${centre.x},${centre.y}` : ''}:${lanes.map(n => `${n.id}@${n.x},${n.y}:${groupOf3(n)}:${labelOf(n).length + poolOf(n).length}:${costOf(n.id) !== undefined}:${minis.has(n.id) ? 1 : 0}:${systemR(n.id)}`).join(';')}`
+    const key = `${vector ? 'v' : 'p'}${W}x${HP}:${centre ? `${centre.x},${centre.y}` : ''}:${lanes.map(n => `${n.id}@${n.x},${n.y}:${groupOf3(n)}:${labelOf(n).length + poolIn(n).length}:${costOf(n.id) !== undefined}:${minis.has(n.id) ? 1 : 0}:${systemR(n.id)}:${nodeRadius(shown, n)}`).join(';')}`
     if (m.fig?.key !== key) {
       const figAt = (k: number, bare: boolean) =>
         figureOf(
@@ -3541,7 +3685,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
         const e = aim([Math.cos(a), -Math.sin(a) * Math.cos(TEAM_TILT), -Math.sin(a) * Math.sin(TEAM_TILT)], turn, o.elev)
         const reach = TEAM_ORBIT * TEAM_SHRINK ** level * (fig.ps ?? 1) * m.pz * from.s
         const depth = from.depth + (e.depth * reach) / R3
-        const s = (1 + (0.3 * (clamp(depth, -1, 1) + 1)) / 2) * (1 + 0.15 * e.depth) * TEAM_SIZE
+        const s = (1 + (0.3 * (clamp(depth, -1, 1) + 1)) / 2) * (1 + 0.15 * e.depth) * (seatN.has(n.id) ? 1 : TEAM_SIZE)
         const q = { x: from.x + e.x * reach, y: from.y - e.up * reach, depth, s }
         end.set(n.id, q)
         const b = flat(n)
@@ -3609,7 +3753,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   /** A planet's centre on screen, in pixels. */
   const at = (n: GNode): Pt => P3.get(n.id) ?? flat(n)
   /** A planet's radius on screen, in pixels: larger the nearer it is in 3D, smaller as the scene is pulled in. */
-  const rad = (n: GNode) => ballOf(n) * (P3.get(n.id)?.s ?? 1) * S
+  const rad = (n: GNode) => ballOf(shown, n) * (P3.get(n.id)?.s ?? 1) * S
   /** The agents of a chat's small sun, and how far its system reaches from its middle on screen. */
   const minisOf = (n: GNode) => (isChat(n) ? (minis.get(n.id) ?? []) : [])
   const systemOf = (n: GNode) => (minisOf(n).length > 0 ? ((MINI_ORBIT + MINI_BALL) * rad(n)) / MINI_R : (MINI_RING * rad(n)) / MINI_R)
@@ -3619,7 +3763,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   // councillor-sonnet still read apart.
   /** A letter of the names' type, about, in pixels. */
   const LETTER = 6.2 * TS
-  const wordsOf = (n: GNode) => (isHub(n) ? HUB_NAME.length * 9 * TS : (labelOf(n).length + poolOf(n).length) * LETTER)
+  const wordsOf = (n: GNode) => (isHub(n) ? HUB_NAME.length * 9 * TS : crowded(n) ? 0 : (labelOf(n).length + poolIn(n).length) * LETTER)
   /** The rows of pixels a node's name is drawn over. */
   const nameBand = (n: GNode): [number, number] => {
     const from = at(n).y + (isChat(n) ? systemOf(n) : rad(n))
@@ -3814,13 +3958,18 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
       const lead = byId.get(t.lead)
       if (!lead) return
       const orbit = vector && !in3d ? orbitOf(shown, t) : undefined
-      if (orbit) {
+      const color = TEAM_COLORS[i % TEAM_COLORS.length]!
+      const seated = t.kind === 'council' ? t.members.flatMap(id => (id !== lead.id ? (byId.get(id) ?? []) : [])) : []
+      if (orbit && t.kind !== 'council') {
         const c = at(lead)
-        sv.under.push(`<circle cx="${f1(c.x)}" cy="${f1(c.y)}" r="${f1(orbit.mean * S)}" fill="none" stroke="${TEAM_COLORS[i % TEAM_COLORS.length]}" stroke-width="1" stroke-dasharray="3 5" opacity=".3"/>`)
+        sv.under.push(`<circle cx="${f1(c.x)}" cy="${f1(c.y)}" r="${f1(orbit.mean * S)}" fill="none" stroke="${color}" stroke-width="1" stroke-dasharray="3 5" opacity=".3"/>`)
       }
-      for (const id of t.members) {
+      // A council of four or more: its seats sit on curved benches, a faint band under each tier's row, as in a Roman senate.
+      if (orbit && seated.length >= 4) for (const bench of benchArcs(at(lead), seated.map(n => ({ ...at(n), r: rad(n) })))) sv.under.push(`<path d="${bench.d}" fill="none" stroke="${color}" stroke-width="${f1(bench.w)}" stroke-linecap="round" opacity=".13"/>`)
+      // A crowded council's seats are not each wired to the manager: the benches say whose they are.
+      for (const id of seated.length > SEAT_NAMES_MAX ? [] : t.members) {
         const n = byId.get(id)
-        if (n && n.id !== lead.id) plain(lead, n, `${TEAM_COLORS[i % TEAM_COLORS.length]}73`, 2, `stroke="${TEAM_COLORS[i % TEAM_COLORS.length]}" stroke-width="1.2" opacity=".5"`)
+        if (n && n.id !== lead.id) plain(lead, n, `${color}73`, 2, `stroke="${color}" stroke-width="1.2" opacity=".5"`)
       }
     })
   }
@@ -4031,7 +4180,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     const busy = running.has(n.id)
     const cost = costOf(n.id)
     // After its name: how many of it stand ready, and what it has cost.
-    const more = poolOf(n) + (cost !== undefined && tier === 0 ? ` · ${money(cost)}` : '')
+    const more = poolIn(n) + (cost !== undefined && tier === 0 ? ` · ${money(cost)}` : '')
     const label = labelOf(n)
     if (!fine) {
       // Whole cells: the planet a round box over its three cells and two rows; lit by its border.
@@ -4189,9 +4338,9 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
         const C = at(n)
         const R = isChat(n) ? systemOf(n) : rad(n)
         const top = (C.y + R + (isHub(n) ? 8 : isChat(n) ? 3 : 6)) / CELL_H
-        const w = ((isHub(n) ? HUB_NAME : labelOf(n)).length + poolOf(n).length) * (vector ? TS : 1)
+        const w = ((isHub(n) ? HUB_NAME : labelOf(n)).length + poolIn(n).length) * (vector ? TS : 1)
         // A name that is not drawn is not found either.
-        const isShown = isHub(n) || selNodes.includes(n.id) || m.hover === `node:${n.id}` || (!bare && (sorts ? nameFree(n) : !tight || isNear(n)))
+        const isShown = isHub(n) || selNodes.includes(n.id) || m.hover === `node:${n.id}` || (!bare && !crowded(n) && (sorts ? nameFree(n) : !tight || isNear(n)))
         const tall = !isShown ? 0 : isChat(n) ? 1.8 * TS : 1
         return { id: n.id, x: C.x, y: C.y, r: R, box: [C.x / CELL_W - w / 2, top, C.x / CELL_W + w / 2, top + tall] as [number, number, number, number], of: managerOf.get(n.id) }
       })
@@ -4246,7 +4395,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
   const takenBy = (n: GNode): Rect[] => {
     const C = at(n)
     const R = isChat(n) ? systemOf(n) : rad(n)
-    const half = (((isHub(n) ? HUB_NAME : labelOf(n)).length + poolOf(n).length) * CELL_W) / 2
+    const half = (((isHub(n) ? HUB_NAME : labelOf(n)).length + poolIn(n).length) * CELL_W) / 2
     if (!fine) return [[C.x - 1.5 * CELL_W, C.y - CELL_H, C.x + 1.5 * CELL_W, C.y + CELL_H], [C.x - half - CELL_W, C.y + CELL_H, C.x + half + CELL_W, C.y + 3 * CELL_H]]
     return [[C.x - R - 2, C.y - R - 2, C.x + R + 2, C.y + R + 2], [C.x - half, C.y + R + 3, C.x + half, C.y + R + (isHub(n) ? 34 : 24)]]
   }
@@ -4421,7 +4570,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     /** Its name is drawn: always, but in a figure too small for names, where only what is picked or pointed at has one.
      *  In the planets view it shows while no nearer planet's name lies over it, and in a tight figure only while the
      *  planet is on the near half of its ring. */
-    const named = !bare || isSel || isLit || isTarget
+    const named = (!bare && !crowded(n)) || isSel || isLit || isTarget
     const fades = sorts && !(isSel || isLit || isTarget)
     const shows = fades && !nameFree(n) ? ' opacity="0"' : ''
     const showsAt = fades ? track('opacity', () => (nameFree(n) ? '1' : '0')) : ''
@@ -4491,7 +4640,7 @@ const Canvas: ClientModule<JsonValue, State> = (rawProps, surface) => {
     if (isSel || isLit || isFrom) o.push(`<circle cx="${f1(R)}" r="4" fill="${GROUND}" stroke="${isSel || isFrom ? PICK : HOVER}" stroke-width="1.5"/>`)
     const cost = costOf(n.id)
     const name = named
-      ? `<text class="nm${leads.has(n.id) ? ' ld' : ''}" ${under(RS, 18)} text-anchor="middle"${shows}>${showsAt}${esc(cut(labelOf(n), n))}${poolOf(n) ? `<tspan class="co">${poolOf(n)}</tspan>` : ''}${cost !== undefined && S >= NAME_MIN ? `<tspan class="co"> · ${money(cost)}</tspan>` : ''}</text>`
+      ? `<text class="nm${leads.has(n.id) ? ' ld' : ''}" ${under(RS, 18)} text-anchor="middle"${shows}>${showsAt}${esc(cut(labelOf(n), n))}${poolIn(n) ? `<tspan class="co">${poolIn(n)}</tspan>` : ''}${cost !== undefined && S >= NAME_MIN ? `<tspan class="co"> · ${money(cost)}</tspan>` : ''}</text>`
       : ''
     return `<g transform="translate(${f1(C.x)} ${f1(C.y)})"${n.kind === 'draft' ? ' opacity=".55"' : ''}>${goes}${scaled(grows ? `<g>${grows}${o.join('')}</g>` : o.join(''))}${name}</g>`
   }

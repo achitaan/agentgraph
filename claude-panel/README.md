@@ -225,6 +225,10 @@ manager, what it is for, and its members.
     name changes with it (a name you typed yourself is left alone); Save writes `~/.claude/agents/<name>.md`. A preset
     renames unsaved seats the same way; the team's own seats keep the names of their files. **council** reads its
     seats from the graph, so it asks as many as there are.
+  - A council's seats are drawn like a Roman senate, not as full planets: small discs in curved tiers round **council**, on the side
+    away from the sun (one tier up to 6 seats, two up to 15, three beyond), smaller as the council grows (11, 9, 7, then 6 px,
+    against a planet's 18) and with no `×N` badge. From 4 seats a faint bench is drawn behind each tier; from 6 their names are left
+    out (a pick, a hover or the card still names one). A second session of a seat that works at the same time takes a small seat of its own in the senate.
   - Ask for more seats than are drawn ("a 23-seat council") and **council** still runs them all: a seat is a session,
     so it reuses its seat agents in turn, each session with its own angle, labelled Seat A to Z, then AA and on. The council always runs an equal number of sessions from each distinct model: when the number asked is not a multiple of the number of models (23 seats across 3 models), it rounds up to the next multiple (24: 8 per model) and says so, and uneven seat agents per model (two haiku, one opus) are balanced per model, not cycled by name. Every
     council request goes to **council**; Claude does not stand in for one with other agents.
