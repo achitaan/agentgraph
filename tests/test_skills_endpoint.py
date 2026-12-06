@@ -132,8 +132,8 @@ class Endpoint(Copies):
         for request, message in (({"agent": "ghost", "skill": CATALOGUE[0], "on": True}, "not in any selected preset"),
                                  ({"agent": "impl-openai", "skill": "no-such-skill", "on": True}, "not installed"),
                                  ({"agent": "impl-openai", "skill": "*", "on": True}, "not installed"),
-                                 ({"agent": "councillor-fable", "skill": CATALOGUE[0], "on": True}, "council's own table"),
-                                 ({"agent": "councillor-fable", "all": True}, "council's own table"),
+                                 ({"agent": "councillor-haiku", "skill": CATALOGUE[0], "on": True}, "council's own table"),
+                                 ({"agent": "councillor-haiku", "all": True}, "council's own table"),
                                  ({"agent": "build", "all": True}, "not in any selected preset"),
                                  ({"agent": "-x", "all": True}, "no leading '-'"),
                                  ({"agent": "impl-openai", "skill": "-x", "on": False}, "no leading '-'")):
@@ -183,12 +183,12 @@ class Endpoint(Copies):
 
 class SnapshotFields(Copies):
     def test_editable_and_reasons(self):
-        document = {"agents": [{"name": "impl-openai"}, {"name": "orchestrator"}, {"name": "councillor-fable"}, {"name": "build"}]}
+        document = {"agents": [{"name": "impl-openai"}, {"name": "orchestrator"}, {"name": "councillor-haiku"}, {"name": "build"}]}
         skillset.annotate(document, config=self.config, profiles=self.profiles)
         agents = {agent["name"]: agent for agent in document["agents"]}
         self.assertEqual((agents["impl-openai"]["skills_editable"], agents["impl-openai"]["skills_reason"]), (True, ""))
         self.assertTrue(agents["orchestrator"]["skills_editable"])
-        self.assertEqual((agents["councillor-fable"]["skills_editable"], agents["councillor-fable"]["skills_reason"]),
+        self.assertEqual((agents["councillor-haiku"]["skills_editable"], agents["councillor-haiku"]["skills_reason"]),
                          (False, skillset.SEAT_REASON))
         self.assertEqual((agents["build"]["skills_editable"], agents["build"]["skills_reason"]), (False, skillset.OUTSIDE_REASON))
         self.assertEqual(document["skill_warnings"], [])
@@ -220,7 +220,7 @@ class Launcher(Copies):
         self.assertIn(skill, shown.stdout)
         self.assertEqual(run("remove", "impl-openai", skill).returncode, 0)
         self.assertEqual(self.files(), self.original)
-        refused = run("add", "councillor-fable", skill)
+        refused = run("add", "councillor-haiku", skill)
         self.assertEqual(refused.returncode, 1)
         self.assertIn("council's own table", refused.stderr)
 

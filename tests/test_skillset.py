@@ -177,7 +177,7 @@ class SkillsetTest(unittest.TestCase):
         self.assertEqual(self.files(), self.original)
 
     def test_seat_show_and_all_mutation_refusals(self):
-        seat = "councillor-fable"
+        seat = "councillor-haiku"
         result = skillset.show(seat, config=self.config)
         self.assertFalse(result["editable"])
         self.assertEqual(result["skills"], [])
@@ -189,9 +189,9 @@ class SkillsetTest(unittest.TestCase):
     def test_show_all_active_agents(self):
         roster = {item["agent"]: item for item in skillset.show_all(config=self.config)}
         self.assertEqual([name for name, entry in roster.items() if not entry["editable"]],
-                         ["councillor-fable", "councillor-astra", "councillor-carbon"])
+                         ["councillor-haiku", "councillor-luna", "councillor-flash"])
         self.assertEqual(set(roster), set(self.data()["presets"][self.preset]) |
-                         {"councillor-fable", "councillor-astra", "councillor-carbon"})
+                         {"councillor-haiku", "councillor-luna", "councillor-flash"})
 
     def test_profile_remove_warns_and_add_clears(self):
         self.assertEqual(skillset.profile_mismatches(config=self.config, profiles=self.profiles), [])
