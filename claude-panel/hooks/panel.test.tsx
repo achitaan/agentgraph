@@ -1787,7 +1787,8 @@ test('≡ mode: Ask is the default and is marked; Auto is one press, saved on th
   await say(ui, w, [cmd('runs')])
   expect(await labelOfKey(ui, 'mode-ask')).toBe('● Ask')
   expect(await labelOfKey(ui, 'mode-auto')).toBe('Auto')
-  expect(await ui.find({ type: 'Text', text: 'Asks before non-trivial plans, changes, or ambiguous choices.' })).toBeDefined()
+  // No sentence under the buttons: the marked button says which way it is.
+  expect(await ui.find({ type: 'Text', text: 'Asks before non-trivial plans, changes, or ambiguous choices.' })).toBeUndefined()
   expect((await fieldOf(ui, 'mode')).label).toBe('Mode')
   await isPlain(ui)
   await ui.press({ key: 'mode-auto' })
@@ -1795,7 +1796,7 @@ test('≡ mode: Ask is the default and is marked; Auto is one press, saved on th
   expect(w.saved().mode).toBe('auto')
   expect(await labelOfKey(ui, 'mode-auto')).toBe('● Auto')
   expect(await labelOfKey(ui, 'mode-ask')).toBe('Ask')
-  expect(await ui.find({ type: 'Text', text: 'Runs end-to-end without pausing to ask questions (stops only for destructive actions or blockers).' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Runs end-to-end without pausing to ask questions (stops only for destructive actions or blockers).' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: 'Asks before non-trivial plans, changes, or ambiguous choices.' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: 'Auto' })).toBeDefined()
   await ui.press({ key: 'mode-ask' })
@@ -1805,7 +1806,7 @@ test('≡ mode: Ask is the default and is marked; Auto is one press, saved on th
   await ui.unmount()
 })
 
-test('≡ presets: collapsed at first; Balanced, Fast and Max Opus set the models as one undo step; a saved preset is applied and removed by its buttons', async ($, on) => {
+test('≡ presets: collapsed at first; Balanced, Fast and Max Opus set the models as one undo step; a new preset is applied and removed by its buttons', async ($, on) => {
   const w = world(on, plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'verifier', model: 'opus', kind: 'preset' }, { id: 'n4', agent: 'oracle', model: 'haiku', kind: 'preset' }] }))
   const ui = await pane($, w)
   await say(ui, w, [cmd('runs')])
@@ -1831,7 +1832,7 @@ test('≡ presets: collapsed at first; Balanced, Fast and Max Opus set the model
   await ui.press({ key: 'preset-fast' })
   await w.clock.settle()
   expect(modelsSaved(w)).toEqual({ planner: 'haiku', coder: 'haiku', verifier: 'haiku', oracle: 'sonnet' })
-  // + Save preset: a name and Save keep the models now; a bad or built-in name is refused with a word.
+  // + New preset: a name and Save keep the models now (each agent's picker starts on its model); a bad or built-in name is refused with a word.
   await ui.press({ key: 'preset-add' })
   await w.clock.settle()
   expect(await ui.find({ type: 'Input', key: 'preset-name' })).toBeDefined()
@@ -1856,6 +1857,66 @@ test('≡ presets: collapsed at first; Balanced, Fast and Max Opus set the model
   await w.clock.settle()
   expect(w.saved().presets).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'preset-use-Cheap team' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('≡ presets: + New preset builds your own: a name, one model for every agent or each agent\'s own, saved exactly as picked and applied by its button', async ($, on) => {
+  const w = world(on, plus(twoAgents(), { nodes: [{ id: 'n3', agent: 'verifier', model: 'opus', kind: 'preset' }, { id: 'n4', agent: 'oracle', model: 'haiku', kind: 'preset' }] }))
+  const ui = await pane($, w)
+  await say(ui, w, [cmd('runs')])
+  await ui.press({ key: 'presets-toggle' })
+  await w.clock.settle()
+  expect(await labelOfKey(ui, 'preset-add')).toBe('+ New preset')
+  await ui.press({ key: 'preset-add' })
+  await w.clock.settle()
+  expect(((await ui.find({ type: 'Select', key: 'preset-default-model' }))?.props.options as { value: string }[]).map(o => o.value)).toEqual(['', 'opus', 'sonnet', 'haiku', 'fable', 'inherit'])
+  // Each agent's picker starts on the model it has now.
+  expect(await value(ui, 'preset-agent-planner')).toBe('sonnet')
+  expect(await value(ui, 'preset-agent-oracle')).toBe('haiku')
+  await isPlain(ui)
+  // One pick sets them all; then one agent is changed on its own.
+  await ui.select({ key: 'preset-default-model', value: 'haiku' })
+  await w.clock.settle()
+  expect(await value(ui, 'preset-agent-planner')).toBe('haiku')
+  expect(await value(ui, 'preset-agent-verifier')).toBe('haiku')
+  await ui.select({ key: 'preset-agent-coder', value: 'opus' })
+  await w.clock.settle()
+  // Enter in the name saves what is picked.
+  await ui.input({ key: 'preset-name', text: 'Mine' })
+  await w.clock.settle()
+  // Saved as picked, not as the canvas is; the canvas is untouched until the preset is applied.
+  expect(w.saved().presets).toEqual({ Mine: { planner: 'haiku', coder: 'opus', verifier: 'haiku', oracle: 'haiku' } })
+  expect(modelsSaved(w)).toEqual({ planner: 'sonnet', coder: 'sonnet', verifier: 'opus', oracle: 'haiku' })
+  await ui.press({ key: 'preset-use-Mine' })
+  await w.clock.settle()
+  expect(modelsSaved(w)).toEqual({ planner: 'haiku', coder: 'opus', verifier: 'haiku', oracle: 'haiku' })
+  // Cancel drops the draft: the next form starts on the canvas models again.
+  await ui.press({ key: 'preset-add' })
+  await w.clock.settle()
+  await ui.select({ key: 'preset-agent-planner', value: 'fable' })
+  await w.clock.settle()
+  await ui.press({ key: 'preset-cancel' })
+  await w.clock.settle()
+  await ui.press({ key: 'preset-add' })
+  await w.clock.settle()
+  expect(await value(ui, 'preset-agent-planner')).toBe('haiku')
+  await ui.unmount()
+})
+
+test('≡ files: the tree is indented with guide lines (├─ └─ │) and its rows are plain text beside a plain disclosure, not boxes', async ($, on) => {
+  const w = world(on, twoAgents())
+  const ui = await pane($, w)
+  await say(ui, w, [cmd('runs')])
+  await ui.press({ key: 'files-toggle' })
+  await w.clock.settle()
+  await ui.press({ key: 'dir-toggle-project:src' })
+  await w.clock.settle()
+  const rows = (await elements(ui)).filter(e => e.type === 'Box' && /^(dir|file)-project:/.test(String(e.props?.key ?? '')))
+  const guides = rows.map(e => [e.props?.key, textOf(kidsOf(e)[0])])
+  // src is not the last row (├─); its file is the last of src and sits under src's line (│  └─); README.md is the last at the top (└─).
+  expect(guides).toEqual([['dir-project:src', '├─'], ['file-project:src/a.ts', '│  └─'], ['file-project:README.md', '└─']])
+  expect(await labelOfKey(ui, 'dir-toggle-project:src')).toBe('▾ src/')
+  await isPlain(ui)
   await ui.unmount()
 })
 

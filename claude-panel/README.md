@@ -80,14 +80,15 @@ Maintainers: after editing `hooks/graph.ts`, run `python3 bin/inline-core.py` (a
   - **Runs** (the canvas's **≡**, or **Runs** on the terminal): each run's status, "N of M attempts", time and cost, and what it allows: Pause,
     Resume, Approve, Send back (with a note), Stop. A run that waits says who is asking and what.
     The same sheet holds three more controls:
-    - **Mode**: **Ask** (the default) or **Auto**, the active one marked **●**, with one line under it saying what it does. In
+    - **Mode**: **Ask** (the default) or **Auto**, the active one marked **●**. In
       **Auto**, Claude Code is told, first in what it reads of the graph, not to pause for clarifying questions or plan
       approval, and to stop only for destructive actions or real blockers; the graph row shows a quiet **Auto** while it is on,
       and the very next prompt follows the change. It is saved with the graph (`mode`); Ask is not stored.
     - **Presets** (folded at first): **Balanced**, **Fast** and **Max Opus** set the model of every agent on the graph in one
-      press, as one undo step. **+ Save preset** keeps the models of the agents now under a name; its button applies it,
-      **Remove** drops it. Saved presets are kept with the graph (`presets`, by agent name).
-    - **Files** (folded at first): a read-only browser with **Project**, **Graph** and **Plugin** roots, folders that open in
+      press, as one undo step. **+ New preset** opens a form to make your own: a **Name**, an **Every agent on** picker that
+      sets each agent to one model in one pick, and a picker per agent on the graph to set any of them on its own (each starts on
+      the model it has now); **Save** keeps it under the name, its button applies it, **Remove** drops it. The three built-in presets stay as they are. Saved presets are kept with the graph (`presets`, by agent name).
+    - **Files** (folded at first): a read-only browser with **Project**, **Graph** and **Plugin** roots, a tree where every level is indented under guide lines (`├─`, `└─`, `│`) and folders open in
       place (**▸** / **▾**) and a plain-text preview of a file, up to 64 KiB, with **Back** beside its path, and a **Filter** box (with **Clear**) that
       narrows the loaded entries by name or path, ignoring case. It never writes, never follows a
       link out of its root, and hides `.git`, dependency and cache folders, environment, key, certificate (`.pem`, `.p12`, `.pfx`), `.npmrc`, `.netrc`, database and

@@ -4390,12 +4390,6 @@ function chatDetails($: Api, el: El, id: string): RenderNode {
   )
 }
 
-/** What each way of running says it does, under its buttons. */
-const MODE_HINT: Record<ExecMode, string> = {
-  ask: 'Asks before non-trivial plans, changes, or ambiguous choices.',
-  auto: 'Runs end-to-end without pausing to ask questions (stops only for destructive actions or blockers).',
-}
-
 /** The instruction Claude Code reads, first, while the graph is in Auto. */
 const AUTO_RULE =
   'Mode: AUTO. The user explicitly turned on Auto mode: do not pause to ask clarifying questions or wait for plan approval. Make sensible judgment calls, delegate and verify end-to-end, and stop only for truly destructive/irreversible actions or hard blockers.'
@@ -4476,6 +4470,17 @@ async function applyPreset($: Api, label: string, models: Record<string, Model>,
   await edit($, op, { note: `${label} set the model of ${plural(op.ops.length, 'agent')}. Undo takes it back.` })
 }
 
+/** The draft preset's models: each agent on the graph, on what the draft picked for it, else the model it has now. */
+function draftModels(d: Doc): Record<string, Model> {
+  const f = fields.get('preset') ?? {}
+  const out: Record<string, Model> = {}
+  for (const [agent, now] of Object.entries(modelsOf(d.graph))) {
+    const picked = f[`m:${agent}`]
+    out[agent] = isModel(picked) ? picked : now
+  }
+  return out
+}
+
 async function savePreset($: Api) {
   const d = await current($)
   const name = presetName((fields.get('preset') ?? {}).name ?? '')
@@ -4483,19 +4488,21 @@ async function savePreset($: Api) {
   if (BUILT_IN_PRESETS.some(b => b.label.toLowerCase() === name.toLowerCase())) return say($, `${name} is a built-in preset: pick another name.`)
   if (Object.keys(modelsOf(d.graph)).length === 0) return say($, 'Add agents first: a preset keeps the model of each.')
   if (!d.graph.presets?.[name] && Object.keys(d.graph.presets ?? {}).length >= PRESET_MAX) return say($, `At most ${PRESET_MAX} presets: remove one first.`)
+  const models = draftModels(d)
   sheetUi.isNaming = false
   fields.delete('preset')
-  await edit($, { t: 'preset', name, models: modelsOf(d.graph) }, { note: `Saved the preset ${name}.` })
+  await edit($, { t: 'preset', name, models }, { note: `Saved the preset ${name}.` })
 }
 
 function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
-  const { Box, Text, Input, Button } = el
+  const { Box, Text, Input, Button, Select } = el
   const k = kit($, el)
   const way: ExecMode = d.graph.mode ?? 'ask'
   const presetsRow = () => {
     const custom = Object.keys(d.graph.presets ?? {})
     const naming = fields.get('preset') ?? {}
     fields.set('preset', naming)
+    const draftNow = sheetUi.isNaming ? draftModels(d) : {}
     return (
       <Box key="presets-body" flexDirection="column" gap={1} paddingLeft={2}>
         {k.hint('One press sets the model of each agent; Undo takes it back.')}
@@ -4507,13 +4514,29 @@ function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
           </Box>
         ))}
         {sheetUi.isNaming ? (
-          <Box key="preset-new" gap={1} alignItems="center" flexWrap="wrap">
+          <Box key="preset-new" flexDirection="column" gap={1}>
             <Input key="preset-name" label="Name" value={naming.name ?? ''} placeholder="My team" onInput={v => void (naming.name = v)} onSubmit={v => void ((naming.name = v), savePreset($))} />
-            {k.button('Save', () => savePreset($), 'preset-save')}
-            {k.button('Cancel', () => ((sheetUi.isNaming = false), bump($)), 'preset-cancel')}
+            <Select
+              key="preset-default-model"
+              label="Every agent on"
+              value=""
+              options={[{ value: '', label: 'Pick a model…' }, ...MODELS.map(m => ({ value: m, label: m }))]}
+              onSelect={v => {
+                if (!isModel(v)) return
+                for (const a of Object.keys(draftNow)) naming[`m:${a}`] = v
+                return bump($)
+              }}
+            />
+            {Object.entries(draftNow).map(([agent, model]) => (
+              <Box key={`preset-agent-line-${agent}`} gap={1} alignItems="center" flexWrap="wrap">
+                <Text key={`preset-agent-name-${agent}`} dimColor>{agent}</Text>
+                <Select key={`preset-agent-${agent}`} value={model} options={MODELS.map(m => ({ value: m, label: m }))} onSelect={v => void (isModel(v) && ((naming[`m:${agent}`] = v), bump($)))} />
+              </Box>
+            ))}
+            {k.row(k.button('Save', () => savePreset($), 'preset-save'), k.button('Cancel', () => ((sheetUi.isNaming = false), fields.delete('preset'), bump($)), 'preset-cancel'))}
           </Box>
         ) : (
-          k.button('+ Save preset', () => ((sheetUi.isNaming = true), bump($)), 'preset-add')
+          k.button('+ New preset', () => ((sheetUi.isNaming = true), bump($)), 'preset-add')
         )}
       </Box>
     )
@@ -4530,33 +4553,38 @@ function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
     seen.add(key)
     return got.rows.some(r => keeps(root, r, seen))
   }
-  const tree = (root: FileRoot, path: string, depth: number): RenderNode[] => {
+  /** Each row is a branch of the tree: the guide lines of the levels above (`│  `), then `├─ ` (or `└─ ` for the last), then the name. */
+  const tree = (root: FileRoot, path: string, depth: number, trail = ''): RenderNode[] => {
     const got = sheetUi.dirs.get(`${root}:${path}`)
-    if (got === undefined || got === 'loading') return [<Text key={`files-wait-${root}:${path}`} dimColor>{'Reading…'}</Text>]
+    if (got === undefined || got === 'loading') return [<Text key={`files-wait-${root}:${path}`} dimColor>{`${trail}└─ Reading…`}</Text>]
     const out: RenderNode[] = []
     if (got.error !== '') out.push(<Text key={`files-error-${root}:${path}`} color={WARN} wrap="wrap">{got.error}</Text>)
-    else if (got.rows.length === 0) out.push(<Text key={`files-empty-${root}:${path}`} dimColor>{'Nothing here.'}</Text>)
+    else if (got.rows.length === 0) out.push(<Text key={`files-empty-${root}:${path}`} dimColor>{depth === 0 ? 'Nothing here.' : `${trail}└─ Nothing here.`}</Text>)
     else if (needle !== '' && depth === 0 && !got.rows.some(r => keeps(root, r))) out.push(<Text key="files-nomatch" dimColor>{'No matching files.'}</Text>)
-    for (const row of got.rows) {
-      if (!keeps(root, row)) continue
+    const shown = got.rows.filter(r => keeps(root, r))
+    shown.forEach((row, i) => {
       const key = `${root}:${row.path}`
+      const isLast = i === shown.length - 1
+      const guide = <Text key={`guide-${key}`} mono dimColor>{`${trail}${isLast ? '└─' : '├─'}`}</Text>
       if (row.kind === 'file') {
         out.push(
-          <Box key={`file-${key}`} paddingLeft={depth * 2} gap={1}>
+          <Box key={`file-${key}`} gap={1}>
+            {guide}
             <Button key={`file-open-${key}`} label={row.name} plain onPress={() => filesOpen($, root, row.path)} />
             <Text dimColor>{bytes(row.size)}</Text>
           </Box>,
         )
-        continue
+        return
       }
       const isOpen = sheetUi.open.has(key) || (needle !== '' && !matches(row))
       out.push(
-        <Box key={`dir-${key}`} paddingLeft={depth * 2}>
+        <Box key={`dir-${key}`} gap={1}>
+          {guide}
           <Button key={`dir-toggle-${key}`} label={`${isOpen ? '▾' : '▸'} ${row.name}/`} plain onPress={() => (sheetUi.open.has(key) ? sheetUi.open.delete(key) : (sheetUi.open.add(key), void filesLoad($, root, row.path)), bump($))} />
         </Box>,
       )
-      if (isOpen) out.push(...tree(root, row.path, depth + 1))
-    }
+      if (isOpen) out.push(...tree(root, row.path, depth + 1, `${trail}${isLast ? '   ' : '│  '}`))
+    })
     return out
   }
   const filesBody = () => {
@@ -4609,14 +4637,7 @@ function runsSheet($: Api, el: El, d: Doc, list: RunRow[]): RenderNode {
     <Box flexDirection="column" gap={1}>
       {k.head('Runs')}
       <Box key="mode-box" flexDirection="column">
-        {k.field(
-          'mode',
-          'Mode',
-          k.row(...(['ask', 'auto'] as const).map(m => k.button(way === m ? `● ${cap(m)}` : cap(m), () => edit($, { t: 'mode', mode: m }), `mode-${m}`))),
-          <Text key="mode-hint" dimColor wrap="wrap">
-            {MODE_HINT[way]}
-          </Text>,
-        )}
+        {k.field('mode', 'Mode', k.row(...(['ask', 'auto'] as const).map(m => k.button(way === m ? `● ${cap(m)}` : cap(m), () => edit($, { t: 'mode', mode: m }), `mode-${m}`))))}
       </Box>
       <Box key="presets-box" flexDirection="column">
         <Button key="presets-toggle" label={`${sheetUi.isPresetsOpen ? '▾' : '▸'} Presets`} plain onPress={() => ((sheetUi.isPresetsOpen = !sheetUi.isPresetsOpen), bump($))} />
