@@ -21,6 +21,23 @@ names that are not plain ids `^[a-z0-9][a-z0-9-]{0,63}$` are dropped) and adds O
 size like the mode file, and only for the council (other agents cost nothing). No config file, no seats or a damaged file: nothing is added, and
 `council.md` falls back to probing the known seat names.
 
+**Group leads.** The same hook tells a group's lead that it leads the group, so a group drawn in the page (or with `agentgraph team add`)
+works like the council: the main chat hands the group's work to the lead only, and the lead is the orchestrator of the group's own chat.
+When `event.agent` is the `lead:` of a group in the active structure folder's `teams/` (`<id>.md`: `lead:`, `members:`, a blank line,
+the group's instruction), it adds ONE block per group at the END of `event.system`: *You lead the group reviewer: members impl-openai,
+impl-claude. You are the orchestrator of this group's own chat: ...*, then the rules for running it (plan the split; fan out members in
+parallel; a member is a session, so `Members requested: N` means N sessions reusing the members round-robin, distinct parts, batches of up
+to 8, never shrinking N silently; each member a work/check loop; evaluate every return and dispatch the next step at once; its own task
+graph may be `.opencode/graph/<parent-task>--<lead>.json`; start only its members; never ask the caller to drive; return one settled,
+verified result), then *The group's instruction:* and the file's text (control and direction characters dropped, at most 2000 characters).
+Only team files are read: names must be agent names (`^[a-z][a-z0-9_-]{0,63}$`), 1 to 12 members, no repeats, the lead not among them; a
+file that breaks that, is not UTF-8, is too large or is a symlink is skipped; files go in id order and a lead's first group wins. The
+folder is listed again only when it changes and each file is read again only when its modification time or size changes. The structure
+folder is found as `agentgraph/paths.py` finds it: `ctx.options.structure`; else the personal folder (`$AGENTGRAPH_PERSONAL` when it is a
+folder, else `agentgraph-personal/` in the config folder) when it has a `structure/`; else `orchestration/structure` in the config folder
+(the checkout the install puts there). The config folder is the mode file's. A lead also needs the permission to start its members:
+`agentgraph team add|members|remove` and the page do that in the preset file (`agentgraph team sync-permissions` on its own).
+
 **Applies at once.** The file is checked with one `stat` per turn (modification time and size) and read again only when that changes, so a
 switch made in the page applies on the very next turn, with no restart of OpenCode.
 
@@ -34,7 +51,7 @@ each leaves the prompt as it was. Only the exact value `"auto"` turns auto on.
 **Where the file is.** `ctx.options.file`, else `$AGENTGRAPH_MODE_FILE`, else `~/.config/opencode/agentgraph-mode.json` (the same default as
 `agentgraph/mode.py`).
 
-**Turn off:** `AGENTGRAPH_MODE_PLUGIN=off` in the environment (checked on every turn; it turns off the seat line too), or set the mode to ask (the seat line stays), or remove the folder.
+**Turn off:** `AGENTGRAPH_MODE_PLUGIN=off` in the environment (checked on every turn; it turns off the seat line and the group block too), or set the mode to ask (the seat line and the group block stay), or remove the folder.
 
 **Install:** copy this folder to `~/.config/opencode/plugins/agentgraph-mode/` and restart OpenCode (once; later switches need no restart).
 **Remove:** delete that folder and restart OpenCode.

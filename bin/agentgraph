@@ -13,7 +13,8 @@
 #   agentgraph flow add A B [C ...] add a path (flow text ID / flow name ID [NAME] / flow command ID --on|--off /
 #                                   flow prompt ID --goal-file F|- / flow remove ID; --structure DIR, --commands DIR)
 #   agentgraph structure teams      the groups: agents that report to one lead (team add LEAD MEMBER ... / team members ID MEMBER ... /
-#                                   team text ID --text-file F|- / team remove ID; --structure DIR)
+#                                   team text ID --text-file F|- / team remove ID / team sync-permissions; --structure DIR,
+#                                   --config F: let each lead start its members in the preset file)
 #   agentgraph skills show AGENT    an agent's skills (skills add|remove AGENT SKILL, skills all AGENT; --json, --config ...)
 #   agentgraph agent list           the agents in the presets and agent files (agent add NAME --model M ... | --copy-of A, agent remove NAME,
 #                                   agent rename NAME TO, agent restore RECORD; --config, --map, --backups, --structure, --commands)

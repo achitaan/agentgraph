@@ -12,9 +12,10 @@ is the lead's name (a name that is not a plain id is made into one):
     members: impl-openai, impl-claude
 
     impl-openai and impl-claude report to reviewer. reviewer is their VP: it owns
-    this team, evaluates each result as it returns and sends the next or rework
-    tasks at once until the work is settled, then sends one verified report to
-    orchestrator.
+    this team as the orchestrator of the group's own chat, hands the group's work
+    to these members only, evaluates each result as it returns and sends the next
+    or rework tasks at once until the work is settled, then sends one verified
+    report to orchestrator.
 
 The text after the blank line is the instruction, free text the user can edit;
 it is generated from a template (never a model) until then. `add` writes a
@@ -24,7 +25,17 @@ instruction is written again, an edited one is kept) and `remove` deletes the
 file, and the `teams/` folder once it is empty. Every write replaces a whole
 file atomically under a lock, inside `teams/` only, and never through a symlink.
 A council seat stands for its council. `problems` is the rule `agentgraph check`
-will enforce on a task graph. Command: `python3 -m agentgraph.teams list|add|text|members|remove`;
+will enforce on a task graph: the main chat hands a group's work to its lead only.
+
+The lead is the orchestrator of the group's own chat, the way `council` runs its
+seats: the mode plugin (`mode-plugin/`) tells it at run time which group it
+leads, its members and the group's instruction, and `sync_permissions` lets it
+start exactly its members (`setups.sync_team_permissions`: its `permission.task`
+in each preset becomes deny-all plus its members; an agent that leads no group
+any more gets its old value back). The command's add, members and remove do
+that for the orchestration's own structure folder and preset file (or for the
+preset file `--config` names); `sync-permissions` does it on its own.
+Command: `python3 -m agentgraph.teams list|add|text|members|remove|sync-permissions`;
 exits 0 on success, 1 when the request is refused, 2 on a usage error.
 
 Agents are listed here from the structure folder itself (not through
@@ -62,18 +73,33 @@ class TeamError(StructureError):
 
 # --- the instruction made from a team -----------------------------------------------------------
 
-_OWNS = ("it owns this team, evaluates each result as it returns and sends the next or rework tasks at once "
-         "until the work is settled, then sends one verified report to")
+_OWNS = ("it owns this team as the orchestrator of the group's own chat, hands the group's work to these members "
+         "only, evaluates each result as it returns and sends the next or rework tasks at once until the work is "
+         "settled, then sends one verified report to")
+# what the template said before the lead became the orchestrator of the group's own chat: a text still saying exactly
+# this is generated too, so a change of the members writes it again in the new words
+_OWNS_BEFORE = ("it owns this team, evaluates each result as it returns and sends the next or rework tasks at once "
+                "until the work is settled, then sends one verified report to")
+
+
+def _text(lead: str, members: list[str], hub: str, owns: str) -> str:
+    if len(members) == 1:
+        return f"{members[0]} reports to {lead}. {lead} is its VP: {owns} {hub}."
+    names = ", ".join(members[:-1]) + " and " + members[-1] if members else ""
+    return f"{names} report to {lead}. {lead} is their VP: {owns} {hub}."
 
 
 def team_text(lead: str, members: list[str], hub: str = "orchestrator") -> str:
-    """B, C and D report to A. A is their VP: it owns this team, evaluates each result as it returns and sends the
-    next or rework tasks at once until the work is settled, then sends one verified report to the hub.
-    (One member: B reports to A. A is its VP: it owns this team, evaluates each result ...)"""
-    if len(members) == 1:
-        return f"{members[0]} reports to {lead}. {lead} is its VP: {_OWNS} {hub}."
-    names = ", ".join(members[:-1]) + " and " + members[-1] if members else ""
-    return f"{names} report to {lead}. {lead} is their VP: {_OWNS} {hub}."
+    """B, C and D report to A. A is their VP: it owns this team as the orchestrator of the group's own chat, hands the
+    group's work to these members only, evaluates each result as it returns and sends the next or rework tasks at once
+    until the work is settled, then sends one verified report to the hub.
+    (One member: B reports to A. A is its VP: it owns this team as ...)"""
+    return _text(lead, members, hub, _OWNS)
+
+
+def is_generated(text: str, lead: str, members: list[str], hub: str = "orchestrator") -> bool:
+    """Whether `text` is the instruction the template makes for this team (in today's words or the earlier ones)."""
+    return text in (team_text(lead, members, hub), _text(lead, members, hub, _OWNS_BEFORE))
 
 
 # --- the agents of a structure folder -----------------------------------------------------------
@@ -241,7 +267,7 @@ def _team_dict(team_id: str, lead: str, members: list[str], text: str, hub: str,
     """A team as read; `rev` is the hash of its file's bytes (agentfiles.rev), which a write takes as `expect`."""
     from .revision import rev
     return {"id": team_id, "lead": lead, "members": list(members), "text": text,
-            "generated": text == team_text(lead, members, hub), "rev": rev(data)}
+            "generated": is_generated(text, lead, members, hub), "rev": rev(data)}
 
 
 def _load(root: Path, shape: dict) -> tuple[list[dict], list[str]]:
@@ -516,6 +542,15 @@ def remove(team_id, structure_dir: Path | None = None, *, expect: str | None = N
         return gone
 
 
+def sync_permissions(structure_dir: Path | None = None, **config_paths) -> dict:
+    """Let each group's lead start exactly its members, and give an agent that leads no group any more its old
+    permission back (`setups.sync_team_permissions` on the groups read here; `config_paths`: `config`, `backups`).
+    Raises setups.SetupError, or TeamError when there is no structure folder (never "no groups", which would give
+    every lead its old permission back)."""
+    from . import setups  # setups imports the structure modules; only this step needs it
+    return setups.sync_team_permissions(read_teams(structure_dir)[0], **config_paths)
+
+
 # --- the validator rule -------------------------------------------------------------------------
 
 def _get(item, key, default=None):
@@ -634,11 +669,19 @@ def main(argv: list[str] | None = None) -> int:
     setting.add_argument("members", nargs="*", metavar="MEMBER")
     removing = commands.add_parser("remove", help="remove team ID", allow_abbrev=False)
     removing.add_argument("id", metavar="ID")
-    for command in (listed, adding, text, setting, removing):
+    syncing = commands.add_parser("sync-permissions", help="let each lead start exactly its members (in the preset "
+                                                           "file) and give a former lead its old permission back",
+                                  allow_abbrev=False)
+    for command in (listed, adding, text, setting, removing, syncing):
         command.add_argument("--structure", type=Path, metavar="DIR", default=argparse.SUPPRESS,
                              help="structure folder (default: the orchestration's own)")
-    for command in (adding, text, setting, removing):
+    for command in (adding, text, setting, removing, syncing):
         command.add_argument("--json", action="store_true", help="print the team and the list as JSON")
+    for command in (adding, setting, removing, syncing):
+        command.add_argument("--config", type=Path, metavar="F", help="the preset file whose leads may start their "
+                             "members (default: OpenCode's own, and only with the orchestration's own structure folder)")
+        command.add_argument("--backups", type=Path, metavar="DIR", help="where that file's backups and undo records "
+                             "go (default: beside --config, else OpenCode's own)")
     for command in (text, setting, removing):
         command.add_argument("--expect", metavar="REV", help="refuse, changing nothing, unless the team's rev is REV "
                                                              "(the rev the caller last read)")
@@ -658,8 +701,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "members":
             result, notes = set_members(args.id, args.members, args.structure, expect=args.expect)
             listing = teams(args.structure)
-        else:
+        elif args.command == "remove":
             result = remove(args.id, args.structure, expect=args.expect)
+            listing = teams(args.structure)
+        else:
             listing = teams(args.structure)
     except (StructureError, OSError) as exc:
         current = exc.rev if isinstance(exc, StaleError) else None
@@ -669,8 +714,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"agentgraph teams: {exc}" + (f" (rev now {current})" if current is not None else ""),
                   file=sys.stderr)
         return 1
+    synced = None
+    # The groups of the orchestration's own structure folder go with OpenCode's own preset file; a folder named with
+    # --structure (a copy, a test) changes a preset file only when --config names one.
+    if args.command == "sync-permissions" or (args.command in ("add", "members", "remove")
+                                              and (args.config is not None or args.structure is None)):
+        from .skillset import SkillsetError  # setups.SetupError is one
+        backups = args.backups or (args.config.parent / "backups" if args.config is not None else None)
+        try:
+            synced = sync_permissions(args.structure, config=args.config, backups=backups)
+            notes.extend(synced["notes"])
+        except (SkillsetError, StructureError, OSError) as exc:  # the group change itself stands
+            if args.command == "sync-permissions":
+                if getattr(args, "json", False):
+                    print(json.dumps({"error": str(exc)}))
+                else:
+                    print(f"agentgraph teams: {exc}", file=sys.stderr)
+                return 1
+            notes.append(f"the leads' permission to start their members was not changed: {exc}")
+    permissions = ({"permissions": {key: synced[key] for key in ("changed", "leads", "reverted", "record")}}
+                   if synced is not None else {})
     if getattr(args, "json", False):
-        print(json.dumps({**({"team": result} if result else {}), "teams": listing, **({"notes": notes} if notes else {})}))
+        print(json.dumps({**({"team": result} if result else {}), "teams": listing, **permissions,
+                          **({"notes": notes} if notes else {})}))
         return 0
     for note in notes:
         print(note)
@@ -682,8 +748,10 @@ def main(argv: list[str] | None = None) -> int:
         print("changed the instruction of team " + _show(result), end="")
     elif args.command == "members":
         print("changed the members of team " + _show(result), end="")
-    else:
+    elif args.command == "remove":
         print(f"removed team {args.id}")
+    if synced is not None and (synced["changed"] or args.command == "sync-permissions"):
+        print(synced["message"] + (f" Undo: agentgraph preset restore {synced['record']}" if synced["record"] else ""))
     return 0
 
 

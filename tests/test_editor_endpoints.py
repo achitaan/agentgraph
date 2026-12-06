@@ -306,6 +306,12 @@ class TeamEndpoint(Served):
         changed = self.ok("/api/structure/team", {"op": "members", "id": "reviewer",
                                                   "members": ["impl-openai", "impl-claude"]})
         self.assertEqual(changed["team"]["members"], ["impl-openai", "impl-claude"])
+        # the lead may start exactly its members, in the server's own (scratch) preset file
+        self.assertIn("permissions", changed)
+        doc = json.loads(self.config.read_bytes())
+        if "reviewer" in doc["presets"][doc["preset"]]:
+            self.assertEqual(doc["presets"][doc["preset"]]["reviewer"]["permission"]["task"],
+                             {"*": "deny", "impl-openai": "allow", "impl-claude": "allow"})
         self.ok("/api/structure/team", {"op": "text", "id": "reviewer", "text": "Reconcile both."})
         gone = self.ok("/api/structure/team", {"op": "remove", "id": "reviewer"})
         self.assertEqual(gone["teams"], [])

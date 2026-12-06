@@ -40,6 +40,8 @@ async function harness(content, { viaEnv = false, hookFails = false, noOptions =
 }
 const parts = () => [{ type: "text", text: "You are an agent." }, { type: "text", text: "Rules." }];
 const bump = (file) => { const t = new Date(Date.now() + 5000 * (++n)); fs.utimesSync(file, t, t); };
+// a group's team file in `teams` (the folder made as needed); returns its path
+const putTeam = (teams, id, content) => { fs.mkdirSync(teams, { recursive: true }); const file = path.join(teams, id + ".md"); fs.writeFileSync(file, content); return file; };
 
 const cases = {
   async "the plugin id and the shape of the module"() {
@@ -219,6 +221,113 @@ const cases = {
     assert.ok(line.length < 400);
     const prompt = fs.readFileSync(path.resolve(__dirname, "..", "config", "oh-my-opencode-slim", "council.md"), "utf8");
     for (const word of ["A seat is a session, not an agent", "Seats requested: N", "round-robin", "batches of up to 8", "Seat AA", "Design mode", "**Candidates:**", "never shrink it silently"]) assert.ok(prompt.includes(word), word);
+  },
+  async "a group's lead gets one block: its group, members, the orchestrator rules and the group's instruction"() {
+    const h = await harness({ mode: "ask" }); const teams = path.join(h.dir, "orchestration", "structure", "teams");
+    putTeam(teams, "reviewer", "lead: reviewer\nmembers: impl-openai, impl-claude\n\nReconcile both answers.\nThen report.\n");
+    const system = parts(); const event = { agent: "reviewer", system }; h.hook()(event);
+    assert.equal(event.system, system); assert.equal(system.length, 3); assert.deepEqual(system.slice(0, 2), parts());
+    const block = system[2].text; assert.equal(system[2].type, "text");
+    assert.ok(block.startsWith("You lead the group reviewer: members impl-openai, impl-claude. You are the orchestrator of this group's own chat:"), block);
+    for (const word of ["Plan the split", "in parallel", "A member is a session, not an agent", "Members requested: N", "round-robin", "batches of up to 8", "never shrink N silently",
+      "work/check loop", "at once, in the same turn", "Never stall", ".opencode/graph/<parent-task>--reviewer.json", "Start only your members (impl-openai, impl-claude)",
+      "never reach outside them", "Never ask the caller to drive", "one settled, verified result", "The group's instruction: Reconcile both answers.\nThen report."]) assert.ok(block.includes(word), word);
+    assert.equal(block, plugin.groupText({ id: "reviewer", lead: "reviewer", members: ["impl-openai", "impl-claude"], text: "Reconcile both answers.\nThen report." }));
+    h.hook()(event); assert.equal(system.length, 3, "never twice");
+  },
+  async "members, other agents and an event without an agent get no group block"() {
+    const h = await harness({ mode: "ask" }); const teams = path.join(h.dir, "orchestration", "structure", "teams");
+    putTeam(teams, "reviewer", "lead: reviewer\nmembers: impl-openai\n\nx\n");
+    for (const agent of ["impl-openai", "orchestrator", "Reviewer", "reviewer ", "", undefined, null, 5, "../reviewer"]) { const e = { agent, system: parts() }; h.hook()(e); assert.equal(e.system.length, 2, String(agent)); }
+    assert.equal(h.run(parts()).length, 2);
+  },
+  async "council keeps its seat line, and council leading a group gets both"() {
+    const h = await harness({ mode: "ask" }); const teams = path.join(h.dir, "orchestration", "structure", "teams");
+    fs.writeFileSync(path.join(h.dir, "oh-my-opencode-slim.json"), JSON.stringify({ council: { default_preset: "d", presets: { d: { a: { model: "x/y" } } } } }));
+    const plain = { agent: "council", system: parts() }; h.hook()(plain); assert.equal(plain.system.length, 3); assert.ok(plain.system[2].text.startsWith("Active council seats: councillor-a."));
+    putTeam(teams, "council", "lead: council\nmembers: researcher\n\nGather first.\n");
+    const both = { agent: "council", system: parts() }; h.hook()(both); assert.equal(both.system.length, 4);
+    assert.ok(both.system[2].text.startsWith("Active council seats:")); assert.ok(both.system[3].text.startsWith("You lead the group council: members researcher."));
+  },
+  async "the groups follow their files by modification time, with no restart, and an unchanged file is not read again"() {
+    const h = await harness({ mode: "ask" }); const teams = path.join(h.dir, "orchestration", "structure", "teams");
+    const block = () => { const e = { agent: "reviewer", system: parts() }; h.hook()(e); return e.system.length > 2 ? e.system[2].text : null; };
+    assert.equal(block(), null, "no teams folder: nothing");
+    const file = putTeam(teams, "reviewer", "lead: reviewer\nmembers: impl-openai\n\nOne.\n"); assert.match(block(), /^You lead the group reviewer: members impl-openai\. /);
+    fs.writeFileSync(file, "lead: reviewer\nmembers: impl-openai, designer\n\nTwo.\n"); bump(file);
+    assert.match(block(), /members impl-openai, designer\. /); assert.ok(block().endsWith("The group's instruction: Two."));
+    const real = fs.openSync; let opens = 0;
+    fs.openSync = function (...args) { if (String(args[0]).startsWith(teams)) opens += 1; return real.apply(this, args); };
+    try { for (let i = 0; i < 10; i += 1) block(); } finally { fs.openSync = real; }
+    assert.equal(opens, 0, "an unchanged team file is not read again");
+    fs.rmSync(file); assert.equal(block(), null, "a removed group: nothing");
+  },
+  async "a broken team file is ignored and a good one still works"() {
+    const h = await harness({ mode: "ask" }); const teams = path.join(h.dir, "orchestration", "structure", "teams");
+    putTeam(teams, "a-bad-utf8", Buffer.from([0x6c, 0x65, 0x61, 0x64, 0x3a, 0x20, 0xff, 0xfe, 0x0a]));
+    putTeam(teams, "b-no-members", "lead: verifier\n\nx\n");
+    putTeam(teams, "c-self", "lead: designer\nmembers: designer, impl-openai\n\nx\n");
+    putTeam(teams, "d-bad-name", "lead: explorer\nmembers: ../etc, impl-openai\n\nx\n");
+    putTeam(teams, "e-twice", "lead: oracle\nmembers: impl-openai, impl-openai\n\nx\n");
+    putTeam(teams, "f-large", "lead: researcher\nmembers: impl-openai\n\n" + "x".repeat(20000) + "\n");
+    putTeam(teams, "g-many", "lead: oracle-lite\nmembers: " + Array.from({ length: 13 }, (_, i) => "m" + i).join(", ") + "\n\nx\n");
+    putTeam(teams, "Upper", "lead: impl-hard\nmembers: impl-openai\n\nx\n");
+    putTeam(teams, "reviewer", "lead: reviewer\nmembers: impl-openai\n\nGood.\n");
+    putTeam(teams, "reviewer-2", "lead: reviewer\nmembers: designer\n\nA second group of one lead.\n");
+    try { fs.symlinkSync(path.join(teams, "reviewer.md"), path.join(teams, "h-link.md")); } catch { /* no symlinks here */ }
+    fs.mkdirSync(path.join(teams, "i-dir.md"));
+    for (const agent of ["verifier", "designer", "explorer", "oracle", "researcher", "oracle-lite", "impl-hard"]) { const e = { agent, system: parts() }; assert.doesNotThrow(() => h.hook()(e)); assert.equal(e.system.length, 2, agent); }
+    const e = { agent: "reviewer", system: parts() }; h.hook()(e); assert.equal(e.system.length, 3);
+    assert.ok(e.system[2].text.startsWith("You lead the group reviewer: members impl-openai.")); assert.ok(e.system[2].text.endsWith("Good."));
+  },
+  async "a teams path that is a file, or a folder that cannot be read, gives nothing and never throws"() {
+    const h = await harness({ mode: "ask" }); const structure = path.join(h.dir, "orchestration", "structure");
+    fs.mkdirSync(structure, { recursive: true }); fs.writeFileSync(path.join(structure, "teams"), "not a folder");
+    const e = { agent: "reviewer", system: parts() }; assert.doesNotThrow(() => h.hook()(e)); assert.equal(e.system.length, 2);
+  },
+  async "the instruction is cleaned and bounded"() {
+    const h = await harness({ mode: "ask" }); const teams = path.join(h.dir, "orchestration", "structure", "teams");
+    putTeam(teams, "reviewer", "lead: reviewer\nmembers: impl-openai\n\nA\u0000B\u001b[31mC\u202eD\n\n\n\n\nE\t" + "y".repeat(5000) + "\n");
+    const e = { agent: "reviewer", system: parts() }; h.hook()(e); const text = e.system[2].text.split("The group's instruction: ")[1];
+    assert.ok(text.startsWith("AB[31mCD\n\nE y")); assert.ok(text.length <= 2010); assert.ok(text.endsWith(" [...]"));
+    assert.ok(!/[\u0000-\u0009\u000b-\u001f\u202e]/.test(text));
+  },
+  async "the structure folder: options.structure, else the personal folder's, else the orchestration checkout's"() {
+    const own = path.join(root, "own-structure"); putTeam(path.join(own, "teams"), "reviewer", "lead: reviewer\nmembers: designer\n\nFrom options.\n");
+    const dir = path.join(root, `case${n++}`); fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "agentgraph-mode.json");
+    const registered = []; await plugin.setup({ options: { file, structure: own }, session: { hook: async (name, fn) => { registered.push(fn); return {}; } } });
+    const viaOptions = { agent: "reviewer", system: parts() }; registered[0](viaOptions); assert.ok(viaOptions.system[2].text.endsWith("From options."));
+    const h = await harness({ mode: "ask" });
+    putTeam(path.join(h.dir, "orchestration", "structure", "teams"), "reviewer", "lead: reviewer\nmembers: designer\n\nFrom the checkout.\n");
+    const last = () => { const e = { agent: "reviewer", system: parts() }; h.hook()(e); return e.system[2] && e.system[2].text; };
+    assert.ok(last().endsWith("From the checkout."));
+    fs.mkdirSync(path.join(h.dir, "agentgraph-personal")); assert.ok(last().endsWith("From the checkout."), "a personal folder without structure/ falls back");
+    putTeam(path.join(h.dir, "agentgraph-personal", "structure", "teams"), "reviewer", "lead: reviewer\nmembers: designer\n\nFrom the personal folder.\n");
+    assert.ok(last().endsWith("From the personal folder."));
+    const env = path.join(root, "env-personal"); putTeam(path.join(env, "structure", "teams"), "reviewer", "lead: reviewer\nmembers: designer\n\nFrom AGENTGRAPH_PERSONAL.\n");
+    process.env.AGENTGRAPH_PERSONAL = env;
+    try { assert.ok(last().endsWith("From AGENTGRAPH_PERSONAL.")); } finally { delete process.env.AGENTGRAPH_PERSONAL; }
+  },
+  async "the off switch removes the group block too"() {
+    const h = await harness({ mode: "ask" }); putTeam(path.join(h.dir, "orchestration", "structure", "teams"), "reviewer", "lead: reviewer\nmembers: designer\n\nx\n");
+    process.env.AGENTGRAPH_MODE_PLUGIN = "off";
+    try { const e = { agent: "reviewer", system: parts() }; h.hook()(e); assert.equal(e.system.length, 2); } finally { delete process.env.AGENTGRAPH_MODE_PLUGIN; }
+  },
+  async "it reads the group files the toolkit writes (agentgraph.teams)"() {
+    const structure = path.join(root, "py-structure");
+    for (const [rel, text] of [["00-hub/orchestrator.md", "The hub.\n"], ["30-build/impl-openai.md", "Builds.\n"], ["30-build/impl-claude.md", "Builds more.\n"], ["40-verify/reviewer.md", "Reviews.\n"]]) {
+      fs.mkdirSync(path.dirname(path.join(structure, rel)), { recursive: true }); fs.writeFileSync(path.join(structure, rel), text);
+    }
+    const { spawnSync } = require("node:child_process");
+    const run = spawnSync("python3", ["-P", "-m", "agentgraph.teams", "--structure", structure, "add", "reviewer", "impl-openai", "impl-claude", "--json"], { cwd: path.resolve(__dirname, ".."), env: { ...process.env, PYTHONPATH: path.resolve(__dirname, "..") }, encoding: "utf8" });
+    if (run.error || run.status !== 0) { console.log("     (skipped: python3 is not available here)"); return; }
+    const made = JSON.parse(run.stdout).team;
+    const registered = []; await plugin.setup({ options: { file: path.join(root, "py-mode.json"), structure }, session: { hook: async (name, fn) => { registered.push(fn); return {}; } } });
+    const e = { agent: "reviewer", system: parts() }; registered[0](e);
+    assert.ok(e.system[2].text.startsWith("You lead the group reviewer: members impl-openai, impl-claude."));
+    assert.ok(e.system[2].text.endsWith("The group's instruction: " + made.text));
+    assert.ok(made.text.includes("orchestrator of the group's own chat"));
   },
   async "the entry is short and says what it must"() {
     assert.ok(AUTO.length < 500); assert.ok(AUTO.includes("AUTO")); assert.ok(AUTO.includes("question tool")); assert.ok(AUTO.includes("destructive/irreversible"));

@@ -4,6 +4,8 @@ default, and `model set AGENT provider/model[#variant] [--preset P]` changes one
 only that text of the preset file, in place, and `preset restore RECORD` undoes it. A council seat (`councillor-KEY`, a key of
 `council.presets.<preset>`) is named after its model: `model set councillor-KEY M` renames the seat to M's short name
 (`seat_slug`), `council add M [--prompt TEXT]` adds one and `council remove SEAT` removes one (the last one stays).
+`sync_team_permissions` lets each group's lead start exactly its members (its `permission.task`, in place, undoable the
+same way; `agentgraph team sync-permissions`, and the group writes, call it).
 
 **The preset.** The plugin reads one top-level string, `preset`, in `~/.config/opencode/oh-my-opencode-slim.json`
 (the name of one entry of its `presets`) when OpenCode starts. `preset switch NAME` changes only that string, in
@@ -1381,6 +1383,192 @@ def council_seat_remove(seat, *, preset=None, **paths) -> dict:
         saved = _write_config(w, text, mode, new_text, dirs)
     return {"ok": True, "removed": SEAT_PREFIX + key, "preset": target, "seats": _seat_names_of(new_group),
             "record": saved["record"], "message": f"Removed {SEAT_PREFIX}{key}. " + PRESET_MESSAGE}
+
+
+# --- a group's lead may start its members ---------------------------------------------------------------------------
+#
+# A group's lead is the orchestrator of the group's own chat, so it must be able to start its members: in every preset
+# that has an entry for the lead, its `permission.task` becomes {"*": "deny", <the allows it had>, <member>: "allow"}.
+# What each lead's `task` was before the toolkit first changed it is kept beside the preset file
+# (TEAM_STATE_NAME: {"version": 1, "presets": {preset: {lead: {"permission": had one, "task": had one, "value": the
+# old value, "applied": the value set}}}}); when the agent leads no group any more its old value goes back, unless the
+# value was changed by hand since (then it is left as it is). The preset file is edited in place, with a dated backup
+# and an undo record (`preset restore RECORD` puts it back byte for byte), like every other preset write.
+
+TEAM_STATE_NAME = "agentgraph-team-permissions.json"
+TEAM_STATE_LIMIT = 1024 * 1024
+TEAM_MESSAGE = "A group lead's permission to start its members applies at the next start of OpenCode."
+_LEAD_NAME = re.compile(names.AGENT_PATTERN)
+
+
+def _team_state_path(w: Where) -> Path:
+    return w.config.parent / TEAM_STATE_NAME
+
+
+def _read_team_state(path: Path) -> dict:
+    """{preset: {lead: entry}} from the state file; {} when there is none. SetupError when it is damaged."""
+    if not os.path.lexists(path):
+        return {}
+    text, _ = skillset._read(path, "the group permission record")
+    if len(text) > TEAM_STATE_LIMIT:
+        raise SetupError("the group permission record is too large; nothing was changed")
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise SetupError(f"the group permission record ({TEAM_STATE_NAME}) is damaged; nothing was changed") from exc
+    presets = doc.get("presets") if isinstance(doc, dict) and doc.get("version") == 1 else None
+    entry_ok = (lambda e: isinstance(e, dict) and isinstance(e.get("permission"), bool)
+                and isinstance(e.get("task"), bool) and "applied" in e)
+    if not isinstance(presets, dict) or not all(
+            isinstance(leads, dict) and all(isinstance(lead, str) and entry_ok(e) for lead, e in leads.items())
+            for leads in presets.values()):
+        raise SetupError(f"the group permission record ({TEAM_STATE_NAME}) is damaged; nothing was changed")
+    return presets
+
+
+def _write_team_state(path: Path, presets: dict) -> None:
+    """Replace the state file whole (or remove it when nothing is kept), staged beside it and renamed."""
+    kept = {name: leads for name, leads in presets.items() if leads}
+    if not kept:
+        if os.path.lexists(path):
+            osfs.unlink(path)
+        return
+    data = (json.dumps({"version": 1, "presets": kept}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        _write_file(temporary, data)
+        osfs.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def _lead_task(original: dict, members: list) -> dict:
+    """The `task` permission of a lead: deny by default, keep the patterns it allowed, allow each member."""
+    value = {"*": "deny"}
+    if original["task"] and isinstance(original.get("value"), dict):
+        value.update({key: "allow" for key, rule in original["value"].items() if key != "*" and rule == "allow"})
+    value.update({member: "allow" for member in members})
+    return value
+
+
+def _set_task(text: str, base: tuple, value) -> str:
+    """`text` with `permission.task` of the agent entry at `base` set to `value` (one line of JSON)."""
+    spans, members = skillset._spans(text)
+    permission, task = (*base, "permission"), (*base, "permission", "task")
+    if task in spans:
+        start, end = spans[task]
+        return text[:start] + json.dumps(value) + text[end:]
+    if permission in spans:
+        if permission not in members:
+            raise SetupError(f"{base[-1]}'s permission in preset {base[1]} is not an object; edit it by hand")
+        if members[permission]:
+            return _insert_member(text, permission, "task", json.dumps(value))
+        start, end = spans[permission]
+        return text[:start] + json.dumps({"task": value}) + text[end:]
+    return _insert_member(text, base, "permission", json.dumps({"task": value}))
+
+
+def _unset_task(text: str, base: tuple, original: dict) -> str:
+    """`text` with the agent's `permission.task` as it was before the toolkit changed it."""
+    if original["task"]:
+        return _set_task(text, base, original.get("value"))
+    if original["permission"]:
+        return _remove_member(text, (*base, "permission", "task"))
+    return _remove_member(text, (*base, "permission"))
+
+
+def _team_leads(groups) -> dict:
+    """{lead: [members]} of a list of groups (`{"lead", "members"}`); names that are not agent names are dropped."""
+    leads: dict = {}
+    for group in groups if isinstance(groups, (list, tuple)) else []:
+        lead = group.get("lead") if isinstance(group, dict) else None
+        members = group.get("members") if isinstance(group, dict) else None
+        if not isinstance(lead, str) or not _LEAD_NAME.fullmatch(lead) or not isinstance(members, list):
+            continue
+        names_ = [m for m in members if isinstance(m, str) and _LEAD_NAME.fullmatch(m) and m != lead]
+        if names_ and lead not in leads:
+            leads[lead] = list(dict.fromkeys(names_))
+    return leads
+
+
+def sync_team_permissions(groups, **paths) -> dict:
+    """Make each group's lead able to start exactly its members (and the patterns it already allowed), and give an
+    agent that leads no group any more its old `task` permission back. `groups`: the groups as `teams.teams()` lists
+    them. Returns {"changed", "leads": {lead: [presets]}, "reverted": {agent: [presets]}, "notes", "record", "message"};
+    `record` (None when nothing changed) undoes the preset file's change with `preset restore`. SetupError when refused,
+    nothing written."""
+    w = _where(paths)
+    leads = _team_leads(groups)
+    notes: list = []
+    with skillset._locked(w.config) as dirs:
+        text, mode, obj = _config(w)
+        state_path = _team_state_path(w)
+        state = _read_team_state(state_path)
+        new_state = copy.deepcopy(state)
+        new_text, expected = text, copy.deepcopy(obj)
+        set_in: dict = {}
+        reverted: dict = {}
+        for preset, entries in obj["presets"].items():
+            held = new_state.setdefault(preset, {})
+            for lead, members in leads.items():
+                entry = entries.get(lead)
+                if not isinstance(entry, dict):
+                    continue
+                permission = entry.get("permission")
+                if "permission" in entry and not isinstance(permission, dict):
+                    notes.append(f"{lead}'s permission in preset {preset} is not an object; it was left as it is")
+                    continue
+                current = permission.get("task") if isinstance(permission, dict) else None
+                has_task = isinstance(permission, dict) and "task" in permission
+                if lead not in held:
+                    held[lead] = {"permission": isinstance(permission, dict), "task": has_task,
+                                  **({"value": copy.deepcopy(current)} if has_task else {}), "applied": None}
+                value = _lead_task(held[lead], members)
+                held[lead]["applied"] = value
+                if not has_task or current != value:
+                    new_text = _set_task(new_text, ("presets", preset, lead), value)
+                    expected["presets"][preset][lead].setdefault("permission", {})["task"] = value
+                    set_in.setdefault(lead, []).append(preset)
+            for agent in [name for name in held if name not in leads]:
+                original = held.pop(agent)
+                entry = entries.get(agent)
+                if not isinstance(entry, dict):
+                    continue  # the agent is no longer in this preset: nothing to give back
+                permission = entry.get("permission")
+                if not isinstance(permission, dict) or permission.get("task") != original["applied"]:
+                    notes.append(f"{agent} leads no group any more, but its task permission in preset {preset} was "
+                                 "changed by hand; it was left as it is")
+                    continue
+                new_text = _unset_task(new_text, ("presets", preset, agent), original)
+                target = expected["presets"][preset][agent]
+                if original["task"]:
+                    target["permission"]["task"] = copy.deepcopy(original.get("value"))
+                elif original["permission"]:
+                    del target["permission"]["task"]
+                else:
+                    del target["permission"]
+                reverted.setdefault(agent, []).append(preset)
+        for preset in [name for name in new_state if name not in obj["presets"]]:
+            del new_state[preset]
+        for lead in leads:
+            if not any(isinstance(entries.get(lead), dict) for entries in obj["presets"].values()):
+                notes.append(f"{lead} is in no preset: its own agent file decides which agents it may start")
+        if new_text != text and skillset._parse(new_text) != expected:
+            raise SetupError("permission edit proof failed: unrelated data changed; nothing was written")
+        clean = {name: held for name, held in new_state.items() if held}
+        record = None
+        if clean != {name: held for name, held in state.items() if held}:
+            _write_team_state(state_path, clean)
+        if new_text != text:
+            try:
+                record = _write_config(w, text, mode, new_text, dirs)["record"]
+            except BaseException:
+                _write_team_state(state_path, state)
+                raise
+    changed = record is not None
+    return {"changed": changed, "leads": set_in, "reverted": reverted, "notes": notes, "record": record,
+            "message": TEAM_MESSAGE if changed else "Every group lead may already start its members."}
 
 
 # --- the snapshot -------------------------------------------------------------------------------------------------
