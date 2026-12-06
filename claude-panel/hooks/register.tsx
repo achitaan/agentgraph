@@ -6015,6 +6015,7 @@ export const register: Register = (on, options) => {
       }
     }
     // A manager of a team starts with its team in its brief: it is the orchestrator of its own chat.
+    const origPrompt = a.prompt
     if (got === undefined) {
       const lead = await leadBrief($, a).catch(() => '')
       if (lead) a = { ...a, prompt: `${a.prompt}\n\n---\n${lead}` }
@@ -6022,14 +6023,14 @@ export const register: Register = (on, options) => {
     got ??= await next(a)
     // What it was asked, for a check: an implementer's always runs, any other subagent's when the person turns it on on its card.
     if (got.agentId && typeof a.subagentType === 'string' && a.subagentType !== '') keep(types, got.agentId, a.subagentType, LOOP_KEPT)
-    if (got.agentId) keep(tasks, got.agentId, { prompt: a.prompt, call: a.tool_use_id, ...(typeof a.model === 'string' && a.model !== '' ? { model: a.model } : {}) }, LOOP_KEPT)
+    if (got.agentId) keep(tasks, got.agentId, { prompt: origPrompt, call: a.tool_use_id, ...(typeof a.model === 'string' && a.model !== '' ? { model: a.model } : {}) }, LOOP_KEPT)
     // A coding subagent started after "Use for new subagents" has this session's default as its own loop.
     if (got.agentId && loopDefault && IMPL_TYPES.has(a.subagentType)) keep(loopSets, got.agentId, { ...loopDefault }, LOOP_KEPT)
     try {
       const isFork = a.fork === true || a.subagentType === 'fork'
       const at = Number(await $.clock.now().catch(() => 0)) || 0
-      const label = oneLine(a.description || a.prompt || '', 40)
-      const brief = oneLine(a.prompt || '', 600)
+      const label = oneLine(a.description || origPrompt || '', 40)
+      const brief = oneLine(origPrompt || '', 600)
       const id = got.agentId
       if (isFork && !a.tool_use_id) {
         if (id) sides.set(id, { id, label: label || 'side chat', at, busy: true, doneAt: 0, brief })
