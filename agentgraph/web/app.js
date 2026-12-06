@@ -3449,7 +3449,7 @@
         // Opened again while a save of it is out: saving too, so a Save here waits for that answer and its rev.
         if (view.out?.dataset.saving === 'true') box.dataset.saving = 'true';
         box.rows = 12; box.spellcheck = false; box.setAttribute('aria-label', 'Text of ' + artifact + ' from ' + node); box.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
-        const row = el('div', 'ag-route-actions'), state = el('p', 'ag-route-state', view.note || (view.draft != null ? 'Changed' : 'Saved')), save = el('button', 'ag-text-button', 'Save');
+        const row = el('div', 'ag-route-actions'), state = el('p', 'ag-route-state', view.note || (view.draft != null ? 'Changed' : 'Saved')), save = el('button', 'ag-text-button ag-btn-primary', 'Save');
         state.dataset.outputState = view.noteKind || (view.draft != null ? 'unsaved' : 'saved'); state.setAttribute('aria-live', 'polite');
         save.type = 'button'; save.dataset.outputSave = key; save.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
         row.append(state, save); item.append(box, row);
@@ -6100,7 +6100,7 @@
       if (view.state === 'error') { const line = el('p', 'ag-form-error', view.error); line.setAttribute('role', 'alert'); holder.append(line); return; }
       const box = el('textarea', 'ag-route-text ag-agent-instruction');
       box.value = view.text; box.dataset.agentText = agent.name; box.dataset.saved = view.text; if (view.rev) box.dataset.rev = view.rev;
-      box.rows = 8; box.spellcheck = false; box.placeholder = 'Say what this agent does.'; box.setAttribute('aria-label', 'Instruction of ' + agent.name);
+      box.rows = 5; box.spellcheck = false; box.placeholder = 'Say what this agent does.'; box.setAttribute('aria-label', 'Instruction of ' + agent.name);
       holder.append(box);
       if (!canAddAgent()) { box.readOnly = true; return; }
       box.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
@@ -6157,43 +6157,45 @@
     function teamSection(agent) {
       const led = teamLedBy(agent.name), above = structureTeams().filter(team => team.members.includes(agent.name) && team.lead !== agent.name && shownAgents.has(team.lead));
       if (above.length) {
-        const holder = section(detailScroll, 'Reports to'); holder.dataset.reportsTo = '';
-        above.forEach(team => { const link = el('button', 'ag-family-link', team.lead); link.type = 'button'; link.dataset.flowPeer = team.lead; holder.append(link); });
+        const holder = section(detailScroll, 'Reports to'); holder.dataset.reportsTo = ''; holder.classList.add('ag-group-block');
+        const tray = el('div', 'ag-chip-row'); holder.append(tray);
+        above.forEach(team => { const link = el('button', 'ag-family-link', team.lead); link.type = 'button'; link.dataset.flowPeer = team.lead; tray.append(link); });
       }
       if (led) {
-        const holder = section(detailScroll, 'Group · ' + led.members.length); holder.dataset.teamSection = led.id;
+        const holder = section(detailScroll, 'Group · ' + led.members.length); holder.dataset.teamSection = led.id; holder.classList.add('ag-group-block');
+        const tray = el('div', 'ag-chip-row'); holder.append(tray);
         led.members.forEach(name => {
           const row = el('div', 'ag-team-member'), link = el('button', 'ag-family-link', name); link.type = 'button'; link.dataset.flowPeer = name; row.append(link);
-          if (teamAction) { const drop = el('button', 'ag-text-button', 'remove'); drop.type = 'button'; drop.dataset.teamDrop = name; drop.setAttribute('aria-label', 'Take ' + name + ' out of the group'); row.append(drop); }
-          holder.append(row);
+          if (teamAction) { const drop = el('button', 'ag-text-button ag-btn-quiet', 'remove'); drop.type = 'button'; drop.dataset.teamDrop = name; drop.setAttribute('aria-label', 'Take ' + name + ' out of the group'); row.append(drop); }
+          tray.append(row);
         });
         if (teamAction) {
           const others = eligibleMembers(agent.name, led.members);
           if (others.length) {
-            const line = el('div', 'ag-team-add'), choice = el('select', 'ag-input'), add = el('button', 'ag-text-button', 'Add member');
+            const line = el('div', 'ag-team-add'), choice = el('select', 'ag-input'), add = el('button', 'ag-text-button ag-btn-primary', 'Add member');
             choice.dataset.teamAdd = led.id; choice.setAttribute('aria-label', 'Agent to add to the group');
             others.forEach(name => { const option = el('option', '', name); option.value = name; choice.append(option); });
             add.type = 'button'; add.dataset.teamAddButton = led.id; line.append(choice, add); holder.append(line);
           }
         }
         const box = el('textarea', 'ag-route-text ag-team-text');
-        box.value = led.text; box.dataset.teamText = led.id; box.dataset.saved = led.text; if (led.rev) box.dataset.rev = text(led.rev); box.rows = 5; box.spellcheck = false; box.setAttribute('aria-label', 'Group instruction');
+        box.value = led.text; box.dataset.teamText = led.id; box.dataset.saved = led.text; if (led.rev) box.dataset.rev = text(led.rev); box.rows = 3; box.spellcheck = false; box.setAttribute('aria-label', 'Group instruction');
         holder.append(el('h4', 'ag-form-label', 'Instruction'), box);
         if (teamAction) {
-          const actions = el('div', 'ag-route-actions'), state = el('p', 'ag-route-state', 'Saved'), remove = el('button', 'ag-text-button', 'Remove group');
+          const actions = el('div', 'ag-route-actions'), state = el('p', 'ag-route-state', 'Saved'), remove = el('button', 'ag-text-button ag-btn-quiet', 'Remove group');
           state.dataset.teamState = 'saved'; state.setAttribute('aria-live', 'polite'); remove.type = 'button'; remove.dataset.teamRemove = led.id;
           actions.append(state, remove); holder.append(actions);
         } else box.readOnly = true;
       } else if (teamAction && ordinaryAgent(agent.name)) {
-        const holder = section(detailScroll, 'Group');
+        const holder = section(detailScroll, 'Group'); holder.classList.add('ag-group-block');
         if (teamDraft?.lead === agent.name) {
           const list = el('div', 'ag-team-pick'), others = eligibleMembers(agent.name);
           others.forEach(name => { const label = el('label', 'ag-check'), box = el('input'); box.type = 'checkbox'; box.value = name; box.dataset.teamPick = ''; box.checked = teamDraft.members.includes(name); label.append(box, el('span', '', name)); list.append(label); });
           if (!others.length) list.append(el('p', 'ag-form-reason', 'No agent can join it.'));
-          const actions = el('div', 'ag-route-actions'), create = el('button', 'ag-text-button', 'Create group'), cancel = el('button', 'ag-text-button', 'Cancel');
+          const actions = el('div', 'ag-route-actions'), create = el('button', 'ag-text-button ag-btn-primary', 'Create group'), cancel = el('button', 'ag-text-button ag-btn-quiet', 'Cancel');
           create.type = 'button'; create.dataset.teamCreate = agent.name; cancel.type = 'button'; cancel.dataset.teamCancel = '';
           actions.append(create, cancel); holder.append(el('p', 'ag-form-reason', 'Members report to ' + agent.name + '.'), list, actions);
-        } else { const start = el('button', 'ag-text-button', 'Make it a group lead'); start.type = 'button'; start.dataset.teamStart = agent.name; holder.append(start); }
+        } else { const start = el('button', 'ag-text-button ag-btn-primary', 'Make it a group lead'); start.type = 'button'; start.dataset.teamStart = agent.name; holder.append(start); }
       }
     }
     function field(form, label, control) { const item = el('label', 'ag-field'); item.append(el('span', 'ag-form-label', label), control); form.append(item); return control; }
@@ -6339,7 +6341,7 @@
       if (shown.error) { const line = el('p', 'ag-form-error', shown.error); line.setAttribute('role', 'alert'); detailScroll.append(line); }
       const row = el('div', 'ag-agent-actions');
       const again = el('button', 'ag-text-button', 'Try again'); again.type = 'button'; again.dataset.draftRetry = '';
-      const cancel = el('button', 'ag-text-button', 'Cancel'); cancel.type = 'button'; cancel.dataset.draftCancel = '';
+      const cancel = el('button', 'ag-text-button ag-btn-quiet', 'Cancel'); cancel.type = 'button'; cancel.dataset.draftCancel = '';
       row.append(again, cancel); detailScroll.append(row);
     }
     // An agent the user added can be renamed in its details, on flows and in groups too: one roster request
@@ -6414,7 +6416,7 @@
         form.append(box);
         if (editable) {
           const actions = el('div', 'ag-route-actions'), state = el('p', 'ag-route-state', view.note || (view.draft != null && view.draft !== view.text ? 'Changed' : 'Saved'));
-          const save = el('button', 'ag-text-button', 'Save'), cancel = el('button', 'ag-text-button', 'Cancel'), remove = el('button', 'ag-text-button', 'Delete skill');
+          const save = el('button', 'ag-text-button ag-btn-primary', 'Save'), cancel = el('button', 'ag-text-button ag-btn-quiet', 'Cancel'), remove = el('button', 'ag-text-button ag-btn-quiet', 'Delete skill');
           state.dataset.skillState = ''; state.setAttribute('aria-live', 'polite');
           // Busy: aria-disabled, not disabled, so the button used keeps focus while its request is out.
           [[save, 'skillSave'], [cancel, 'skillCancel'], [remove, 'skillDelete']].forEach(([item, key]) => { item.type = 'button'; item.dataset[key] = id; if (formBusy) item.setAttribute('aria-disabled', 'true'); });
@@ -6505,7 +6507,7 @@
       chat.status = el('p', 'ag-chat-status'); chat.status.setAttribute('aria-live', 'polite');
       chat.compose = el('div', 'ag-chat-compose');
       chat.box = el('textarea', 'ag-chat-box'); chat.box.rows = 2; chat.box.spellcheck = false; chat.box.dataset.chatBox = ''; chat.box.setAttribute('aria-keyshortcuts', 'Enter');
-      chat.send = el('button', 'ag-text-button ag-chat-send', 'Send'); chat.send.type = 'button'; chat.send.dataset.chatSend = '';
+      chat.send = el('button', 'ag-text-button ag-btn-primary ag-chat-send', 'Send'); chat.send.type = 'button'; chat.send.dataset.chatSend = '';
       chat.count = el('p', 'ag-chat-count'); chat.count.setAttribute('aria-live', 'polite');
       const row = el('div', 'ag-route-actions'); row.append(chat.count, chat.send); chat.compose.append(chat.box, row);
       chat.stopRow = el('div', 'ag-chat-stop-row');
@@ -6840,7 +6842,7 @@
       side.el = el('section', 'ag-detail-section ag-side');
       side.box = el('textarea', 'ag-chat-box ag-side-box'); side.box.rows = 2; side.box.spellcheck = false; side.box.dataset.sideBox = '';
       side.box.placeholder = 'Ask the side chat…'; side.box.setAttribute('aria-label', 'Ask the side chat'); side.box.setAttribute('aria-keyshortcuts', 'Enter');
-      side.send = el('button', 'ag-text-button ag-side-send', 'Send'); side.send.type = 'button'; side.send.dataset.sideSend = '';
+      side.send = el('button', 'ag-text-button ag-btn-primary ag-side-send', 'Send'); side.send.type = 'button'; side.send.dataset.sideSend = '';
       side.count = el('p', 'ag-chat-count ag-side-count'); side.count.setAttribute('aria-live', 'polite');
       side.noteEl = el('p', 'ag-chat-result ag-side-note'); side.noteEl.setAttribute('aria-live', 'polite');
       const row = el('div', 'ag-route-actions'); row.append(side.count, side.send);
@@ -6967,7 +6969,7 @@
           box.rows = 6; box.spellcheck = false; box.setAttribute('aria-label', 'Instruction');
           item.append(el('h3', '', 'Instruction'), box);
           if (flowAction) {
-            const actions = el('div', 'ag-route-actions'), state = el('p', 'ag-route-state', 'Saved'), remove = el('button', 'ag-text-button ag-route-remove', 'Remove');
+            const actions = el('div', 'ag-route-actions'), state = el('p', 'ag-route-state', 'Saved'), remove = el('button', 'ag-text-button ag-btn-quiet ag-route-remove', 'Remove');
             state.dataset.routeState = 'saved'; state.setAttribute('aria-live', 'polite');
             remove.type = 'button'; remove.dataset.routeRemove = flow.id; remove.setAttribute('aria-label', 'Remove this flow');
             actions.append(state, remove); item.append(actions);
@@ -7065,31 +7067,34 @@
         if (agent.effort) badges.append(el('span', 'ag-badge', agent.effort + ' effort'));
         if (agent.pool) badges.append(el('span', 'ag-badge', 'Pool of ' + agent.pool));
         detailScroll.append(badges);
-        if (!planet) { modelSection(agent); seatRemoveSection(agent); }
-        stats(detailScroll, usageOf(agent.sessions));
         // The red dot on its circle (and the "! N" above the graph): what it means for this agent.
         const trouble = attentionAgents().get(agent.name);
         if (trouble) { const line = el('p', 'ag-agent-note ag-attention-note', 'Needs attention: ' + trouble + '. This is the red dot on its circle, counted in the “! N” above the graph.'); line.dataset.kind = 'error'; detailScroll.append(line); }
-        instrSection(detailScroll, chatTarget()?.session?.id || '', 'Instructions', true);
-        detailScroll.append(chat.el);
-        if (!planet) { agentActions(agent); agentTextSection(agent); skillSection(agent); mcpSection(agent); teamSection(agent); }
-        if (sessionToOpen(agent)) { const opener = el('button', 'ag-open-session', 'Open session'); opener.type = 'button'; opener.dataset.openSession = agent.name; detailScroll.append(opener); }
-        const record = !planet && snapshot.learning?.agents && Object.hasOwn(snapshot.learning.agents, agent.name) ? snapshot.learning.agents[agent.name] : null;
-        if (record) {
-          const past = section(detailScroll, 'Track record');
-          cells(past, [['Steps', text(record.steps)], ['First pass', record.first_pass_rate == null ? '—' : Math.round(record.first_pass_rate * 100) + '%'], ['Rounds', record.mean_attempts == null ? '—' : Number(record.mean_attempts).toFixed(1)]]);
-        }
+        // Group and council first, right under the header: who leads whom is what a person comes here to change.
+        if (!planet) teamSection(agent);
         const children = snapshot.agents.filter(a => a.parent === agent.name);
         if (children.length || agent.parent) {
-          const family = section(detailScroll, agent.parent ? 'Council lead' : 'Council seats');
-          const seatSetup = agent.parent ? null : setupOf();
-          appendList(family, agent.parent ? snapshot.agents.filter(a => a.name === agent.parent) : children, a => {
-            const link = el('button', 'ag-family-link', a.name); link.type = 'button'; link.dataset.flowPeer = a.name; family.append(link);
+          const family = section(detailScroll, agent.parent ? 'Council lead' : 'Council seats'); family.classList.add('ag-group-block');
+          const seatSetup = agent.parent ? null : setupOf(), tray = el('div', 'ag-chip-row');
+          family.append(tray);
+          appendList(tray, agent.parent ? snapshot.agents.filter(a => a.name === agent.parent) : children, a => {
+            const link = el('button', 'ag-family-link', a.name); link.type = 'button'; link.dataset.flowPeer = a.name; tray.append(link);
             // A seat of the council shows its model beside its name.
             const seat = seatSetup && isSeatAgent(a) ? seatOf(seatSetup, a.name) : null;
             if (seat && seat.model) { const label = shortModelLabel(seat.model) || seat.model; link.title = seat.model; link.append(el('span', 'ag-family-model', label)); }
           });
           if (!agent.parent && children.some(isSeatAgent)) seatAddBlock(family);
+        }
+        if (!planet) { modelSection(agent); seatRemoveSection(agent); }
+        stats(detailScroll, usageOf(agent.sessions));
+        instrSection(detailScroll, chatTarget()?.session?.id || '', 'Instructions', true);
+        detailScroll.append(chat.el);
+        if (sessionToOpen(agent)) { const opener = el('button', 'ag-open-session', 'Open session'); opener.type = 'button'; opener.dataset.openSession = agent.name; detailScroll.append(opener); }
+        if (!planet) { agentActions(agent); agentTextSection(agent); skillSection(agent); mcpSection(agent); }
+        const record = !planet && snapshot.learning?.agents && Object.hasOwn(snapshot.learning.agents, agent.name) ? snapshot.learning.agents[agent.name] : null;
+        if (record) {
+          const past = section(detailScroll, 'Track record');
+          cells(past, [['Steps', text(record.steps)], ['First pass', record.first_pass_rate == null ? '—' : Math.round(record.first_pass_rate * 100) + '%'], ['Rounds', record.mean_attempts == null ? '—' : Number(record.mean_attempts).toFixed(1)]]);
         }
         flowSection(agent, true, relevant); flowSection(agent, false, relevant);
         const work = section(detailScroll, 'Steps in this run' + (steps.length ? ' · ' + steps.length : ''));
@@ -7549,7 +7554,7 @@
       goal.setAttribute('aria-label', 'Goal for this run'); goal.setAttribute('aria-required', 'true');
       goal.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
       item.append(el('h3', '', 'Run'), goal);
-      const row = el('div', 'ag-route-actions'), count = el('p', 'ag-run-count'), go = el('button', 'ag-text-button ag-run-go', runAction ? (state.busy ? 'Sending…' : 'Run') : (state.busy ? 'Copying…' : 'Copy run message'));
+      const row = el('div', 'ag-route-actions'), count = el('p', 'ag-run-count'), go = el('button', 'ag-text-button ag-btn-primary ag-run-go', runAction ? (state.busy ? 'Sending…' : 'Run') : (state.busy ? 'Copying…' : 'Copy run message'));
       count.dataset.runCount = flow.id; count.setAttribute('aria-live', 'polite');
       const counted = goalCount(goal.value);
       if (counted) { count.textContent = counted.said; count.dataset.kind = counted.kind; }

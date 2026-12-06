@@ -6760,7 +6760,7 @@
           const button = root.querySelector('.ag-orbit-toggle');
           assert(button && button.tagName === 'BUTTON' && /3D/.test(button.getAttribute('aria-label') || '') && button.getAttribute('aria-pressed') === 'false' && /D/.test(button.getAttribute('aria-keyshortcuts') || ''), 'no named 3D control');
           assert(!viewportOf(root).contains(button) && button.getClientRects().length, 'the control is in the graph area or not shown');
-          const controls = root.querySelector('.ag-controls').getBoundingClientRect(), own = button.getBoundingClientRect();
+          const controls = root.querySelector('.ag-controls').getBoundingClientRect(), own = root.querySelector('.ag-orbit-dock').getBoundingClientRect(); // the dock's own frame, as the controls' frame is
           assert(Math.abs(own.bottom - controls.bottom) < 2 && own.right <= controls.left + 1 && controls.left - own.right < 8, 'the control is not in the row of the other controls');
           assert(in2d(root), '2D is not where it opens');
           // The 2D view at rest (the first layout's glide over) is the one to come back to.
@@ -9960,7 +9960,7 @@
         open(root, 'council'); await settled();
         assert(uiAll(root, '.ag-family-link').map(item => item.firstChild.textContent + '|' + item.querySelector('.ag-family-model').textContent).join() === 'councillor-sonnet|Sonnet 5.5 · high,councillor-astra|GPT-6.2 Astra · high', 'the seats: ' + uiLabel(root, '.ag-detail'));
         const add = n10Q(root, '[data-seat-add]'); assert(add && add.textContent === '+ Add seat' && add.getAttribute('aria-expanded') === 'false' && !n10Q(root, '[data-seat-form]'), 'no + Add seat button');
-        assert(add.previousElementSibling === null || add.closest('.ag-seat-add-block').previousElementSibling.classList.contains('ag-family-link'), 'Add seat is not below the seats');
+        assert(add.previousElementSibling === null || add.closest('.ag-seat-add-block').previousElementSibling.classList.contains('ag-chip-row'), 'Add seat is not below the seats');
         await n10Click(root, '[data-seat-add]');
         const form = () => n10Q(root, '[data-seat-form]'); assert(form() && n10Q(root, '[data-seat-add]').getAttribute('aria-expanded') === 'true', 'the form is not open');
         assert(uiAll(root, '[data-seat-pick]').map(item => item.dataset.seatPick).join() === data.setup.models.join() && n10Q(root, '[data-seat-prompt]').placeholder === 'Angle or focus (optional)' && n10Q(root, '[data-seat-create]') && n10Q(root, '[data-seat-cancel]') && !n10Q(root, '[data-seat-model]'), 'the form fields');
@@ -12330,6 +12330,75 @@
       }
       assert(!problems.length, problems.slice(0, 8).join('; '));
     });
+
+    // ==== bars scratch: tactile controls, group first, compact ====
+    const barsBefore = (first, ...later) => later.every(item => item && (first.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+    const barsInk = style => parseFloat(style.borderTopWidth) > 0 && style.borderTopStyle !== 'none' && (!/rgba\(\d+, \d+, \d+, 0\)|transparent/.test(style.backgroundColor) || style.boxShadow !== 'none');
+    await test('bars scratch 1: a group lead\'s details put the group block above the stats, the chat and the skills, and the group buttons and chips are not under the other sections', async () => {
+      const data = worldFixture(), host = worldHost(data);
+      data.structure.teams = [{ id: 't1', lead: 'impl-openai', members: ['oracle', 'researcher'], text: 'Report to impl-openai.' }];
+      await using(data, async root => {
+        open(root, 'impl-openai'); await settled();
+        const detail = root.querySelector('.ag-detail'), group = detail.querySelector('[data-team-section]'), stats = detail.querySelector('.ag-stats'), chat = detail.querySelector('.ag-chat'), skills = [...detail.querySelectorAll('.ag-detail-section')].find(item => item.querySelector('h3')?.textContent.startsWith('Skills'));
+        assert(group && stats && chat && skills, 'a part of the card is missing: ' + [!!group, !!stats, !!chat, !!skills]);
+        assert(barsBefore(group, stats, chat, skills), 'the group block is not above the stats, the chat and the skills');
+        assert(group.classList.contains('ag-group-block') && getComputedStyle(group).borderLeftWidth === '3px', 'the group is not a block with a left accent');
+        assert(group.querySelector('.ag-chip-row') && group.querySelectorAll('.ag-chip-row .ag-team-member .ag-family-link').length === 2 && group.querySelectorAll('.ag-team-member [data-team-drop]').length === 2, 'the members are not chips with a remove beside each');
+        open(root, 'reviewer'); await settled();
+        const lead = root.querySelector('[data-team-start="reviewer"]'), stats2 = root.querySelector('.ag-detail .ag-stats');
+        assert(lead && lead.textContent === 'Make it a group lead' && barsBefore(lead, stats2, root.querySelector('.ag-detail .ag-chat')), 'Make it a group lead is not above the stats and the chat');
+      }, { actions: host.actions });
+    });
+    await test('bars scratch 2: a council seat\'s details put the council lead block above the model, the stats and the chat; the lead\'s council seats are chips with + Add seat below them', async () => {
+      await uiMount(councilFixture(), async root => {
+        open(root, 'councillor-sonnet'); await settled();
+        let detail = n10Detail(root), lead = [...detail.querySelectorAll('.ag-group-block')].find(item => item.querySelector('h3')?.textContent === 'Council lead');
+        assert(lead && barsBefore(lead, detail.querySelector('[data-agent-models]'), detail.querySelector('.ag-stats'), detail.querySelector('.ag-chat')), 'the council lead is not above the model, the stats and the chat');
+        open(root, 'council'); await settled();
+        detail = n10Detail(root);
+        const seats = [...detail.querySelectorAll('.ag-group-block')].find(item => item.querySelector('h3')?.textContent === 'Council seats');
+        assert(seats && barsBefore(seats, detail.querySelector('.ag-stats'), detail.querySelector('.ag-chat')), 'the council seats are not above the stats and the chat');
+        assert(seats.querySelectorAll('.ag-chip-row > .ag-family-link').length === 2 && seats.querySelector('.ag-seat-add-block [data-seat-add]'), 'the seats are not chips, or there is no + Add seat');
+      });
+    });
+    await test('bars scratch 3: what can be pressed has a border and a surface (buttons, chips, the control dock, the usage readout, rows); what is only read (badges, intro) has neither', async () => {
+      const data = worldFixture(), host = worldHost(data);
+      data.structure.teams = [{ id: 't1', lead: 'impl-openai', members: ['oracle', 'researcher'], text: 'Report to impl-openai.' }];
+      data.totals = { sessions: 3, running: 1, cost: 7.65, tokens_in: 12000, tokens_out: 3400 };
+      for (const scheme of ['light', 'dark']) {
+        await using(data, async root => {
+          root.dataset.agScheme = scheme; await settled();
+          open(root, 'impl-openai'); await settled();
+          const detail = root.querySelector('.ag-detail'), problems = [];
+          const things = { 'text button': detail.querySelector('.ag-text-button'), 'member chip': detail.querySelector('.ag-family-link'), control: root.querySelector('.ag-control:not([hidden])'), usage: root.querySelector('.ag-usage:not([hidden])'), 'model/file row or flow row': detail.querySelector('.ag-flow-row, .ag-model-head, .ag-step > summary') };
+          Object.entries(things).forEach(([what, item]) => { if (!item) { if (what !== 'usage' && what !== 'model/file row or flow row') problems.push('no ' + what); return; } if (!barsInk(getComputedStyle(item))) problems.push(what + ' has no border or surface'); });
+          for (const quiet of detail.querySelectorAll('.ag-badge, .ag-detail-intro, .ag-stat')) { const style = getComputedStyle(quiet); if (parseFloat(style.borderTopWidth) > 0 || style.boxShadow !== 'none') problems.push(quiet.className + ' looks pressable'); }
+          const bump = detail.querySelector('.ag-text-button'); bump.focus();
+          const ratio = (a, b) => { const lum = c => { const v = c.match(/[\d.]+/g).slice(0, 3).map(n => { n /= 255; return n <= .03928 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4; }); return .2126 * v[0] + .7152 * v[1] + .0722 * v[2]; }; const x = lum(a), y = lum(b); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+          detail.querySelectorAll('.ag-text-button, .ag-family-link').forEach(item => { const style = getComputedStyle(item); if (ratio(style.color, style.backgroundColor) < 4.5) problems.push(scheme + ' ' + item.textContent.trim() + ' contrast ' + ratio(style.color, style.backgroundColor).toFixed(2)); });
+          const usage = root.querySelector('.ag-usage'); if (usage && !usage.hidden && usage.getBoundingClientRect().height > 24.5) problems.push('the usage bar is ' + usage.getBoundingClientRect().height + ' px high');
+          assert(!problems.length, problems.join('; '));
+        }, { actions: host.actions });
+      }
+    });
+    await test('bars scratch 4: at 300, 360 and 440 px the details with a group block and the tactile buttons have no sideways scroll and nothing cut off at the right', async () => {
+      const data = worldFixture(), host = worldHost(data);
+      data.structure.teams = [{ id: 't1', lead: 'impl-openai', members: ['oracle', 'researcher', 'verifier'], text: 'Report to impl-openai.' }];
+      const problems = [];
+      for (const width of [300, 360, 440]) {
+        await using(data, async root => {
+          await resizeTo(root, width, 700); open(root, 'impl-openai'); await settled(); await resizeTo(root, width, 700);
+          const scroll = root.querySelector('.ag-detail-scroll'), frame = root.querySelector('.ag-detail').getBoundingClientRect();
+          if (scroll.scrollWidth > scroll.clientWidth + 1) problems.push(width + ': the details scroll sideways (' + scroll.scrollWidth + ' > ' + scroll.clientWidth + ')');
+          scroll.querySelectorAll('.ag-group-block, .ag-group-block button, .ag-chip-row > *, .ag-open-session, .ag-text-button').forEach(item => { const box = item.getBoundingClientRect(); if (box.width && box.right > frame.right + .5) problems.push(width + ': ' + (item.textContent || item.className).trim().slice(0, 24) + ' is cut off at the right'); });
+          root.querySelector('.ag-close').click(); await settled();
+          const dock = root.querySelector('.ag-controls').getBoundingClientRect(), whole = root.getBoundingClientRect();
+          if (dock.right > whole.right + .5 || dock.left < whole.left - .5) problems.push(width + ': the control dock is outside the view');
+        }, { actions: host.actions });
+      }
+      assert(!problems.length, problems.join('; '));
+    });
+    // ==== bars scratch: end ====
 
     // ==== implementer loops: end ====
 
