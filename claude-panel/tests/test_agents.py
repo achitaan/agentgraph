@@ -124,14 +124,21 @@ def test_the_council_runs_an_equal_number_of_sessions_from_each_model() -> None:
 
 def test_the_council_and_its_seats_argue_adversarially_instead_of_agreeing_politely() -> None:
     text = body("council")
-    assert "Round 2, critique: a real argument" in text
-    assert "Every seat MUST challenge at least one specific peer by letter" in text
-    assert "Seat B's claim about X fails because" in text
-    assert "never caves to a majority without concrete counter-evidence or a stronger proof" in text
+    assert "Round 2, critique: a fight to the death" in text
+    assert 'Forbid polite filler ("great point"' in text and "diplomatic hedging" in text and "averaging" in text
+    assert "Every seat MUST attack the strongest rival position or positions by seat letter" in text
+    assert "load-bearing assumptions" in text and "Seat B's claim about X fails because" in text
+    assert "a concrete counterexample, a math or complexity flaw, or a failure mode designed to kill it" in text
+    assert "concedes a point only when an actual refutation kills it, naming the exact proof or evidence" in text
+    assert "A seat never caves to a majority" in text
     assert "Do not skip round 2 on a non-trivial question" in text
-    assert "always run at least one adversarial critique round that attacks every candidate" in text
+    assert "must have survived direct attempts to kill it" in text
+    assert "every candidate is attacked directly by the other seats, with the aim of killing it" in text
     for seat in SEATS:
         seat_text = body(seat)
-        assert "adversarial argument, not a polite review" in seat_text
+        assert "adversarial argument, not a polite review: ruthless intellectual combat" in seat_text
+        assert 'Polite filler is forbidden: no "great point", no diplomatic hedging' in seat_text and "no averaging, no caving to the majority" in seat_text
         assert "Challenge at least one specific peer by letter" in seat_text
+        assert "load-bearing assumptions" in seat_text and "failure mode designed to kill it" in seat_text
+        assert "Concede a point only when an actual refutation kills it, and name the exact proof or evidence" in seat_text
         assert "Never cave to the majority without concrete counter-evidence or a stronger proof" in seat_text

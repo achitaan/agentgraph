@@ -2473,7 +2473,7 @@ test('routing text: a council owned by a VP is given to the VP whole; the main c
   // The Chief of Staff and its VPs.
   expect(prompt).toContain('You are its Chief of Staff, the hub')
   expect(prompt).toContain('The agents below report to you and are your VPs')
-  expect(prompt).toContain("- Council council: councillor-haiku, councillor-haiku-2, councillor-haiku-3. Call council, the VP that owns it, with the question: it asks every member alone, has them argue against each other's answers (an adversarial critique, never polite agreement) for up to three rounds, and returns one settled view. Do not start the members yourself.")
+  expect(prompt).toContain("- Council council: councillor-haiku, councillor-haiku-2, councillor-haiku-3. Call council, the VP that owns it, with the question: it asks every member alone, has them fight each other's answers to the death (an adversarial critique, never polite agreement) for up to three rounds, and returns one settled view. Do not start the members yourself.")
   // The VP is marked, and so is each seat: who starts it.
   expect(prompt).toMatch(/`agentgraph-panel:council`, opus\. Use for: .*VP: it manages council \(councillor-haiku, councillor-haiku-2, councillor-haiku-3\)\. Give it the whole question or piece of work, never the pieces for its members/)
   expect(prompt).toMatch(/`agentgraph-panel:councillor-haiku`, haiku\. Use for: .* A member of council's team: council starts it, not you\./)
@@ -2556,7 +2556,7 @@ test('routing text for a VP: only its own team, the rules the Chief of Staff run
   const council = String((await vpView($, w, 'council')).result)
   expect(council).toContain('# Agent graph: your team (council)')
   expect(council).toContain('- `agentgraph-panel:councillor-haiku`, haiku. Use for:')
-  expect(council).toContain('- Council council: councillor-haiku, councillor-haiku-2, councillor-haiku-3. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others\' answers without their names (Seat A, Seat B…) for an adversarial argument, not a polite review')
+  expect(council).toContain('- Council council: councillor-haiku, councillor-haiku-2, councillor-haiku-3. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others\' answers without their names (Seat A, Seat B…) to fight in an adversarial critique, not to review politely')
   for (const outside of ['explorer', 'researcher', 'oracle', 'Workforce crew']) expect(council).not.toContain(outside)
   await ui.unmount()
 })
@@ -5691,13 +5691,16 @@ test('council routing: equal seat sessions per model (round N up to a multiple o
   expect(own).toContain('balance the sessions per model rather than cycling names')
   expect(own).toContain('never refuse or quietly shrink N')
   // The main chat is told the council argues rather than agrees politely.
-  expect(String((await teamSection($))!.text)).toContain('an adversarial critique, never polite agreement')
+  expect(String((await teamSection($))!.text)).toContain('fight each other\'s answers to the death (an adversarial critique, never polite agreement)')
   // Round 2 is an argument: every seat challenges a peer by letter and none caves without proof.
-  expect(own).toContain('adversarial argument, not a polite review')
-  expect(own).toContain('challenge at least one specific peer by letter')
+  expect(own).toContain('to fight in an adversarial critique, not to review politely')
+  expect(own).toContain('no polite filler ("great point"), no hedging, no averaging')
+  expect(own).toContain('attack the strongest rival position by seat letter at its load-bearing assumption')
+  expect(own).toContain('a failure mode designed to kill it')
+  expect(own).toContain('concede only when an actual refutation kills it (naming the exact proof or evidence)')
   expect(own).toContain('never cave to a majority without concrete counter-evidence')
   expect(own).toContain('Never skip round 2 on a non-trivial question')
-  expect(own).toContain('always run at least one critique round that attacks every candidate')
+  expect(own).toContain('until each survivor has survived direct attempts to kill it')
   await ui.unmount()
 })
 

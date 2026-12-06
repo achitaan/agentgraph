@@ -213,9 +213,10 @@ in a team has a button named for the team in its details, which opens the team's
 manager, what it is for, and its members.
 
 - A **council** gets one question. Every member answers it at the same time, each alone. The manager then sends each
-  member the others' answers without their names for an adversarial argument, not polite agreement: every seat must
-  challenge at least one peer by letter, pinpoint the flaw in its evidence, defend its own claim and never cave to the
-  majority without a stronger proof. That runs for up to three rounds, stopping early when they agree or stop moving. It settles on one view (`## Council Response`).
+  member the others' answers without their names for a fight, not polite agreement: no filler or hedging, and every seat
+  must attack the strongest rival positions by letter at their load-bearing assumptions (counterexamples, math flaws,
+  failure modes), defend its own claim, concede only to an actual refutation it names, and never cave to the majority.
+  Round 2 is never skipped on a non-trivial or design-mode question: every survivor must have survived attempts to kill it. That runs for up to three rounds, stopping early when they agree or stop moving. It settles on one view (`## Council Response`).
   - **+ Add seat** (on the council's own card and on the council's sheet) adds a seat in one click: a new draft agent on
     the first model the council does not use yet (opus, sonnet, haiku, then fable; else sonnet; with the three Haiku seats drawn, that is opus), already a member, with
     a council-seat description and instructions, and its card open. A seat's name follows its model: it is
