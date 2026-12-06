@@ -523,8 +523,8 @@ test('agent sheet: an agent of yours reads as a settings form: its name, a muted
   for (const [key, words] of labels) expect(await labelOf(ui, key)).toBe(words)
   const order = (await elements(ui)).filter(e => String(e.props?.key ?? '').endsWith('-field')).map(e => String(e.props?.key).replace(/-field$/, ''))
   expect(order.filter(k => labels.some(([key]) => key === k))).toEqual(labels.map(([key]) => key))
-  // The instructions field is a few rows tall, the use-when and description two.
-  expect((await ui.find({ type: 'Input', key: 'prompt' }))?.props.rows).toBe(4)
+  // The instructions field is three rows tall, the use-when and description two.
+  expect((await ui.find({ type: 'Input', key: 'prompt' }))?.props.rows).toBe(3)
   expect((await ui.find({ type: 'Input', key: 'when-n1' }))?.props.rows).toBe(2)
   // Its loops: a button that makes a work loop on it, under the label Loops.
   expect((await fieldOf(ui, 'loops')).label).toBe('Loops')

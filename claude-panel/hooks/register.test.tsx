@@ -5636,6 +5636,73 @@ test('+ Add member: on a workforce manager\'s card and the workforce\'s sheet it
   await ui.unmount()
 })
 
+/** The keys of the Buttons, Selects and Inputs on the pane, in the order drawn. */
+const controlKeys = async (ui: Mounted) => {
+  const out: string[] = []
+  walkAll(await ui.drawn(), e => {
+    if (e.type === 'Button' || e.type === 'Select' || e.type === 'Input') out.push(String(e.props?.key))
+  })
+  return out
+}
+
+test('group controls come first on an agent card: a manager\'s team button and + Add member, a council manager\'s + Add seat, above Model, Instructions and Remove', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  const open = async (kind: string, id: string) => {
+    await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind, ids: [id] } }, { in: CANVAS })
+    await w.clock.settle()
+  }
+  await callGraph($, w, { action: 'team', name: 'crew', kind: 'workforce', manager: 'oracle', agents: ['explorer'] })
+  const crewId = w.saved().teams.find(t => t.name === 'crew')!.id
+  await open('node', 't-oracle')
+  let keys = await controlKeys(ui)
+  const below = ['model', 'prompt', 'save', 'remove']
+  expect(keys.indexOf(`open-team-${crewId}`)).toBeGreaterThanOrEqual(0)
+  expect(keys.indexOf('team-add-member')).toBeGreaterThan(keys.indexOf(`open-team-${crewId}`))
+  for (const k of below.filter(x => keys.includes(x))) expect(keys.indexOf('team-add-member'), k).toBeLessThan(keys.indexOf(k))
+  expect(keys.indexOf('team-add-member')).toBeLessThan(keys.indexOf('remove'))
+  // The group row sits right under the header, and a manager is not offered to lead again.
+  expect(keys.indexOf('close')).toBeLessThan(keys.indexOf(`open-team-${crewId}`))
+  expect(keys).not.toContain('make-group-lead')
+  // A council's manager: its team button, then + Add seat, first.
+  await open('node', 't-councillor-haiku')
+  keys = await controlKeys(ui)
+  expect(keys).toContain('open-team-team-council')
+  // A member of a team has its team's button on top and can still lead one of its own.
+  await open('node', 't-explorer')
+  keys = await controlKeys(ui)
+  expect(keys.indexOf(`open-team-${crewId}`)).toBeLessThan(keys.indexOf('remove'))
+  expect(keys).toContain('make-group-lead')
+  await ui.unmount()
+})
+
+test('Make group lead: first on a card that leads nothing; one press makes a workforce it manages with a default draft member, in one undo step, and opens the team sheet with + Add member ready', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind: 'node', ids: ['t-oracle'] } }, { in: CANVAS })
+  await w.clock.settle()
+  const keys = await controlKeys(ui)
+  expect(keys.indexOf('make-group-lead')).toBeGreaterThan(keys.indexOf('close'))
+  for (const k of ['remove', 'loop-self']) expect(keys.indexOf('make-group-lead'), k).toBeLessThan(keys.indexOf(k))
+  expect((await ui.find({ type: 'Button', key: 'make-group-lead' }))?.props.label).toBe('Make group lead')
+  await ui.press({ key: 'make-group-lead' })
+  await w.clock.settle()
+  const g = w.saved()
+  const team = g.teams.find(t => t.lead === 't-oracle')!
+  expect(team).toMatchObject({ kind: 'workforce', members: [expect.any(String)] })
+  expect(g.nodes.find(n => n.id === team.members[0])).toMatchObject({ agent: 'implementer-sonnet', kind: 'draft' })
+  expect(g.teams.filter(t => t.lead === 't-oracle')).toHaveLength(1)
+  // The team's sheet is open, with + Add member one press away.
+  expect(await ui.find({ type: 'Input', key: 'team-name' })).toMatchObject({ props: { value: team.name } })
+  expect(await ui.find({ type: 'Button', key: 'team-add-member' })).toBeDefined()
+  // Back on the manager's card it is now a group lead: its team and + Add member, no Make group lead.
+  await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind: 'node', ids: ['t-oracle'] } }, { in: CANVAS })
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Button', key: `open-team-${team.id}` })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'make-group-lead' })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('routing text: every group goes through its manager only, members are sessions (Members requested / Seats requested), and no group is stood in for', async ($, on) => {
   const w = world(on, teamFiles())
   const ui = await pane($, w)

@@ -237,6 +237,10 @@ manager, what it is for, and its members.
     agents), on sonnet, already a member, and its card open. Its name follows its model: `implementer-<model>`, or
     `implementer-<model>-2`, `-3` when that is taken, and it changes with the model until you type a name of your own.
     A preset renames unsaved members the same way.
+  - **Make group lead** (the **Group** row at the very top of an agent's card, with its team button and the add buttons)
+    makes the agent the manager of a new workforce in one click. A team needs a manager and at least one member, so it
+    starts with one draft `implementer-<model>` member; both are one undo step, and the team's sheet opens with
+    **+ Add member** ready.
   - A member is a session, not an agent: ask for more members than are drawn (`Members requested: 12`) and the manager
     still runs them all, starting its members in turn, each session on its own part, in batches of up to 8 at a time.
 - The manager is one of the agents, or the main chat itself (**Managed by the main chat**).

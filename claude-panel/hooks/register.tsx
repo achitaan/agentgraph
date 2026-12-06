@@ -1680,12 +1680,39 @@ async function addMember($: Api, teamId: string) {
   const d = await current($)
   const t = d.graph.teams.find(x => x.id === teamId)
   if (!t || (t.kind ?? 'workforce') !== 'workforce') return say($, 'That workforce is gone.')
+  const { node, f } = memberDraft(d, t)
+  await addToTeam($, d, t, node, f, `Added ${node.agent} to ${t.name}: pick its model (its name follows) and Save.`)
+}
+
+/** A new draft member for the workforce `t` (implementer-style, on sonnet, named for its model), and the fields its card starts with. */
+function memberDraft(d: Doc, t: Team): { node: GNode; f: Fields } {
   const model: Model = MEMBER_MODEL
   const name = memberName(MEMBER_PREFIX, model, [...d.graph.nodes.filter(n => !isHub(n)).map(n => n.agent), ...taken])
   const spot = memberSpot(d, t, name)
   const group = t.lead !== HUB ? nodeOf(d, t.lead)?.group : undefined
   const node: GNode = { id: newId(d.graph), agent: name, x: spot.x, y: spot.y, model, kind: 'draft', ...(group ? { group } : {}) }
-  await addToTeam($, d, t, node, { name, model, description: WORKFORCE_MEMBER_DESCRIPTION, prompt: WORKFORCE_MEMBER_PROMPT, base: WORKFORCE_MEMBER_BASE }, `Added ${name} to ${t.name}: pick its model (its name follows) and Save.`)
+  return { node, f: { name, model, description: WORKFORCE_MEMBER_DESCRIPTION, prompt: WORKFORCE_MEMBER_PROMPT, base: WORKFORCE_MEMBER_BASE } }
+}
+
+/**
+ * One click: the agent `id` leads a new workforce. A team here is a manager and at least one member (as Claude's own
+ * team call asks), so it starts with one draft member, implementer-style; both are made in one undo step and the team's
+ * sheet opens, its + Add member one press away.
+ */
+async function makeGroupLead($: Api, id: string) {
+  const d = await current($)
+  const n = nodeOf(d, id)
+  if (!n || isHub(n)) return say($, 'That agent is gone.')
+  if (d.graph.teams.some(t => t.lead === id)) return say($, `${n.agent} already leads a team.`)
+  let i = d.graph.teams.length + 1
+  while (d.graph.teams.some(t => t.id === `t-${i}`)) i++
+  const t: Team = { id: `t-${i}`, name: `team-${i}`, lead: id, members: [], text: '', kind: 'workforce' }
+  if (teamLoops(d.graph.teams, t)) return say($, `${n.agent} cannot lead a team here.`)
+  const { node, f } = memberDraft(d, t)
+  fields.set(`node:${node.id}:${node.agent}`, f)
+  const add: Op = { t: 'add', node }
+  const next = teamOp(applyOp(d.graph, add), { ...t, members: [node.id] })
+  await edit($, { t: 'batch', ops: [add, ...(next.t === 'batch' ? next.ops : [next])] }, { sel: { kind: 'team', ids: [t.id] }, sheet: 'details', note: `${n.agent} now leads ${t.name}, with ${node.agent}: add more members, or pick its model and Save.` })
 }
 
 /** A draft that starts as a copy of an agent on the canvas (`node:ID`) or of one of your agent files (`file:NAME`). */
@@ -3025,9 +3052,24 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
       </Box>
     )
   }
+  // The group this agent leads or sits in, first on its card: the team's button, the one-press add, or one press to lead a group.
+  const led = g.teams.filter(t => t.lead === n.id)
+  const groupBits = [
+    ...led.map(openTeam),
+    ...(team && !led.includes(team) ? [openTeam(team)] : []),
+    councils.length > 0 && k.button('+ Add seat', () => addSeat($, councils[0]!.id), 'council-add-seat'),
+    workforces.length > 0 && k.button('+ Add member', () => addMember($, workforces[0]!.id), 'team-add-member'),
+    led.length === 0 && k.button('Make group lead', () => makeGroupLead($, n.id), 'make-group-lead'),
+  ].filter(Boolean)
   return (
-    <Box flexDirection="column" gap={1}>
+    <Box flexDirection="column" gap={0}>
       {k.head(kindWord, n.agent, { sub: [f.model, from].filter(Boolean).join(' · ') })}
+      <Box key="group-lead" gap={1} flexWrap="wrap" alignItems="center">
+        <Text key="group-lead-label" dimColor>
+          Group
+        </Text>
+        {groupBits}
+      </Box>
       {n.warn === true && <Text color={WARN}>⚠ its description names another vendor's model; here it runs on Claude</Text>}
       {n.id.startsWith(JOIN_ID) && <Text dimColor>Joined when the main chat started it. New chats start without it.</Text>}
       {isReadOnly ? k.field('name', 'Name', k.value(n.agent, 'name-value')) : <Input key="name" label="Name" value={f.name} placeholder="planner" onInput={set('name')} onSubmit={set('name')} />}
@@ -3047,10 +3089,12 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
             {clip(said, 140)}
           </Text>,
         )}
-      {!isReadOnly && <Input key="prompt" label="Instructions" rows={4} value={f.prompt} placeholder="How it works" onInput={set('prompt')} onSubmit={set('prompt')} />}
-      <Select key="group" label="Team" value={n.group ?? ''} options={[{ value: '', label: 'None' }, ...groupsOf(g, n.group).map(v => ({ value: v, label: v }))]} onSelect={v => edit($, { t: 'node', id: n.id, group: v })} />
-      <Select key="pool" label="Run at once" value={String(n.pool ?? 1)} options={Array.from({ length: POOL_MAX }, (_, i) => ({ value: String(i + 1), label: i === 0 ? 'One' : `Up to ${i + 1}` }))} onSelect={v => edit($, { t: 'node', id: n.id, pool: Number(v) > 1 ? Number(v) : 0 })} />
-      <Select key="up" label="If stuck, hand to" value={n.up ?? ''} options={[{ value: '', label: 'Nobody' }, ...ups.map(o => ({ value: o, label: o }))]} onSelect={v => edit($, { t: 'node', id: n.id, up: v })} />
+      {!isReadOnly && <Input key="prompt" label="Instructions" rows={3} value={f.prompt} placeholder="How it works" onInput={set('prompt')} onSubmit={set('prompt')} />}
+      <Box key="agent-selects" gap={1} flexWrap="wrap" alignItems="flex-end">
+        <Select key="group" label="Team" value={n.group ?? ''} options={[{ value: '', label: 'None' }, ...groupsOf(g, n.group).map(v => ({ value: v, label: v }))]} onSelect={v => edit($, { t: 'node', id: n.id, group: v })} />
+        <Select key="pool" label="Run at once" value={String(n.pool ?? 1)} options={Array.from({ length: POOL_MAX }, (_, i) => ({ value: String(i + 1), label: i === 0 ? 'One' : `Up to ${i + 1}` }))} onSelect={v => edit($, { t: 'node', id: n.id, pool: Number(v) > 1 ? Number(v) : 0 })} />
+        <Select key="up" label="If stuck, hand to" value={n.up ?? ''} options={[{ value: '', label: 'Nobody' }, ...ups.map(o => ({ value: o, label: o }))]} onSelect={v => edit($, { t: 'node', id: n.id, up: v })} />
+      </Box>
       {k.field('loops', 'Loops', ...mine.map(loopEntry), !hasSelfLoop && <Box key="loop-self-row">{k.button('Repeat until checked', () => makeLoop($, n.id), 'loop-self')}</Box>)}
       {others.length > 0 && <Select key="loop-with" label="Review loop with" value="" options={[{ value: '', label: 'Pick an agent…' }, ...others.map(o => ({ value: o.id, label: o.agent }))]} onSelect={v => (v ? makeLoop($, n.id, v) : undefined)} />}
       {(outs.length > 0 || handTo.length > 0) &&
@@ -3074,9 +3118,6 @@ async function agentDetails($: Api, el: El, d: Doc, n: GNode, list: RunRow[]): P
       {g.edges.some(e => e.to === n.id) && receives()}
       {k.row(
         !isReadOnly && k.button('Save', () => saveAgent($, n.id), 'save'),
-        councils.length > 0 && k.button('+ Add seat', () => addSeat($, councils[0]!.id), 'council-add-seat'),
-        workforces.length > 0 && k.button('+ Add member', () => addMember($, workforces[0]!.id), 'team-add-member'),
-        team && openTeam(team),
         isReadOnly && k.button('Make my own copy', () => addCopy($, `node:${n.id}`), 'own-copy'),
         k.button('Remove', () => edit($, { t: 'del', nodes: [n.id], edges: [] }, { sel: NO_SEL, sheet: 'none' }), 'remove'),
         n.kind === 'mine' && k.button('Delete file', () => removeFile($, n.id), 'retire'),
@@ -3855,7 +3896,7 @@ function teamDetails($: Api, el: El, d: Doc, id: string, blocked?: { name: strin
   const put = (team: Team) => edit($, teamOp(d.graph, team))
   const others = d.graph.nodes.filter(n => !isHub(n) && !all.includes(n.id))
   return (
-    <Box flexDirection="column" gap={1}>
+    <Box flexDirection="column" gap={0}>
       {k.head(kind === 'council' ? 'Council' : 'Workforce')}
       <Input key="team-name" label="Name" value={t.name} onSubmit={v => put({ ...t, name: v.trim().slice(0, 60) || t.name })} />
       <Box flexDirection="column">
