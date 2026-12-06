@@ -31,7 +31,7 @@ def denied(name: str) -> list[str]:
     return [t.strip() for t in front_matter(name).get("disallowedTools", "").split(",") if t.strip()]
 
 
-LEAVES = ["councillor-fable", "councillor-opus", "councillor-sonnet", "explorer", "researcher", "oracle", "oracle-lite", "designer", "implementer", "verifier", "reviewer"]
+LEAVES = ["councillor-haiku", "councillor-haiku-2", "councillor-haiku-3", "explorer", "researcher", "oracle", "oracle-lite", "designer", "implementer", "verifier", "reviewer"]
 
 
 def test_the_council_is_a_vp_that_can_start_its_seats_and_edit_nothing() -> None:
@@ -41,7 +41,7 @@ def test_the_council_is_a_vp_that_can_start_its_seats_and_edit_nothing() -> None
 
 def test_the_council_runs_its_own_debate_and_returns_one_council_response() -> None:
     text = body("council")
-    for seat in ("councillor-fable", "councillor-opus", "councillor-sonnet"):
+    for seat in ("councillor-haiku", "councillor-haiku-2", "councillor-haiku-3"):
         assert f"agentgraph-panel:{seat}" in text
     assert "Round 1, alone" in text
     assert "Round 2, critique" in text
@@ -90,8 +90,48 @@ def test_every_leaf_agent_denies_the_agent_tool_and_says_it_is_a_leaf() -> None:
 
 
 def test_councillors_read_the_others_only_in_a_critique_round() -> None:
-    for name in ("councillor-fable", "councillor-opus", "councillor-sonnet"):
+    for name in ("councillor-haiku", "councillor-haiku-2", "councillor-haiku-3"):
         text = body(name)
         assert "In the first round you do not see the other councillors' answers" in text
         assert "A critique round." in text
         assert "overrides the instruction above not to look" in text
+
+
+SEATS = ("councillor-haiku", "councillor-haiku-2", "councillor-haiku-3")
+
+
+def test_the_default_council_seats_are_three_haiku_seats_with_three_lenses() -> None:
+    assert {p.stem for p in AGENTS.glob("councillor-*.md")} == set(SEATS)
+    for seat, lens in zip(SEATS, ("strongest version", "risk", "practical route")):
+        assert front_matter(seat)["model"] == "haiku"
+        assert front_matter(seat)["name"] == seat
+        assert f"Your angle is" in body(seat) and lens in body(seat).split("Your angle is", 1)[1].split(".", 1)[0]
+    for gone in ("councillor-fable", "councillor-opus", "councillor-sonnet"):
+        assert f"agentgraph-panel:{gone}" not in body("council")
+        assert gone not in front_matter("council")["description"]
+    assert "Haiku" in body("council")
+
+
+def test_the_council_runs_an_equal_number_of_sessions_from_each_model() -> None:
+    text = body("council")
+    assert "Equal seats per model" in text
+    assert "the same number of seat sessions from each distinct model" in text
+    assert "round N up to the next multiple of M" in text
+    assert "23 becomes 24: 8 per model" in text
+    assert "N never shrinks" in text and "say the adjusted count" in text
+    assert "balance the sessions per distinct model rather than cycling agent names" in text
+
+
+def test_the_council_and_its_seats_argue_adversarially_instead_of_agreeing_politely() -> None:
+    text = body("council")
+    assert "Round 2, critique: a real argument" in text
+    assert "Every seat MUST challenge at least one specific peer by letter" in text
+    assert "Seat B's claim about X fails because" in text
+    assert "never caves to a majority without concrete counter-evidence or a stronger proof" in text
+    assert "Do not skip round 2 on a non-trivial question" in text
+    assert "always run at least one adversarial critique round that attacks every candidate" in text
+    for seat in SEATS:
+        seat_text = body(seat)
+        assert "adversarial argument, not a polite review" in seat_text
+        assert "Challenge at least one specific peer by letter" in seat_text
+        assert "Never cave to the majority without concrete counter-evidence or a stronger proof" in seat_text

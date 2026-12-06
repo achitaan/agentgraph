@@ -378,7 +378,7 @@ function cleanPresets(raw: unknown): Record<string, Record<string, Model>> | und
 
 /** The quick presets: the model of an agent by its name, and the one for any other agent. */
 export const BUILT_IN_PRESETS: readonly { id: string; label: string; models: Record<string, Model>; fallback: Model }[] = [
-  { id: 'balanced', label: 'Balanced', fallback: 'sonnet', models: { explorer: 'haiku', verifier: 'haiku', oracle: 'opus', reviewer: 'opus', council: 'opus', 'councillor-opus': 'opus' } },
+  { id: 'balanced', label: 'Balanced', fallback: 'sonnet', models: { explorer: 'haiku', verifier: 'haiku', oracle: 'opus', reviewer: 'opus', council: 'opus', 'councillor-haiku': 'haiku', 'councillor-haiku-2': 'haiku', 'councillor-haiku-3': 'haiku' } },
   { id: 'fast', label: 'Fast', fallback: 'haiku', models: { implementer: 'sonnet', oracle: 'sonnet', 'oracle-lite': 'haiku', designer: 'sonnet' } },
   { id: 'max-opus', label: 'Max Opus', fallback: 'opus', models: { explorer: 'sonnet', verifier: 'sonnet' } },
 ]

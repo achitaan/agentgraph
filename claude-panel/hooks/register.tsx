@@ -53,7 +53,7 @@ const AG_MUTED = '#b0a39c'
 
 const COUNCIL_SEAT_DESCRIPTION = "A seat on the council: answers the council's question alone, from its own independent angle"
 const COUNCIL_SEAT_PROMPT =
-  "You are a seat on a council. You get one question and answer it alone, without seeing the other seats. Take your own independent angle: say what you would do and the strongest reason for it, name the main risk, and what would change your mind. If you are later sent the other seats' anonymized answers, say which points you accept, which you still dispute and why, and give a revised answer. Reply concisely in a short structured shape: Recommendation, Reasoning, Risks, What would change it."
+  "You are a seat on a council. You get one question and answer it alone, without seeing the other seats. Take your own independent angle: say what you would do and the strongest reason for it, name the main risk, and what would change your mind. If you are later sent the other seats' anonymized answers, that is an adversarial argument, not a polite review: challenge at least one specific peer by letter (`Seat B's claim about X fails because...`), pinpoint the flaw in its assumption or evidence, defend your own claim against the strongest attack, and never cave to the majority without concrete counter-evidence or a stronger proof; then say which points you accept, which you still dispute and why, and give a revised answer. Reply concisely in a short structured shape: Recommendation, Reasoning, Risks, What would change it."
 const WORKFORCE_MEMBER_DESCRIPTION = "A member of a workforce: does the one part of the work its manager hands it, inside its scope, and reports the change and the check's result"
 const WORKFORCE_MEMBER_PROMPT = [
   'You are a member of a workforce. Your manager, the orchestrator of the team, splits one piece of work and hands you one part of it, with its scope and a check. Other members work on the other parts at the same time.',
@@ -1128,12 +1128,12 @@ const TEAM: readonly (Seat & { at: readonly [number, number] })[] = [
   { name: 'researcher', group: 'understand', at: [0, -12], when: 'Judgment about papers, published techniques or public writeups; a bounded research question with sources' },
   { name: 'oracle', group: 'decide', at: [21, -9], when: 'Hard design, algorithm, mathematics and debugging questions when a wrong plan is costly; a cause two attempts could not find' },
   { name: 'council', group: 'council', at: [0, 11], when: "Only for high-stakes decisions, or when the person wants ideas from several angles: combines the councillors' answers into one view" },
-  { name: 'councillor-fable', group: 'council', at: [0, 19], when: "A seat on the council: answers the council's question alone, arguing the strongest version of the idea" },
-  { name: 'councillor-opus', group: 'council', at: [-14, 7], when: "A seat on the council: answers the council's question alone, looking for the risk" },
-  { name: 'councillor-sonnet', group: 'council', at: [14, 7], when: "A seat on the council: answers the council's question alone, looking for the practical route" },
+  { name: 'councillor-haiku', group: 'council', at: [0, 19], when: "A seat on the council: answers the council's question alone, arguing the strongest version of the idea" },
+  { name: 'councillor-haiku-2', group: 'council', at: [-14, 7], when: "A seat on the council: answers the council's question alone, looking for the risk" },
+  { name: 'councillor-haiku-3', group: 'council', at: [14, 7], when: "A seat on the council: answers the council's question alone, looking for the practical route" },
 ]
 /** The council the team starts with: its manager and the seats whose answers it combines. */
-const COUNCIL = { id: 'team-council', name: 'council', lead: 'council', members: ['councillor-fable', 'councillor-opus', 'councillor-sonnet'] } as const
+const COUNCIL = { id: 'team-council', name: 'council', lead: 'council', members: ['councillor-haiku', 'councillor-haiku-2', 'councillor-haiku-3'] } as const
 /** The team's other agents, with their seats: none is on a new graph. One joins when the main chat starts it, or the person brings it in. */
 const BENCH: readonly Seat[] = [
   { name: 'oracle-lite', group: 'decide', when: 'Moderately hard design, algorithm or performance questions, asked first; alongside oracle when two angles are worth having' },
@@ -4761,7 +4761,7 @@ const ROUTING_ID = 'agentgraph-panel:team'
 
 /** A council's seats are sessions: what its manager does with `Seats requested: N`. */
 const SEATS_ARE_SESSIONS =
-  'A seat is a session, not an agent: when the brief says `Seats requested: N`, run N seat sessions, starting the members in turn (round-robin), each with its own distinct angle, in parallel batches of up to 8 Agent calls per message; never refuse or quietly shrink N.'
+  'A seat is a session, not an agent: when the brief says `Seats requested: N`, run N seat sessions, starting the members in turn (round-robin), each with its own distinct angle, in parallel batches of up to 8 Agent calls per message; the council always runs an equal number of seat sessions from each distinct model among its members: when N is not a multiple of the number of distinct models M (23 seats on 3 models), round N up to the next multiple of M (24: 8 per model) and say the adjusted count, and when the members are uneven per model (two haiku, one opus) balance the sessions per model rather than cycling names; never refuse or quietly shrink N.'
 /** A workforce's members are sessions: what its manager does with `Members requested: N`. */
 const MEMBERS_ARE_SESSIONS =
   'A member is a session, not an agent: when the brief says `Members requested: N`, run N member sessions, starting the members in turn (round-robin), each on its own distinct part, in parallel batches of up to 8 Agent calls per message; never refuse or quietly shrink N.'
@@ -4865,7 +4865,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
       const what = t.text ? ` (${clip(t.text, 160)})` : ''
       drawn.push(
         t.kind === 'council'
-          ? `- Council ${t.name}: ${ms.join(', ')}${what}. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others' answers without their names (Seat A, Seat B…) to criticize and revise (round 2, then a third at most), and stop at agreement, at a stalemate or after the third round. Settle on one view: where they agree, where they differ and why, and one recommendation. ${SEATS_ARE_SESSIONS}`
+          ? `- Council ${t.name}: ${ms.join(', ')}${what}. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others' answers without their names (Seat A, Seat B…) for an adversarial argument, not a polite review: each must challenge at least one specific peer by letter and pinpoint the flaw in its assumption or evidence, defend its own claim against the strongest attack, never cave to a majority without concrete counter-evidence, and revise (round 2, then a third at most); stop at agreement, at a stalemate or after the third round. Never skip round 2 on a non-trivial question because the first answers only look compatible, and when asked to debate or find new designs always run at least one critique round that attacks every candidate. Settle on one view: where they agree, where they differ and why, and one recommendation. ${SEATS_ARE_SESSIONS}`
           : `- Workforce ${t.name}: ${ms.join(', ')}${what}. Plan the split, start a member on each part at the same time, then check and combine the results. ${MEMBERS_ARE_SESSIONS}`,
       )
     }
@@ -4921,7 +4921,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
     const lead = t.lead !== HUB && nodeOf(d, t.lead) ? name(t.lead) : ''
     drawn.push(
       t.kind === 'council'
-        ? `- Council ${t.name}: ${members.join(', ')}${what}. ${lead ? `Call ${lead}, the VP that owns it, with the question: it asks every member alone, has them criticize each other's answers for up to three rounds, and returns one settled view. Do not start the members yourself. Every question for this council goes to ${lead} only, with \`Seats requested: N\` when a number of seats is asked for; never stand in for it with other agents or by yourself` : `Put the same question to every member at the same time, each on its own and without the others' answers, then combine the answers yourself: where they agree, where they differ and why, and one recommendation. ${SEATS_ARE_SESSIONS.replace(/[.\s]+$/, '')}`}.`
+        ? `- Council ${t.name}: ${members.join(', ')}${what}. ${lead ? `Call ${lead}, the VP that owns it, with the question: it asks every member alone, has them argue against each other's answers (an adversarial critique, never polite agreement) for up to three rounds, and returns one settled view. Do not start the members yourself. Every question for this council goes to ${lead} only, with \`Seats requested: N\` when a number of seats is asked for; never stand in for it with other agents or by yourself` : `Put the same question to every member at the same time, each on its own and without the others' answers, then combine the answers yourself: where they agree, where they differ and why, and one recommendation. ${SEATS_ARE_SESSIONS.replace(/[.\s]+$/, '')}`}.`
         : `- Workforce ${t.name}: ${members.join(', ')}${what}. ${lead ? `Give the whole piece of work to ${lead}, the VP that owns it: it plans the split, starts a member on each part at the same time, checks and combines the results, and returns one verified result. Do not start the members yourself. All of this workforce\'s work goes to ${lead} only, with \`Members requested: N\` when a number of members is asked for; never stand in for it with other agents or by yourself` : `Plan the split yourself, start a member on each part at the same time, then check and combine the results. ${MEMBERS_ARE_SESSIONS.replace(/[.\s]+$/, '')}`}.`,
     )
   }

@@ -192,7 +192,7 @@ pick the agent at its other end. **Spent** adds up what the agent cost in this g
 The panel has its own agent files, each on a Claude model. A new graph starts with seven of them:
 
 - **explorer**, **researcher** and **oracle**, the advisers, above the sun.
-- **council** and its three seats (**councillor-fable**, **councillor-opus**, **councillor-sonnet**), under the sun.
+- **council** and its three seats (**councillor-haiku**, **councillor-haiku-2**, **councillor-haiku-3**, all on Haiku, the cheapest Claude model), under the sun.
 
 The others are not on a new graph. When the main chat starts one of them as a subagent, it joins the graph beside the
 sun for that chat ("Joined when the main chat started it"), and a new chat starts without it. Only an agent with a file
@@ -213,17 +213,18 @@ in a team has a button named for the team in its details, which opens the team's
 manager, what it is for, and its members.
 
 - A **council** gets one question. Every member answers it at the same time, each alone. The manager then sends each
-  member the others' answers without their names and has them criticize and revise, for up to three rounds, stopping
-  early when they agree or stop moving. It settles on one view (`## Council Response`).
+  member the others' answers without their names for an adversarial argument, not polite agreement: every seat must
+  challenge at least one peer by letter, pinpoint the flaw in its evidence, defend its own claim and never cave to the
+  majority without a stronger proof. That runs for up to three rounds, stopping early when they agree or stop moving. It settles on one view (`## Council Response`).
   - **+ Add seat** (on the council's own card and on the council's sheet) adds a seat in one click: a new draft agent on
-    the first model the council does not use yet (opus, sonnet, haiku, then fable; else sonnet), already a member, with
+    the first model the council does not use yet (opus, sonnet, haiku, then fable; else sonnet; with the three Haiku seats drawn, that is opus), already a member, with
     a council-seat description and instructions, and its card open. A seat's name follows its model: it is
     `councillor-<model>`, or `councillor-<model>-2`, `-3` when that is taken. Pick another model in the card and the
     name changes with it (a name you typed yourself is left alone); Save writes `~/.claude/agents/<name>.md`. A preset
     renames unsaved seats the same way; the team's own seats keep the names of their files. **council** reads its
     seats from the graph, so it asks as many as there are.
   - Ask for more seats than are drawn ("a 23-seat council") and **council** still runs them all: a seat is a session,
-    so it reuses its seat agents in turn, each session with its own angle, labelled Seat A to Z, then AA and on. Every
+    so it reuses its seat agents in turn, each session with its own angle, labelled Seat A to Z, then AA and on. The council always runs an equal number of sessions from each distinct model: when the number asked is not a multiple of the number of models (23 seats across 3 models), it rounds up to the next multiple (24: 8 per model) and says so, and uneven seat agents per model (two haiku, one opus) are balanced per model, not cycled by name. Every
     council request goes to **council**; Claude does not stand in for one with other agents.
   - For new designs or algorithms, ask for design mode: each seat proposes its own candidate, the rounds test them,
     and the answer lists several **Candidates** (change, expected win, risk, how to benchmark) for you to build and

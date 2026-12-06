@@ -81,9 +81,9 @@ const SEATS: [string, string][] = [
   ['researcher', 'sonnet'],
   ['oracle', 'opus'],
   ['council', 'opus'],
-  ['councillor-fable', 'fable'],
-  ['councillor-opus', 'opus'],
-  ['councillor-sonnet', 'sonnet'],
+  ['councillor-haiku', 'haiku'],
+  ['councillor-haiku-2', 'haiku'],
+  ['councillor-haiku-3', 'haiku'],
 ]
 /** The bench: the team's other agents, with files in the same folder but no planet on a new graph. */
 const BENCH: [string, string][] = [
@@ -1684,9 +1684,9 @@ const PLACES: [string, number, number, string][] = [
   ['researcher', 0, -12, 'understand'],
   ['oracle', 21, -9, 'decide'],
   ['council', 0, 11, 'council'],
-  ['councillor-fable', 0, 19, 'council'],
-  ['councillor-opus', -14, 7, 'council'],
-  ['councillor-sonnet', 14, 7, 'council'],
+  ['councillor-haiku', 0, 19, 'council'],
+  ['councillor-haiku-2', -14, 7, 'council'],
+  ['councillor-haiku-3', 14, 7, 'council'],
 ]
 /** The Add sheet's Bring in…: opens the sheet (each ask its own nonce) and picks one of the bench. */
 let asks = 0
@@ -1713,12 +1713,12 @@ test("the team: a session with no graph starts as agentgraph's team round the su
   expect(seatOf(g, 'explorer').when).toBe('Codebase search, mapping code, and library or API documentation lookups')
   expect(seatOf(g, 'oracle').when).toMatch(/^Hard design, algorithm, mathematics and debugging questions/)
   expect(seatOf(g, 'council').when).toMatch(/^Only for high-stakes decisions/)
-  expect(seatOf(g, 'councillor-opus').when).toMatch(/looking for the risk$/)
+  expect(seatOf(g, 'councillor-haiku-2').when).toMatch(/looking for the risk$/)
   // The bench is not on a new graph: it waits to be brought in, or to be started by the main chat.
   for (const [name] of BENCH) expect(g.nodes.some(n => n.agent === name)).toBe(false)
   // No lines, and one team: the council, managed by `council`, whose members answer the same question.
   expect(g.edges).toEqual([])
-  expect(g.teams).toEqual([{ id: 'team-council', name: 'council', lead: 't-council', members: ['t-councillor-fable', 't-councillor-opus', 't-councillor-sonnet'], text: '', kind: 'council' }])
+  expect(g.teams).toEqual([{ id: 'team-council', name: 'council', lead: 't-council', members: ['t-councillor-haiku', 't-councillor-haiku-2', 't-councillor-haiku-3'], text: '', kind: 'council' }])
   // The main chat is the orchestrator, so the sun is the only hub; no two agents share a place.
   expect(g.nodes.filter(n => n.kind === 'hub')).toHaveLength(1)
   expect(new Set(g.nodes.map(n => `${n.x},${n.y}`)).size).toBe(g.nodes.length)
@@ -1742,7 +1742,7 @@ test("the team: a session with no graph starts as agentgraph's team round the su
   expect(String((await graph({ action: 'show' })).result)).toContain("- oracle · opus · the team's agent · group decide · up to 2 at once · hands up to researcher")
 
   // The same in the agent's sheet: its group, how many at once, who it hands up to, and when to use it.
-  const id = seatOf(w.saved(), 'councillor-opus').id
+  const id = seatOf(w.saved(), 'councillor-haiku-2').id
   await ui.post({ nonce: 't1', ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind: 'node', ids: [id] } }, { in: CANVAS })
   await w.clock.settle()
   expect((await ui.find({ type: 'Select', key: 'group' }))?.props.value).toBe('council')
@@ -1753,13 +1753,13 @@ test("the team: a session with no graph starts as agentgraph's team round the su
   await ui.select({ key: 'group', value: 'decide' })
   await ui.input({ key: `when-${id}`, text: 'Looks for the risk.' })
   await w.clock.settle()
-  expect(seatOf(w.saved(), 'councillor-opus')).toMatchObject({ group: 'decide', pool: 4, up: 'oracle', when: 'Looks for the risk.' })
+  expect(seatOf(w.saved(), 'councillor-haiku-2')).toMatchObject({ group: 'decide', pool: 4, up: 'oracle', when: 'Looks for the risk.' })
   // One at a time and nobody to hand up to take the settings off again.
   await ui.select({ key: 'pool', value: '1' })
   await ui.select({ key: 'up', value: '' })
   await w.clock.settle()
-  expect(seatOf(w.saved(), 'councillor-opus').pool).toBeUndefined()
-  expect(seatOf(w.saved(), 'councillor-opus').up).toBeUndefined()
+  expect(seatOf(w.saved(), 'councillor-haiku-2').pool).toBeUndefined()
+  expect(seatOf(w.saved(), 'councillor-haiku-2').up).toBeUndefined()
   await ui.unmount()
 })
 
@@ -1801,7 +1801,7 @@ test('orchestration: the team and how to run work through it are a section of th
   expect(text).toContain('- `agentgraph-panel:explorer`, haiku. Use for: Codebase search, mapping code, and library or API documentation lookups.')
   expect(text).toContain('- `agentgraph-panel:oracle`, opus. Use for: Hard design, algorithm, mathematics and debugging questions')
   expect(text).toContain('- `agentgraph-panel:council`, opus. Use for: Only for high-stakes decisions')
-  expect(text).toContain('- `agentgraph-panel:councillor-fable`, fable. Use for: A seat on the council')
+  expect(text).toContain('- `agentgraph-panel:councillor-haiku`, haiku. Use for: A seat on the council')
   // In the order work passes through the groups: the council after decide. No agent is in build or verify yet.
   const heads = ['Understand', 'Decide', 'Council'].map(h => text.indexOf(`\n${h}\n`))
   expect(heads.every(i => i > 0)).toBe(true)
@@ -1821,7 +1821,7 @@ test('orchestration: the team and how to run work through it are a section of th
   expect(text).not.toContain('ask `reviewer` once')
   // The council is drawn, so it is in the section; no hand-off or loop is.
   expect(text).toContain('## Drawn between them')
-  expect(text).toContain('- Council council: councillor-fable, councillor-opus, councillor-sonnet.')
+  expect(text).toContain('- Council council: councillor-haiku, councillor-haiku-2, councillor-haiku-3.')
   expect(text).not.toContain('- Hand-off')
   expect(/gemini|gpt/i.test(text)).toBe(false)
   // An agent with no way to dispatch, a teammate, and a bare prompt are not told of the team.
@@ -1926,7 +1926,7 @@ test('The team: on a graph with none of it, the button seats the starting team a
   expect(agentsOf(g).map(n => n.agent).sort()).toEqual(['coder', 'planner', ...SEATS.map(([name]) => name)].sort())
   const sunAt = g.nodes.find(n => n.kind === 'hub')!
   expect(agentsOf(g).filter(n => n.id.startsWith('t-')).map(n => [n.agent, n.x - sunAt.x, n.y - sunAt.y, n.group])).toEqual(PLACES)
-  expect(g.teams).toEqual([{ id: 'team-council', name: 'council', lead: 't-council', members: ['t-councillor-fable', 't-councillor-opus', 't-councillor-sonnet'], text: '', kind: 'council' }])
+  expect(g.teams).toEqual([{ id: 'team-council', name: 'council', lead: 't-council', members: ['t-councillor-haiku', 't-councillor-haiku-2', 't-councillor-haiku-3'], text: '', kind: 'council' }])
   // The note counts agents, not the council that went with them.
   expect(await ui.find({ type: 'Text', text: /Added 7 agents\./ })).toBeDefined()
   // Pressed again there is nothing left to seat, and it says so.
@@ -2412,10 +2412,10 @@ test('graph tool team: a council is made, a team of the same name is changed not
   const w = world(on, teamFiles())
   const ui = await pane($, w)
   // The starting council, changed: oracle manages two of its members.
-  const changed = await callGraph($, w, { action: 'team', name: 'council', kind: 'council', manager: 'oracle', agents: ['councillor-fable', 'councillor-opus'], text: 'Two views.' })
+  const changed = await callGraph($, w, { action: 'team', name: 'council', kind: 'council', manager: 'oracle', agents: ['councillor-haiku', 'councillor-haiku-2'], text: 'Two views.' })
   expect(changed.isError).toBeUndefined()
-  expect(String(changed.result)).toContain('Council council: oracle manages councillor-fable, councillor-opus.')
-  expect(w.saved().teams).toEqual([{ id: 'team-council', name: 'council', lead: 't-oracle', members: ['t-councillor-fable', 't-councillor-opus'], text: 'Two views.', kind: 'council' }])
+  expect(String(changed.result)).toContain('Council council: oracle manages councillor-haiku, councillor-haiku-2.')
+  expect(w.saved().teams).toEqual([{ id: 'team-council', name: 'council', lead: 't-oracle', members: ['t-councillor-haiku', 't-councillor-haiku-2'], text: 'Two views.', kind: 'council' }])
   // A workforce with no manager named: the main chat (the sun) manages it.
   const made = await callGraph($, w, { action: 'team', name: 'scouts', agents: ['explorer', 'researcher'], text: 'Look in parallel.' })
   expect(String(made.result)).toContain('Workforce scouts: the main chat manages explorer, researcher.')
@@ -2426,7 +2426,7 @@ test('graph tool team: a council is made, a team of the same name is changed not
   expect(w.saved().teams[1]).toMatchObject({ id: 't-2', lead: 't-oracle', members: ['t-explorer', 't-researcher'], text: 'Look in parallel.' })
   // The graph's text lists them.
   expect(String(made.result)).toContain('Teams (2):')
-  expect(String(made.result)).toContain('- council council: manager oracle · members councillor-fable, councillor-opus: Two views.')
+  expect(String(made.result)).toContain('- council council: manager oracle · members councillor-haiku, councillor-haiku-2: Two views.')
   expect(String(made.result)).toContain('- workforce scouts: managed by the main chat · members explorer, researcher: Look in parallel.')
   await ui.unmount()
 })
@@ -2454,7 +2454,7 @@ test('graph tool show: the graph with its teams, then how to run work through th
   const shown = String((await callGraph($, w, { action: 'show' })).result)
   const at = (t: string) => shown.indexOf(t)
   expect(at('Teams (1):')).toBeGreaterThan(0)
-  expect(at('- council council: manager council · members councillor-fable, councillor-opus, councillor-sonnet')).toBeGreaterThan(at('Teams (1):'))
+  expect(at('- council council: manager council · members councillor-haiku, councillor-haiku-2, councillor-haiku-3')).toBeGreaterThan(at('Teams (1):'))
   expect(at('# Agent graph: the team of this session')).toBeGreaterThan(at('- council council: manager council'))
   expect(at('## How to run work through the team')).toBeGreaterThan(at('# Agent graph: the team of this session'))
   // As the tool: ask again before the next piece of work. In the system prompt: the section is written again.
@@ -2473,10 +2473,10 @@ test('routing text: a council owned by a VP is given to the VP whole; the main c
   // The Chief of Staff and its VPs.
   expect(prompt).toContain('You are its Chief of Staff, the hub')
   expect(prompt).toContain('The agents below report to you and are your VPs')
-  expect(prompt).toContain("- Council council: councillor-fable, councillor-opus, councillor-sonnet. Call council, the VP that owns it, with the question: it asks every member alone, has them criticize each other's answers for up to three rounds, and returns one settled view. Do not start the members yourself.")
+  expect(prompt).toContain("- Council council: councillor-haiku, councillor-haiku-2, councillor-haiku-3. Call council, the VP that owns it, with the question: it asks every member alone, has them argue against each other's answers (an adversarial critique, never polite agreement) for up to three rounds, and returns one settled view. Do not start the members yourself.")
   // The VP is marked, and so is each seat: who starts it.
-  expect(prompt).toMatch(/`agentgraph-panel:council`, opus\. Use for: .*VP: it manages council \(councillor-fable, councillor-opus, councillor-sonnet\)\. Give it the whole question or piece of work, never the pieces for its members/)
-  expect(prompt).toMatch(/`agentgraph-panel:councillor-fable`, fable\. Use for: .* A member of council's team: council starts it, not you\./)
+  expect(prompt).toMatch(/`agentgraph-panel:council`, opus\. Use for: .*VP: it manages council \(councillor-haiku, councillor-haiku-2, councillor-haiku-3\)\. Give it the whole question or piece of work, never the pieces for its members/)
+  expect(prompt).toMatch(/`agentgraph-panel:councillor-haiku`, haiku\. Use for: .* A member of council's team: council starts it, not you\./)
   expect(prompt).not.toMatch(/`agentgraph-panel:oracle`, opus\..*A member of/)
   // The VP's own graph is read with the graph tool, by a VP that is handed this section.
   expect(prompt).toContain('call `graph` with action show and agent set to your own name')
@@ -2494,10 +2494,10 @@ test('routing text: a workforce owned by a VP is given to the VP whole, and its 
   const w = world(on, teamFiles())
   const ui = await pane($, w)
   await callGraph($, w, { action: 'team', name: 'crew', kind: 'workforce', manager: 'oracle', agents: ['explorer', 'researcher'] })
-  await callGraph($, w, { action: 'team', name: 'solo', kind: 'workforce', agents: ['councillor-sonnet', 'council'], text: 'Draft and polish.' })
+  await callGraph($, w, { action: 'team', name: 'solo', kind: 'workforce', agents: ['councillor-haiku-3', 'council'], text: 'Draft and polish.' })
   const text = (await teamSection($))!.text
   expect(text).toContain('- Workforce crew: explorer, researcher. Give the whole piece of work to oracle, the VP that owns it: it plans the split, starts a member on each part at the same time, checks and combines the results, and returns one verified result. Do not start the members yourself.')
-  expect(text).toContain('- Workforce solo: councillor-sonnet, council (Draft and polish.). Plan the split yourself, start a member on each part at the same time, then check and combine the results.')
+  expect(text).toContain('- Workforce solo: councillor-haiku-3, council (Draft and polish.). Plan the split yourself, start a member on each part at the same time, then check and combine the results.')
   // The same lines when the tool shows it.
   const shown = String((await callGraph($, w, { action: 'show' })).result)
   expect(shown).toContain('- Workforce crew: explorer, researcher. Give the whole piece of work to oracle, the VP that owns it')
@@ -2548,15 +2548,15 @@ test('routing text for a VP: only its own team, the rules the Chief of Staff run
   expect(text).toContain('- Return one settled, verified result to whoever started you')
   expect(text).toContain('never start an agent that is not listed above')
   // Nothing of the rest of the graph: not the other agents, not the council, not the Chief of Staff's own rules.
-  for (const outside of ['councillor-fable', 'councillor-opus', '`agentgraph-panel:council`', 'agentgraph-panel:oracle`', 'Council council']) expect(text).not.toContain(outside)
+  for (const outside of ['councillor-haiku', 'councillor-haiku-2', '`agentgraph-panel:council`', 'agentgraph-panel:oracle`', 'Council council']) expect(text).not.toContain(outside)
   expect(text).not.toContain('# Agent graph: the team of this session')
   expect(text).not.toContain('Small work is yours')
   expect(text).not.toContain('Chief of Staff, the hub')
   // The council's VP reads its own: the council loop, its seats, and none of the workforce.
   const council = String((await vpView($, w, 'council')).result)
   expect(council).toContain('# Agent graph: your team (council)')
-  expect(council).toContain('- `agentgraph-panel:councillor-fable`, fable. Use for:')
-  expect(council).toContain('- Council council: councillor-fable, councillor-opus, councillor-sonnet. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others\' answers without their names (Seat A, Seat B…) to criticize and revise (round 2, then a third at most)')
+  expect(council).toContain('- `agentgraph-panel:councillor-haiku`, haiku. Use for:')
+  expect(council).toContain('- Council council: councillor-haiku, councillor-haiku-2, councillor-haiku-3. Put the same question to every member at the same time, each on its own (round 1). When the answers are back, read them at once: if they agree, stop. If not, send each member the others\' answers without their names (Seat A, Seat B…) for an adversarial argument, not a polite review')
   for (const outside of ['explorer', 'researcher', 'oracle', 'Workforce crew']) expect(council).not.toContain(outside)
   await ui.unmount()
 })
@@ -2568,9 +2568,9 @@ test('routing text for a VP: a sub-VP in its team is given the whole piece, and 
   await callGraph($, w, { action: 'team', name: 'board', kind: 'workforce', manager: 'oracle', agents: ['explorer', 'council'] })
   const text = String((await vpView($, w, 'oracle')).result)
   expect(text).toContain('# Agent graph: your team (board)')
-  expect(text).toMatch(/- `agentgraph-panel:council`, opus\. Use for: .* Sub-VP: it manages council \(councillor-fable, councillor-opus, councillor-sonnet\)\. Give it the whole question or piece of work/)
-  expect(text).toContain('- Sub-team council, run by council (a sub-VP of yours): councillor-fable, councillor-opus, councillor-sonnet. Call council with the whole piece of work; it runs that team the same way and returns one settled result. Never start those members yourself.')
-  expect(text).not.toContain('- `agentgraph-panel:councillor-fable`')
+  expect(text).toMatch(/- `agentgraph-panel:council`, opus\. Use for: .* Sub-VP: it manages council \(councillor-haiku, councillor-haiku-2, councillor-haiku-3\)\. Give it the whole question or piece of work/)
+  expect(text).toContain('- Sub-team council, run by council (a sub-VP of yours): councillor-haiku, councillor-haiku-2, councillor-haiku-3. Call council with the whole piece of work; it runs that team the same way and returns one settled result. Never start those members yourself.')
+  expect(text).not.toContain('- `agentgraph-panel:councillor-haiku`')
   expect(text).toContain("never a member of a sub-VP's team (call the sub-VP)")
   // The Chief of Staff sees oracle as the VP of council too: it goes to oracle, which goes to council.
   const top = (await teamSection($))!.text
@@ -2578,7 +2578,7 @@ test('routing text for a VP: a sub-VP in its team is given the whole piece, and 
   // The seats are in the team of the council, and in the sub-graph of oracle, which owns them down the line.
   const g = (await canvasProps(ui)).graph
   const sub = core.subGraphOf(g, 't-oracle')
-  expect(sub.members.sort()).toEqual(['t-councillor-fable', 't-councillor-opus', 't-councillor-sonnet', 't-council', 't-explorer'].sort())
+  expect(sub.members.sort()).toEqual(['t-councillor-haiku', 't-councillor-haiku-2', 't-councillor-haiku-3', 't-council', 't-explorer'].sort())
   expect(sub.subLeads).toEqual(['t-council'])
   await ui.unmount()
 })
@@ -2595,12 +2595,12 @@ test('graph tool team: a circle of managers is refused, whether the manager is a
   const w = world(on, teamFiles())
   const ui = await pane($, w)
   // council manages the three seats: a seat cannot manage the council, which would make a circle of two.
-  const back = await callGraph($, w, { action: 'team', name: 'upside-down', kind: 'workforce', manager: 'councillor-fable', agents: ['council', 'explorer'] })
+  const back = await callGraph($, w, { action: 'team', name: 'upside-down', kind: 'workforce', manager: 'councillor-haiku', agents: ['council', 'explorer'] })
   expect(back).toMatchObject({ isError: true, text: expect.stringContaining('a circle of managers is not allowed') })
   expect((await canvasProps(ui)).graph.teams.map(t => t.id)).toEqual(['team-council'])
   // A chain of three: oracle manages council, which manages the seats; a seat managing oracle closes it.
   await callGraph($, w, { action: 'team', name: 'board', kind: 'workforce', manager: 'oracle', agents: ['council'] })
-  const loop = await callGraph($, w, { action: 'team', name: 'loop', kind: 'workforce', manager: 'councillor-opus', agents: ['oracle', 'explorer'] })
+  const loop = await callGraph($, w, { action: 'team', name: 'loop', kind: 'workforce', manager: 'councillor-haiku-2', agents: ['oracle', 'explorer'] })
   expect(loop).toMatchObject({ isError: true, text: expect.stringContaining('a circle of managers is not allowed') })
   expect((await canvasProps(ui)).graph.teams.map(t => t.name)).toEqual(['council', 'board'])
   await ui.unmount()
@@ -3262,10 +3262,10 @@ test('nested VPs: a sub-VP circles its VP and its own members circle it, and the
   const drawn = (await canvasProps(ui)).graph
   expect(core.isInOrbit(drawn, drawn.teams.find(t => t.id === board.id)!)).toBe(true)
   expect(core.orbitOf(drawn, drawn.teams.find(t => t.id === council.id)!)!.max).toBeLessThan(core.orbitR(3) * 1.8)
-  expect(core.withTeams(drawn, ['t-oracle']).sort()).toEqual(['t-council', 't-councillor-fable', 't-councillor-opus', 't-councillor-sonnet', 't-explorer', 't-oracle'])
+  expect(core.withTeams(drawn, ['t-oracle']).sort()).toEqual(['t-council', 't-councillor-haiku', 't-councillor-haiku-2', 't-councillor-haiku-3', 't-explorer', 't-oracle'])
   // The sun's moves bring no one; the sub-VP brings its seats and not the VP above.
   expect(core.withTeams(drawn, ['hub'])).toEqual(['hub'])
-  expect(core.withTeams(drawn, ['t-council']).sort()).toEqual(['t-council', 't-councillor-fable', 't-councillor-opus', 't-councillor-sonnet'])
+  expect(core.withTeams(drawn, ['t-council']).sort()).toEqual(['t-council', 't-councillor-haiku', 't-councillor-haiku-2', 't-councillor-haiku-3'])
   // One undo takes the team back, and the council is still whole.
   await ui.post({ nonce: 'u1', ops: [{ seq: 1, op: { t: 'undo' } }] }, { in: CANVAS })
   await w.clock.settle()
@@ -3305,7 +3305,7 @@ test("orbits: a planet that manages a team has its members round it, put there a
   expect(at(g, 'explorer')).toEqual(at(start, 'explorer'))
   // A change to the council's text alone moves no one.
   const before = g.nodes.map(n => [n.id, n.x, n.y])
-  await callGraph($, w, { action: 'team', name: 'council', kind: 'council', manager: 'council', agents: ['councillor-fable', 'councillor-opus', 'councillor-sonnet'], text: 'Three views.' })
+  await callGraph($, w, { action: 'team', name: 'council', kind: 'council', manager: 'council', agents: ['councillor-haiku', 'councillor-haiku-2', 'councillor-haiku-3'], text: 'Three views.' })
   expect(w.saved().teams[0]?.text).toBe('Three views.')
   expect(w.saved().nodes.map(n => [n.id, n.x, n.y])).toEqual(before)
   await ui.unmount()
@@ -3317,12 +3317,12 @@ test('orbits: a new manager picked on the team sheet takes the others round itse
   const start = (await canvasProps(ui)).graph
   await ui.post({ nonce: 'o1', sel: { kind: 'team', ids: ['team-council'] }, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }] }, { in: CANVAS })
   await w.clock.settle()
-  await ui.select({ key: 'lead', value: 't-councillor-opus' })
+  await ui.select({ key: 'lead', value: 't-councillor-haiku-2' })
   await w.clock.settle()
   const g = w.saved()
   const team = g.teams.find(t => t.id === 'team-council')!
-  expect(team).toMatchObject({ lead: 't-councillor-opus', members: ['t-council', 't-councillor-fable', 't-councillor-sonnet'] })
-  expect([seatOf(g, 'councillor-opus').x, seatOf(g, 'councillor-opus').y]).toEqual([seatOf(start, 'councillor-opus').x, seatOf(start, 'councillor-opus').y])
+  expect(team).toMatchObject({ lead: 't-councillor-haiku-2', members: ['t-council', 't-councillor-haiku', 't-councillor-haiku-3'] })
+  expect([seatOf(g, 'councillor-haiku-2').x, seatOf(g, 'councillor-haiku-2').y]).toEqual([seatOf(start, 'councillor-haiku-2').x, seatOf(start, 'councillor-haiku-2').y])
   expect(core.isInOrbit(g, team)).toBe(true)
   await ui.unmount()
 })
@@ -3332,7 +3332,7 @@ test('orbits: a graph saved before members circled their manager is drawn with t
   // The old arc under the council: one member close above it, two far out to the sides.
   const old = {
     ...emptyGraph('Team'),
-    nodes: [sun(150, 24), node('c', 'council', 150, 33), node('f', 'councillor-fable', 129, 40), node('o', 'councillor-opus', 150, 36), node('s', 'councillor-sonnet', 171, 40)],
+    nodes: [sun(150, 24), node('c', 'council', 150, 33), node('f', 'councillor-haiku', 129, 40), node('o', 'councillor-haiku-2', 150, 36), node('s', 'councillor-haiku-3', 171, 40)],
     edges: [],
     teams: [{ id: 'team-council', name: 'council', lead: 'c', members: ['f', 'o', 's'], text: '', kind: 'council' as const }],
   }
@@ -3346,7 +3346,7 @@ test('orbits: a graph saved before members circled their manager is drawn with t
   expect(drawn.nodes.find(n => n.id === 'c')).toMatchObject({ x: 150, y: 33 })
   expect(w.files.get(`${GRAPHS}/test.json`)).toBe(saved)
   // The next change saves the graph as it is drawn.
-  await callGraph($, w, { action: 'team', name: 'council', kind: 'council', manager: 'council', agents: ['councillor-fable', 'councillor-opus', 'councillor-sonnet'], text: 'Three views.' })
+  await callGraph($, w, { action: 'team', name: 'council', kind: 'council', manager: 'council', agents: ['councillor-haiku', 'councillor-haiku-2', 'councillor-haiku-3'], text: 'Three views.' })
   const next = w.saved()
   expect(next.teams[0]?.text).toBe('Three views.')
   expect(core.isInOrbit(next, next.teams[0]!)).toBe(true)
@@ -5438,21 +5438,21 @@ test('+ Add seat: on the council card it adds a draft seat on the first model th
   expect((await ui.find({ type: 'Button', key: 'council-add-seat' }))?.props.label).toBe('+ Add seat')
   await ui.press({ key: 'council-add-seat' })
   await w.clock.settle()
-  // fable, opus and sonnet are seated, so the first new one is on haiku.
+  // The three default seats are all on haiku, so the first new one is on opus, the first model of opus, sonnet, haiku, fable the council lacks.
   let g = w.saved()
-  const seat = seatOf(g, 'councillor-haiku')
-  expect(seat).toMatchObject({ kind: 'draft', model: 'haiku', group: 'council' })
-  expect(g.teams[0]!.members).toEqual(['t-councillor-fable', 't-councillor-opus', 't-councillor-sonnet', seat.id])
+  const seat = seatOf(g, 'councillor-opus')
+  expect(seat).toMatchObject({ kind: 'draft', model: 'opus', group: 'council' })
+  expect(g.teams[0]!.members).toEqual(['t-councillor-haiku', 't-councillor-haiku-2', 't-councillor-haiku-3', seat.id])
   expect(new Set(g.nodes.map(n => `${n.x},${n.y}`)).size).toBe(g.nodes.length)
   // Its card is open, the name and the model as made, a description and instructions for a seat.
-  expect(await ui.find({ type: 'Input', key: 'name' })).toMatchObject({ props: { value: 'councillor-haiku' } })
-  expect((await ui.find({ type: 'Select', key: 'model' }))?.props.value).toBe('haiku')
+  expect(await ui.find({ type: 'Input', key: 'name' })).toMatchObject({ props: { value: 'councillor-opus' } })
+  expect((await ui.find({ type: 'Select', key: 'model' }))?.props.value).toBe('opus')
   expect(String((await ui.find({ type: 'Input', key: 'description' }))?.props.value)).toMatch(/^A seat on the council/)
   expect(String((await ui.find({ type: 'Input', key: 'prompt' }))?.props.value)).toMatch(/independent angle/)
-  // Another model: the name follows (opus is taken, so -2).
-  await ui.select({ key: 'model', value: 'opus' })
+  // Another model: the name follows (haiku, haiku-2 and haiku-3 are taken, so -4).
+  await ui.select({ key: 'model', value: 'haiku' })
   await w.clock.settle()
-  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('councillor-opus-2')
+  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('councillor-haiku-4')
   // A model whose name is free takes the plain name.
   await ui.select({ key: 'model', value: 'inherit' })
   await w.clock.settle()
@@ -5461,23 +5461,23 @@ test('+ Add seat: on the council card it adds a draft seat on the first model th
   await w.clock.settle()
   await ui.press({ key: 'save' })
   await w.clock.settle()
-  expect(w.files.get(`${CONFIG}/agents/councillor-opus-2.md`)).toMatch(/^---\nname: councillor-opus-2\n(?:.*\n)*?model: opus\n/)
+  expect(w.files.get(`${CONFIG}/agents/councillor-opus.md`)).toMatch(/^---\nname: councillor-opus\n(?:.*\n)*?model: opus\n/)
   g = w.saved()
-  expect(g.nodes.find(n => n.id === seat.id)).toMatchObject({ agent: 'councillor-opus-2', model: 'opus', kind: 'mine' })
+  expect(g.nodes.find(n => n.id === seat.id)).toMatchObject({ agent: 'councillor-opus', model: 'opus', kind: 'mine' })
   expect(g.teams[0]!.members).toContain(seat.id)
   // The council's own view lists the new seat among its members.
   const view = String((await vpView($, w, 'council')).result)
-  expect(view).toContain('- `councillor-opus-2`, opus. Use for:')
-  expect(view).toContain('- Council council: councillor-fable, councillor-opus, councillor-sonnet, councillor-opus-2.')
-  // Another seat: haiku is free again, so it is the first model the council lacks.
+  expect(view).toContain('- `councillor-opus`, opus. Use for:')
+  expect(view).toContain('- Council council: councillor-haiku, councillor-haiku-2, councillor-haiku-3, councillor-opus.')
+  // Another seat: opus is seated now, so sonnet is the first model the council lacks.
   await open('t-council')
   await ui.press({ key: 'council-add-seat' })
   await w.clock.settle()
-  expect(seatOf(w.saved(), 'councillor-haiku')).toMatchObject({ kind: 'draft', model: 'haiku' })
+  expect(seatOf(w.saved(), 'councillor-sonnet')).toMatchObject({ kind: 'draft', model: 'sonnet' })
   await ui.unmount()
 })
 
-test('+ Add seat: with every model seated the new seat is sonnet, named councillor-sonnet-2; a name typed by the person is not renamed by the model', async ($, on) => {
+test('+ Add seat: with every model seated the new seat is sonnet, named councillor-sonnet-2 when councillor-sonnet is taken; a name typed by the person is not renamed by the model', async ($, on) => {
   const w = world(on, teamFiles())
   const ui = await pane($, w)
   const open = async (kind: string, id: string) => {
@@ -5489,11 +5489,19 @@ test('+ Add seat: with every model seated the new seat is sonnet, named councill
   expect((await ui.find({ type: 'Button', key: 'council-add-seat' }))?.props.label).toBe('+ Add seat')
   await ui.press({ key: 'council-add-seat' })
   await w.clock.settle()
-  expect(seatOf(w.saved(), 'councillor-haiku')).toBeDefined()
+  expect(seatOf(w.saved(), 'councillor-opus')).toBeDefined()
   await open('team', 'team-council')
   await ui.press({ key: 'council-add-seat' })
   await w.clock.settle()
-  // Seated now: fable, opus, sonnet, haiku. The fifth falls back to sonnet.
+  expect(seatOf(w.saved(), 'councillor-sonnet')).toMatchObject({ kind: 'draft', model: 'sonnet' })
+  await open('team', 'team-council')
+  await ui.press({ key: 'council-add-seat' })
+  await w.clock.settle()
+  expect(seatOf(w.saved(), 'councillor-fable')).toMatchObject({ kind: 'draft', model: 'fable' })
+  await open('team', 'team-council')
+  await ui.press({ key: 'council-add-seat' })
+  await w.clock.settle()
+  // Seated now: haiku (three), opus, sonnet, fable. The next falls back to sonnet.
   const fifth = w.saved().nodes.find(n => n.agent === 'councillor-sonnet-2')
   expect(fifth).toMatchObject({ kind: 'draft', model: 'sonnet' })
   await ui.input({ key: 'name', text: 'skeptic' })
@@ -5519,11 +5527,11 @@ test('+ Add seat: a preset renames the unsaved seat for its new model and keeps 
   await w.clock.settle()
   const g = w.saved()
   const seat = g.nodes.find(n => n.kind === 'draft')!
-  expect(seat).toMatchObject({ agent: 'councillor-opus-2', model: 'opus' })
-  expect(g.nodes.filter(n => n.agent.startsWith('councillor-') && n.kind === 'preset').map(n => n.agent).sort()).toEqual(['councillor-fable', 'councillor-opus', 'councillor-sonnet'])
+  expect(seat).toMatchObject({ agent: 'councillor-opus', model: 'opus' })
+  expect(g.nodes.filter(n => n.agent.startsWith('councillor-') && n.kind === 'preset').map(n => n.agent).sort()).toEqual(['councillor-haiku', 'councillor-haiku-2', 'councillor-haiku-3'])
   await ui.post({ nonce: `ask${++asks}`, ops: [{ seq: 1, op: { t: 'cmd', cmd: 'details' } }], sel: { kind: 'node', ids: [seat.id] } }, { in: CANVAS })
   await w.clock.settle()
-  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('councillor-opus-2')
+  expect((await ui.find({ type: 'Input', key: 'name' }))?.props.value).toBe('councillor-opus')
   expect((await ui.find({ type: 'Select', key: 'model' }))?.props.value).toBe('opus')
   expect((await ui.find({ type: 'Input', key: 'description' }))?.props.value).toBe('Argues the other side.')
   await ui.unmount()
@@ -5666,6 +5674,30 @@ test('routing text for a manager: whatever agent leads a team is the orchestrato
   expect(crew).toContain('then check and combine the results. A member is a session, not an agent: when the brief says `Members requested: N`, run N member sessions, starting the members in turn (round-robin), each on its own distinct part, in parallel batches of up to 8 Agent calls per message; never refuse or quietly shrink N.')
   const panel = String((await vpView($, w, 'reviewer')).result)
   expect(panel).toContain('A seat is a session, not an agent: when the brief says `Seats requested: N`, run N seat sessions, starting the members in turn (round-robin)')
+  await ui.unmount()
+})
+
+test('council routing: equal seat sessions per model (round N up to a multiple of the models), and a real adversarial argument in round 2+', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  // The default council is three Haiku seats, one model, and every graph text says so.
+  const g = (await canvasProps(ui)).graph
+  expect(['councillor-haiku', 'councillor-haiku-2', 'councillor-haiku-3'].map(n => seatOf(g, n).model)).toEqual(['haiku', 'haiku', 'haiku'])
+  expect(g.nodes.some(n => ['councillor-fable', 'councillor-opus', 'councillor-sonnet'].includes(n.agent))).toBe(false)
+  // The council's own brief carries the equal-per-model rule, whoever manages it.
+  const own = String((await vpView($, w, 'council')).result)
+  expect(own).toContain('an equal number of seat sessions from each distinct model')
+  expect(own).toContain('round N up to the next multiple of M (24: 8 per model)')
+  expect(own).toContain('balance the sessions per model rather than cycling names')
+  expect(own).toContain('never refuse or quietly shrink N')
+  // The main chat is told the council argues rather than agrees politely.
+  expect(String((await teamSection($))!.text)).toContain('an adversarial critique, never polite agreement')
+  // Round 2 is an argument: every seat challenges a peer by letter and none caves without proof.
+  expect(own).toContain('adversarial argument, not a polite review')
+  expect(own).toContain('challenge at least one specific peer by letter')
+  expect(own).toContain('never cave to a majority without concrete counter-evidence')
+  expect(own).toContain('Never skip round 2 on a non-trivial question')
+  expect(own).toContain('always run at least one critique round that attacks every candidate')
   await ui.unmount()
 })
 
