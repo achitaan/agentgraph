@@ -565,7 +565,7 @@ def make_server(
             request = self._request("the setups", _SETUP_BODY_LIMIT, {
                 "preset-switch": ({"op", "name"}, {"op", "name"}, {}),
                 "preset-restore": ({"op", "record"}, {"op", "record"}, {}),
-                "preset-add": ({"op", "name", "base"}, {"op", "name", "base"}, {}),
+                "preset-add": ({"op", "name"}, {"op", "name", "base", "default_model", "models"}, {"models": dict}),
                 "preset-remove": ({"op", "name"}, {"op", "name"}, {}),
                 "model-set": ({"op", "agent", "model"}, {"op", "agent", "model", "preset"}, {}),
                 "seat-add": ({"op", "model"}, {"op", "model", "prompt", "preset"}, {}),
@@ -575,7 +575,8 @@ def make_server(
                 "undo": ({"op", "record"}, {"op", "record"}, {}),
                 "remove": ({"op", "name"}, {"op", "name"}, {}, EXPECT)},
                 '{"op": "preset-switch"|"restore"|"remove", "name"}, {"op": "save", "name"} (with an optional '
-                '"replace": true), {"op": "preset-restore"|"undo", "record"}, {"op": "preset-add", "name", "base"}, '
+                '"replace": true), {"op": "preset-restore"|"undo", "record"}, {"op": "preset-add", "name"} (with an optional "base", '
+                '"default_model" and "models": {agent: model}), '
                 '{"op": "preset-remove", "name"}, {"op": "model-set", "agent", "model"} (with an optional "preset"), '
                 '{"op": "seat-add", "model"} (with an optional "prompt" and "preset"), {"op": "seat-remove", "agent"} (with an optional "preset"); save, restore and remove with an '
                 'optional "expect": rev')
@@ -592,7 +593,8 @@ def make_server(
                 if op == "undo":
                     return setups.undo(request["record"], **where)
                 if op == "preset-add":
-                    return setups.preset_add(request["name"], request["base"], **where)
+                    return setups.preset_add(request["name"], request.get("base"), models=request.get("models"),
+                                             default_model=request.get("default_model"), **where)
                 if op == "preset-remove":
                     return setups.preset_remove(request["name"], **where)
                 if op == "model-set":

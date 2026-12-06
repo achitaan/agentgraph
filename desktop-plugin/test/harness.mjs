@@ -553,13 +553,13 @@ await check("main registers exactly one Ipc (<id>.snapshot) with snapshot, flow,
   assert.deepEqual(Object.keys(token.spec.methods.loops.input.fields), ["directory", "request"]);
   assert.ok(Object.values(token.spec.methods.loops.input.fields).every((field) => field._tag === "String"), "loops: strings only");
   assert.ok(typeof impl.loops === "function");
-  assert.deepEqual(Object.keys(token.spec.methods.setup.input.fields), ["op", "directory", "name", "record", "replace", "expect", "base", "agent", "model", "preset", "prompt"]);
+  assert.deepEqual(Object.keys(token.spec.methods.setup.input.fields), ["op", "directory", "name", "record", "replace", "expect", "base", "agent", "model", "preset", "prompt", "default_model", "models"]);
   assert.deepEqual(Object.keys(token.spec.methods.mode.input.fields), ["op", "mode"]);
   assert.deepEqual(Object.keys(token.spec.methods.files.input.fields), ["op", "root", "path", "directory"]);
   assert.ok(Object.values(token.spec.methods.mode.input.fields).concat(Object.values(token.spec.methods.files.input.fields)).every((field) => field._tag === "String"), "mode and files: strings only");
   assert.ok(typeof impl.mode === "function" && typeof impl.files === "function");
   assert.deepEqual(Object.keys(token.spec.methods.spend.input.fields), ["op", "directory", "limit", "warn"]);
-  assert.ok(Object.entries(token.spec.methods.setup.input.fields).every(([key, field]) => ["expect", "base", "agent", "model", "preset", "prompt"].includes(key) ? field._tag === "optionalKey" && field.schema._tag === "String" : field._tag === "String"), "setup: strings and optional expect, base, agent, model, preset, prompt");
+  assert.ok(Object.entries(token.spec.methods.setup.input.fields).every(([key, field]) => ["expect", "base", "agent", "model", "preset", "prompt", "default_model", "models"].includes(key) ? field._tag === "optionalKey" && field.schema._tag === "String" : field._tag === "String"), "setup: strings and optional expect, base, agent, model, preset, prompt, default_model, models");
   assert.ok(Object.values(token.spec.methods.spend.input.fields).every((field) => field._tag === "String"), "spend: strings only");
   assert.ok(typeof impl.setup === "function" && typeof impl.spend === "function");
   assert.deepEqual(Object.keys(token.spec.methods.chat.input.fields), ["session", "limit", "side", "first"]);
@@ -3326,6 +3326,10 @@ printf '{"message": "done", "args": "%s"}\\n' "$*"
   assert.equal((await setup({ op: "preset-switch", name: "fast" })).args, `preset switch fast ${tail}`, "five keys, unchanged");
   assert.equal((await setup({ op: "preset-switch", name: "fast", base: "", agent: "", model: "", preset: "" })).args, `preset switch fast ${tail}`, "blank new keys");
   assert.equal((await setup({ op: "preset-add", name: "my-copy", base: "normal" })).args, `preset add my-copy --from normal ${tail}`);
+  assert.equal((await setup({ op: "preset-add", name: "mine", base: "" })).args, `preset add mine ${tail}`, "from scratch");
+  assert.equal((await setup({ op: "preset-add", name: "mine", default_model: "a/b#max", models: JSON.stringify({ fixer: "c/d", oracle: "e/f#high" }) })).args,
+    `preset add mine --default-model a/b#max --model fixer=c/d --model oracle=e/f#high ${tail}`, "from scratch with models");
+  assert.equal((await setup({ op: "preset-add", name: "quick", base: "fast", models: JSON.stringify({ fixer: "c/d" }) })).args, `preset add quick --from fast --model fixer=c/d ${tail}`, "a copy with a model changed");
   assert.equal((await setup({ op: "preset-remove", name: "my-copy" })).args, `preset remove my-copy ${tail}`);
   assert.equal((await setup({ op: "model-set", agent: "fixer", model: "openai/gpt-5.1#high" })).args, `model set fixer openai/gpt-5.1#high ${tail}`);
   assert.equal((await setup({ op: "model-set", agent: "fixer", model: "a/b", preset: "fast" })).args, `model set fixer a/b --preset fast ${tail}`);
@@ -3336,14 +3340,18 @@ printf '{"message": "done", "args": "%s"}\\n' "$*"
   assert.equal((await setup({ op: "seat-remove", agent: "councillor-opus-2" })).args, `council remove councillor-opus-2 ${tail}`);
   assert.equal((await setup({ op: "seat-remove", agent: "councillor-sonnet", preset: "fast" })).args, `council remove councillor-sonnet --preset fast ${tail}`);
   const spawned = log.length;
-  assert.equal(spawned, 12);
+  assert.equal(spawned, 15);
   const bad = [
     { op: "seat-add", model: "nomodel" }, { op: "seat-add", model: "" }, { op: "seat-add", model: "a/b#" }, { op: "seat-add", model: "-a/b" }, { op: "seat-add", model: "a/b c" },
     { op: "seat-add", model: "a/b", agent: "x" }, { op: "seat-add", model: "a/b", name: "x" }, { op: "seat-add", model: "a/b", base: "n" }, { op: "seat-add", model: "a/b", record: "/tmp/r.json" },
     { op: "seat-add", model: "a/b", prompt: "x".repeat(2001) }, { op: "seat-add", model: "a/b", prompt: "a\u0000b" }, { op: "seat-add", model: "a/b", preset: "-x" },
     { op: "seat-remove", agent: "" }, { op: "seat-remove", agent: "Councillor-X" }, { op: "seat-remove", agent: "-x" }, { op: "seat-remove", agent: "x", model: "a/b" },
     { op: "seat-remove", agent: "x", prompt: "y" }, { op: "seat-remove", agent: "x", preset: "a b" }, { op: "model-set", agent: "fixer", model: "a/b", prompt: "x" }, { op: "preset-switch", name: "x", prompt: "y" },
-    { op: "preset-add", name: "My Copy", base: "normal" }, { op: "preset-add", name: "x", base: "" }, { op: "preset-add", name: "x", base: "-y" }, { op: "preset-add", name: "-x", base: "n" },
+    { op: "preset-add", name: "My Copy", base: "normal" }, { op: "preset-add", name: "x", base: "a b" }, { op: "preset-add", name: "x", base: "-y" }, { op: "preset-add", name: "-x", base: "n" },
+    { op: "preset-add", name: "x", default_model: "nomodel" }, { op: "preset-add", name: "x", default_model: "-a/b" }, { op: "preset-add", name: "x", models: "fixer=a/b" },
+    { op: "preset-add", name: "x", models: "[\"fixer\"]" }, { op: "preset-add", name: "x", models: JSON.stringify({ Fixer: "a/b" }) }, { op: "preset-add", name: "x", models: JSON.stringify({ fixer: "bad" }) },
+    { op: "preset-add", name: "x", models: JSON.stringify({ "-x": "a/b" }) }, { op: "preset-add", name: "x", models: JSON.stringify({ fixer: 5 }) },
+    { op: "model-set", agent: "fixer", model: "a/b", default_model: "a/b" }, { op: "preset-remove", name: "x", models: JSON.stringify({ fixer: "a/b" }) },
     { op: "preset-add", name: "x", base: "n", model: "a/b" }, { op: "preset-add", name: "a".repeat(65), base: "n" },
     { op: "preset-remove", name: "" }, { op: "preset-remove", name: "-x" }, { op: "preset-remove", name: "x", base: "n" },
     { op: "model-set", agent: "", model: "a/b" }, { op: "model-set", agent: "Fixer", model: "a/b" }, { op: "model-set", agent: "fixer", model: "nomodel" }, { op: "model-set", agent: "fixer", model: "a/b#" },
@@ -3455,6 +3463,8 @@ await check("panel: the view gets actions.mode and actions.files (the demo gets 
   ]);
   assert.match((await failure(files, { op: "read", root: "toolkit", path: "secret" })).message, /not shown/);
   await setup({ op: "preset-add", name: "my-copy", base: "normal" });
+  await setup({ op: "preset-add", name: "mine", default_model: "a/b#max", models: { fixer: "c/d" } });
+  await setup({ op: "preset-add", name: "mine-2", base: "", models: {} });
   await setup({ op: "preset-remove", name: "my-copy" });
   await setup({ op: "model-set", agent: "fixer", model: "a/b#high", preset: "fast" });
   await setup({ op: "model-set", agent: "fixer", model: "a/b" });
@@ -3466,6 +3476,8 @@ await check("panel: the view gets actions.mode and actions.files (the demo gets 
   const base = { directory: ORCHESTRATION, name: "", record: "", replace: "" };
   assert.deepEqual(w.calls.filter((c) => c.op === "setup").map((c) => c.input), [
     { ...base, op: "preset-add", name: "my-copy", base: "normal" },
+    { ...base, op: "preset-add", name: "mine", base: "", default_model: "a/b#max", models: JSON.stringify({ fixer: "c/d" }) },
+    { ...base, op: "preset-add", name: "mine-2", base: "" },
     { ...base, op: "preset-remove", name: "my-copy" },
     { ...base, op: "model-set", agent: "fixer", model: "a/b#high", preset: "fast" },
     { ...base, op: "model-set", agent: "fixer", model: "a/b", preset: "" },
@@ -3480,7 +3492,9 @@ await check("panel: the view gets actions.mode and actions.files (the demo gets 
     assert.equal((await failure(mode, bad))?.message, "Bad mode request.", JSON.stringify(bad));
   for (const bad of [null, { op: "write", root: "toolkit" }, { op: "list", root: "home" }, { op: "list" }, { op: "list", root: "toolkit", path: 5 }, { op: "list", root: "toolkit", path: "a\0b" }])
     assert.equal((await failure(files, bad))?.message, "Bad files request.", JSON.stringify(bad));
-  for (const bad of [{ op: "preset-add", name: "X", base: "n" }, { op: "preset-add", name: "x" }, { op: "preset-remove" }, { op: "preset-remove", name: "x", expect: "0123456789abcdef" },
+  for (const bad of [{ op: "preset-add", name: "X", base: "n" }, { op: "preset-add", name: "x", base: 5 }, { op: "preset-add", name: "x", default_model: "nomodel" },
+    { op: "preset-add", name: "x", models: "fixer=a/b" }, { op: "preset-add", name: "x", models: { Fixer: "a/b" } }, { op: "preset-add", name: "x", models: { fixer: "bad" } },
+    { op: "model-set", agent: "fixer", model: "a/b", models: { fixer: "a/b" } }, { op: "save", name: "x", default_model: "a/b" }, { op: "preset-remove" }, { op: "preset-remove", name: "x", expect: "0123456789abcdef" },
     { op: "model-set", agent: "fixer", model: "nomodel" }, { op: "model-set", agent: "fixer" }, { op: "model-set", agent: "-x", model: "a/b" }, { op: "model-set", agent: "fixer", model: "a/b", preset: "a b" },
     { op: "seat-add" }, { op: "seat-add", model: "nomodel" }, { op: "seat-add", model: "a/b", prompt: 5 }, { op: "seat-add", model: "a/b", prompt: "x".repeat(2001) }, { op: "seat-add", model: "a/b", preset: "a b" },
     { op: "seat-add", model: "a/b", expect: "0123456789abcdef" }, { op: "seat-add", model: "a/b", record: "r" }, { op: "seat-remove" }, { op: "seat-remove", agent: "-x" }, { op: "seat-remove", agent: "a b" },

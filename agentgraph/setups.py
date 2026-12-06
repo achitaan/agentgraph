@@ -1064,30 +1064,76 @@ def _write_config(w: Where, text: str, mode: int, new_text: str, dirs: list) -> 
     return {"record": holder[0]}
 
 
-def preset_add(name, base, **paths) -> dict:
-    """Add the preset `name` as a copy of the existing preset `base`, in place in the preset file, with a dated backup
-    and an undo record (`preset restore`). Refused for an invalid or used name and an unknown base."""
+def _model_changes(entries: dict, default_model, models) -> dict:
+    """{agent: (model, variant)} for a new preset's entries: `default_model` for every agent with a single-model entry,
+    then `models` ({agent: spec}) for each agent named. Each spec is checked as `set_model` checks it; an agent the
+    preset has no entry for, or one that lists several models, is refused."""
+    changes = {}
+    if default_model is not None and default_model != "":
+        model, variant = _parse_model(default_model)
+        changes.update({agent: (model, variant) for agent, entry in entries.items()
+                        if isinstance(entry, dict) and isinstance(entry.get("model"), str)})
+    if models is None:
+        return changes
+    if not isinstance(models, dict) or len(models) > 200:
+        raise SetupError("give the models as {agent: provider/model or provider/model#variant}")
+    for agent, spec in models.items():
+        if not isinstance(agent, str) or not agent or len(agent) > 100:
+            raise SetupError("name each agent whose model is given")
+        if agent not in entries:
+            raise SetupError(f"{agent!r} has no entry in the preset the new one starts from; the agents are: "
+                             + ", ".join(entries))
+        if not isinstance(entries[agent], dict) or not isinstance(entries[agent].get("model"), str):
+            raise SetupError(f"{agent!r} lists several models in the preset the new one starts from; edit that entry "
+                             "in the file")
+        changes[agent] = _parse_model(spec)
+    return changes
+
+
+def preset_add(name, base=None, *, models=None, default_model=None, **paths) -> dict:
+    """Add the preset `name`, in place in the preset file, with a dated backup and an undo record (`preset restore`).
+    It is a copy of the preset `base`; with no `base` (None or "": from scratch) it starts from the active preset's
+    agents, so each keeps its role, prompt, skills and permissions. `default_model` (provider/model#variant) is then
+    given to every agent with a single model, and `models` ({agent: spec}) to the agents named. Refused for an invalid
+    or used name, an unknown base, a bad model and an agent the starting preset does not list."""
     w = _where(paths)
     _preset_id(name)
-    if not isinstance(base, str) or not base:
-        raise SetupError("name the preset to copy")
+    if base is not None and not isinstance(base, str):
+        raise SetupError("name the preset to copy, or none to start from scratch")
     with skillset._locked(w.config) as dirs:
         text, mode, obj = _config(w)
         if name in obj["presets"]:
             raise SetupError(f"a preset named {name!r} exists already; nothing was changed")
-        if base not in obj["presets"]:
-            raise SetupError(f"unknown preset {base!r}; the presets are: {', '.join(obj['presets'])}")
+        source = base or obj["preset"]
+        if source not in obj["presets"]:
+            raise SetupError(f"unknown preset {source!r}; the presets are: {', '.join(obj['presets'])}")
+        entries = obj["presets"][source]
+        changes = _model_changes(entries if isinstance(entries, dict) else {}, default_model, models)
         spans, members = skillset._spans(text)
-        start, end = _member_span(spans, members, ("presets", base))
-        value_start = spans[("presets", base)][0]
-        new_text = _insert_member(text, ("presets",), name, text[value_start:end], like=("presets", base))
+        _, end = _member_span(spans, members, ("presets", source))
+        value_start = spans[("presets", source)][0]
+        new_text = _insert_member(text, ("presets",), name, text[value_start:end], like=("presets", source))
+        new_entries = copy.deepcopy(entries)
+        for agent, (model, variant) in changes.items():
+            entry = new_entries[agent]
+            if _spec_text(entry) == model + (f"#{variant}" if variant else ""):
+                continue
+            new_text = _edit_model(new_text, ("presets", name, agent), entry, model, variant)
+            entry["model"] = model
+            if variant:
+                entry["variant"] = variant
+            else:
+                entry.pop("variant", None)
         new_obj = skillset._parse(new_text)
-        expected = {**obj, "presets": {**obj["presets"], name: copy.deepcopy(obj["presets"][base])}}
+        expected = {**obj, "presets": {**obj["presets"], name: new_entries}}
         if new_obj != expected or list(new_obj["presets"]) != [*obj["presets"], name]:
             raise SetupError("preset edit proof failed: unrelated data changed; nothing was written")
         saved = _write_config(w, text, mode, new_text, dirs)
-    return {"ok": True, "preset": name, "presets": list(new_obj["presets"]), "record": saved["record"],
-            "message": f"Created preset {name} from {base}."}
+    changed = sorted(agent for agent in changes if _spec_text(new_entries[agent]) != _spec_text(entries[agent]))
+    how = f"from {base}" if base else f"from scratch (the agents of {source})"
+    return {"ok": True, "preset": name, "base": base or None, "from": source, "presets": list(new_obj["presets"]),
+            "models": {agent: _spec_text(new_entries[agent]) for agent in changed}, "record": saved["record"],
+            "message": f"Created preset {name} {how}" + (f"; {len(changed)} model(s) set" if changed else "") + "."}
 
 
 def preset_remove(name, **paths) -> dict:
@@ -1671,7 +1717,12 @@ def _parser():
     preset.add_parser("restore", parents=[common], allow_abbrev=False).add_argument("record")
     adding = preset.add_parser("add", parents=[common], allow_abbrev=False)
     adding.add_argument("name")
-    adding.add_argument("--from", dest="base", required=True, metavar="BASE", help="the preset to copy")
+    adding.add_argument("--from", dest="base", metavar="BASE", help="the preset to copy (default: start from scratch "
+                                                                  "with the active preset's agents)")
+    adding.add_argument("--default-model", dest="default_model", metavar="MODEL",
+                        help="provider/model[#variant] for every agent of the new preset")
+    adding.add_argument("--model", dest="models", action="append", default=[], metavar="AGENT=MODEL",
+                        help="one agent's provider/model[#variant] in the new preset (repeatable)")
     preset.add_parser("remove", parents=[common], allow_abbrev=False).add_argument("name")
     model = groups.add_parser("model", allow_abbrev=False).add_subparsers(dest="op", required=True)
     setting = model.add_parser("set", parents=[common], allow_abbrev=False)
@@ -1758,7 +1809,14 @@ def main(argv=None) -> int:
             elif args.op == "switch":
                 result = switch_preset(args.name, project=args.dir, **paths)
             elif args.op == "add":
-                result = preset_add(args.name, args.base, **paths)
+                models = {}
+                for item in args.models:
+                    agent, equals, spec = item.partition("=")
+                    if not equals or not agent or agent in models:
+                        raise SetupError(f"give --model as AGENT=provider/model[#variant], each agent once: {item!r}")
+                    models[agent] = spec
+                result = preset_add(args.name, args.base, models=models or None, default_model=args.default_model,
+                                    **paths)
             elif args.op == "remove":
                 result = preset_remove(args.name, **paths)
             else:

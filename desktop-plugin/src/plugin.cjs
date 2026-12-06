@@ -318,7 +318,9 @@ function snapshotIpc(pluginId) {
         // session's directory (the project folder checked for a preset override), name, record (an undo record) and
         // replace ("true" or ""); "" when not given; `expect` is the rev of the setup shown. Output: JSON text, the
         // command's answer or {"error": "...", "rev"?}.
-        // Also (all optional strings, "" or left out when not used): `base` (the preset a new one copies; "preset-add"),
+        // Also (all optional strings, "" or left out when not used): `base` (the preset a new one copies; "preset-add"; ""
+        // starts from scratch with the active preset's agents), `default_model` (every agent's model in the new preset),
+        // `models` (JSON text of {agent: "provider/model#variant"}: single agents' models in the new preset),
         // `agent`, `model` ("provider/model" or "provider/model#variant") and `preset` ("model-set": the preset to change,
         // default the active one). Ops "preset-add" (name, base), "preset-remove" (name), "model-set" (agent, model, preset?; a council seat
         // `councillor-KEY` is renamed after its new model), "seat-add" (model, prompt?, preset?: a council seat named after its model) and
@@ -327,6 +329,7 @@ function snapshotIpc(pluginId) {
           input: Schema.Struct({
             op: Schema.String, directory: Schema.String, name: Schema.String, record: Schema.String, replace: Schema.String, expect,
             base: optionalString, agent: optionalString, model: optionalString, preset: optionalString, prompt: optionalString,
+            default_model: optionalString, models: optionalString,
           }),
           output: Schema.String,
         },
@@ -923,22 +926,37 @@ function sessionDirectory(deps, directory) {
 function createSetupRunner(deps) {
   const fail = (message) => ({ error: oneLine(message) });
   const KEYS = ["op", "directory", "name", "record", "replace"];
-  const EXTRA = ["base", "agent", "model", "preset", "prompt"]; // optional: a call without them (the five keys) is as it always was
+  const EXTRA = ["base", "agent", "model", "preset", "prompt", "default_model", "models"]; // optional: a call without them (the five keys) is as it always was
   function command(input) {
     if (!isPlainObject(input) || !KEYS.every((key) => typeof input[key] === "string")) return fail("Bad setup request.");
     if (!EXTRA.every((key) => input[key] === undefined || typeof input[key] === "string")) return fail("Bad setup request.");
     const { op, name, record, replace } = input;
-    const [base, agent, model, presetName, prompt] = EXTRA.map((key) => input[key] || "");
+    const [base, agent, model, presetName, prompt, defaultModel, modelsText] = EXTRA.map((key) => input[key] || "");
     const dir = sessionDirectory(deps, input.directory);
     if (!dir) return fail("The session has no usable directory.");
     const tail = ["--dir", dir, "--json"];
     if (replace && (replace !== "true" || op !== "save")) return fail("Bad setup request.");
     if (prompt && op !== "seat-add") return fail("Bad setup request.");
+    if ((defaultModel || modelsText) && op !== "preset-add") return fail("Bad setup request.");
     if (op === "preset-add") {
+      // A new preset: a copy of `base`, or ("" ) from scratch with the active preset's agents; then `default_model` for
+      // every agent and `models` ({agent: spec}, JSON text) for single agents, each checked here as the window checks it.
       if (record || replace || agent || model || presetName) return fail("Bad setup request.");
       if (!PRESET_ID.test(name)) return fail("The new preset needs a name of lowercase letters, digits and '-'.");
-      if (!PRESET_NAME.test(base)) return fail("Choose the preset to copy.");
-      return { args: ["-P", "-m", "agentgraph.setups", "preset", "add", name, "--from", base].concat(tail), stdin: "" };
+      if (base && !PRESET_NAME.test(base)) return fail("Choose the preset to copy.");
+      if (defaultModel && !MODEL_SPEC.test(defaultModel)) return fail("The model must be provider/model or provider/model#variant.");
+      let models = {};
+      if (modelsText) {
+        try { models = JSON.parse(modelsText); } catch (_) { return fail("Bad setup request."); }
+        if (!isPlainObject(models) || Object.keys(models).length > 200) return fail("Bad setup request.");
+        for (const [who, spec] of Object.entries(models)) {
+          if (!AGENT_NAME.test(who)) return fail("The agent needs a valid name.");
+          if (typeof spec !== "string" || !MODEL_SPEC.test(spec)) return fail("The model must be provider/model or provider/model#variant.");
+        }
+      }
+      const extra = (base ? ["--from", base] : []).concat(defaultModel ? ["--default-model", defaultModel] : [],
+        ...Object.entries(models).map(([who, spec]) => ["--model", who + "=" + spec]));
+      return { args: ["-P", "-m", "agentgraph.setups", "preset", "add", name].concat(extra, tail), stdin: "" };
     }
     if (op === "preset-remove") {
       if (record || replace || base || agent || model || presetName) return fail("Bad setup request.");
@@ -1691,7 +1709,8 @@ function renderPanel(ctx, solid, props) {
     const where = sessionRequest();
     if (!where || !where.directory) throw new Error("No session is open.");
     const input = { op: request.op, directory: where.directory, name: "", record: "", replace: "" };
-    // preset-add {name, base}, preset-remove {name}, model-set {agent, model, preset?}, seat-add {model, prompt?, preset?},
+    if ((request.default_model !== undefined || request.models !== undefined) && request.op !== "preset-add") throw new Error("Bad setup request.");
+    // preset-add {name, base?, default_model?, models?}, preset-remove {name}, model-set {agent, model, preset?}, seat-add {model, prompt?, preset?},
     // seat-remove {agent, preset?}: the new fields go only with these.
     if (request.op === "preset-add" || request.op === "preset-remove" || request.op === "model-set" || request.op === "seat-add" || request.op === "seat-remove") {
       const text = (value) => typeof value === "string" && value !== "" && !/\s/.test(value) && !value.startsWith("-");
@@ -1706,10 +1725,19 @@ function renderPanel(ctx, solid, props) {
         if (!text(request.agent) || !MODEL_SPEC.test(request.model) || (request.preset !== undefined && !(typeof request.preset === "string" && PRESET_NAME.test(request.preset)))) throw new Error("Bad setup request.");
         Object.assign(input, { agent: request.agent, model: request.model, preset: request.preset || "" });
       } else {
-        const valid = request.op === "preset-add" ? typeof request.name === "string" && PRESET_ID.test(request.name) && typeof request.base === "string" && PRESET_NAME.test(request.base) : typeof request.name === "string" && PRESET_NAME.test(request.name);
+        // A new preset: `base` left out or "" starts from scratch; `models` is {agent: spec}, sent on as JSON text.
+        const modelsOk = (value) => isPlainObject(value) && Object.keys(value).length <= 200 && Object.entries(value).every(([who, spec]) => AGENT_NAME.test(who) && typeof spec === "string" && MODEL_SPEC.test(spec));
+        const valid = request.op === "preset-add"
+          ? typeof request.name === "string" && PRESET_ID.test(request.name) && (request.base === undefined || request.base === "" || (typeof request.base === "string" && PRESET_NAME.test(request.base)))
+            && (request.default_model === undefined || (typeof request.default_model === "string" && MODEL_SPEC.test(request.default_model))) && (request.models === undefined || modelsOk(request.models))
+          : typeof request.name === "string" && PRESET_NAME.test(request.name);
         if (!valid) throw new Error("Bad setup request.");
         input.name = request.name;
-        if (request.op === "preset-add") input.base = request.base;
+        if (request.op === "preset-add") {
+          input.base = request.base || "";
+          if (request.default_model) input.default_model = request.default_model;
+          if (request.models && Object.keys(request.models).length) input.models = JSON.stringify(request.models);
+        }
       }
       if (request.replace !== undefined || request.record !== undefined || request.expect !== undefined) throw new Error("Bad setup request.");
       return askMain("setup", input, "setup", (doc) => typeof doc.message === "string");

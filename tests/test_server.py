@@ -676,3 +676,76 @@ class ImproveEndpointTests(unittest.TestCase):
         self.assertEqual(self.call("POST", body=b"{}", headers={"Content-Type": "text/plain"})[0], 415)
         self.assertEqual(self.call("DELETE")[0], 405)
         self.assertEqual(self.file.read_bytes(), self.original)
+
+
+class SetupPresetAddEndpointTests(unittest.TestCase):
+    """POST /api/setup op "preset-add" builds a preset from scratch (the active preset's agents, the models picked) or
+    copies one, on temporary folders only; preset-restore undoes it byte for byte."""
+
+    PRESET = {"preset": "normal", "presets": {
+        "normal": {"orchestrator": {"model": "a/one", "prompt": "Lead."}, "fixer": {"model": "a/two", "variant": "high"}},
+        "fast": {"orchestrator": {"model": "a/three"}, "fixer": {"model": "a/three"}}}}
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.config = self.tmp / "oh-my-opencode-slim.json"
+        self.config.write_text(json.dumps(self.PRESET, indent=2) + "\n", encoding="utf-8", newline="\n")
+        for folder in ("agents", "structure", "commands"):
+            (self.tmp / folder).mkdir()
+        self.enterContext(patch.object(server, "build_snapshot", side_effect=AssertionError("unexpected live read")))
+        self.httpd = server.make_server(0, web_dir=self.tmp, graph_dir=self.tmp / "graphs", cwd=self.tmp, session="root",
+                                        skills_config=self.config, skills_map=self.tmp / "SKILLS.md",
+                                        skills_backups=self.tmp / "backups", agents_dir=self.tmp / "agents",
+                                        structure_dir=self.tmp / "structure", commands_dir=self.tmp / "commands",
+                                        setups_dir=self.tmp / "setups")
+        thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.addCleanup(self.httpd.server_close)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.httpd.shutdown)
+
+    def post(self, body):
+        port = self.httpd.server_port
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("POST", "/api/setup", body=json.dumps(body).encode(),
+                         headers={"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def presets(self):
+        return json.loads(self.config.read_bytes())["presets"]
+
+    def test_from_scratch_with_a_default_and_one_agent_and_undo(self):
+        before = self.config.read_bytes()
+        status, body = self.post({"op": "preset-add", "name": "mine", "default_model": "b/base#max",
+                                  "models": {"fixer": "c/fix"}})
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["base"], body["from"], body["models"]),
+                         (None, "normal", {"fixer": "c/fix", "orchestrator": "b/base#max"}))
+        self.assertEqual(self.presets()["mine"], {"orchestrator": {"model": "b/base", "prompt": "Lead.", "variant": "max"},
+                                                  "fixer": {"model": "c/fix"}})
+        self.assertEqual(json.loads(self.config.read_bytes())["preset"], "normal")
+        status, _ = self.post({"op": "preset-restore", "record": body["record"]})
+        self.assertEqual((status, self.config.read_bytes()), (200, before))
+
+    def test_a_copy_with_one_agent_changed(self):
+        status, body = self.post({"op": "preset-add", "name": "quick", "base": "fast", "models": {"fixer": "d/four"}})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.presets()["quick"], {"orchestrator": {"model": "a/three"}, "fixer": {"model": "d/four"}})
+
+    def test_refusals_write_nothing(self):
+        before = self.config.read_bytes()
+        for body, message in (({"op": "preset-add", "name": "x", "models": {"ghost": "a/b"}}, "no entry"),
+                              ({"op": "preset-add", "name": "x", "models": {"fixer": "nomodel"}}, "provider/model"),
+                              ({"op": "preset-add", "name": "x", "default_model": "a/b#"}, "variant"),
+                              ({"op": "preset-add", "name": "x", "models": ["fixer"]}, "expected"),
+                              ({"op": "preset-add", "name": "x", "base": "nope"}, "unknown preset"),
+                              ({"op": "preset-add", "name": "normal"}, "exists already")):
+            with self.subTest(body=body):
+                status, answer = self.post(body)
+                self.assertEqual(status, 400, answer)
+                self.assertIn(message, answer["error"])
+        self.assertEqual(self.config.read_bytes(), before)

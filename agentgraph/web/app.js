@@ -2554,14 +2554,24 @@
       for (const scale of [1.3, 1.6, 2, 2.5, .75, .5]) { const shape = ringCurve(points, i, scale); if (!blockedAt(shape.points, obstacles)) return shape.d; }
       return first.d;
     }
-    // An agent's loop on itself: a small drop on its outer side (away from the hub), never over its name below it.
+    // An agent's loop on itself: a small round loop (↻) just off its outer side (away from the hub), never over its name
+    // below it. A true circle of radius R beside the planet, drawn as four circular cubics over 295° of it; the gap faces
+    // the planet, so both ends sit just off its edge.
     function selfLoopPath(p, name) {
       const hub = positions.get(hubName);
       let ux = 0, uy = -1;
       if (hub && name !== hubName) { const d = Math.hypot(p.x - hub.x, p.y - hub.y); if (d > 1) { ux = (p.x - hub.x) / d; uy = (p.y - hub.y) / d; } }
       if (uy > -.35) { const n = Math.hypot(ux || 1, .35); ux = (ux < 0 ? -1 : 1) / n; uy = -.35 / n; }
-      const angle = Math.atan2(uy, ux), at = (a, r) => (p.x + r * Math.cos(a)) + ' ' + (p.y + r * Math.sin(a));
-      return 'M ' + at(angle - .5, p.r + 5) + ' C ' + at(angle - .85, p.r + 32) + ' ' + at(angle + .85, p.r + 32) + ' ' + at(angle + .5, p.r + 9);
+      const R = Math.max(10, Math.min(13, p.r * .62)), cx = p.x + ux * (p.r + R + 3), cy = p.y + uy * (p.r + R + 3);
+      const sweep = 295 * Math.PI / 180, start = Math.atan2(-uy, -ux) + (2 * Math.PI - sweep) / 2, parts = 4, step = sweep / parts;
+      const k = 4 / 3 * Math.tan(step / 4) * R, f = v => Math.round(v * 100) / 100;
+      const at = a => [cx + R * Math.cos(a), cy + R * Math.sin(a)], pair = (x, y) => f(x) + ' ' + f(y);
+      let d = 'M ' + pair(...at(start));
+      for (let i = 0; i < parts; i++) {
+        const a0 = start + i * step, a1 = a0 + step, [x0, y0] = at(a0), [x1, y1] = at(a1);
+        d += ' C ' + pair(x0 - k * Math.sin(a0), y0 + k * Math.cos(a0)) + ' ' + pair(x1 + k * Math.sin(a1), y1 - k * Math.cos(a1)) + ' ' + pair(x1, y1);
+      }
+      return d;
     }
     // What else is drawn on each pair, as the band of sideways offsets it covers in the pair's own frame
     // (the pair in name order): a straight line (a hub spoke, a work line, a used escalation)
@@ -3849,20 +3859,19 @@
       const figures = spendOf(); if (!figures) return;
       const found = limitState(), block = runSection('Spend limit', 'limit');
       const line = el('p', 'ag-limit-line'); line.dataset.limit = found.state;
-      line.textContent = found.state === 'none' ? 'No limit set' : cost(found.spent) + ' of ' + dollars(found.limit) + (found.state === 'over' ? ' · over the limit' : found.state === 'at' ? ' · the limit is reached' : '');
+      line.textContent = found.state === 'none' ? 'No limit' : cost(found.spent) + ' / ' + dollars(found.limit) + (found.state === 'over' ? ' · over' : found.state === 'at' ? ' · at limit' : found.state === 'warn' ? ' · past ' + dollars(Number(figures.warn)) : '');
+      if (found.state !== 'none') line.title = 'Nothing is stopped at the limit; it only marks the total.';
       block.append(line);
-      if (found.state !== 'none') {
-        const bar = el('span', 'ag-limit-bar'), fill = el('i'); bar.dataset.limit = found.state; fill.style.width = (found.share * 100).toFixed(1) + '%'; bar.append(fill); block.append(bar);
-        if (found.state === 'warn') block.append(el('p', 'ag-wear-fact', 'past the warning at ' + dollars(Number(figures.warn))));
-        block.append(el('p', 'ag-wear-fact', 'nothing is stopped at the limit; it only marks the total'));
-      }
-      if (figures.rate != null && Number.isFinite(Number(figures.rate))) { const fact = el('p', 'ag-wear-fact', 'rate ' + cost(figures.rate) + ' an hour over the last 30 minutes'); fact.dataset.spendRate = ''; block.append(fact); }
-      const split = el('p', 'ag-wear-fact', 'chat ' + cost(figures.chat) + ' · workers ' + cost(figures.workers)); split.dataset.spendSplit = ''; block.append(split);
+      if (found.state !== 'none') { const bar = el('span', 'ag-limit-bar'), fill = el('i'); bar.dataset.limit = found.state; fill.style.width = (found.share * 100).toFixed(1) + '%'; bar.append(fill); block.append(bar); }
+      // The rate (over the last 30 minutes) and the chat-against-workers split, on one short muted line.
+      const facts = el('p', 'ag-wear-fact ag-spend-facts');
+      if (figures.rate != null && Number.isFinite(Number(figures.rate))) { const rate = el('span', '', cost(figures.rate) + '/hr'); rate.dataset.spendRate = ''; rate.title = 'Spend rate over the last 30 minutes'; facts.append(rate, ' · '); }
+      const split = el('span', '', 'chat ' + cost(figures.chat) + ' · workers ' + cost(figures.workers)); split.dataset.spendSplit = ''; facts.append(split); block.append(facts);
       if (!spendAction) return;
       const field = el('label', 'ag-field ag-limit-field'), box = el('input', 'ag-input'); box.type = 'text'; box.inputMode = 'decimal'; box.autocomplete = 'off'; box.maxLength = 12;
       box.dataset.setupField = 'limit'; box.dataset.saved = ''; box.value = limitDraft; box.placeholder = found.state === 'none' ? '50' : dollars(found.limit).slice(1);
       box.addEventListener('input', () => { limitDraft = box.value; });
-      field.append(el('span', 'ag-form-label', found.state === 'none' ? 'Limit in dollars' : 'Change the limit (dollars)'), box);
+      field.append(el('span', 'ag-form-label', found.state === 'none' ? 'Limit ($)' : 'New limit ($)'), box);
       const set = () => {
         const match = LIMIT_TEXT.exec(box.value.trim()), amountNow = match ? Number(match[1]) : NaN;
         if (!(amountNow > 0)) { setupInvalid(box, 'limit', 'Give the limit as dollars, such as 50 or 7.50.'); return; }
@@ -3905,11 +3914,11 @@
       seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', 'Execution mode');
       ['ask', 'auto'].forEach(mode => {
         const button = setupButton(mode === 'ask' ? 'Ask' : 'Auto', { modePick: mode }, () => pickMode(mode), 'ag-seg-btn');
+        button.title = MODE_WORDS[mode];
         button.setAttribute('aria-pressed', String(mode === now)); if (!modeAction) button.disabled = true;
         seg.append(button);
       });
       block.append(seg);
-      const help = el('p', 'ag-wear-fact ag-mode-help', MODE_WORDS[now]); help.dataset.modeHelp = now; block.append(help);
       setupSaid(block, 'mode');
     }
     // ---- a model per agent, as buttons: on the agent's details and in the run details (Models) ----
@@ -4164,36 +4173,84 @@
       if (editable && names.length) {
         if (!presetForm) block.append(setupButton('+ New preset', { presetNew: '' }, () => {
           if (setupBusy.size) return;
-          presetForm = { base: active || names[0] || '' }; setupAsking = ''; setupLine = null; forceDetail();
+          presetForm = { base: '', defaultModel: '', models: {} }; setupAsking = ''; setupLine = null; forceDetail();
           detailScroll.querySelector('[data-preset-field]')?.focus({ preventScroll: true });
         }, 'ag-pill-btn ag-pill-add'));
         else block.append(presetFormBlock(names, active));
       }
       setupSaid(block, 'preset');
     }
-    // + New preset: a name and the preset to copy; the copy is made by the back end (preset-add) and is not made the active one.
+    // + New preset: build one here. A name; where it starts (From scratch: the active preset's agents, roles and prompts,
+    // or a copy of another preset); a default model for every agent; and each agent's own model. The back end makes it
+    // (preset-add, with `default_model` and `models` for what was changed) and does not make it the active one.
     function presetFormBlock(names, active) {
-      const form = el('div', 'ag-preset-form'), field = el('label', 'ag-field'), box = el('input', 'ag-input');
+      const setup = setupOf(), form = el('div', 'ag-preset-form'), field = el('label', 'ag-field'), box = el('input', 'ag-input');
       form.dataset.presetForm = '';
       box.type = 'text'; box.autocomplete = 'off'; box.spellcheck = false; box.maxLength = 64; box.placeholder = 'fast-custom';
       box.dataset.setupField = 'preset'; box.dataset.presetField = 'name'; box.dataset.saved = ''; box.value = presetDraft;
       box.addEventListener('input', () => { presetDraft = box.value; });
       field.append(el('span', 'ag-form-label', 'Name'), box); form.append(field);
-      form.append(el('span', 'ag-form-label', 'Copy from'));
-      const bases = el('div', 'ag-pill-group'); bases.setAttribute('role', 'group'); bases.setAttribute('aria-label', 'Copy from');
-      names.forEach(name => {
-        const button = setupButton(name, { presetBase: name }, () => { presetForm.base = name; forceDetail(); [...detailScroll.querySelectorAll('[data-preset-base]')].find(item => item.dataset.presetBase === name)?.focus({ preventScroll: true }); }, 'ag-pill-btn');
+      form.append(el('span', 'ag-form-label', 'Start from'));
+      const bases = el('div', 'ag-pill-group'); bases.setAttribute('role', 'group'); bases.setAttribute('aria-label', 'Start from');
+      const refocus = query => () => detailScroll.querySelector(query);
+      ['', ...names].forEach(name => {
+        const button = setupButton(name || 'From scratch', { presetBase: name }, () => {
+          presetForm.base = name; forceDetail();
+          [...detailScroll.querySelectorAll('[data-preset-base]')].find(item => item.dataset.presetBase === name)?.focus({ preventScroll: true });
+        }, 'ag-pill-btn');
+        if (!name) button.title = 'The agents, roles and prompts of ' + (active || 'the active preset') + ', with the models you pick here';
         button.setAttribute('aria-pressed', String(name === presetForm.base)); bases.append(button);
       });
       form.append(bases);
+      // The models: known only for the active preset (agent_models); another preset's own models stay unless changed here.
+      const fromActive = !presetForm.base || presetForm.base === active, choices = modelList(setup, '');
+      const roster = Object.entries(setup?.agent_models && typeof setup.agent_models === 'object' ? setup.agent_models : {}).filter(([agent, spec]) => agent && typeof spec === 'string' && spec).slice(0, LIST_LIMIT);
+      const option = (select, value, label) => { const item = el('option', '', label); item.value = value; if (value) item.title = value; select.append(item); };
+      const keepLabel = fromActive ? 'Keep each agent’s model' : 'As in ' + presetForm.base;
+      if (choices.length) {
+        const pick = el('label', 'ag-field ag-preset-default'), select = el('select', 'ag-input');
+        select.dataset.presetDefaultModel = ''; select.dataset.setupField = 'preset-default';
+        option(select, '', keepLabel); modelList(setup, presetForm.defaultModel).forEach(spec => option(select, spec, shortModelLabel(spec) || spec));
+        select.value = presetForm.defaultModel; select.dataset.saved = select.value;
+        select.addEventListener('change', () => {
+          // A default applies to every agent of the draft: the agents' own picks give way to it.
+          presetForm.defaultModel = select.value; presetForm.models = {}; select.dataset.saved = select.value;
+          setupRefocus = null; forceDetail(); refocus('[data-preset-default-model]')()?.focus({ preventScroll: true });
+        });
+        pick.append(el('span', 'ag-form-label', 'Default model'), select); form.append(pick);
+      }
+      if (roster.length && choices.length) {
+        form.append(el('span', 'ag-form-label', 'Agent models'));
+        const list = el('div', 'ag-preset-agents'); list.setAttribute('role', 'group'); list.setAttribute('aria-label', 'Agent models');
+        roster.forEach(([agent, spec]) => {
+          const baseline = presetForm.defaultModel || (fromActive ? spec : ''), value = presetForm.models[agent] || baseline;
+          const row = el('label', 'ag-preset-agent'), select = el('select', 'ag-input');
+          select.dataset.presetAgentModel = agent; select.dataset.setupField = 'preset-agent'; select.setAttribute('aria-label', 'Model for ' + agent);
+          if (!baseline) option(select, '', keepLabel);
+          const specs = modelList(setup, value); if (baseline && !specs.includes(baseline)) specs.unshift(baseline);
+          specs.forEach(item => option(select, item, shortModelLabel(item) || item));
+          select.value = value; select.dataset.saved = select.value; select.title = value || keepLabel;
+          select.addEventListener('change', () => {
+            if (!select.value || select.value === baseline) delete presetForm.models[agent]; else presetForm.models[agent] = select.value;
+            select.dataset.saved = select.value; select.title = select.value || keepLabel;
+            row.dataset.changed = String(Object.hasOwn(presetForm.models, agent));
+          });
+          row.dataset.changed = String(Object.hasOwn(presetForm.models, agent));
+          row.append(el('span', 'ag-preset-agent-name', agent), select); list.append(row);
+        });
+        form.append(list);
+      }
       const create = () => {
-        const name = box.value.trim(), base = presetForm.base || active || names[0] || '';
-        if (!base) { setupInvalid(box, 'preset', 'Choose an existing preset to copy from.'); return; }
+        const name = box.value.trim(), base = presetForm.base && names.includes(presetForm.base) ? presetForm.base : '';
         if (!PRESET_ID.test(name)) { setupInvalid(box, 'preset', 'A preset name uses lowercase letters, digits and "-", starting with a letter or digit (64 characters at most).'); return; }
         if (names.includes(name)) { setupInvalid(box, 'preset', 'There is already a preset named ' + name + '.'); return; }
-        setupWrite(setupAction, { op: 'preset-add', name, base }, 'preset', reply => {
+        const models = Object.fromEntries(Object.entries(presetForm.models).filter(([agent, spec]) => agent && MODEL_SPEC.test(spec)));
+        const defaultModel = MODEL_SPEC.test(presetForm.defaultModel) ? presetForm.defaultModel : '', changed = Object.keys(models).length;
+        const request = { op: 'preset-add', name, ...(base ? { base } : {}), ...(defaultModel ? { default_model: defaultModel } : {}), ...(changed ? { models } : {}) };
+        setupWrite(setupAction, request, 'preset', reply => {
           presetDraft = ''; presetForm = null;
-          setupLine = { kind: 'ok', text: 'Created ' + name + (base ? ', a copy of ' + base : '') + '. Use it from the list to make it the active one.' };
+          const how = [defaultModel ? 'every agent on ' + (shortModelLabel(defaultModel) || defaultModel) : '', changed ? changed + (changed === 1 ? ' agent model' : ' agent models') + ' set' : ''].filter(Boolean).join(', ');
+          setupLine = { kind: 'ok', text: 'Created ' + name + (base ? ', a copy of ' + base : ' from scratch') + (how ? ' (' + how + ')' : '') + '. Use it from the list to make it the active one.' };
           setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'preset-add', what: name + ' was created.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => 'The preset ' + name + ' is removed again.' } : null;
         });
       };
@@ -4267,7 +4324,7 @@
       setupSaid(block, 'saved');
     }
     // The blocks, below the totals of the run details. Not drawn without the snapshot's field or the host's action.
-    function renderSetupPlace() { renderModeBlock(); renderLimitBlock(); renderPresetBlock(); renderModelsFold(); renderSavedBlock(); renderFilesFold(); }
+    function renderSetupPlace() { renderModeBlock(); renderLimitBlock(); renderPresetBlock(); renderModelsFold(); renderFilesFold(); renderSavedBlock(); }
     // ---- end n10 ----
     // ---- files: a read-only browser of the toolkit's and the project's files (actions.files), in the run details ----
     // Reading only (so it works in 3D too): { op: 'list', root, path } and { op: 'read', root, path }. A folder opens to its
@@ -4314,7 +4371,7 @@
       const needle = files.filter.trim().toLowerCase(), shown = needle ? found.entries.filter(entry => filesMatch(rootName, entry, needle, depth)) : found.entries;
       if (!shown.length) { if (!depth) { const note = el('p', 'ag-file-note', 'No matching files'); note.dataset.filesNone = ''; parent.append(note); } return; }
       shown.forEach(entry => {
-        const row = el('button', 'ag-file-row'); row.type = 'button'; row.style.setProperty('--depth', String(depth)); row.title = entry.path;
+        const row = el('button', 'ag-file-row'); row.type = 'button'; row.title = entry.path;
         if (entry.kind === 'dir') {
           const key = rootName + ':' + entry.path, open = files.open.has(key), deep = depth >= FILES_DEPTH;
           row.classList.add('ag-file-dir'); row.dataset.fileDir = entry.path; row.setAttribute('aria-expanded', String(open && !deep));
@@ -6009,7 +6066,7 @@
         canvasLoops().filter(loop => loop.state === 'sent_back' && !loop.pairs.some(pair => troubleIDs.has(pair[1]))).forEach(loop => issues.push({ title: loop.worker, detail: loop.evaluator, meta: 'Sent back · ' + loop.rounds, review: loop.id }));
         canvasWorkLoops().filter(loop => loop.state === 'stuck' && !loop.nodes.some(id => troubleIDs.has(id))).forEach(loop => issues.push({ title: loop.agent, detail: 'Work loop', meta: 'Stuck · ' + loop.rounds, work: loop.agent }));
         if (!issues.length) attention.append(el('p', 'ag-run-empty', 'None'));
-        else attention.append(el('p', 'ag-run-empty ag-attention-key', 'The red “! ' + attentionAgents().size + '” above the graph counts the agents here (a step failed, is blocked or stuck, or work was sent back); each has a red dot on its circle.'));
+        else { const key = el('p', 'ag-run-empty ag-attention-key', '“! ' + attentionAgents().size + '” above the graph · a red dot on each'); key.title = 'A step failed, is blocked or stuck, or work was sent back.'; attention.append(key); }
         appendList(attention, issues, item => runRow(attention, item));
 
         const spend = runSection('Spend', 'spend');
@@ -7069,7 +7126,7 @@
         detailScroll.append(badges);
         // The red dot on its circle (and the "! N" above the graph): what it means for this agent.
         const trouble = attentionAgents().get(agent.name);
-        if (trouble) { const line = el('p', 'ag-agent-note ag-attention-note', 'Needs attention: ' + trouble + '. This is the red dot on its circle, counted in the “! N” above the graph.'); line.dataset.kind = 'error'; detailScroll.append(line); }
+        if (trouble) { const line = el('p', 'ag-agent-note ag-attention-note', 'Needs attention: ' + trouble + '.'); line.title = 'The red dot on its circle, counted in the “! N” above the graph.'; line.dataset.kind = 'error'; detailScroll.append(line); }
         // Group and council first, right under the header: who leads whom is what a person comes here to change.
         if (!planet) teamSection(agent);
         const children = snapshot.agents.filter(a => a.parent === agent.name);

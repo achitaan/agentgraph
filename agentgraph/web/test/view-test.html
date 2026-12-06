@@ -9263,7 +9263,8 @@
           return { changed: true, message: 'back' };
         }
         if (request.op === 'preset-add') {
-          if (s.presets.includes(request.name)) throw new Error("a preset named '" + request.name + "' exists"); if (!s.presets.includes(request.base)) throw new Error("no preset '" + request.base + "' to copy");
+          if (s.presets.includes(request.name)) throw new Error("a preset named '" + request.name + "' exists"); if (request.base !== undefined && request.base !== '' && !s.presets.includes(request.base)) throw new Error("no preset '" + request.base + "' to copy");
+          if (request.models && Object.keys(request.models).some(name => !Object.hasOwn(s.agent_models || {}, name) || !MODEL_SPEC_TEST.test(request.models[name]))) throw new Error('a model or agent is not known');
           s.presets.push(request.name); return { ok: true, preset: request.name, presets: [...s.presets], record: record({ presetAdd: request.name }), message: 'created' };
         }
         if (request.op === 'preset-remove') {
@@ -9370,13 +9371,14 @@
         const graphText = root.querySelector('.ag-viewport').textContent;
         await n10Open(root);
         const detail = n10Detail(root);
-        assert(/\$7\.65 of \$50/.test(n10Q(root, '.ag-limit-line').textContent), 'the limit line: ' + n10Q(root, '.ag-limit-line').textContent);
-        assert(n10Q(root, '.ag-limit-bar i') && n10Q(root, '[data-spend-rate]') && /\$4\.20 an hour/.test(n10Q(root, '[data-spend-rate]').textContent), 'the rate is not shown');
+        assert(/^\$7\.65 \/ \$50$/.test(n10Q(root, '.ag-limit-line').textContent), 'the limit line: ' + n10Q(root, '.ag-limit-line').textContent);
+        assert(n10Q(root, '.ag-limit-bar i') && n10Q(root, '[data-spend-rate]') && /^\$4\.20\/hr$/.test(n10Q(root, '[data-spend-rate]').textContent), 'the rate is not shown');
+        assert(n10Q(root, '[data-spend-rate]').parentNode === n10Q(root, '[data-spend-split]').parentNode && !/over the last 30 minutes|nothing is stopped/.test(n10Q(root, '[data-run-section="limit"]').textContent), 'the rate and split are not one short line, or wordy filler is back');
         assert(/chat \$2\.41/.test(n10Q(root, '[data-spend-split]').textContent) && /workers \$5\.24/.test(n10Q(root, '[data-spend-split]').textContent), 'the split: ' + n10Q(root, '[data-spend-split]').textContent);
         assert(root.querySelector('.ag-viewport').textContent === graphText, 'text was added to the graph area');
       }, { motion: 'none' });
       data.spend.rate = null;
-      await using(data, async root => { await n10Open(root); assert(!n10Q(root, '[data-spend-rate]') && n10Q(root, '[data-spend-split]'), 'a null rate is shown, or the split is gone'); assert(!/an hour/.test(n10Detail(root).textContent), 'a rate is in the text'); }, { motion: 'none' });
+      await using(data, async root => { await n10Open(root); assert(!n10Q(root, '[data-spend-rate]') && n10Q(root, '[data-spend-split]'), 'a null rate is shown, or the split is gone'); assert(!/\/hr/.test(n10Detail(root).textContent), 'a rate is in the text'); }, { motion: 'none' });
       const nothing = setupFixture(); delete nothing.spend; delete nothing.setup;
       await using(nothing, async root => { await n10Open(root); assert(!n10Q(root, '.ag-limit-line') && !n10Q(root, '.ag-setup-list') && !root.querySelector('.ag-usage-limit:not([hidden])'), 'an older back end shows spend or setup'); }, { motion: 'none' });
     });
@@ -9393,7 +9395,7 @@
         await n10Click(root, '[data-setup-undo]');
         assert(JSON.stringify(fakes.calls[1]) === JSON.stringify({ api: 'spend', op: 'limit', limit: 50, warn: 45 }) && root.querySelector('.ag-usage-limit').textContent.startsWith('/ $50'), 'undo asked ' + JSON.stringify(fakes.calls[1]));
         await n10Click(root, '[data-setup-limit="off"]');
-        assert(JSON.stringify(fakes.calls[2]) === JSON.stringify({ api: 'spend', op: 'off' }) && root.querySelector('.ag-usage').dataset.limit === 'none' && /No limit set/.test(n10Q(root, '.ag-limit-line').textContent), 'remove: ' + JSON.stringify(fakes.calls[2]));
+        assert(JSON.stringify(fakes.calls[2]) === JSON.stringify({ api: 'spend', op: 'off' }) && root.querySelector('.ag-usage').dataset.limit === 'none' && /^No limit$/.test(n10Q(root, '.ag-limit-line').textContent), 'remove: ' + JSON.stringify(fakes.calls[2]));
         await n10Click(root, '[data-setup-undo]');
         assert(JSON.stringify(fakes.calls[3]) === JSON.stringify({ api: 'spend', op: 'limit', limit: 50, warn: 45 }) && root.querySelector('.ag-usage').dataset.limit === 'under', 'undo of remove: ' + JSON.stringify(fakes.calls[3]));
       }, { mount: { motion: 'none' } });
@@ -9582,12 +9584,13 @@
         assert(pill && pill.hidden, 'the pill shows in Ask mode');
         await n10Open(root);
         assert(n10Q(root, '[data-run-section="mode"]') && n10Q(root, '[data-run-section="mode"] .ag-seg'), 'no Mode section');
-        assert(uiPressed(root, '[data-mode-pick]').join() === 'Ask' && /Asks before non-trivial plans, changes, or ambiguous choices/.test(uiLabel(root, '[data-mode-help]')), 'Ask is not the default: ' + uiPressed(root, '[data-mode-pick]'));
+        assert(uiPressed(root, '[data-mode-pick]').join() === 'Ask' && /Asks before non-trivial plans, changes, or ambiguous choices/.test(n10Q(root, '[data-mode-pick="ask"]').title) && /without pausing to ask questions/.test(n10Q(root, '[data-mode-pick="auto"]').title), 'Ask is not the default: ' + uiPressed(root, '[data-mode-pick]'));
+        assert(!n10Q(root, '[data-mode-help], .ag-mode-help') && !/Asks before non-trivial/.test(n10Q(root, '[data-run-section="mode"]').textContent), 'the mode explanation is still a sentence under the buttons');
         await n10Click(root, '[data-mode-pick="ask"]'); assert(!fakes.mode.calls.length, 'the pressed button asked');
         await n10Click(root, '[data-mode-pick="auto"]');
         assert(JSON.stringify(fakes.mode.calls) === JSON.stringify([{ api: 'mode', op: 'set', mode: 'auto' }]), 'asked ' + JSON.stringify(fakes.mode.calls));
         assert(uiPressed(root, '[data-mode-pick]').join() === 'Auto' && n10Q(root, '[data-mode-pick="auto"]').getAttribute('aria-pressed') === 'true' && n10Q(root, '[data-mode-pick="ask"]').getAttribute('aria-pressed') === 'false', 'Auto is not pressed');
-        assert(/Auto mode on — agents will not pause to ask questions\./.test(n10Said(root)) && /without pausing to ask questions/.test(uiLabel(root, '[data-mode-help]')), 'not said: ' + n10Said(root));
+        assert(/Auto mode on — agents will not pause to ask questions\./.test(n10Said(root)) && /without pausing to ask questions/.test(n10Q(root, '[data-mode-pick="auto"]').title), 'not said: ' + n10Said(root));
         assert(!pill.hidden && pill.textContent === 'Auto' && root.querySelector('.ag-status').contains(pill), 'the Auto pill is not shown');
         assert(document.activeElement === n10Q(root, '[data-mode-pick="auto"]'), 'the focus is lost');
         await n10Click(root, '[data-mode-pick="ask"]');
@@ -9633,7 +9636,7 @@
         assert(n10Q(root, '[data-preset-new]') && !n10Q(root, '[data-preset-form]'), 'no + New preset button');
         await n10Click(root, '[data-preset-new]');
         const box = n10Q(root, '[data-preset-field="name"]'); assert(box && box.placeholder === 'fast-custom' && document.activeElement === box && !n10Q(root, '[data-preset-new]'), 'the form is not open');
-        assert(uiAll(root, '[data-preset-base]').map(item => item.dataset.presetBase).join() === 'normal,ultra-fast,fast' && uiPressed(root, '[data-preset-base]').join() === 'normal', 'Copy from: ' + uiPressed(root, '[data-preset-base]'));
+        assert(uiAll(root, '[data-preset-base]').map(item => item.dataset.presetBase).join() === ',normal,ultra-fast,fast' && uiPressed(root, '[data-preset-base]').join() === 'From scratch', 'Start from: ' + uiPressed(root, '[data-preset-base]'));
         for (const bad of ['Bad Name', '', 'a'.repeat(65), 'normal']) { uiType(root, '[data-preset-field="name"]', bad); await n10Click(root, '[data-preset-create]'); assert(!fakes.setup.calls.length && n10Q(root, '[data-setup-line]')?.dataset.setupLine === 'error', 'asked or not said for ' + JSON.stringify(bad)); }
         assert(/already a preset named normal/.test(n10Said(root)), 'a taken name: ' + n10Said(root));
         await n10Click(root, '[data-preset-base="fast"]'); assert(uiPressed(root, '[data-preset-base]').join() === 'fast' && n10Q(root, '[data-preset-field="name"]').value === 'normal', 'the base or the typing did not stay');
@@ -9765,7 +9768,7 @@
         assert(n10Q(root, '[data-file-dir="agents"]').getAttribute('aria-expanded') === 'false' && /▸/.test(n10Q(root, '[data-file-dir="agents"]').textContent), 'a folder is not closed');
         await n10Click(root, '[data-file-dir="agents"]');
         assert(fakes.files.calls.length === 2 && fakes.files.calls[1].path === 'agents' && n10Q(root, '[data-file-dir="agents"]').getAttribute('aria-expanded') === 'true' && /▾/.test(n10Q(root, '[data-file-dir="agents"]').textContent) && n10Q(root, '[data-file-open="agents/scout.md"]') && document.activeElement === n10Q(root, '[data-file-dir="agents"]'), 'the folder did not open: ' + JSON.stringify(fakes.files.calls));
-        await n10Click(root, '[data-file-dir="agents/nested"]'); assert(n10Q(root, '[data-file-open="agents/nested/deep.txt"]') && parseFloat(getComputedStyle(n10Q(root, '[data-file-dir="agents/nested"]')).paddingLeft) > parseFloat(getComputedStyle(n10Q(root, '[data-file-dir="agents"]')).paddingLeft), 'a nested folder is not indented');
+        await n10Click(root, '[data-file-dir="agents/nested"]'); assert(n10Q(root, '[data-file-open="agents/nested/deep.txt"]') && n10Q(root, '[data-file-dir="agents/nested"]').getBoundingClientRect().left > n10Q(root, '[data-file-dir="agents"]').getBoundingClientRect().left + 8, 'a nested folder is not indented');
         await n10Click(root, '[data-file-dir="agents"]'); assert(!n10Q(root, '[data-file-open="agents/scout.md"]'), 'the folder did not close');
         const asked = fakes.files.calls.length; await n10Click(root, '[data-file-dir="agents"]'); assert(fakes.files.calls.length === asked && n10Q(root, '[data-file-open="agents/nested/deep.txt"]'), 'a folder read again, or its open child lost');
         await n10Click(root, '[data-file-dir="broken"]'); assert(n10Q(root, '.ag-file-note[role="alert"]') && /no such folder: broken/.test(uiLabel(root, '.ag-file-note[role="alert"]')), 'an error is not said');
@@ -10050,9 +10053,14 @@
           const seg = [...uiAll(root, '[data-mode-pick]')], pressed = seg.find(item => item.getAttribute('aria-pressed') === 'true'), other = seg.find(item => item !== pressed);
           assert(getComputedStyle(pressed).backgroundColor !== getComputedStyle(other).backgroundColor && getComputedStyle(pressed).fontWeight >= 600, 'the pressed mode looks like the other: ' + scheme);
           const bg = item => getComputedStyle(item).backgroundColor, clear = value => value === 'rgba(0, 0, 0, 0)' || value === 'transparent';
-          for (const item of [...uiAll(root, '.ag-pill-btn'), ...uiAll(root, '.ag-file-row')]) {
+          for (const item of uiAll(root, '.ag-pill-btn')) {
             const style = getComputedStyle(item);
             assert(!clear(style.backgroundColor) && parseFloat(style.borderTopWidth) >= 1 && style.borderTopStyle !== 'none' && style.cursor === 'pointer', item.className + ' is not button-like in ' + scheme);
+          }
+          assert(uiAll(root, '.ag-file-row').length, 'no file rows');
+          for (const item of uiAll(root, '.ag-file-row')) {
+            const style = getComputedStyle(item);
+            assert(clear(style.backgroundColor) && parseFloat(style.borderTopWidth) === 0 && parseFloat(style.borderLeftWidth) === 0 && style.boxShadow === 'none' && style.cursor === 'pointer', item.className + ' is boxed like a button in ' + scheme);
           }
           for (const item of uiAll(root, '.ag-seg-btn, .ag-pill-btn, .ag-file-row, .ag-preset-row, .ag-preset-row *')) { const style = getComputedStyle(item); assert(style.animationName === 'none' && parseFloat(style.transitionDuration) === 0, item.className + ' moves in ' + scheme); }
           const base = uiAll(root, '[data-preset-base]'), on = base.find(item => item.getAttribute('aria-pressed') === 'true'), off = base.find(item => item !== on);
@@ -12361,7 +12369,7 @@
         assert(seats.querySelectorAll('.ag-chip-row > .ag-family-link').length === 2 && seats.querySelector('.ag-seat-add-block [data-seat-add]'), 'the seats are not chips, or there is no + Add seat');
       });
     });
-    await test('bars scratch 3: what can be pressed has a border and a surface (buttons, chips, the control dock, the usage readout, rows); what is only read (badges, intro) has neither', async () => {
+    await test('bars scratch 3: the real buttons and chips have a border and a surface; the canvas controls, the usage readout and the list rows are calm (no box); what is only read (badges, intro) has neither', async () => {
       const data = worldFixture(), host = worldHost(data);
       data.structure.teams = [{ id: 't1', lead: 'impl-openai', members: ['oracle', 'researcher'], text: 'Report to impl-openai.' }];
       data.totals = { sessions: 3, running: 1, cost: 7.65, tokens_in: 12000, tokens_out: 3400 };
@@ -12370,8 +12378,9 @@
           root.dataset.agScheme = scheme; await settled();
           open(root, 'impl-openai'); await settled();
           const detail = root.querySelector('.ag-detail'), problems = [];
-          const things = { 'text button': detail.querySelector('.ag-text-button'), 'member chip': detail.querySelector('.ag-family-link'), control: root.querySelector('.ag-control:not([hidden])'), usage: root.querySelector('.ag-usage:not([hidden])'), 'model/file row or flow row': detail.querySelector('.ag-flow-row, .ag-model-head, .ag-step > summary') };
-          Object.entries(things).forEach(([what, item]) => { if (!item) { if (what !== 'usage' && what !== 'model/file row or flow row') problems.push('no ' + what); return; } if (!barsInk(getComputedStyle(item))) problems.push(what + ' has no border or surface'); });
+          const things = { 'text button': detail.querySelector('.ag-text-button'), 'member chip': detail.querySelector('.ag-family-link') };
+          Object.entries(things).forEach(([what, item]) => { if (!item) { problems.push('no ' + what); return; } if (!barsInk(getComputedStyle(item))) problems.push(what + ' has no border or surface'); });
+          for (const item of [...root.querySelectorAll('.ag-control, .ag-usage'), ...detail.querySelectorAll('.ag-flow-row, .ag-step > summary, .ag-run-item, .ag-run-fold > summary')]) { if (barsInk(getComputedStyle(item)) || parseFloat(getComputedStyle(item).borderLeftWidth) > 0) problems.push(item.className + ' is boxed like a button'); }
           for (const quiet of detail.querySelectorAll('.ag-badge, .ag-detail-intro, .ag-stat')) { const style = getComputedStyle(quiet); if (parseFloat(style.borderTopWidth) > 0 || style.boxShadow !== 'none') problems.push(quiet.className + ' looks pressable'); }
           const bump = detail.querySelector('.ag-text-button'); bump.focus();
           const ratio = (a, b) => { const lum = c => { const v = c.match(/[\d.]+/g).slice(0, 3).map(n => { n /= 255; return n <= .03928 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4; }); return .2126 * v[0] + .7152 * v[1] + .0722 * v[2]; }; const x = lum(a), y = lum(b); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
@@ -12399,6 +12408,100 @@
       assert(!problems.length, problems.join('; '));
     });
     // ==== bars scratch: end ====
+
+    // ==== calm rows and the preset builder: calm chrome and lists, a round self-loop, the file tree, a preset built here ====
+    const calmClear = value => value === 'rgba(0, 0, 0, 0)' || value === 'transparent';
+    const calmBoxed = item => { const style = getComputedStyle(item); return ['Top', 'Left', 'Right'].some(side => parseFloat(style['border' + side + 'Width']) > 0) || style.boxShadow !== 'none' || !calmClear(style.backgroundColor); };
+    await test('calm rows 1: the canvas controls and the usage readout float with no border or surface; the run details\' rows and fold summaries are calm list rows (no box), the folds parted by a hairline; Files sits right under Models, above Saved setups', async () => {
+      for (const scheme of ['light', 'dark']) {
+        await uiMount(uiFixture(), async root => {
+          const problems = [];
+          for (const item of root.querySelectorAll('.ag-controls, .ag-controls .ag-control, .ag-orbit-dock, .ag-usage')) if (item.getClientRects().length && calmBoxed(item)) problems.push(item.className + ' is boxed');
+          await n10Open(root);
+          const rows = uiAll(root, '.ag-run-item, .ag-run-fold > summary, .ag-step > summary, .ag-flow-row, .ag-spend-row');
+          if (rows.length < 4) problems.push('only ' + rows.length + ' rows');
+          rows.forEach(item => { if (calmBoxed(item)) problems.push(item.className || item.tagName + ' is boxed like a button'); });
+          const fold = n10Q(root, '.ag-run-fold'); if (!fold || getComputedStyle(fold).borderTopWidth !== '1px') problems.push('the folds have no hairline between them');
+          const order = [n10Q(root, '[data-run-section="preset"]'), n10Q(root, '[data-run-fold="models"]'), n10Q(root, '[data-run-fold="files"]'), n10Q(root, '[data-run-section="setups"]')];
+          if (order.some(item => !item)) problems.push('a place is missing: ' + order.map(Boolean));
+          else if (!order.every((item, at) => !at || (order[at - 1].compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING))) problems.push('Files is not right under Presets and Models');
+          for (const item of uiAll(root, '.ag-text-button, .ag-pill-btn, .ag-seg')) { const style = getComputedStyle(item); if (!(parseFloat(style.borderTopWidth) >= 1)) problems.push(item.className + ' lost its button border'); }
+          assert(!problems.length, scheme + ': ' + problems.slice(0, 8).join('; '));
+        }, { mount: { scheme } });
+      }
+    });
+    await test('calm rows 2: Files is a true tree: flat rows with no box, each open folder\'s entries in a nested branch with a visible vertical guide line, deeper levels further in', async () => {
+      await uiMount(uiFixture(), async root => {
+        await n10Open(root); await uiFold(root, 'files'); await settled();
+        await n10Click(root, '[data-file-dir="agents"]'); await n10Click(root, '[data-file-dir="agents/nested"]');
+        const top = n10Q(root, '[data-file-dir="agents"]'), mid = n10Q(root, '[data-file-dir="agents/nested"]'), deep = n10Q(root, '[data-file-open="agents/nested/deep.txt"]');
+        assert(top && mid && deep, 'the tree did not open');
+        const branches = uiAll(root, '.ag-file-children');
+        assert(branches.length >= 2 && branches.every(item => getComputedStyle(item).borderLeftWidth !== '0px' && getComputedStyle(item).borderLeftStyle === 'solid'), 'a branch has no guide line');
+        assert(mid.closest('.ag-file-children') && deep.closest('.ag-file-children') !== mid.closest('.ag-file-children') && mid.closest('.ag-file-children').contains(deep), 'the branches are not nested');
+        const left = item => item.getBoundingClientRect().left;
+        assert(left(mid) > left(top) + 8 && left(deep) > left(mid) + 8, 'the levels are not tabbed in: ' + [left(top), left(mid), left(deep)].map(Math.round));
+        assert(uiAll(root, '.ag-file-row').every(item => !calmBoxed(item)), 'a file row is boxed like a button');
+        assert(/▾/.test(top.textContent) && !/▸|▾/.test(deep.querySelector('.ag-file-chev').textContent), 'the chevrons are wrong');
+      });
+    });
+    await test('calm rows 3: an agent\'s loop on itself is a round circular loop beside its planet (not a narrow sliver), clear of the planet, still drawn with curves', async () => {
+      await using(flowFixture([{ id: 'own', path: ['impl-hard', 'impl-hard'], text: 'Own.', source: 'drawn' }]), async root => {
+        await settled();
+        const step = routeOf(root, 'own')?.querySelector('.ag-route-step');
+        assert(step && step.dataset.step === 'self' && / C /.test(step.getAttribute('d')), 'no loop on itself');
+        const m = step.getScreenCTM(), length = step.getTotalLength(), at = t => { const q = step.getPointAtLength(length * t); return { x: q.x * m.a + q.y * m.c + m.e, y: q.x * m.b + q.y * m.d + m.f }; };
+        const points = Array.from({ length: 73 }, (_, i) => at(i / 72)), xs = points.map(q => q.x), ys = points.map(q => q.y);
+        const width = Math.max(...xs) - Math.min(...xs), height = Math.max(...ys) - Math.min(...ys), ratio = width / height;
+        const core = nodeOf(root, 'impl-hard').querySelector('.ag-core').getBoundingClientRect(), r = core.width / 2, cx = core.left + r, cy = core.top + core.height / 2;
+        assert(ratio > .75 && ratio < 1.33 && width > r * .6, 'the loop is not round: ' + width.toFixed(1) + ' x ' + height.toFixed(1) + ' beside a planet of radius ' + r.toFixed(1));
+        const near = Math.min(...points.map(q => Math.hypot(q.x - cx, q.y - cy)));
+        assert(near > r + 1, 'the loop runs over its planet: ' + near.toFixed(1) + ' <= ' + r.toFixed(1));
+        const mid = at(.5), ends = [at(0), at(1)], dist = q => Math.hypot(q.x - cx, q.y - cy);
+        assert(ends.every(q => dist(q) < dist(mid) - width * .6), 'the loop does not start and end by its planet and swing round away from it');
+      });
+    });
+    await test('calm rows 4: + New preset builds a preset right here: From scratch by default, a default model for all, each agent\'s own model; Create asks preset-add with only what changed, and a copy of another preset still works', async () => {
+      await uiMount(uiFixture(), async (root, fakes) => {
+        await n10Open(root); await n10Click(root, '[data-preset-new]');
+        assert(uiPressed(root, '[data-preset-base]').join() === 'From scratch', 'From scratch is not the default');
+        const pick = (selector, value) => { const box = n10Q(root, selector); assert(box, 'no ' + selector); box.value = value; box.dispatchEvent(new Event('change', { bubbles: true })); return settled(); };
+        const values = () => uiAll(root, '[data-preset-agent-model]').map(item => item.dataset.presetAgentModel + '=' + item.value).join();
+        assert(n10Q(root, 'select[data-preset-default-model]') && uiAll(root, 'select[data-preset-default-model] option').length === 1 + MODEL_SPECS.length, 'no Default model choice');
+        assert(values() === 'impl-claude=' + MODEL_SPECS[0] + ',reviewer=' + MODEL_SPECS[1] + ',impl-openai=' + MODEL_SPECS[2], 'the agents do not start with their models: ' + values());
+        await pick('[data-preset-agent-model="reviewer"]', MODEL_SPECS[2]);
+        uiType(root, '[data-preset-field="name"]', 'my-own'); await n10Click(root, '[data-preset-create]');
+        assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'preset-add', name: 'my-own', models: { reviewer: MODEL_SPECS[2] } }]), 'asked ' + JSON.stringify(fakes.setup.calls));
+        assert(uiAll(root, '[data-preset]').map(item => item.dataset.preset).includes('my-own') && /Created my-own from scratch \(1 agent model set\)/.test(n10Said(root)), 'not created or not said: ' + n10Said(root));
+        await n10Click(root, '[data-setup-undo]');
+        assert(fakes.setup.calls[1].op === 'preset-restore' && !uiAll(root, '[data-preset]').map(item => item.dataset.preset).includes('my-own'), 'the undo did not take it away');
+        await n10Click(root, '[data-preset-new]');
+        await pick('[data-preset-default-model]', MODEL_SPECS[1]);
+        assert(values() === ['impl-claude', 'reviewer', 'impl-openai'].map(name => name + '=' + MODEL_SPECS[1]).join() && document.activeElement === n10Q(root, '[data-preset-default-model]'), 'the default did not reach every agent: ' + values());
+        await n10Click(root, '[data-preset-base="fast"]'); assert(uiPressed(root, '[data-preset-base]').join() === 'fast' && n10Q(root, '[data-preset-default-model]').value === MODEL_SPECS[1], 'the base or the default did not stay');
+        await pick('[data-preset-agent-model="impl-claude"]', MODEL_SPECS[0]);
+        uiType(root, '[data-preset-field="name"]', 'fast-two'); await n10Click(root, '[data-preset-create]');
+        assert(JSON.stringify(fakes.setup.calls[2]) === JSON.stringify({ api: 'setup', op: 'preset-add', name: 'fast-two', base: 'fast', default_model: MODEL_SPECS[1], models: { 'impl-claude': MODEL_SPECS[0] } }), 'asked ' + JSON.stringify(fakes.setup.calls[2]));
+        assert(/Created fast-two, a copy of fast/.test(n10Said(root)), 'not said: ' + n10Said(root));
+      });
+    });
+    await test('calm rows 5: at 300, 360 and 440 px the run details with the preset builder and the file tree open have no sideways scroll and nothing cut off at the right', async () => {
+      const problems = [];
+      for (const width of [300, 360, 440]) {
+        const data = uiFixture(); data.setup.agent_models['a-long-agent-name-for-narrow-panes'] = 'someprovider/an-unusually-long-model-name-that-has-to-fit#xhigh';
+        await uiMount(data, async root => {
+          await resizeTo(root, width, 900); await n10Open(root);
+          await n10Click(root, '[data-preset-new]'); await uiFold(root, 'files'); await settled();
+          await n10Click(root, '[data-file-dir="agents"]'); await n10Click(root, '[data-file-dir="agents/nested"]');
+          const scroll = n10Q(root, '.ag-detail-scroll') || n10Detail(root).querySelector('.ag-detail-scroll'), frame = n10Detail(root).getBoundingClientRect();
+          if (scroll.scrollWidth > scroll.clientWidth + 1) problems.push(width + ': the details scroll sideways (' + scroll.scrollWidth + ' > ' + scroll.clientWidth + ')');
+          uiAll(root, '.ag-preset-agent, .ag-preset-agent select, [data-preset-default-model], .ag-file-row, .ag-file-children, .ag-run-fold > summary').forEach(item => { const box = item.getBoundingClientRect(); if (box.width && (box.right > frame.right + .5 || box.left < frame.left - .5)) problems.push(width + ': ' + (item.className || item.tagName) + ' is cut off'); });
+        });
+      }
+      assert(!problems.length, problems.slice(0, 8).join('; '));
+    });
+    // ==== calm rows and the preset builder: end ====
+
 
     // ==== implementer loops: end ====
 

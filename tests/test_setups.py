@@ -829,10 +829,76 @@ class PresetEdits(Scratch):
                                     ("Mine", "fast", "invalid preset name"), ("-x", "fast", "invalid preset name"),
                                     ("a" * 65, "fast", "invalid preset name"), ("a/b", "fast", "invalid preset name"),
                                     ("", "fast", "invalid preset name"), (5, "fast", "invalid preset name"),
-                                    ("mine", "", "name the preset"), ("mine", None, "name the preset")):
+                                    ("mine", 5, "name the preset"), ("mine", ["fast"], "name the preset")):
             with self.subTest(name=name, base=base):
                 with self.assertRaises(setups.SetupError) as caught:
                     setups.preset_add(name, base, **self.paths)
+                self.assertIn(message, str(caught.exception))
+        self.assertEqual(self.managed(), before)
+        self.assertFalse(self.backups.exists())
+
+    def roster(self):
+        """A preset file whose active preset has three agents (one with a list of models) and a pretty layout."""
+        document = {"preset": "normal", "presets": {
+            "normal": {"orchestrator": {"model": "a/one", "skills": ["x"], "prompt": "Lead."},
+                       "fixer": {"model": "a/two", "variant": "high", "mcps": ["web"]},
+                       "pool": {"model": ["a/one", "a/two"]}},
+            "fast": {"orchestrator": {"model": "a/two", "variant": "low"}}}, "disabled_agents": ["z"]}
+        self.config.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8", newline="\n")
+        return document
+
+    def test_add_from_scratch_starts_from_the_active_agents_with_the_models_picked(self):
+        document = self.roster()
+        before = self.config.read_bytes()
+        result = setups.preset_add("mine", None, default_model="b/base#max", models={"fixer": "c/fix"}, **self.paths)
+        self.assertEqual((result["ok"], result["preset"], result["base"], result["from"], result["presets"]),
+                         (True, "mine", None, "normal", ["normal", "fast", "mine"]))
+        self.assertEqual(result["models"], {"fixer": "c/fix", "orchestrator": "b/base#max"})
+        self.assertEqual(result["message"], "Created preset mine from scratch (the agents of normal); 2 model(s) set.")
+        mine = self.doc()["presets"]["mine"]
+        self.assertEqual(mine["orchestrator"], {"model": "b/base", "skills": ["x"], "prompt": "Lead.", "variant": "max"})
+        self.assertEqual(mine["fixer"], {"model": "c/fix", "mcps": ["web"]})
+        self.assertEqual(mine["pool"], {"model": ["a/one", "a/two"]}, "a list of models is left as it is")
+        self.assertEqual(list(mine), ["orchestrator", "fixer", "pool"])
+        self.assertEqual({key: value for key, value in self.doc().items() if key != "presets"},
+                         {key: value for key, value in document.items() if key != "presets"})
+        self.assertEqual(self.doc()["presets"]["normal"], document["presets"]["normal"])
+        self.assertEqual(self.doc()["preset"], "normal", "the new preset is not made the active one")
+        self.assertTrue(list(self.backups.iterdir()), "no dated backup")
+        self.assertEqual(setups.restore_preset(result["record"], **self.paths)["changed"], True)
+        self.assertEqual(self.config.read_bytes(), before, "the undo is not byte for byte")
+
+    def test_add_from_scratch_with_nothing_picked_is_a_copy_of_the_active_preset(self):
+        for base in (None, ""):
+            with self.subTest(base=base):
+                self.config.write_bytes(PRESET)
+                result = setups.preset_add("mine", base, **self.paths)
+                self.assertEqual((result["from"], result["models"]), ("normal", {}))
+                self.assertEqual(result["message"], "Created preset mine from scratch (the agents of normal).")
+                self.assertEqual(self.doc()["presets"]["mine"], self.doc()["presets"]["normal"])
+
+    def test_add_a_copy_with_models_changed(self):
+        self.roster()
+        result = setups.preset_add("quick", "fast", models={"orchestrator": "a/two#low"}, **self.paths)
+        self.assertEqual(result["models"], {}, "the same model is no change")
+        self.assertEqual(self.doc()["presets"]["quick"], {"orchestrator": {"model": "a/two", "variant": "low"}})
+        result = setups.preset_add("quick-2", "fast", default_model="d/four", **self.paths)
+        self.assertEqual((result["base"], result["models"]), ("fast", {"orchestrator": "d/four"}))
+        self.assertEqual(self.doc()["presets"]["quick-2"], {"orchestrator": {"model": "d/four"}})
+        self.assertEqual(self.doc()["presets"]["fast"], {"orchestrator": {"model": "a/two", "variant": "low"}})
+
+    def test_add_with_models_refusals_write_nothing(self):
+        self.roster()
+        before = self.managed()
+        for base, default_model, models, message in (
+                (None, "nomodel", None, "provider/model"), (None, "a/b c", None, "spaces"), (None, "a/b#", None, "variant"),
+                (None, None, {"ghost": "a/b"}, "no entry"), (None, None, {"pool": "a/b"}, "several models"),
+                (None, None, {"fixer": "bad"}, "provider/model"), (None, None, {"fixer": None}, "provider/model"),
+                (None, None, ["fixer"], "give the models"), (None, None, {"": "a/b"}, "name each agent"),
+                ("fast", None, {"fixer": "a/b"}, "no entry"), ("nope", "a/b", None, "unknown preset")):
+            with self.subTest(base=base, default_model=default_model, models=models):
+                with self.assertRaises(setups.SetupError) as caught:
+                    setups.preset_add("mine", base, default_model=default_model, models=models, **self.paths)
                 self.assertIn(message, str(caught.exception))
         self.assertEqual(self.managed(), before)
         self.assertFalse(self.backups.exists())
@@ -955,6 +1021,31 @@ class PresetEdits(Scratch):
         code, answer = run("model", "set", "orchestrator", "bad model")
         self.assertEqual(code, 1)
 
+    def test_the_add_command_from_scratch_with_models(self):
+        self.roster()
+        before = self.config.read_bytes()
+
+        def run(*argv):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                code = setups.main([*argv, "--config", str(self.config), "--backups", str(self.backups), "--json"])
+            return code, json.loads(out.getvalue())
+        code, answer = run("preset", "add", "mine", "--default-model", "b/base", "--model", "fixer=c/fix#hi")
+        self.assertEqual((code, answer["base"], answer["from"]), (0, None, "normal"))
+        mine = self.doc()["presets"]["mine"]
+        self.assertEqual((mine["orchestrator"]["model"], mine["fixer"]), ("b/base", {"model": "c/fix", "mcps": ["web"], "variant": "hi"}))
+        code, answer = run("preset", "restore", answer["record"])
+        self.assertEqual((code, self.config.read_bytes()), (0, before))
+        code, answer = run("preset", "add", "copy", "--from", "fast", "--model", "orchestrator=x/y")
+        self.assertEqual((code, self.doc()["presets"]["copy"]), (0, {"orchestrator": {"model": "x/y"}}))
+        for bad in (["--model", "fixer"], ["--model", "=a/b"], ["--model", "fixer=a/b", "--model", "fixer=a/c"],
+                    ["--model", "ghost=a/b"], ["--default-model", "bad"]):
+            with self.subTest(bad=bad):
+                code, answer = run("preset", "add", "other", *bad)
+                self.assertEqual(code, 1)
+                self.assertIn("error", answer)
+        self.assertNotIn("other", self.doc()["presets"])
+
 
 class PresetEditRoutes(Served):
     def test_ops(self):
@@ -975,6 +1066,20 @@ class PresetEditRoutes(Served):
     def doc(self):
         return json.loads(self.config.read_bytes())
 
+    def test_add_from_scratch_with_models_and_undo(self):
+        before = self.config.read_bytes()
+        added = self.ok({"op": "preset-add", "name": "mine", "default_model": "b/base#max",
+                         "models": {"orchestrator": "c/own"}})
+        self.assertEqual((added["preset"], added["base"], added["from"], added["models"]),
+                         ("mine", None, "normal", {"orchestrator": "c/own"}))
+        self.assertEqual(self.doc()["presets"]["mine"], {"orchestrator": {"model": "c/own", "skills": ["x"]}})
+        self.assertEqual(self.ok({"op": "preset-restore", "record": added["record"]})["changed"], True)
+        self.assertEqual(self.config.read_bytes(), before)
+        copied = self.ok({"op": "preset-add", "name": "mine", "base": "", "default_model": "d/four"})
+        self.assertEqual((copied["from"], self.doc()["presets"]["mine"]), ("normal", {"orchestrator": {"model": "d/four", "skills": ["x"]}}))
+        quick = self.ok({"op": "preset-add", "name": "quick", "base": "fast", "models": {"orchestrator": "e/five"}})
+        self.assertEqual((quick["base"], self.doc()["presets"]["quick"]), ("fast", {"orchestrator": {"model": "e/five"}}))
+
     def test_refusals_write_nothing(self):
         for body, message in (({"op": "preset-add", "name": "normal", "base": "fast"}, "exists already"),
                               ({"op": "preset-add", "name": "Bad", "base": "fast"}, "invalid preset name"),
@@ -982,7 +1087,12 @@ class PresetEditRoutes(Served):
                               ({"op": "preset-remove", "name": "nope"}, "unknown preset"),
                               ({"op": "model-set", "agent": "orchestrator", "model": "nomodel"}, "provider/model"),
                               ({"op": "model-set", "agent": "ghost", "model": "a/b"}, "has no entry"),
-                              ({"op": "preset-add", "name": "x"}, "expected"),
+                              ({"op": "preset-add", "name": "x", "base": 5}, "expected"),
+                              ({"op": "preset-add", "name": "x", "models": "fixer=a/b"}, "expected"),
+                              ({"op": "preset-add", "name": "x", "default_model": ["a/b"]}, "expected"),
+                              ({"op": "preset-add", "name": "x", "models": {"ghost": "a/b"}}, "no entry"),
+                              ({"op": "preset-add", "name": "x", "models": {"orchestrator": "bad"}}, "provider/model"),
+                              ({"op": "preset-add", "name": "x", "default_model": "a/b c"}, "spaces"),
                               ({"op": "preset-add", "name": "x", "base": "fast", "extra": "y"}, "expected"),
                               ({"op": "model-set", "agent": "orchestrator", "model": 5}, "expected"),
                               ({"op": "preset-remove", "name": ["a"]}, "expected")):
@@ -991,7 +1101,8 @@ class PresetEditRoutes(Served):
 
     def test_the_demo_cannot_edit(self):
         demo_server = self.serve(demo=True)
-        for body in ({"op": "preset-add", "name": "x", "base": "fast"}, {"op": "preset-remove", "name": "fast"},
+        for body in ({"op": "preset-add", "name": "x", "base": "fast"}, {"op": "preset-add", "name": "x", "models": {"orchestrator": "a/b"}},
+                     {"op": "preset-remove", "name": "fast"},
                      {"op": "model-set", "agent": "orchestrator", "model": "a/b"}):
             code, _, _ = self.call(body, port=demo_server.server_port)
             self.assertEqual(code, 403)
