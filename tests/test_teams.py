@@ -15,8 +15,11 @@ from tests.winskip import needs_symlinks
 from agentgraph.structure import StructureError
 
 ROOT = Path(__file__).resolve().parent.parent
-OWNS = ("it owns this team, evaluates each result as it returns and sends the next or rework tasks at once until "
-        "the work is settled, then sends one verified report to orchestrator.")
+OWNS = ("it owns this team as the orchestrator of the group's own chat, hands the group's work to these members only, "
+        "evaluates each result as it returns and sends the next or rework tasks at once until the work is settled, "
+        "then sends one verified report to orchestrator.")
+OWNS_BEFORE = ("it owns this team, evaluates each result as it returns and sends the next or rework tasks at once until "
+               "the work is settled, then sends one verified report to orchestrator.")
 
 FILES = {
     "00-hub/orchestrator.md": "The hub.\n",
@@ -70,14 +73,11 @@ class Writing(Base):
         self.assertEqual(tree(self.root)["teams"], "dir")
         self.assertEqual((self.root / "teams" / "reviewer.md").read_bytes(),
                          b"lead: reviewer\nmembers: impl-openai, impl-claude\n\n"
-                         b"impl-openai and impl-claude report to reviewer. reviewer is their VP: it owns this team, "
-                         b"evaluates each result as it returns and sends the next or rework tasks at once until "
-                         b"the work is settled, then sends one verified report to orchestrator.\n")
+                         b"impl-openai and impl-claude report to reviewer. reviewer is their VP: "
+                         + OWNS.encode("utf-8") + b"\n")
         self.assertEqual(team, {"id": "reviewer", "lead": "reviewer", "members": ["impl-openai", "impl-claude"],
-                                "text": "impl-openai and impl-claude report to reviewer. reviewer is their VP: it owns "
-                                        "this team, evaluates each result as it returns and sends the next or "
-                                        "rework tasks at once until the work is settled, then sends one "
-                                        "verified report to orchestrator.", "generated": True,
+                                "text": "impl-openai and impl-claude report to reviewer. reviewer is their VP: " + OWNS,
+                                "generated": True,
                                 "rev": agentfiles.rev((self.root / "teams" / "reviewer.md").read_bytes())})
 
     def test_the_generated_instruction_is_grammatical_for_one_two_and_more_members(self):
@@ -87,6 +87,21 @@ class Writing(Base):
                          "B and C report to A. A is their VP: "+OWNS)
         self.assertEqual(teams.team_text("A", ["B", "C", "D"]),
                          "B, C and D report to A. A is their VP: "+OWNS)
+
+    def test_the_generated_instruction_says_the_lead_orchestrates_the_groups_own_chat(self):
+        self.assertIn("orchestrator of the group's own chat", teams.team_text("A", ["B"]))
+        self.assertIn("to these members only", teams.team_text("A", ["B", "C"]))
+
+    def test_a_text_in_the_earlier_template_words_is_generated_and_a_member_change_rewrites_it(self):
+        self.put_team = (self.root / "teams")
+        self.put_team.mkdir()
+        (self.put_team / "reviewer.md").write_text(
+            "lead: reviewer\nmembers: impl-openai\n\nimpl-openai reports to reviewer. reviewer is its VP: "
+            + OWNS_BEFORE + "\n", encoding="utf-8", newline="\n")
+        (found,) = teams.teams(self.root)
+        self.assertTrue(found["generated"])
+        team, _ = teams.set_members("reviewer", ["designer"], self.root)
+        self.assertEqual(team["text"], "designer reports to reviewer. reviewer is its VP: " + OWNS)
 
     def test_a_given_text_is_kept_verbatim_and_is_not_generated(self):
         text = "First.\n\nlead: not a setting\n\tTabbed."

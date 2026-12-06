@@ -128,6 +128,9 @@ def make_server(
              "backups": skills_backups or skillset.BACKUPS, "profiles": skills_profiles or skillset.PROFILES}
     directory = (web_dir if web_dir is not None else Path(__file__).with_name("web")).resolve()
     structure_root = structure_dir if structure_dir is not None else roster.STRUCTURE_DIR  # what the writers use
+    # A group change lets the leads start their members in the preset file: the orchestration's own groups go with
+    # OpenCode's own file; another structure folder (a copy, a test) only with a preset file named for it.
+    sync_leads = skills_config is not None or structure_dir is None
     EXPECT = "expect"  # a shape's fourth item: the op takes an optional "expect"
 
     class Handler(BaseHTTPRequestHandler):
@@ -507,6 +510,15 @@ def make_server(
                 else:
                     answer["team"] = teams.remove(request["id"], structure_dir, expect=request.get("expect"))
                 answer["teams"] = teams.teams(structure_dir)
+                if request["op"] != "text" and sync_leads:
+                    # A group's lead is the orchestrator of the group's own chat: let it start exactly its members.
+                    try:
+                        synced = teams.sync_permissions(structure_dir, config=paths["config"],
+                                                        backups=paths["backups"])
+                        notes = [*notes, *synced["notes"]]
+                        answer["permissions"] = {key: synced[key] for key in ("changed", "leads", "reverted", "record")}
+                    except (skillset.SkillsetError, structure.StructureError, OSError) as exc:
+                        notes = [*notes, f"the leads' permission to start their members was not changed: {exc}"]
                 if notes:
                     answer["notes"] = notes
                 return answer

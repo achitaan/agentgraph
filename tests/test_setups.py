@@ -1015,7 +1015,9 @@ class SeatSlug(unittest.TestCase):
                            ("google/gemini-4-neon#max", "neon"), ("google/gemini-4-hydrogen", "hydrogen"),
                            ("google/gemini-2.5-pro", "gemini"), ("anthropic/claude-3", "claude"),
                            ("openai/gpt-5.1", "gpt"), ("x/llama3-70b", "llama"), ("x/Qwen3.5-72B", "qwen"),
-                           ("x/deepseek-r1", "deepseek"), ("x/mistral-large", "mistral")):
+                           ("x/deepseek-r1", "deepseek"), ("x/mistral-large", "mistral"),
+                           ("openai/gpt-6-luna#max", "luna"), ("openai/gpt-6-terra", "terra"),
+                           ("google/gemini-3.5-flash-lite#high", "flash")):
             with self.subTest(spec=spec):
                 self.assertEqual(setups.seat_slug(spec, []), slug)
 
