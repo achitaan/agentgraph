@@ -1157,8 +1157,8 @@ def _edit_model(text: str, base: tuple, entry: dict, model: str, variant: str) -
 # --- council seats: the keys of `council.presets.<preset>`; an agent named `councillor-<key>` ----------------------
 
 SEAT_PREFIX = "councillor-"
-SEAT_FAMILIES = ("sonnet", "opus", "haiku", "fable", "sol", "astra", "carbon", "neon", "hydrogen", "gemini", "claude",
-                 "gpt", "llama", "qwen", "deepseek", "mistral")
+SEAT_FAMILIES = ("sonnet", "opus", "haiku", "fable", "sol", "astra", "carbon", "neon", "hydrogen", "luna", "terra",
+                 "flash", "gemini", "claude", "gpt", "llama", "qwen", "deepseek", "mistral")
 SEAT_PROMPT = ("Take an independent critical angle: test hidden assumptions, edge cases, and failure modes the other "
                "seats may overlook.")
 _SEAT_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
