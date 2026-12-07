@@ -216,7 +216,7 @@ class RosterTest(unittest.TestCase):
         roster.restore(record, **self.paths)
         self.in_step()
         for agents in self.data()["presets"].values():
-            self.assertEqual(list(agents)[-2:], ["verifier", "late"])
+            self.assertEqual(list(agents)[-3:], ["verifier", "modeler", "late"])
         roster.remove("late", **self.paths)
         self.assertEqual(self.files(), self.original)
 

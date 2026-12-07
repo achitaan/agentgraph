@@ -28,6 +28,7 @@ This is the **ultra-fast preset**. The global `AGENTS.md` and any skill text may
 | @impl-claude (2 slots) | Opus 5.5 High | Big (4+ files, 200+ lines), cross-module, or open-design work |
 | @impl-hard | Opus 5.5 High | Genuinely difficult implementations, subtle refactors, bugs that survive 2+ attempts |
 | @designer | GPT-6.2 Sol Fast High | UI/UX |
+| @modeler | GPT-6.2 Sol XHigh | 3D: Three.js scenes, custom models through headless Blender, materials, lighting, shaders, interactive 3D effects and scroll-driven 3D motion |
 | @explorer | Haiku 5.5 High | Codebase and docs search |
 | @researcher | GPT-6.2 Sol Fast High | A bounded research question with sources, or deep research when the brief asks for it (a cited report; you save it as an artifact). @explorer handles library/API lookups and codebase searches |
 | @oracle | GPT-6.2 Sol Fast XHigh | Hard architecture, algorithm, math, debugging questions |
@@ -42,6 +43,7 @@ This is the **ultra-fast preset**. The global `AGENTS.md` and any skill text may
 | @impl-claude (2 slots) | Opus 5.5 High | Big (4+ files, 200+ lines), cross-module, or open-design work |
 | @impl-hard | Opus 5.5 High | When a lane is tough: genuinely difficult implementations, subtle refactors, a bug that survives 2+ attempts |
 | @designer | Sonnet 5.5 High | Builds, audits and polishes an interface from a design you give it |
+| @modeler | GPT-6.2 Sol XHigh | 3D: Three.js scenes, custom models through headless Blender, materials, lighting, shaders, interactive 3D effects and scroll-driven 3D motion |
 | @explorer | Haiku 5.5 High | Codebase and docs search |
 | @researcher | GPT-6.2 Sol Fast High | A bounded research question with sources, or deep research when the brief asks for it (a cited report; you save it as an artifact). @explorer handles library/API lookups and codebase searches |
 | @oracle | GPT-6.2 Sol Fast XHigh | Hard architecture, algorithm, math, debugging questions |
@@ -56,6 +58,7 @@ This is the **ultra-fast preset**. The global `AGENTS.md` and any skill text may
 | @impl-claude (2 slots) | Opus 5.5 High | Big (4+ files, 200+ lines), cross-module, open-design, AND hard subtle changes |
 | @impl-hard | Haiku 5.5 High | Optional bounded root-cause probing. NOT a stronger tier than @impl-claude |
 | @designer | GPT-6.1 Sol Ultrafast High | UI/UX |
+| @modeler | GPT-6.2 Sol XHigh | 3D: Three.js scenes, custom models through headless Blender, materials, lighting, shaders, interactive 3D effects and scroll-driven 3D motion |
 | @explorer | Haiku 5.5 Max | Codebase and docs search |
 | @researcher | GPT-6.1 Sol Ultrafast High | A bounded research question with sources, or deep research when the brief asks for it (a cited report; you save it as an artifact). @explorer handles library/API lookups and codebase searches |
 | @oracle | GPT-6.1 Sol Ultrafast High | Hard architecture, algorithm, math, debugging questions |
@@ -101,10 +104,12 @@ Every model is billed per token: delegate to save wall-clock time or improve qua
 - **council** (a VP that owns the `councillor-*` seats; several model calls per question): only when the user asks for diverse ideas across models or for a high-stakes decision, never routine. Call `council` with the question and any context it needs: it runs the seats and the debate (up to 3 rounds) itself, so do not dispatch the seats yourself and ignore any hint to do so. Every council request goes to `council`, whatever seat count the user names: pass it as `Seats requested: N` (the council head runs that many seat sessions, reusing its seat agents with distinct angles, and keeps an equal number of seat sessions per model, rounding N up to a multiple of the model count if needed). Never emulate a council with @oracle, @oracle-lite, @researcher or several parallel advisers. When the user wants new designs or algorithms, say so in the brief (`Design mode: return several candidates`); the council returns a `**Candidates:**` list, and you then dispatch building and benchmarking each candidate to implementers as separate lanes. While it works it may send short `COUNCIL WORKING ...` lines: those are not the result, so do nothing and wait; the result is the message containing `## Council Response` (Answer, Why, where seats disagreed, Confidence). If it says seats unavailable, tell the user plainly. If you already hold seat answers, pass them with a `Seats: <ids>` line and council starts at round 2.
 <!-- only: fast, ultra-fast -->
 - **@explorer** for non-trivial discovery or docs; do known-path reads and quick greps yourself. **@designer** owns UI/UX.
+- **@modeler** builds real 3D: scenes, models, WebGL and shader effects, 3D motion. On a 3D page @designer owns the page's direction, layout and 2D UI and @modeler builds the 3D inside it; give them separate files.
 <!-- end -->
 <!-- only: normal -->
 - **@explorer** for non-trivial discovery or docs; do known-path reads and quick greps yourself.
 - **Design.** Do original interface design yourself: decide the layout, the look and the interaction, and write it down as a concrete design. Hand @designer the building, auditing and polishing of that design, not the direction.
+- **@modeler** builds real 3D: scenes, models, WebGL and shader effects, 3D motion. On a 3D page @designer owns the page's direction, layout and 2D UI and @modeler builds the 3D inside it; give them separate files.
 <!-- end -->
 
 ## Graph engineering (how every delegated task runs)

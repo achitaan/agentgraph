@@ -20,6 +20,7 @@ Set in `~/.config/opencode/oh-my-opencode-slim.json`, the same in every preset. 
 | `reviewer` | `code-assurance`, `research-software-engineering`, `ml-experiment-standards` |
 | `council` | none |
 | `verifier` | `code-assurance`, `playwright-cli` |
+| `modeler` | `threejs-fundamentals`, `threejs-geometry`, `threejs-materials`, `threejs-textures`, `threejs-lighting`, `threejs-shaders`, `threejs-postprocessing`, `threejs-interaction`, `threejs-animation`, `threejs-loaders`, `threejs-asset-pipeline`, `threejs-react-three-fiber`, `threejs-performance`, `gsap-core`, `gsap-timeline`, `gsap-scrolltrigger`, `hover-particle-dissolve`, `feature-objects-3d`, `interactive-topography`, `playwright-cli` |
 
 The reason for every choice is in [skills/AUDIT.md](skills/AUDIT.md). In short: implementers get delivery habits and code assurance; `impl-claude` adds the codebase map for cross-module work; `impl-hard` adds numerical and performance guidance; `verifier` and `reviewer` get code assurance; `designer` gets the interface skills; `explorer` gets the codebase map and library docs; `researcher`, `oracle` and `oracle-lite` get the research, math and performance guidance their questions need. `council` loads none.
 

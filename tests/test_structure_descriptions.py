@@ -6,7 +6,7 @@ from pathlib import Path
 from agentgraph import snapshot_json
 
 AGENTS = ("orchestrator", "council", "oracle", "oracle-lite", "designer", "impl-openai",
-          "impl-claude", "impl-hard", "reviewer", "verifier", "explorer", "researcher")
+          "impl-claude", "impl-hard", "reviewer", "verifier", "explorer", "researcher", "modeler")
 
 
 class StructureDescriptions(unittest.TestCase):
@@ -16,7 +16,7 @@ class StructureDescriptions(unittest.TestCase):
         assert cls.shape is not None, "structure/ folder is missing"
         cls.about = cls.shape["about"]
 
-    def test_every_agent_file_is_one_of_the_twelve(self):
+    def test_every_agent_file_is_one_of_the_thirteen(self):
         self.assertEqual(sorted(self.shape["group_of"]), sorted(AGENTS))
 
     def test_every_agent_has_a_short_plain_description(self):

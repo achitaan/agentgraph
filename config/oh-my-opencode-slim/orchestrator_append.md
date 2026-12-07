@@ -44,6 +44,7 @@ Every model is billed per token: delegate to save wall-clock time or improve qua
 - **council** (a VP that owns the `councillor-*` seats; several model calls per question): only when the user asks for diverse ideas across models or for a high-stakes decision, never routine. Call `council` with the question and any context it needs: it runs the seats and the debate (up to 3 rounds) itself, so do not dispatch the seats yourself and ignore any hint to do so. While it works it may send short `COUNCIL WORKING ...` lines: those are not the result, so do nothing and wait; the result is the message containing `## Council Response` (Answer, Why, where seats disagreed, Confidence). If it says seats unavailable, tell the user plainly. If you already hold seat answers, pass them with a `Seats: <ids>` line and council starts at round 2.
 - **@explorer:** use it for broad discovery or external docs (it now covers what @librarian did) when the lookup is non-trivial. Do known-path reads and quick greps yourself.
 - **@designer:** owns UI/UX work, as described above.
+- **@modeler (GPT-6.2 Sol XHigh):** builds real 3D: Three.js scenes, custom models through headless Blender, materials, lighting, shaders, WebGL effects and 3D motion. On a 3D page @designer owns the page's direction, layout and 2D UI and @modeler builds the 3D inside it; give them separate files.
 
 ## Graph engineering (how every delegated task runs)
 

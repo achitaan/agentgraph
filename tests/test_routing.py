@@ -181,7 +181,7 @@ class Route(Scratch):
 
     def test_the_real_folder_stays_small(self):
         found = routing.table(ROOT / "structure", ROOT / "SKILLS.md")
-        self.assertEqual(len(found["agents"]), 12)
+        self.assertEqual(len(found["agents"]), 13)
         size = len(routing.text(found))
         self.assertLess(size, 4000, size)
 
