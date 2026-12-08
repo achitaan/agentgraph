@@ -46,10 +46,10 @@ function isSettled(ev) {
 
 const falsy = (v) => ["off", "0", "false"].includes(String(v || "").toLowerCase());
 
-// where the agentgraph command is: an absolute options.bin, else $AGENTGRAPH_BIN, else the orchestration checkout in the config folder
+// where the agentgraph command is: an absolute options.bin, else an absolute $AGENTGRAPH_BIN (a relative one is never run), else the orchestration checkout in the config folder
 function binPath(options) {
   if (typeof options.bin === "string" && path.isAbsolute(options.bin)) return options.bin;
-  if (process.env.AGENTGRAPH_BIN) return process.env.AGENTGRAPH_BIN;
+  if (process.env.AGENTGRAPH_BIN && path.isAbsolute(process.env.AGENTGRAPH_BIN)) return process.env.AGENTGRAPH_BIN;
   return path.join(os.homedir(), ".config", "opencode", "orchestration", "bin", "agentgraph");
 }
 
@@ -79,7 +79,7 @@ module.exports = {
       if (typeof options.db === "string" && options.db) args.push("--db", options.db);
 
       let disposed = false, running = false, pending = false, spawns = 0, lastFinish = -Infinity;
-      let child = null, timer = null, startTimer = null;
+      let child = null, timer = null, startTimer = null, guard = null;
       const unref = (t) => { try { if (t && t.unref) t.unref(); } catch { /* ignore */ } return t; };
       const killChild = () => { try { if (child && typeof child.kill === "function") child.kill("SIGKILL"); } catch { /* already gone */ } };
 
@@ -102,7 +102,7 @@ module.exports = {
           try { fs.accessSync(bin, fs.constants.X_OK); } catch { return; }   // no usable command: skip silently
           running = true;
           spawns++;
-          let finished = false, guard = null;
+          let finished = false;
           const finish = () => {
             if (finished) return;
             finished = true;
@@ -139,8 +139,8 @@ module.exports = {
         try {
           disposed = true; pending = false;
           try { stop.abort(); } catch { /* ignore */ }
-          clearTimeout(timer); clearTimeout(startTimer);
-          timer = startTimer = null;
+          clearTimeout(timer); clearTimeout(startTimer); clearTimeout(guard);
+          timer = startTimer = guard = null;
           killChild();
         } catch { /* never throws */ }
       };

@@ -293,11 +293,41 @@ function ok(name) { n++; console.log("ok " + name); }
     assert.strictEqual(h.calls.length, 1);
     assert.strictEqual(h.calls[0].bin, BIN);
     d();
-    const h2 = harness({ startupDelayMs: 0, bin: "relative/agentgraph" });
-    const d2 = await plugin.setup(h2.ctx);
-    await sleep(30);
-    assert.strictEqual(h2.calls.length, 0, "a relative options.bin is ignored; the default (absent in the scratch home) is used");
-    d2();
+    // relative values are never run, even when an executable of that name sits in the working folder
+    const cwdDir = path.join(root, "cwd");
+    fs.mkdirSync(cwdDir, { recursive: true });
+    fs.writeFileSync(path.join(cwdDir, "agentgraph"), "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(path.join(cwdDir, "agentgraph"), 0o755);
+    const oldCwd = process.cwd();
+    const defaultBin = path.join(os.homedir(), ".config", "opencode", "orchestration", "bin", "agentgraph");
+    try {
+      process.chdir(cwdDir);
+      for (const [bin, env] of [["agentgraph", null], ["./agentgraph", null], [undefined, "agentgraph"], [undefined, "./agentgraph"]]) {
+        if (env) process.env.AGENTGRAPH_BIN = env;
+        const h2 = harness({ startupDelayMs: 0, bin });
+        const d2 = await plugin.setup(h2.ctx);
+        await sleep(30);
+        delete process.env.AGENTGRAPH_BIN;
+        assert.strictEqual(h2.calls.length, 0, "a relative command is not run (" + (bin || env) + ")");
+        d2();
+      }
+      // with the default command present, a relative value falls through to it, not to the working folder
+      fs.mkdirSync(path.dirname(defaultBin), { recursive: true });
+      fs.writeFileSync(defaultBin, "#!/bin/sh\nexit 0\n");
+      fs.chmodSync(defaultBin, 0o755);
+      process.env.AGENTGRAPH_BIN = "./agentgraph";
+      const h3 = harness({ startupDelayMs: 0, bin: "agentgraph" });
+      const d3 = await plugin.setup(h3.ctx);
+      await sleep(30);
+      delete process.env.AGENTGRAPH_BIN;
+      assert.strictEqual(h3.calls.length, 1);
+      assert.strictEqual(h3.calls[0].bin, defaultBin);
+      d3();
+    } finally {
+      process.chdir(oldCwd);
+      delete process.env.AGENTGRAPH_BIN;
+      fs.rmSync(defaultBin, { force: true });
+    }
     ok("command lookup: absolute options.bin, then $AGENTGRAPH_BIN, then the default folder");
   }
   {
@@ -362,6 +392,17 @@ function ok(name) { n++; console.log("ok " + name); }
     await sleep(150);
     assert.strictEqual(h.calls.length, 1);
     ok("dispose kills an in-flight child and drops the queued follow-up");
+  }
+  {
+    const h = harness({ startupDelayMs: 0, timeoutMs: 60 });
+    const d = await plugin.setup(h.ctx);
+    await sleep(30);
+    d();
+    assert.strictEqual(h.children[0].killed, true);
+    h.children[0].killed = false;
+    await sleep(100);
+    assert.strictEqual(h.children[0].killed, false, "the timeout guard was cleared by dispose");
+    ok("dispose clears the child's timeout guard");
   }
   {
     const h = harness({ startupDelayMs: 0 });

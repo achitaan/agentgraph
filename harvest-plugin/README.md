@@ -33,7 +33,7 @@ The plugin reads only the **type** of each event, plus its status or finish fiel
 | `AGENTGRAPH_HARVEST=off` (or `0`, `false`) | on | Disables the plugin completely: no subscription, no spawn |
 | `options.enabled` | `true` | `false` disables it the same way |
 | `options.bin` | none | Absolute path of the `agentgraph` command; a relative path is ignored |
-| `AGENTGRAPH_BIN` | none | Used when `options.bin` is not set |
+| `AGENTGRAPH_BIN` | none | Absolute path, used when `options.bin` is not set; a relative value is ignored |
 | (default command) | `~/.config/opencode/orchestration/bin/agentgraph` | Used when neither is set |
 | `options.startupDelayMs` | `5000` | Delay of the startup tick; `0` runs at once; `null` or `false` skips it |
 | `options.debounceMs` | `30000` | Window that coalesces a burst of settle events |
