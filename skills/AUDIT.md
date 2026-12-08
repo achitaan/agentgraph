@@ -33,6 +33,7 @@ Every skill in the toolkit, what was done with it for OpenCode, and which agents
 | `project-knowledge` | reworded | orchestrator only | Notes, ADRs and handoffs: orchestrator only, because it owns the records. |
 | `grilling` | reworded | orchestrator only | Interviewing the user; only the orchestrator talks to the user. Lookups go to `explorer`. |
 | `grill-me` | keep | orchestrator only | A two-line entry point to `grilling` for an explicit request. |
+| `project-interview` | new | orchestrator only | The pre-task interview: gauges how much of a request is a whim and asks far more than usual before building. Only the orchestrator talks to the user. |
 | `find-skills` | keep | orchestrator only | Installing skills changes the setup: orchestrator only. |
 | `personal-orchestrator` | rewritten | orchestrator only | Now a short guide that defers to the orchestration rules. The Codex separate-session controller (38 scripts, four references) was removed from this version. |
 | `improve-orchestration` | rewritten | orchestrator only | The self-adapting part: it may now propose a skill edit or a skill-map change as well as a prompt edit, and ends by syncing the toolkit repository. |

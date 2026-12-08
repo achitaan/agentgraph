@@ -15,7 +15,8 @@
           "step-back",
           "opencode",
           "oh-my-opencode-slim",
-          "browser"
+          "browser",
+          "project-interview"
         ],
         "mcps": [
           "*",
@@ -322,7 +323,8 @@
           "step-back",
           "opencode",
           "oh-my-opencode-slim",
-          "browser"
+          "browser",
+          "project-interview"
         ],
         "mcps": [
           "*",
@@ -629,7 +631,8 @@
           "step-back",
           "opencode",
           "oh-my-opencode-slim",
-          "browser"
+          "browser",
+          "project-interview"
         ],
         "mcps": [
           "*",
@@ -936,7 +939,8 @@
           "step-back",
           "opencode",
           "oh-my-opencode-slim",
-          "browser"
+          "browser",
+          "project-interview"
         ],
         "mcps": [
           "*",
