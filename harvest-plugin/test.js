@@ -24,12 +24,14 @@ fs.writeFileSync(BIN, "#!/bin/sh\nexit 0\n");
 fs.chmodSync(BIN, 0o755);
 
 // a fake context with a stream the test pushes events into, and a fake spawn that records calls
-function harness(extra = {}, { subscribeThrows = false, streamThrows = false, noEvent = false } = {}) {
+function harness(extra = {}, { subscribeThrows = false, streamThrows = false, noEvent = false, failFirst = 0, failKind = "throw" } = {}) {
   const h = { calls: [], children: [], subscribed: 0, aborted: false, queue: [], wake: null };
   h.push = (ev) => { h.queue.push(ev); if (h.wake) { h.wake(); h.wake = null; } };
   const subscribe = ({ signal }) => {
     h.subscribed++;
-    if (subscribeThrows) throw new Error("no subscribe");
+    const failing = h.subscribed <= failFirst;
+    if (subscribeThrows || (failing && failKind === "throw")) throw new Error("no subscribe");
+    if (failing && failKind === "end") return (async function* () {})();
     signal.addEventListener("abort", () => { h.aborted = true; if (h.wake) { h.wake(); h.wake = null; } });
     return (async function* () {
       if (streamThrows) throw new Error("stream broke");
@@ -47,7 +49,7 @@ function harness(extra = {}, { subscribeThrows = false, streamThrows = false, no
     h.children.push(c);
     return c;
   };
-  h.ctx = { options: { bin: BIN, startupDelayMs: null, debounceMs: 20, minIntervalMs: 60, timeoutMs: 5000, spawn: h.spawn, ...extra } };
+  h.ctx = { options: { bin: BIN, startupDelayMs: null, keepaliveMs: null, reconnectBaseMs: 20, reconnectMaxMs: 80, debounceMs: 20, minIntervalMs: 60, timeoutMs: 5000, spawn: h.spawn, ...extra } };
   if (!noEvent) h.ctx.event = { subscribe };
   return h;
 }
@@ -362,6 +364,107 @@ function ok(name) { n++; console.log("ok " + name); }
     assert.strictEqual(d.state().running, false);
     d();
     ok("a child that hangs is killed after timeoutMs and the lock is released");
+  }
+
+
+  // ---- it cannot get stuck ----
+  for (const failKind of ["throw", "stream", "end"]) {
+    const h = harness({}, { failFirst: 2, failKind: failKind === "stream" ? "end" : failKind });
+    if (failKind === "stream") {   // a stream that throws on its first two connections, then works
+      const inner = h.ctx.event.subscribe;
+      let k = 0;
+      h.ctx.event.subscribe = (o) => { const it = inner(o); if (++k <= 2) return (async function* () { throw new Error("stream broke"); })(); return it; };
+    }
+    const d = await plugin.setup(h.ctx);
+    await sleep(15);
+    assert.strictEqual(h.calls.length, 0);
+    await sleep(200);                                  // 20 ms, then 40 ms, then connected
+    assert.ok(d.state().reconnects >= 2, "reconnected: " + d.state().reconnects);
+    h.push(idle());
+    await sleep(90);
+    assert.strictEqual(h.calls.length, 1, "an idle event after the reconnect spawns (" + failKind + ")");
+    d();
+  }
+  ok("a subscribe that throws, a stream that throws, or a stream that ends early is subscribed again, and later idle events work");
+  {
+    const h = harness({ reconnectBaseMs: 20, reconnectMaxMs: 60 }, { subscribeThrows: true });
+    const d = await plugin.setup(h.ctx);
+    await sleep(400);
+    const got = h.subscribed;
+    d();
+    assert.ok(got >= 4, "keeps trying: " + got);
+    assert.ok(got <= 12, "backs off instead of spinning: " + got);   // 20+40+60+60... in 400 ms is about 7 tries
+    await sleep(150);
+    assert.strictEqual(h.subscribed, got, "no more tries after dispose");
+    ok("reconnect pauses double up to reconnectMaxMs and stop at dispose");
+  }
+  {
+    const h = harness({ keepaliveMs: 50, debounceMs: 5, minIntervalMs: 5 }, { noEvent: true });
+    const d = await plugin.setup(h.ctx);
+    await sleep(40);
+    assert.strictEqual(h.calls.length, 0);
+    await sleep(60);
+    assert.strictEqual(h.calls.length, 1, "first keepalive run");
+    h.children[0].emit("exit", 0);
+    await sleep(80);
+    assert.strictEqual(h.calls.length, 2, "second keepalive run");
+    d();
+    const h2 = harness({ keepaliveMs: 40, debounceMs: 5, minIntervalMs: 5 }, { subscribeThrows: true });
+    const d2 = await plugin.setup(h2.ctx);
+    await sleep(70);
+    assert.ok(h2.calls.length >= 1, "keepalive works with a broken event bus");
+    d2();
+    ok("the keepalive keeps harvesting when the event bus is missing or broken");
+  }
+  {
+    const h = harness({ keepaliveMs: null }, { noEvent: true });
+    const d = await plugin.setup(h.ctx);
+    await sleep(100);
+    assert.strictEqual(h.calls.length, 0);
+    d();
+    ok("keepaliveMs null turns the keepalive off");
+  }
+  {
+    // failures are counted, never leave the lock held, and a clean exit resets the count
+    const h = harness({ startupDelayMs: 0, debounceMs: 5, minIntervalMs: 5, timeoutMs: 40 });
+    const d = await plugin.setup(h.ctx);
+    await sleep(20);
+    assert.strictEqual(d.state().consecutiveFailures, 0);
+    h.children[0].emit("exit", 3);                                 // non-zero exit
+    assert.deepStrictEqual([d.state().running, d.state().consecutiveFailures], [false, 1]);
+    d.trigger(); await sleep(30);
+    assert.strictEqual(h.calls.length, 2);
+    h.children[1].emit("error", new Error("boom"));                // child error
+    assert.deepStrictEqual([d.state().running, d.state().consecutiveFailures], [false, 2]);
+    d.trigger(); await sleep(30);
+    assert.strictEqual(h.calls.length, 3);
+    await sleep(70);                                               // hangs: killed by the timeout
+    assert.strictEqual(h.children[2].killed, true);
+    assert.deepStrictEqual([d.state().running, d.state().consecutiveFailures], [false, 3]);
+    d.trigger(); await sleep(30);
+    assert.strictEqual(h.calls.length, 4);
+    h.children[3].emit("exit", 0);                                 // clean exit
+    assert.deepStrictEqual([d.state().running, d.state().consecutiveFailures], [false, 0]);
+    d.trigger(); await sleep(30);
+    assert.strictEqual(h.calls.length, 5, "runs go on after failures");
+    d();
+    const hs = harness({ startupDelayMs: 0, spawn: () => { throw new Error("no"); } });
+    const ds = await plugin.setup(hs.ctx);
+    await sleep(30);
+    assert.deepStrictEqual([ds.state().running, ds.state().consecutiveFailures], [false, 1]);
+    ds();
+    ok("failures (exit code, child error, timeout, spawn error) are counted, never hold the lock, and a clean exit resets the count");
+  }
+  {
+    const h = harness({ keepaliveMs: 30, debounceMs: 5, minIntervalMs: 5 }, { subscribeThrows: true });
+    const d = await plugin.setup(h.ctx);
+    await sleep(10);
+    d();
+    const subs = h.subscribed;
+    await sleep(200);
+    assert.strictEqual(h.calls.length, 0, "no spawn after dispose");
+    assert.strictEqual(h.subscribed, subs, "no reconnect after dispose");
+    ok("dispose stops the reconnect and keepalive timers: zero spawns afterwards");
   }
 
   // ---- dispose ----

@@ -15,7 +15,10 @@ in the background. It adds no model call and no cost, and it never blocks OpenCo
 - **Debounce and throttle.** A burst of events becomes one run, 30 seconds after the first. Runs finish at least 60 seconds apart.
 - **Single flight.** Two runs never overlap. Events that arrive during a run queue at most one follow-up, which starts after the interval.
 - **Hard timeout.** A child that is still running after 30 seconds is killed and the lock is released.
-- **Fail-silent.** A missing or non-executable command, a spawn error, a broken event stream or a bad context is swallowed. Nothing is thrown into OpenCode, and every timer is unref'd, so the plugin never keeps the process alive.
+- **Event-stream reconnect.** If the event subscription throws or ends while the plugin is alive, it subscribes again after a pause that starts at 2 seconds, doubles each time up to 60 seconds, and resets once an event arrives.
+- **Keepalive.** Every 10 minutes it asks for a run on its own, so harvesting and the `--plugin-tick` heartbeat keep going even if the event stream misses events or never works.
+- **Never stuck.** Every run ends by exit, error or timeout, so the single-flight lock is always released. Failures are only counted (`consecutiveFailures`, reset by a clean exit) and never stop later runs.
+- **Fail-silent.** A missing or non-executable command, a spawn error, a broken event stream or a bad context is swallowed. Nothing is thrown into OpenCode, and every timer and interval is unref'd, so the plugin never keeps the process alive.
 - **Clean disposal.** `dispose()` aborts the subscription, clears the timers, kills a running child and blocks further runs.
 
 ## Liveness proof
@@ -39,6 +42,9 @@ The plugin reads only the **type** of each event, plus its status or finish fiel
 | `options.debounceMs` | `30000` | Window that coalesces a burst of settle events |
 | `options.minIntervalMs` | `60000` | Minimum time between the end of one run and the start of the next |
 | `options.timeoutMs` | `30000` | A child still running after this is killed |
+| `options.keepaliveMs` | `600000` | Interval of the keepalive request; `null`, `false` or `0` turns it off |
+| `options.reconnectBaseMs` | `2000` | First pause before the event stream is subscribed again; doubles each failure |
+| `options.reconnectMaxMs` | `60000` | Longest pause between event-stream reconnects |
 | `options.home` | none | Passed as `--home <path>` |
 | `options.db` | none | Passed as `--db <path>` |
 | `options.spawn` | `child_process.spawn` | For tests: a stand-in for spawn |
