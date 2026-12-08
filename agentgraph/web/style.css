@@ -958,9 +958,9 @@
    to its row: a tree of connected lines at any depth. A row is 22 px high, so its middle is 11 px. */
 .agentgraph .ag-file-children { display: flex; flex-direction: column; gap: 0; min-width: 0; margin-left: 11px; }
 .agentgraph .ag-file-children > .ag-file-item { padding-left: 10px; }
-.agentgraph .ag-file-children > .ag-file-item::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 1px; background: var(--ag-line); pointer-events: none; }
+.agentgraph .ag-file-children > .ag-file-item::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 1px; background: var(--ag-tree-line, var(--ag-line)); pointer-events: none; }
 .agentgraph .ag-file-children > .ag-file-item:last-child::before { bottom: auto; height: 11px; }
-.agentgraph .ag-file-children > .ag-file-item::after { content: ''; position: absolute; left: 0; top: 11px; width: 8px; height: 1px; background: var(--ag-line); pointer-events: none; }
+.agentgraph .ag-file-children > .ag-file-item::after { content: ''; position: absolute; left: 0; top: 11px; width: 8px; height: 1px; background: var(--ag-tree-line, var(--ag-line)); pointer-events: none; }
 .agentgraph .ag-file-children > .ag-file-note { margin-left: 10px; }
 .agentgraph .ag-file-row { display: flex; align-items: center; gap: 4px; width: 100%; min-width: 0; box-sizing: border-box; margin: 0; padding: 3px 6px; min-height: 22px; border: 0; border-radius: 4px; background: none; box-shadow: none; color: var(--ag-ink); font: inherit; font-size: 11px; line-height: 1.35; text-align: left; cursor: pointer; }
 .agentgraph .ag-file-row:hover:not(:disabled) { background: var(--ag-control-hover); }
@@ -1276,3 +1276,31 @@
 .agentgraph .ag-width-handle:focus-visible { outline: 2px solid var(--ag-work); outline-offset: -2px; }
 .agentgraph[data-ag-resizing="true"] { user-select: none; cursor: ew-resize; }
 @container (max-width: 650px) { .agentgraph .ag-width-handle { display: none; } }
+
+/* ---- A planet's model as a symbol, and a busy worker's last actions as tiny symbols (no words) ---- */
+.agentgraph { --ag-tree-line: var(--ag-line); }
+.agentgraph[data-ag-scheme="dark"] { --ag-tree-line: #7a685e; } /* the tree's lines read in the dark as in the light */
+.agentgraph .ag-model-mark, .agentgraph .ag-model-pip { pointer-events: none; }
+.agentgraph .ag-model-glyph { fill: none; stroke: var(--node-stroke); stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
+.agentgraph .ag-model-glyph * { vector-effect: non-scaling-stroke; }
+.agentgraph .ag-model-glyph .f, .agentgraph .ag-model-glyph .g { fill: var(--node-stroke); }
+.agentgraph .ag-model-glyph .f { stroke: none; }
+.agentgraph .ag-model-glyph .g { stroke-width: .8; }
+.agentgraph .ag-agent:not(.ag-hub) > .ag-spark, .agentgraph .ag-seat-extra > .ag-spark { display: none; }
+.agentgraph .ag-agent:not([data-busy="0"]) .ag-model-mark .ag-model-glyph, .agentgraph .ag-seat-extra .ag-model-mark .ag-model-glyph { stroke: var(--ag-busy-ink); }
+.agentgraph .ag-agent:not([data-busy="0"]) .ag-model-mark .ag-model-glyph :is(.f, .g), .agentgraph .ag-seat-extra .ag-model-mark .ag-model-glyph :is(.f, .g) { fill: var(--ag-busy-ink); }
+/* With a live zone the zone mark holds the centre (the model's badge sits on the rim); a small seat keeps its model in the centre instead. */
+.agentgraph .ag-agent[data-zone]:not(.ag-hub):not(.ag-seat-node) > .ag-model-mark { display: none; }
+.agentgraph .ag-agent.ag-seat-node[data-zone] > .ag-zone-mark { display: none; }
+.agentgraph .ag-pip-disc { fill: var(--ag-paper); stroke: var(--ag-busy-stroke); stroke-width: 1.2; }
+.agentgraph .ag-model-pip .ag-model-glyph { stroke: var(--ag-work); stroke-width: 1.1; }
+.agentgraph .ag-model-pip .ag-model-glyph :is(.f, .g) { fill: var(--ag-work); }
+.agentgraph .ag-sidemoon .ag-model-glyph { stroke: var(--ag-node-stroke); }
+.agentgraph .ag-sidemoon .ag-model-glyph :is(.f, .g) { fill: var(--ag-node-stroke); }
+.agentgraph .ag-sidemoon[data-busy="1"] .ag-model-glyph { stroke: var(--ag-busy-ink); }
+.agentgraph .ag-sidemoon[data-busy="1"] .ag-model-glyph :is(.f, .g) { fill: var(--ag-busy-ink); }
+.agentgraph .ag-sidemoon[data-under-name="1"] .ag-model-mark { opacity: .3; }
+.agentgraph .ag-worker-trail .ag-live-dot { cursor: default; }
+.agentgraph .ag-worker-trail .ag-live-ring { stroke-width: .9; }
+.agentgraph .ag-worker-trail .ag-live-glyph { stroke: var(--ag-z); stroke-width: .9; }
+.agentgraph[data-ag-view="3d"] .ag-worker-trail { display: none; }

@@ -12698,6 +12698,109 @@
       }
       assert(!problems.length, problems.slice(0, 8).join('; '));
     });
+    // ==== model marks: a planet's model as a symbol, a busy worker's badge and tiny action symbols ====
+    const markBox = item => item.getBoundingClientRect();
+    const inside = (inner, outer, slack = .5) => inner.left >= outer.left - slack && inner.right <= outer.right + slack && inner.top >= outer.top - slack && inner.bottom <= outer.bottom + slack;
+    const meet = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    await test('model marks 1: every smaller planet (workers, council seats, the side chat) has its model as a symbol in place of the dot: six rays for Claude, a hexagon for OpenAI/GPT, a four-point star for Gemini, a ring for the rest; the sun keeps its own', async () => {
+      const data = workerFixture();
+      const models = { 'impl-openai': 'openai/gpt-5-codex', 'impl-claude': 'anthropic/claude-opus-4', 'impl-hard': 'o3-mini', reviewer: 'google/gemini-2.5-flash', council: 'neon-pro', 'councillor-claude': 'claude-haiku-4', 'team-b-worker': 'Test model', 'team-b-lead': 'Sonnet' };
+      data.agents.forEach(agent => { if (models[agent.name]) agent.model = models[agent.name]; });
+      data.agents.forEach(agent => { if (['impl-openai', 'impl-claude', 'impl-hard'].includes(agent.name)) { agent.busy = 0; agent.activity = null; agent.sessions.forEach(item => { item.busy = false; }); } });
+      Object.assign(data, { sidechat: { installed: true, session: 'ses_side', model: 'openai/gpt-6-luna', busy: false, spent: 0 } });
+      const want = { 'impl-openai': 'openai', 'impl-claude': 'claude', 'impl-hard': 'openai', reviewer: 'gemini', council: 'gemini', 'councillor-claude': 'claude', 'team-b-worker': 'other', 'team-b-lead': 'claude' };
+      const shapes = { claude: root => root.querySelectorAll('path').length === 1 && (root.querySelector('path').getAttribute('d').match(/M/g) || []).length === 6, openai: root => root.querySelectorAll('path').length === 2 && /Z$/.test(root.querySelector('path').getAttribute('d')), gemini: root => root.querySelectorAll('path.g').length === 1 && /Q/.test(root.querySelector('path').getAttribute('d')), other: root => root.querySelectorAll('circle').length === 2 };
+      await using(data, async root => {
+        await resizeTo(root, 1400, 900); await settled();
+        for (const [name, provider] of Object.entries(want)) {
+          const node = nodeOf(root, name); if (!node) continue;
+          const mark = node.querySelector(':scope > .ag-model-mark'), core = markBox(node.querySelector('.ag-core'));
+          assert(mark && mark.dataset.provider === provider, name + ': ' + (mark?.dataset.provider || 'no mark') + ', not ' + provider);
+          assert(shapes[provider](mark), name + ' (' + provider + '): the shape is not the family\'s');
+          assert(!mark.querySelector('text') && mark.getAttribute('aria-hidden') === 'true', name + ': the mark has text');
+          assert(getComputedStyle(node.querySelector('.ag-spark')).display === 'none' && getComputedStyle(mark).display !== 'none', name + ': the dot does not give way to the mark');
+          assert(inside(markBox(mark), core, 1) && markBox(mark).width >= 3, name + ': the mark is not a small one inside its circle');
+          const style = getComputedStyle(mark.querySelector('.ag-model-glyph'));
+          assert(!chatGreen(style.stroke) && !chatGreen(style.fill), name + ': the mark is green');
+        }
+        assert(!nodeOf(root, 'orchestrator').querySelector('.ag-model-mark') && getComputedStyle(nodeOf(root, 'orchestrator').querySelector('.ag-spark')).display !== 'none', 'the sun lost its own centre');
+        const moon = root.querySelector('.ag-sidemoon .ag-model-mark');
+        assert(moon && moon.dataset.provider === 'openai' && inside(markBox(moon), markBox(root.querySelector('.ag-side-core')), 1), 'the side chat has no model symbol: ' + moon?.dataset.provider);
+      });
+    });
+    await test('model marks 2: a busy worker keeps its tool symbol in the centre, a round model badge on its rim and up to four tiny round action symbols (a red ring for a failed one, a title for each, no words); no name meets a symbol, at 1400, 440, 360 and 300 px; hidden in 3D', async () => {
+      const data = workerFixture(), problems = [];
+      const recent = [{ zone: 'terminal', tool: 'shell', target: 'a made-up command', status: 'completed', seconds: 1.2 }, { zone: 'files', tool: 'edit', target: 'made-up.txt', status: 'error', seconds: .4 }, { zone: 'search', tool: 'grep', target: 'needle', status: 'completed', seconds: .1 }, { zone: 'web', tool: 'webfetch', target: 'example.test', status: 'completed', seconds: 2 }, { zone: 'tools', tool: 'extra', target: '', status: 'completed', seconds: 1 }];
+      const by = name => data.agents.find(item => item.name === name);
+      by('impl-openai').model = 'openai/gpt-5'; by('impl-claude').model = 'claude-sonnet'; by('impl-hard').model = 'gemini-flash';
+      by('impl-openai').activity.recent = recent; by('impl-claude').activity.recent = recent.slice(0, 2); by('impl-hard').activity.recent = [];
+      await using(data, async root => {
+        const danger = (() => { const probe = document.createElement('i'); probe.style.color = getComputedStyle(root).getPropertyValue('--ag-danger'); root.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value; })();
+        for (const width of [1400, 440, 360, 300]) {
+          await resizeTo(root, width, 760); await settled(); await sleep(250); await settled();
+          const label = width + ' px';
+          for (const [name, provider, dots] of [['impl-openai', 'openai', 4], ['impl-claude', 'claude', 2], ['impl-hard', 'gemini', 0]]) {
+            const node = nodeOf(root, name), core = markBox(node.querySelector('.ag-core')), zone = node.querySelector(':scope > .ag-zone-mark'), pip = node.querySelector(':scope > .ag-model-pip'), trail = node.querySelector(':scope > .ag-worker-trail');
+            if (!zone || !pip) { problems.push(label + ' ' + name + ': no tool symbol or model badge'); continue; }
+            if (pip.dataset.provider !== provider) problems.push(label + ' ' + name + ': badge is ' + pip.dataset.provider);
+            if (getComputedStyle(node.querySelector(':scope > .ag-model-mark')).display !== 'none') problems.push(label + ' ' + name + ': the model mark also shows in the centre');
+            const rim = markBox(pip), centre = { x: (rim.left + rim.right) / 2, y: (rim.top + rim.bottom) / 2 }, middle = { x: (core.left + core.right) / 2, y: (core.top + core.bottom) / 2 }, radius = core.width / 2;
+            if (Math.abs(Math.hypot(centre.x - middle.x, centre.y - middle.y) - radius) > 2 + radius * .1 || rim.width > core.width * .5 || rim.width < core.width * .18) problems.push(label + ' ' + name + ': the badge is not a small one on the rim (' + Math.round(rim.width) + ' of ' + Math.round(core.width) + ')');
+            if (pip.querySelector('text') || zone.querySelector('text') || (trail && trail.querySelector('text'))) problems.push(label + ' ' + name + ': a symbol has text');
+            if (dots === 0) { if (trail) problems.push(label + ' ' + name + ': a trail with no actions'); continue; }
+            const ring = trail && [...trail.querySelectorAll('.ag-live-dot')];
+            if (!ring || ring.length !== dots) { problems.push(label + ' ' + name + ': ' + (ring ? ring.length : 'no') + ' action symbols, not ' + dots); continue; }
+            if (!ring.every(dot => dot.querySelector('title')?.textContent && dot.querySelector('.ag-live-ring') && dot.querySelector('.ag-live-glyph'))) problems.push(label + ' ' + name + ': an action symbol has no ring, glyph or title');
+            const failed = ring.find(dot => dot.dataset.status === 'error');
+            if (failed && getComputedStyle(failed.querySelector('.ag-live-ring')).stroke !== danger) problems.push(label + ' ' + name + ': a failed action has no red ring');
+            const dotBoxes = ring.map(markBox);
+            if (dotBoxes.some(item => item.width > core.width * .3)) problems.push(label + ' ' + name + ': an action symbol is large (' + Math.round(Math.max(...dotBoxes.map(item => item.width))) + ' of ' + Math.round(core.width) + ')');
+            if (dotBoxes.some(item => meet(item, core))) problems.push(label + ' ' + name + ': the action symbols touch their planet');
+            for (const other of root.querySelectorAll('.ag-agent-name[data-shown="1"]')) { const text = markBox(other); if (dotBoxes.some(item => meet(item, text))) problems.push(label + ' ' + name + ': a name (' + other.textContent + ') covers an action symbol'); }
+          }
+          const names = [...root.querySelectorAll('.ag-agent-name[data-shown="1"]')].map(item => [item.textContent, markBox(item)]);
+          names.forEach(([a, boxA], i) => names.slice(i + 1).forEach(([b, boxB]) => { if (meet(boxA, boxB)) problems.push(label + ': names ' + a + ' and ' + b + ' overlap'); }));
+          [...root.querySelectorAll('.ag-agent')].forEach(node => { const core = markBox(node.querySelector('.ag-core')); names.forEach(([text, boxN]) => { if (text !== node.querySelector('.ag-agent-name').textContent && meet(boxN, { left: core.left + 2, right: core.right - 2, top: core.top + 2, bottom: core.bottom - 2 })) problems.push(label + ': the name ' + text + ' covers the planet ' + node.dataset.agent); }); });
+          assert(!/a made-up command|made-up\.txt|example\.test/.test([...root.querySelectorAll('.ag-drawing text')].map(item => item.textContent).join(' ')), 'a target is drawn as text on the canvas');
+        }
+        await resizeTo(root, 1400, 900); await settled();
+        root.querySelector('.ag-viewport').focus({ preventScroll: true }); press(root.querySelector('.ag-viewport'), 'd');
+        for (let i = 0; i < 100 && !(root.dataset.agView === '3d' && root.dataset.agBlend === '1'); i++) await sleep(20);
+        await sleep(400); await settled();
+        const trail = nodeOf(root, 'impl-openai').querySelector(':scope > .ag-worker-trail');
+        if (trail && getComputedStyle(trail).display !== 'none') problems.push('the action symbols show in 3D');
+        const pip = nodeOf(root, 'impl-openai').querySelector(':scope > .ag-model-pip'), core = markBox(nodeOf(root, 'impl-openai').querySelector('.ag-core'));
+        if (!pip || !(markBox(pip).width > 0) || markBox(pip).left < core.left - 8 || markBox(pip).right > core.right + 8) problems.push('the badge is lost or off its planet in 3D');
+      });
+      assert(!problems.length, problems.slice(0, 8).join('; '));
+    });
+    await test('side panel 7: a step picked on the graph opens Steps once; shut by hand with the step still highlighted, a redraw leaves it shut', async () => {
+      const data = uiFixture(); data.graph.nodes.push({ ...data.graph.nodes[0], id: 'free-step', agent: 'user', goal: 'Free work', status: 'running', busy: true, session: '' });
+      await uiMount(data, async (root, fakes) => {
+        await n10Open(root);
+        n10Q(root, '[data-run-step="free-step"]').click(); await settled();
+        assert(n10Q(root, '[data-run-fold="steps"]').open && n10Q(root, '[data-step="free-step"]')?.dataset.highlighted === 'true', 'the picked step did not open Steps');
+        await uiFold(root, 'steps', false);
+        assert(!n10Q(root, '[data-run-fold="steps"]').open, 'Steps did not shut');
+        data.totals.cost += 1; data.graph.nodes[0].goal = 'Changed goal'; await uiFold(root, 'working', false).catch(() => null);
+        root.querySelector('.ag-usage').click(); await settled(); root.querySelector('.ag-usage').click(); await settled();
+        assert(!n10Q(root, '[data-run-fold="steps"]')?.open, 'a redraw opened Steps again');
+      });
+    });
+    await test('side panel 8: in the dark scheme the Files tree\'s trunk and ticks are clearer than the plain line colour, and in the light scheme as before', async () => {
+      const seen = {};
+      for (const scheme of ['light', 'dark']) {
+        await uiMount(uiFixture(), async root => {
+          await n10Open(root); await uiFold(root, 'files'); await settled();
+          await n10Click(root, '[data-file-dir="agents"]');
+          const item = n10Q(root, '.ag-file-children > .ag-file-item');
+          seen[scheme] = [getComputedStyle(item, '::before').backgroundColor, getComputedStyle(item, '::after').backgroundColor, getComputedStyle(root).getPropertyValue('--ag-line').trim()];
+        }, { mount: { scheme } });
+      }
+      const lum = css => { const m = css.match(/\d+/g).map(Number); return (m[0] + m[1] + m[2]) / 3; };
+      assert(seen.dark[0] === seen.dark[1] && lum(seen.dark[0]) >= 100, 'the dark trunk is still dim: ' + seen.dark);
+      assert(lum(seen.light[0]) < 235 && lum(seen.light[0]) > 150, 'the light trunk changed: ' + seen.light);
+    });
     // ==== calm rows and the preset builder: end ====
 
     // ==== roman council: a council's seats as a Roman senate ====

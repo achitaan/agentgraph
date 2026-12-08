@@ -365,6 +365,61 @@
     return section;
   }
   // live-activity:end
+  // ---- A planet's model, as a symbol (no words): the family of its model picks one small mark for the centre of its circle ----
+  // claude: six rays · openai: a hexagon with a triangle in it · gemini: a four-point star · anything else: a ring and a dot.
+  function modelProvider(model) {
+    const name = typeof model === 'string' ? model.toLowerCase() : '';
+    if (!name) return 'other';
+    if (/claude|opus|sonnet|haiku|fable|anthropic/.test(name)) return 'claude';
+    if (/gpt|openai|codex/.test(name) || /(^|[^a-z0-9])(sol|astra|luna|o[134])(?![a-z])/.test(name)) return 'openai';
+    if (/gemini|google|neon|carbon|flash|hydrogen/.test(name)) return 'gemini';
+    return 'other';
+  }
+  // The model an agent runs: its own, else the one of the session working, else of its newest session.
+  function modelOfAgent(agent) {
+    if (typeof agent?.model === 'string' && agent.model) return agent.model;
+    const sessions = (Array.isArray(agent?.sessions) ? agent.sessions : []).filter(session => session && typeof session.model === 'string' && session.model);
+    return (sessions.find(session => session.busy) || sessions[0])?.model || '';
+  }
+  // The mark's half-size by its circle, as the zone mark's is (never more than half of a small seat's disc).
+  const modelMarkR = r => Math.max(2.2, Math.min(zoneMarkSize(r) / 2, (Number(r) || 0) * .55));
+  function modelGlyph(provider, R) {
+    const group = svg('g', { class: 'ag-model-glyph', 'aria-hidden': 'true' });
+    const at = (i, radius) => { const a = (i * 60 - 90) * Math.PI / 180; return (radius * Math.cos(a)).toFixed(2) + ' ' + (radius * Math.sin(a)).toFixed(2); };
+    if (provider === 'claude') group.append(svg('path', { d: [0, 1, 2, 3, 4, 5].map(i => 'M' + at(i, R * .3) + 'L' + at(i, R)).join('') }));
+    else if (provider === 'openai') {
+      group.append(svg('path', { d: [0, 1, 2, 3, 4, 5].map(i => (i ? 'L' : 'M') + at(i, R)).join('') + 'Z' }), svg('path', { d: 'M' + at(0, R) + 'L' + at(2, R) + 'L' + at(4, R) + 'Z' }));
+    } else if (provider === 'gemini') group.append(svg('path', { class: 'g', d: 'M0 ' + -R + ' Q0 0 ' + R + ' 0 Q0 0 0 ' + R + ' Q0 0 ' + -R + ' 0 Q0 0 0 ' + -R + ' Z' }));
+    else group.append(svg('circle', { r: (R * .9).toFixed(2) }), svg('circle', { class: 'f', r: (R * .3).toFixed(2) }));
+    return group;
+  }
+  function modelMarkOf(provider, R, className) {
+    const mark = svg('g', { class: className, 'aria-hidden': 'true', 'data-provider': provider });
+    mark.append(modelGlyph(provider, R)); return mark;
+  }
+  // A busy worker keeps its model in view as a small round badge on its rim (its zone mark holds the centre).
+  const modelPipR = r => Math.max(4, Math.min(6.5, (Number(r) || 0) * .27));
+  function modelPip(provider, r) {
+    const pr = modelPipR(r), pip = svg('g', { class: 'ag-model-pip', 'aria-hidden': 'true', 'data-provider': provider, transform: 'translate(' + (r * Math.SQRT1_2).toFixed(2) + ' ' + (r * Math.SQRT1_2).toFixed(2) + ')' });
+    pip.append(svg('circle', { class: 'ag-pip-disc', r: pr.toFixed(2) }), modelGlyph(provider, pr * .56)); return pip;
+  }
+  // A busy worker's last actions as a row of tiny round tool symbols (the orchestrator's trail, smaller; no words), above its circle,
+  // or below it when its name is above. Its box (local to the planet) is kept for the names to keep clear of.
+  const WORKER_TRAIL = 4, WORKER_DOT = 3.4, WORKER_GAP = 2.4;
+  function workerTrail(recent, r, below) {
+    const items = recent.slice(0, WORKER_TRAIL), sizes = items.map((_, i) => WORKER_DOT - i * .4);
+    const width = sizes.reduce((sum, size) => sum + 2 * size, 0) + WORKER_GAP * (items.length - 1), mid = below ? r + 5 + WORKER_DOT : -(r + 5 + WORKER_DOT);
+    const group = svg('g', { class: 'ag-worker-trail', 'aria-hidden': 'false' });
+    let x = -width / 2;
+    items.forEach((item, i) => {
+      const size = sizes[i], dot = svg('g', { class: 'ag-live-dot', 'data-zone': item.zone, 'data-status': item.status, transform: 'translate(' + (x + size).toFixed(2) + ' ' + mid.toFixed(2) + ')' });
+      dot.append(svg('circle', { class: 'ag-live-ring', r: size.toFixed(2) }), liveGlyph(item.zone, size * 1.3, true), svg('title', {}, liveTitle(item)));
+      group.append(dot); x += 2 * size + WORKER_GAP;
+    });
+    group.dataset.boxL = String(-width / 2 - 1); group.dataset.boxR = String(width / 2 + 1); group.dataset.boxT = String(mid - WORKER_DOT - 1); group.dataset.boxB = String(mid + WORKER_DOT + 1);
+    return group;
+  }
+  // ---- end model marks ----
   // What the database confirms about a step (WEB_API.md `nodes[].liveness`), against the status the graph reports. Only
   // `live`, or no liveness at all (an older snapshot), reads as working; the others say what they are, in plain words.
   const unconfirmed = node => node?.status === 'running' && (node.liveness === 'quiet' || node.liveness === 'orphan');
@@ -1946,6 +2001,11 @@
           }
           item.senateSeat = extra;
           const agent = shownAgents.get(extra.agent), session = senateSessions(agent)[extra.slot] || null, name = agent ? fullName(agent) : extra.agent;
+          const provider = modelProvider(session?.model || modelOfAgent(agent));
+          if (item.querySelector(':scope > .ag-model-mark')?.dataset.provider !== provider || item.querySelector(':scope > .ag-model-mark')?.dataset.r !== String(senate.r)) {
+            item.querySelector(':scope > .ag-model-mark')?.remove();
+            const mark = modelMarkOf(provider, modelMarkR(senate.r), 'ag-model-mark'); mark.dataset.r = String(senate.r); item.querySelector('.ag-spark').after(mark);
+          }
           const said = name + (session?.title ? ' · ' + text(session.title) : '');
           item.dataset.seatSession = session?.id || ''; item.dataset.group = agent?.group || 'council';
           item.querySelector('title').textContent = said; item.setAttribute('aria-label', said + ', working');
@@ -1974,6 +2034,8 @@
         const k = r / senate.r;
         item.querySelector('.ag-core').setAttribute('r', r.toFixed(2));
         item.querySelector('.ag-spark').setAttribute('r', (seatSpark(senate.r) * k).toFixed(2));
+        const seatMark = item.querySelector(':scope > .ag-model-mark');
+        if (seatMark) { if (Math.abs(k - 1) > .005) seatMark.setAttribute('transform', 'scale(' + k.toFixed(3) + ')'); else seatMark.removeAttribute('transform'); }
         item.querySelector('.ag-halo').setAttribute('r', (in3d ? Math.max(seatHalo(r), MOON_PICK / ((camera.scale || 1) * s)) : seatHalo(r)).toFixed(2));
       });
     }
@@ -2248,7 +2310,12 @@
       // What lies over the canvas (the figures on top, the controls) is an obstacle to an implementer's name as the chip is.
       const kk = camera.scale || 1, over = viewport.clientWidth > 0 ? coverRects().map(c => ({ left: (c.left - 4 - camera.x) / kk, right: (c.right + 4 - camera.x) / kk, top: (c.top - 4 - camera.y) / kk, bottom: (c.bottom + 4 - camera.y) / kk })) : [];
       items.forEach(item => { if (things.find(t => t.id === item.id)?.node.dataset.iloop) item.avoid = over; });
-      const result = placeLabels(items, { now, hold: LABEL_HOLD, gap: LABEL_GAP, depth: in3d, chips, bounds });
+      // The tiny action symbols under or over a busy worker are an obstacle to names, as the chip is (not drawn in 3D).
+      const trails = in3d ? [] : things.flatMap(t => {
+        const row = t.node.querySelector(':scope > .ag-worker-trail');
+        return row ? [{ left: t.p.x + Number(row.dataset.boxL), right: t.p.x + Number(row.dataset.boxR), top: t.p.y + Number(row.dataset.boxT), bottom: t.p.y + Number(row.dataset.boxB) }] : [];
+      });
+      const result = placeLabels(items, { now, hold: LABEL_HOLD, gap: LABEL_GAP, depth: in3d, chips: [...chips, ...trails], bounds });
       const seen = new Set();
       items.forEach(item => {
         const found = result.places[item.id];
@@ -2348,6 +2415,29 @@
             const next = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': live.zone, 'data-r': String(p.r) });
             const glyph = liveGlyph(live.zone, zoneMarkSize(p.r), true); next.append(glyph);
             if (zoneMark) zoneMark.replaceWith(next); else node.querySelector('.ag-spark').after(next);
+          }
+        }
+        // The model as a symbol in the centre (the spark dot gives way to it); busy with a live zone, a badge of it on the rim and the
+        // last actions as tiny symbols (neither on a seat, which is small, nor in a crowded senate).
+        let modelMark = node.querySelector(':scope > .ag-model-mark'), modelPip0 = node.querySelector(':scope > .ag-model-pip'), workerRow = node.querySelector(':scope > .ag-worker-trail');
+        if (isHub) { modelMark?.remove(); modelPip0?.remove(); workerRow?.remove(); }
+        else {
+          const provider = modelProvider(modelOfAgent(agent));
+          if (!modelMark || modelMark.dataset.provider !== provider || modelMark.dataset.r !== String(p.r)) {
+            const next = modelMarkOf(provider, modelMarkR(p.r), 'ag-model-mark'); next.dataset.r = String(p.r);
+            if (modelMark) modelMark.replaceWith(next); else node.querySelector('.ag-spark').after(next);
+          }
+          const pipped = !!live && !p.seat && !p.crowd;
+          if (!pipped) modelPip0?.remove();
+          else if (!modelPip0 || modelPip0.dataset.provider !== provider || modelPip0.dataset.r !== String(p.r)) {
+            const next = modelPip(provider, p.r); next.dataset.r = String(p.r);
+            if (modelPip0) modelPip0.replaceWith(next); else node.append(next);
+          }
+          const below = !!p.parent && p.dy < -1, trailed = pipped && live.recent.length > 0;
+          if (!trailed) workerRow?.remove();
+          else {
+            const stamp = JSON.stringify([live.recent, p.r, below]);
+            if (!workerRow || workerRow.dataset.stamp !== stamp) { const next = workerTrail(live.recent, p.r, below); next.dataset.stamp = stamp; if (workerRow) workerRow.replaceWith(next); else node.append(next); }
           }
         }
         if (live && isHub) {
@@ -2967,7 +3057,7 @@
       if (!(type === 'agent' && teamDraft?.lead === key)) teamDraft = null;
       if (agent && agent.team !== activeTeam) switchTeam(agent.team);
       selected = { type, key }; selectedOrigin = origin || selectedOrigin; highlightedStep = step || '';
-      if (step) openSteps.add(step);
+      if (step) { openSteps.add(step); openFolds.add('steps'); }
       if (detail.hidden) rememberClosedView();
       detailSignature = ''; detail.hidden = false; root.classList.add('ag-details-open'); renderDetail(); chatSync(); updateEdges(); scheduleResize();
       reveal();
@@ -6450,8 +6540,7 @@
         const ordered = [...graph.nodes].sort((a, b) => states.indexOf(groupOf(a)) - states.indexOf(groupOf(b)));
         const highlighted = ordered.findIndex(node => node.id === highlightedStep);
         if (highlighted >= LIST_LIMIT) ordered.unshift(...ordered.splice(highlighted, 1));
-        // A step picked on the graph opens the list to it; shut, the heading still says how far the run is.
-        if (highlightedStep) openFolds.add('steps');
+        // (A step picked on the graph opens the list in select(), once; shut by hand it stays shut, the heading still saying how far the run is.)
         const working = graph.nodes.filter(node => groupOf(node) === states[0]).length;
         runFold('Steps', 'steps', (working ? working + ' active · ' : '') + graph.progress.passed + '/' + graph.progress.total, steps => {
           const groups = new Map();
@@ -7218,6 +7307,12 @@
         return;
       }
       const node = sideNode();
+      // Its model as a symbol on the ball, as the planets have (the mark is drawn over the ball and under the name).
+      const provider = modelProvider(info.model);
+      if (node.querySelector(':scope > .ag-model-mark')?.dataset.provider !== provider) {
+        node.querySelector(':scope > .ag-model-mark')?.remove();
+        node.querySelector('.ag-side-sphere').after(modelMarkOf(provider, SIDE_R * .45, 'ag-model-mark'));
+      }
       node.dataset.busy = info.busy ? '1' : '0'; node.dataset.selected = String(selected?.type === 'sidechat'); node.setAttribute('aria-pressed', String(selected?.type === 'sidechat'));
       const reach = (Number(hub.r) || 29) + SIDE_GAP, a = side.angle, in3d = !!(orbit.shown && orbit.view);
       let x = hub.x + reach * Math.cos(a), y = hub.y + reach * Math.sin(a), scale = 1, depth = 1, z = 0, e = 0;
@@ -8910,8 +9005,12 @@
       node.querySelector(':scope > .ag-ping')?.setAttribute('r', r);
       node.querySelector(':scope > .ag-halo')?.setAttribute('r', Math.max(p.seat ? seatHalo(r) : r + 8, MOON_PICK / ((camera.scale || 1) * d.s)).toFixed(2));
       node.querySelector(':scope > .ag-spark')?.setAttribute('r', ((p.seat ? seatSpark(was) : 4) * k).toFixed(2));
-      const zoneMark = node.querySelector(':scope > .ag-zone-mark');
-      if (zoneMark) { if (Math.abs(k - 1) > .005) zoneMark.setAttribute('transform', 'scale(' + k.toFixed(3) + ')'); else zoneMark.removeAttribute('transform'); }
+      for (const kept of [':scope > .ag-zone-mark', ':scope > .ag-model-mark']) {
+        const item = node.querySelector(kept);
+        if (item) { if (Math.abs(k - 1) > .005) item.setAttribute('transform', 'scale(' + k.toFixed(3) + ')'); else item.removeAttribute('transform'); }
+      }
+      const pip = node.querySelector(':scope > .ag-model-pip');
+      if (pip) { const rim = (was * Math.SQRT1_2 * k).toFixed(2); pip.setAttribute('transform', 'translate(' + rim + ' ' + rim + ') scale(' + k.toFixed(3) + ')'); }
       const mark = node.querySelector(':scope > .ag-alert'); if (mark) { mark.setAttribute('cx', -r * .72); mark.setAttribute('cy', -r * .72); }
       const badge = node.querySelector(':scope > .ag-busy-count'), corner = (r + 10) * Math.SQRT1_2;
       if (badge) { badge.setAttribute('x', corner); badge.setAttribute('y', -corner); }
