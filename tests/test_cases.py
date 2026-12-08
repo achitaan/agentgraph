@@ -199,7 +199,57 @@ class Split(Scratch):
         line = self.stored()[0]
         line["split"] = "tune" if cases.split_of(line["id"]) == "held-out" else "held-out"
         (self.home / "cases.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
-        self.assertEqual(cases.load(self.home)[0]["split"], cases.split_of(line["id"]))
+        self.assertEqual(cases.load(self.home)[0]["split"], cases.case_split(line))
+
+
+class GroupedSplit(Scratch):
+    """Every case of one task family (project and task) lands on one side, so siblings cannot leak across the split."""
+
+    def test_sibling_nodes_of_one_task_share_a_side(self):
+        self.write("t", [node(f"n{i}", attempts=2) for i in range(12)])
+        self.record()
+        loaded = cases.load(self.home)
+        self.assertEqual(len(loaded), 12)
+        self.assertEqual(len({item["split"] for item in loaded}), 1)
+        project = loaded[0]["untrusted"]["project"]
+        self.assertEqual(loaded[0]["split"], cases.split_of(loaded[0]["id"], cases.group_key(project, "t")))
+
+    def test_different_tasks_reach_both_sides(self):
+        for task in range(24):
+            self.write(f"t{task}", [node("n1", attempts=2), node("n2", attempts=2)])
+        self.record()
+        loaded = cases.load(self.home)
+        by_task: dict = {}
+        for item in loaded:
+            by_task.setdefault(item["task"], set()).add(item["split"])
+        self.assertTrue(all(len(sides) == 1 for sides in by_task.values()))
+        self.assertEqual({item["split"] for item in loaded}, {"tune", "held-out"})
+
+    def test_the_group_decides_not_the_id(self):
+        group = cases.group_key("proj", "task")
+        ids = [hashlib.sha256(f"x{i}".encode()).hexdigest()[:16] for i in range(40)]
+        self.assertEqual(len({cases.split_of(case_id, group) for case_id in ids}), 1)
+        self.assertEqual(cases.split_of("abc"), cases.split_of("abc", None))  # no group: the id alone, as before
+        sides = {cases.split_of("same-id", cases.group_key("proj", f"task{i}")) for i in range(40)}
+        self.assertEqual(sides, {"tune", "held-out"})
+
+    def test_evidence_cases_keep_the_split_by_id(self):
+        items = [cases.evidence_case("cost", f"cost:ses_{i}", "impl-claude", "t", "d", now=1.0) for i in range(30)]
+        cases.add_evidence(self.home, items)
+        loaded = cases.load(self.home)
+        self.assertTrue(all(item["split"] == cases.split_of(item["id"]) for item in loaded))
+        self.assertEqual({item["split"] for item in loaded}, {"tune", "held-out"})
+
+    def test_held_out_and_tune_lists_never_split_a_task(self):
+        for task in range(10):
+            self.write(f"t{task}", [node(f"n{i}", attempts=2) for i in range(3)])
+        self.record()
+        _, held, _ = self.cases("--held-out", "--json")
+        _, tune, _ = self.cases("--tune", "--json")
+        held_tasks = {item["task"] for item in json.loads(held)["cases"]}
+        tune_tasks = {item["task"] for item in json.loads(tune)["cases"]}
+        self.assertEqual(held_tasks & tune_tasks, set())
+        self.assertEqual(len(held_tasks | tune_tasks), 10)
 
 
 class Commands(Scratch):
@@ -261,8 +311,9 @@ class Commands(Scratch):
         self.assertEqual(self.cases("--brief", replayable["id"], "--edit", "bad name;")[0], 2)
 
     def test_a_trial_is_recorded_and_the_signal_counts_the_latest_per_case(self):
-        # A case's side comes from its id, which includes this run's scratch path: enough cases that both sides appear.
-        self.write("t", [node(f"n{i}", attempts=2, base=BASE) for i in range(40)])
+        # A case's side comes from its task family (this run's scratch path and the task): enough tasks that both sides appear.
+        for task in range(20):
+            self.write(f"t{task}", [node(f"n{i}", attempts=2, base=BASE) for i in range(2)])
         self.record()
         replayable = [item for item in cases.load(self.home) if item["replayable"]]
         held = [i for i in replayable if i["split"] == "held-out"]

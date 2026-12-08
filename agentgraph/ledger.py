@@ -75,6 +75,7 @@ def _valid_node(node) -> bool:
         and type(node.get("attempts")) is int
         and _strings(node.get("tiers"))
         and all(isinstance(node.get(field), bool) for field in ("escalated", "stalled"))
+        and ("incident" not in node or isinstance(node["incident"], dict))
     )
 
 
@@ -111,8 +112,26 @@ def _valid_improvement_fields(item: dict) -> bool:
         and (item.get("metric") is None or isinstance(item["metric"], str))
         and ("seen_until" not in item or _number(item["seen_until"]))
         and all(field not in item or _sizes(item[field]) for field in ("size_change", "fixed_chars", "size_actual"))
+        and _valid_provenance(item)
         and _valid_change_fields(item)
     )
+
+
+# Lifecycle of an improvement (a learned entry): `active` (the default when absent), `superseded` (a later entry replaced
+# it) or `needs_recheck` (counterevidence or a model change put it in doubt). An entry is marked, never erased.
+MEMORY_STATUSES = ("active", "superseded", "needs_recheck")
+EVIDENCE_IDS = 500  # ids an improvement row may cite
+
+
+def _ids(value) -> bool:
+    return _strings(value) and len(value) <= EVIDENCE_IDS and all(item and len(item) <= 200 for item in value)
+
+
+def _valid_provenance(item: dict) -> bool:
+    """The optional provenance fields: `status` (MEMORY_STATUSES), `evidence_ids` (the feedback note ids the row consumed,
+    or other evidence it cites) and `counterevidence_ids` (evidence against it)."""
+    return (item.get("status", "active") in MEMORY_STATUSES
+            and all(field not in item or _ids(item[field]) for field in ("evidence_ids", "counterevidence_ids")))
 
 
 CHANGE_KINDS = ("proposal", "revert", "settings", "install", "other")
@@ -130,7 +149,8 @@ def _valid_change_fields(item: dict) -> bool:
     hashes = item.get("files_sha256", {})
     return (
         item.get("kind", "other") in CHANGE_KINDS
-        and all(item.get(field) is None or isinstance(item[field], str) for field in ("proposal", "by", "by_words", "why", "unit", "source"))
+        and all(item.get(field) is None or isinstance(item[field], str)
+                for field in ("proposal", "by", "by_words", "why", "unit", "source", "verification_status"))
         and isinstance(hashes, dict) and all(isinstance(key, str) and (value is None or isinstance(value, str)) for key, value in hashes.items())
         and all(_metric_value(item.get(field)) for field in ("metric_before", "metric_after"))
         and ("recorded" not in item or _number(item["recorded"]))
@@ -360,10 +380,31 @@ def _summary(graph: TaskGraph, now: float, costs: dict[str, float], outcome: str
         "nodes": [
             {"id": n.id, "type": n.type, "agent": n.agent, "status": n.status,
              "attempts": n.attempts, "tiers": n.tiers, "escalated": len(_tiers(n.tiers)) > 1,
-             "stalled": n.stalled, "failure_kind": n.failure_kind, "verdict": n.verdict}
+             "stalled": n.stalled, "failure_kind": n.failure_kind, "verdict": n.verdict,
+             **({"incident": stored} if (stored := _incident_fields(getattr(n, "incident", None))) else {})}
             for n in graph.nodes
         ],
     }
+
+
+def _incident_fields(incident) -> dict | None:
+    """What a run keeps of a node's incident (`contract.INCIDENT_FIELDS`): the failure mode and confidence (fixed
+    words), and the owner, first node or edge and detection point when they are plain names. None without a valid mode."""
+    from .contract import INCIDENT_CONFIDENCE, INCIDENT_MODES
+    from .handedits import AGENT_NAME, OUTPUT_NAME
+    if not isinstance(incident, dict) or incident.get("failure_mode") not in INCIDENT_MODES:
+        return None
+    kept = {"failure_mode": incident["failure_mode"]}
+    if incident.get("confidence") in INCIDENT_CONFIDENCE:
+        kept["confidence"] = incident["confidence"]
+    owner = incident.get("suspected_owner")
+    if isinstance(owner, str) and AGENT_NAME.fullmatch(owner):
+        kept["suspected_owner"] = owner
+    for field in ("first_node_or_edge", "detection_point"):
+        value = incident.get(field)
+        if isinstance(value, str) and all(OUTPUT_NAME.fullmatch(part) for part in value.split("->")):
+            kept[field] = value
+    return kept
 
 
 def _run_key(run: dict) -> tuple[str, float]:
@@ -495,7 +536,7 @@ def record(
         outcome = "abandoned" if abandoned else "passed"
         rows, saved, refused = _upsert(
             rows, [_summary(graph, when, costs, outcome, _verifier_summary(home, graph, responses)) for graph in selected], notes)
-        runs, responses = _pending(_records(rows), responses, _watermark(improvements), handled)
+        runs, responses = _pending(_records(rows), responses, improvements, handled)
         due = _due_fields(runs, responses)
         if saved:
             _replace(home / _RUNS, rows)
@@ -532,13 +573,25 @@ def improved(
     home: Path, now: float | None, file: str | Path | list[str], summary: str, *,
     signals: list[str] | None = None, metric: str | None = None, seen_until: float | None = None,
     keep_watermark: bool = False, size_change: dict[str, int] | None = None, extra: dict | None = None,
+    evidence_ids: list[str] | None = None, counterevidence_ids: list[str] | None = None, status: str | None = None,
 ) -> dict:
     """Record an applied improvement without opening or modifying its file. `extra` adds change fields
     (`kind`, `proposal`, `by`, `why`, `metric_before`, `metric_after`, ...; see `_valid_change_fields`).
 
+    `evidence_ids` (feedback note ids, as `signals --feedback-ids` shows them) are the notes this row consumes: with
+    them the row no longer moves the feedback watermark, so only those notes stop being pending. Without them the row
+    consumes every note up to `seen_until` (else its time), as before. `status` and `counterevidence_ids` mark the
+    entry's lifecycle (`MEMORY_STATUSES`).
+
     `size_change` is the proposal's stated change to each agent's fixed text, in characters. With a bloat
     baseline in the home, the record also keeps the fixed text measured now (`fixed_chars`) and the actual change
     since the previous measured record, or since the baseline (`size_actual`)."""
+    provenance = {key: value for key, value in (("evidence_ids", evidence_ids), ("counterevidence_ids", counterevidence_ids),
+                                                ("status", status)) if value is not None}
+    if not _valid_provenance(provenance):
+        raise ValueError(f"status is one of {', '.join(MEMORY_STATUSES)}; evidence ids are a list of at most "
+                         f"{EVIDENCE_IDS} non-blank strings")
+    extra = {**(extra or {}), **provenance}
     fields = {"file": str(file) if isinstance(file, Path) else file,
               "summary": summary, "signals": signals or [], "metric": metric}
     if seen_until is not None:
@@ -550,13 +603,39 @@ def improved(
             raise ValueError("size_change maps agent names to whole numbers of characters")
         fields["size_change"] = size_change
     if extra:
-        if not _valid_change_fields(extra):
+        if not _valid_change_fields(extra) or not _valid_provenance(extra):
             raise ValueError("the change fields are not well formed")
         fields.update(extra)
     fields.update(_measured_size(home))
     from . import models
     fields.update(models.stored_field(home))
     return _append(home / _IMPROVEMENTS, now, fields)
+
+
+def mark_entry(home: Path, when: float, status: str, *, counterevidence_ids: list[str] | None = None,
+               proposal: str | None = None) -> dict:
+    """Mark the improvement row recorded at `when` (and naming `proposal`, when given) `superseded`, `needs_recheck` or
+    `active` again, adding `counterevidence_ids` to the ones it has. The row is kept, only its status changes; every
+    other line of the ledger keeps its bytes. ValueError when no row or more than one matches."""
+    if status not in MEMORY_STATUSES or not _number(when):
+        raise ValueError(f"a mark needs the row's time and a status: one of {', '.join(MEMORY_STATUSES)}")
+    if counterevidence_ids is not None and not _ids(counterevidence_ids):
+        raise ValueError(f"counterevidence ids are a list of at most {EVIDENCE_IDS} non-blank strings")
+    path = home / _IMPROVEMENTS
+    with _lock(home, writing=True):
+        rows = _read(path, _valid_improvement)
+        matches = [index for index, (_, item) in enumerate(rows) if item is not None and item["time"] == when
+                   and (proposal is None or item.get("proposal") == proposal)]
+        if len(matches) != 1:
+            raise ValueError(f"{'no' if not matches else len(matches)} improvement rows recorded at {when}"
+                             + (f" for proposal {proposal}" if proposal else "") + "; nothing was marked")
+        raw, item = rows[matches[0]]
+        item = {**item, "status": status}
+        if counterevidence_ids:
+            item["counterevidence_ids"] = list(dict.fromkeys([*item.get("counterevidence_ids", []), *counterevidence_ids]))[:EVIDENCE_IDS]
+        rows[matches[0]] = (_line(item) if raw.endswith(b"\n") else _line(item).removesuffix(b"\n"), item)
+        _replace(path, rows)
+    return item
 
 
 def _change_row(when: float, kind: str, summary: str, *, files=(), files_sha256=None, why: str = "", by: str = "command",
@@ -614,7 +693,9 @@ def changes(home: Path, *, lock: bool = True) -> list[dict]:
              "files_sha256": item.get("files_sha256", {}), "by": item.get("by"), "by_words": item.get("by_words"),
              "why": item.get("why"), "proposal": item.get("proposal"), "metric": item.get("metric"),
              "metric_before": item.get("metric_before"), "metric_after": item.get("metric_after"),
-             "unit": item.get("unit"), "source": item.get("source")} for item in found]
+             "unit": item.get("unit"), "source": item.get("source"), "status": item.get("status", "active"),
+             "evidence_ids": item.get("evidence_ids", []), "counterevidence_ids": item.get("counterevidence_ids", []),
+             "verification_status": item.get("verification_status")} for item in found]
 
 
 def _measured_size(home: Path) -> dict:
@@ -829,9 +910,19 @@ def _performance(nodes: list[dict]) -> dict:
     }
 
 
+def _failed_by(node: dict) -> str:
+    """The agent a node's last failure belongs to: for an escalated node that passed, the last agent before the one that
+    passed it; else the last agent tried (or the node's agent)."""
+    tiers = _tiers(node["tiers"])
+    if len(tiers) > 1 and node["status"] == "passed":
+        return tiers[-2]
+    return tiers[-1] if tiers else node["agent"]
+
+
 def _agent_stats(nodes: list[dict]) -> dict:
     assigned = defaultdict(list)
     escalated_away, escalated_to = Counter(), Counter()
+    escalated_kinds: dict[str, Counter] = defaultdict(Counter)
     for node in nodes:
         if node["attempts"] <= 0:
             continue
@@ -839,19 +930,58 @@ def _agent_stats(nodes: list[dict]) -> dict:
         if len(tiers) > 1:
             escalated_away.update(tiers[:-1])
             escalated_to.update(tiers[1:])
+            # An escalated node keeps its failure in the attribution: it belongs to the agent that last failed it.
+            if node["failure_kind"]:
+                escalated_kinds[_failed_by(node)][node["failure_kind"]] += 1
         else:
             assigned[tiers[0] if tiers else node["agent"]].append(node)
     agents = {}
-    for agent in sorted(assigned.keys() | escalated_away.keys() | escalated_to.keys()):
+    for agent in sorted(assigned.keys() | escalated_away.keys() | escalated_to.keys() | escalated_kinds.keys()):
         stats = _performance(assigned[agent])
+        kinds = Counter(n["failure_kind"] for n in assigned[agent] if n["failure_kind"]) + escalated_kinds[agent]
         agents[agent] = {
             **stats,
             "escalated_away": escalated_away[agent],
             "escalated_to": escalated_to[agent],
             "first_pass_rate": _ratio(stats["first_pass"], stats["nodes"] + escalated_away[agent]),
-            "failure_kinds": dict(Counter(n["failure_kind"] for n in assigned[agent] if n["failure_kind"])),
+            "failure_kinds": dict(kinds),
         }
     return agents
+
+
+def _owner(node: dict) -> str:
+    """Who a failure is attributed to: the incident's `suspected_owner` when it is a plain agent name, else `_failed_by`."""
+    from .handedits import AGENT_NAME
+    owner = (node.get("incident") or {}).get("suspected_owner")
+    return owner if isinstance(owner, str) and AGENT_NAME.fullmatch(owner) else _failed_by(node)
+
+
+def _attribution(nodes: list[dict]) -> dict:
+    """Failures by agent and by failure mode, escalated nodes included: every node with attempts that failed, was
+    escalated, stalled, carries a failure kind or an incident. `{"nodes", "failure_modes": {mode: n},
+    "by_agent": {agent: {"nodes", "escalated", "failure_kinds", "failure_modes"}}}`; a node with no incident counts under
+    its failure kind only."""
+    from .contract import INCIDENT_MODES
+    modes: Counter = Counter()
+    by_agent: dict[str, dict] = {}
+    total = 0
+    for node in nodes:
+        incident = node.get("incident") if isinstance(node.get("incident"), dict) else None
+        escalated = len(_tiers(node["tiers"])) > 1
+        if node["attempts"] <= 0 or not (incident or escalated or node["stalled"] or node["status"] == "failed"
+                                         or node["failure_kind"]):
+            continue
+        total += 1
+        entry = by_agent.setdefault(_owner(node), {"nodes": 0, "escalated": 0, "failure_kinds": {}, "failure_modes": {}})
+        entry["nodes"] += 1
+        entry["escalated"] += escalated
+        if node["failure_kind"]:
+            entry["failure_kinds"][node["failure_kind"]] = entry["failure_kinds"].get(node["failure_kind"], 0) + 1
+        mode = incident.get("failure_mode") if incident else None
+        if mode in INCIDENT_MODES:
+            modes[mode] += 1
+            entry["failure_modes"][mode] = entry["failure_modes"].get(mode, 0) + 1
+    return {"nodes": total, "failure_modes": dict(modes), "by_agent": dict(sorted(by_agent.items()))}
 
 
 def _escalations(runs: list[dict]) -> list[dict]:
@@ -889,17 +1019,36 @@ def _metrics(runs: list[dict]) -> dict:
 
 
 def _watermark(improvements: list[dict]) -> float | None:
+    """The time runs are seen through: the latest row that does not keep the watermark (its `seen_until`, else its time)."""
     for item in reversed(improvements):
         if item.get("keep_watermark") is not True:
             return item.get("seen_until", item["time"])
     return None
 
 
-def _pending(runs: list[dict], responses: list[dict], watermark: float | None,
+def _feedback_watermark(improvements: list[dict]) -> float | None:
+    """The time feedback is seen through by the legacy rule: as `_watermark`, but only over rows that cite no
+    `evidence_ids`. A row that cites ids consumes exactly those notes, so a note filed after a proposal was drafted and
+    before it was approved stays pending."""
+    for item in reversed(improvements):
+        if item.get("keep_watermark") is not True and "evidence_ids" not in item:
+            return item.get("seen_until", item["time"])
+    return None
+
+
+def _consumed(improvements: list[dict]) -> set[str]:
+    """The feedback note ids the improvement rows cite as consumed (`evidence_ids`), whatever their status."""
+    return {note_id for item in improvements for note_id in item.get("evidence_ids", ())}
+
+
+def _pending(runs: list[dict], responses: list[dict], improvements: list[dict],
              handled: set[str]) -> tuple[list[dict], list[dict]]:
+    """Runs recorded after the run watermark; feedback notes neither handled, nor cited by a row's `evidence_ids`, nor
+    older than the legacy feedback watermark."""
+    watermark, seen, consumed = _watermark(improvements), _feedback_watermark(improvements), _consumed(improvements)
     return (runs if watermark is None else [run for run in runs if run["recorded"] > watermark],
             [item for item in responses
-             if (watermark is None or item["time"] > watermark) and item["id"] not in handled])
+             if (seen is None or item["time"] > seen) and item["id"] not in handled and item["id"] not in consumed])
 
 
 def _due_fields(runs: list[dict], responses: list[dict]) -> dict:
@@ -922,7 +1071,7 @@ def signals(home: Path, now: float | None, *, all_items: bool = False, cost_db: 
     runs = _records(rows)
     latest = improvements[-1] if improvements else None
     watermark = _watermark(improvements)
-    pending_runs, pending_feedback = _pending(runs, responses, watermark, handled)
+    pending_runs, pending_feedback = _pending(runs, responses, improvements, handled)
     trend = None
     if latest is not None:
         cutoff = latest["time"]
@@ -935,11 +1084,13 @@ def signals(home: Path, now: float | None, *, all_items: bool = False, cost_db: 
     notes = responses if all_items else pending_feedback
     report = {
         "generated": generated, "last_improvement": latest, "watermark": watermark,
+        "feedback_watermark": _feedback_watermark(improvements), "consumed_feedback": len(_consumed(improvements)),
         **_due_fields(pending_runs, pending_feedback),
         "feedback": notes if feedback_ids else [{k: v for k, v in note.items() if k != "id"} for note in notes],
         "lessons": [{"task": run["task"], "text": text} for run in scope for text in run["lessons"]],
         "discovered": [{"task": run["task"], "note": note} for run in scope for note in run["discovered"]],
-        "agents": _agent_stats(nodes), "gates": {verdict: verdicts[verdict] for verdict in VERDICTS},
+        "agents": _agent_stats(nodes), "attribution": _attribution(nodes),
+        "gates": {verdict: verdicts[verdict] for verdict in VERDICTS},
         "outcomes": {"passed": outcomes["passed"], "abandoned": outcomes["abandoned"], "unknown": outcomes[None]},
         "escalations": _escalations(scope),
         "amendments": sum(run["amendments"] for run in scope), "trend": trend, "improvements": improvements,
@@ -1080,7 +1231,8 @@ def _size_change(values: list[str] | None) -> dict[str, int] | None:
 
 def _improvement_fields(args: argparse.Namespace) -> dict:
     fields = {"file": args.file, "summary": args.summary, "signals": args.signal,
-              "metric": args.metric, "seen_until": args.seen_until, "size_change": _size_change(args.size_change)}
+              "metric": args.metric, "seen_until": args.seen_until, "size_change": _size_change(args.size_change),
+              "evidence_ids": args.evidence_ids, "counterevidence_ids": args.counterevidence_ids, "status": args.status}
     supplied = {key: value for key, value in fields.items() if value is not None}
     if args.json_file is not None:
         if supplied:
@@ -1127,10 +1279,20 @@ def main(argv: list[str] | None = None) -> int:
     improved_parser.add_argument("--seen-until", type=_finite_float, help="generated time of the signals report used")
     improved_parser.add_argument("--size-change", action="append", metavar="AGENT=DELTA",
                                  help="the proposal's change to an agent's fixed text, in characters (repeatable)")
+    improved_parser.add_argument("--evidence-ids", nargs="+", metavar="ID",
+                                 help="feedback note ids (signals --feedback-ids) this improvement consumes; only those "
+                                      "stop being pending (without it, every note up to --seen-until or now does)")
+    improved_parser.add_argument("--counterevidence-ids", nargs="+", metavar="ID", help="evidence against this entry")
+    improved_parser.add_argument("--status", choices=MEMORY_STATUSES, help="the entry's lifecycle (default active)")
     batch = improved_parser.add_mutually_exclusive_group()
     batch.add_argument("--keep-watermark", action="store_true", help="record a batch edit without consuming pending signals")
     batch.add_argument("--handled-file", type=Path, help="mark feedback using a JSON object mapping IDs to reasons")
     improved_parser.add_argument("--db", type=Path, help="OpenCode database for validating message IDs")
+    mark_parser = commands.add_parser("mark", help="mark an improvement row superseded, needs_recheck or active (kept, never erased)")
+    mark_parser.add_argument("time", type=_finite_float, help="the row's time (changes --json, or signals --json improvements)")
+    mark_parser.add_argument("--status", required=True, choices=MEMORY_STATUSES)
+    mark_parser.add_argument("--counterevidence-ids", nargs="+", metavar="ID")
+    mark_parser.add_argument("--proposal", help="only the row of this proposal")
     signals_parser = commands.add_parser("signals", help="report improvement signals")
     signals_parser.add_argument("--json", action="store_true")
     signals_parser.add_argument("--all", action="store_true")
@@ -1148,7 +1310,7 @@ def main(argv: list[str] | None = None) -> int:
         command_parser.add_argument("--hand-rewrites", type=int, help="instruction rewrites that make it due (default 3)")
         command_parser.add_argument("--backups", type=Path, help="backups folder (default: beside the home's orchestration folder)")
         command_parser.add_argument("--agents-dir", type=Path, help="agent files folder (default: beside the backups folder)")
-    for command_parser in (record_parser, feedback_parser, improved_parser, signals_parser):
+    for command_parser in (record_parser, feedback_parser, improved_parser, mark_parser, signals_parser):
         command_parser.add_argument("--home", type=Path, default=argparse.SUPPRESS,
                                     help="ledger directory (default: as above)")
 
@@ -1190,7 +1352,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.handled_file is not None:
                 if any(value is not None for value in
                        (args.json_file, args.file, args.summary, args.signal, args.metric, args.seen_until,
-                        args.size_change)):
+                        args.size_change, args.evidence_ids, args.counterevidence_ids, args.status)):
                     raise ValueError("--handled-file cannot be combined with improvement metadata options")
                 _mark_feedback(home, None, json.loads(args.handled_file.read_text(encoding="utf-8")),
                                args.db or sources.DB_PATH)
@@ -1199,6 +1361,9 @@ def main(argv: list[str] | None = None) -> int:
                 if args.keep_watermark and "seen_until" in fields:
                     raise ValueError("--keep-watermark cannot be combined with seen_until")
                 improved(home, None, keep_watermark=args.keep_watermark, **fields)
+        elif args.command == "mark":
+            item = mark_entry(home, args.time, args.status, counterevidence_ids=args.counterevidence_ids, proposal=args.proposal)
+            print(f"marked the improvement of {item['time']} {item['status']}")
         else:
             log = args.settings_log or cost.SETTINGS_LOG
             if not args.no_cost:

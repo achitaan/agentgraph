@@ -80,7 +80,8 @@ shows: `interrupted_at`, `nodes_passed_before`, `nodes_dispatched_again` (nodes 
 cache write): the tool schemas and built-in prompts included, which `agentgraph bloat` cannot count. `opencode run --agent`
 takes the name of any agent the host knows, including plugin sub-agents, so the probe runs the agent itself.
 
-Row fields (`bench/results/<label>.jsonl`): scenario, label, rep, agent, time, config_hash, model, wall_seconds, root_session,
+Row fields (`bench/results/<label>.jsonl`): scenario, label, rep, agent, time, config_hash, model, check_rev (a hash of the
+scenario's `scenario.json` and `hidden/` files: the check that judged the run, `check_rev`), wall_seconds, root_session,
 sessions, agent_calls, turns, tokens {input, output, reasoning, cache_read, cache_write}, first_turn_tokens {agent: n},
 max_context, cost, cost_sessions, models_used (provider/model ids on the sessions' turns, when the database has them),
 check {passed, detail}, recovery, exit_code, error, sandbox, work (only with --keep-work). `error` and `check.detail` pass
@@ -651,6 +652,38 @@ def load_scenario(name: str, root: Path | None = None) -> dict:
     return data
 
 
+def check_rev(scenario: dict | None) -> str | None:
+    """The revision of a scenario's check: 16 hex digits of a hash of its `scenario.json` and every file under `hidden/`
+    (relative path and bytes, in order). Two runs whose rows carry the same `check_rev` were judged by the same check;
+    None for a run with no scenario (a probe)."""
+    if not scenario or not isinstance(scenario.get("dir"), (str, Path)):
+        return None
+    base = Path(scenario["dir"])
+    digest = hashlib.sha256()
+    try:
+        digest.update(b"scenario.json\0" + (base / "scenario.json").read_bytes() + b"\0")
+        hidden = base / "hidden"
+        if hidden.is_dir():
+            for path in sorted(p for p in hidden.rglob("*") if p.is_file() and not p.is_symlink()):
+                digest.update(path.relative_to(hidden).as_posix().encode("utf-8") + b"\0" + path.read_bytes() + b"\0")
+    except OSError:
+        return None
+    return digest.hexdigest()[:16]
+
+
+IDENTITY = ("case_id", "config_hash", "model", "suite", "check_rev", "label", "rep")
+
+
+def replay_identity(row: dict) -> dict:
+    """What binds a result row to the version it measured: `case_id` (the scenario), `config_hash` (the prompt files),
+    `model`, `suite`, `check_rev` (the check that judged it), `label` and `rep`. A field the row does not carry is None."""
+    def text(value):
+        return value[:200] if isinstance(value, str) and value else None
+    return {"case_id": text(row.get("scenario")), "config_hash": text(row.get("config_hash")), "model": text(row.get("model")),
+            "suite": text(row.get("suite")), "check_rev": text(row.get("check_rev")), "label": text(row.get("label")),
+            "rep": row.get("rep") if type(row.get("rep")) is int else None}
+
+
 def list_scenarios(root: Path | None = None) -> list[str]:
     root = Path(root) if root is not None else SCENARIOS
     return sorted(p.name for p in root.iterdir() if (p / "scenario.json").is_file()) if root.is_dir() else []
@@ -935,7 +968,7 @@ def one_rep(*, scenario: dict | None, agent: str, prompt: str, label: str, rep: 
         use_sandbox = bool(sandbox and sandbox_available())
         row = {"scenario": scenario_id, "label": label, "rep": rep, "agent": agent, "time": int(time.time()),
                "config_hash": scratch["hash"], "model": model or scratch.get("pin_model"), "_work": str(work),
-               "setup": scratch.get("kind", "toolkit"), "sandbox": use_sandbox}
+               "setup": scratch.get("kind", "toolkit"), "sandbox": use_sandbox, "check_rev": check_rev(scenario)}
         cmd = sandboxed(build_command(exe, agent=agent, model=model, title=title, auto=auto), use_sandbox, live)
         first = _spawn(cmd, prompt, work, env, timeout, stop_after=interrupt_after)
         events = sidechat._events(first["stdout"])

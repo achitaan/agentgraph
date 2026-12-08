@@ -8,8 +8,9 @@ One JSON file per proposal in `<ledger home>/proposals/<id>.json`, written atomi
 - `changes`: `[{"path", "base_sha256", "new_text"}]`, `path` relative to the config root, `base_sha256` the hash of the
   file the proposal was drafted against (null for a new file);
 - `evaluation`: `{"before": [...], "after": [...]}`, one row per run: `{"case", "split", "outcome", "cost", "turns",
-  "source", "time"}`. `split` is `cases.split_of(case)` (tune or held-out; any id has one, a bench scenario name too),
-  `source` is a `cases` trial id or `bench:LABEL:SCENARIO:rN`;
+  "source", "time"}`. `split` is a stored case's side (`cases.case_split`: its task family's), else `cases.split_of(case)`
+  (any id has one, a bench scenario name too); `source` is a `cases` trial id or `bench:LABEL:SCENARIO:rN`; a bench row
+  also keeps the version it measured (`IDENTITY`: case_id, config_hash, model, suite, check_rev, label, rep);
 - `state`: `drafted` -> `evaluated` (a first result was recorded) -> `applied` (approved and written) or `rejected`;
   `applied` -> `reverted`; a reverted proposal can be approved again; a rejected one can be reopened (back to `evaluated`
   with results, else `drafted`). `history`: `[{"time", "state", "who", "note"}]`,
@@ -20,22 +21,28 @@ One JSON file per proposal in `<ledger home>/proposals/<id>.json`, written atomi
 Paths a proposal may change stay inside the config root and are prompt-like files only: `AGENTS.md`, and `*.md` under
 `oh-my-opencode-slim/`, `skills/` and `agents/`. No `..`, absolute path, symlink on the way, or JSON setting.
 
-Approve refuses when a file no longer has the hash the proposal was drafted against (`--force` overrides), copies each
-existing file into `<config root>/backups/<time>-improve-<id>/` first, writes the new text atomically (all files, or
-none), and appends the `improved` ledger row. It does not need a good evaluation: the user decides; the summary is
-printed and recorded. Revert refuses when a file is no longer what approve wrote (`--force` overrides), puts back the
-exact bytes from the backup, or deletes a file the proposal created. Reject changes no file.
+Approve refuses when a file no longer has the hash the proposal was drafted against, or when the verdict is "worse"
+(`--force` overrides both), copies each existing file into `<config root>/backups/<time>-improve-<id>/` first, writes the
+new text atomically (all files, or none), and appends the `improved` ledger row. Otherwise it does not need a good
+evaluation: the user decides; the summary is printed and recorded with a `verification_status` (`verification`:
+verified, unverified or untested; `forced_override` for a forced worse one). The row consumes the feedback notes the
+proposal cites (`evidence_ids`) and sees runs through the time the proposal was drafted (`seen_until`), so evidence that
+arrived while it waited stays pending. Revert refuses when a file is no longer what approve wrote (`--force`
+overrides), puts back the exact bytes from the backup, or deletes a file the proposal created. Reject changes no file.
 
 Every change has a ledger row (`improvements.jsonl`): approve writes one with the proposal's recorded results as its
 metric (runs, passes, mean cost, mean turns, before and after; no metric, and the row says so, when no result was
 recorded), revert writes one naming the proposal, who undid it and why, and `note` records a change made by hand
 (settings, an install, a revert, anything else) with each file's sha256 and never its contents. `changes` lists them.
 
-Verdict of the evaluation (`summary`): held-out and tune pass rates before and after. Fewer than 2 held-out results
-before or after -> "not enough runs". Otherwise a lower pass rate on either side -> "worse"; else a higher held-out
-rate (tune not lower) -> "better"; else a higher tune rate with held-out equal -> "better on tune only" (the change
-is not confirmed on cases it was not written from); else "no difference". The held-out side is the one that counts for
-trust, but a drop anywhere is shown rather than hidden.
+Verdict of the evaluation (`summary`): held-out and tune pass rates before and after, on the paired cases only (`paired`:
+a case run on both sides under the same model and check revision; a case passes in a phase when all its runs there do,
+which sorts it into gained, regressed, unchanged_pass or unchanged_fail; the rest is unpaired). Fewer than 2 paired
+held-out results before or after -> "not enough runs". Otherwise a lower pass rate on either side -> "worse"; else any
+regressed case -> "mixed" when a case also gained, "worse" when none did; else a higher held-out rate -> "better"; else a
+higher tune rate with held-out equal -> "better on tune only" (the change is not confirmed on cases it was not written
+from); else "no difference". The text names the regressed cases. The held-out side is the one that counts for trust,
+but a drop anywhere is shown rather than hidden. `manifest` lists the versions each side measured.
 
 Ranking (`summary()["ranking"]`): first by passes (all results, both splits); when the pass rates are equal, by cost
 (`cost_comparison`). Cost is in weighted tokens when the results carry them (bench rows with token counts: input 1,
@@ -84,6 +91,7 @@ STATES = ("drafted", "evaluated", "applied", "rejected", "reverted")
 PROMPT_DIRS = ("oh-my-opencode-slim", "skills", "agents")
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+NOTE_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")  # a feedback note id (sha256 hex, '-', a count) or time
 TEXT_LIMIT = 400_000        # characters of one file's new text
 CHANGES_LIMIT = 20
 RESULTS_LIMIT = 500         # results kept per phase
@@ -97,6 +105,7 @@ COST_RULE = (f"cost rule: weighted tokens when the results carry them, else doll
              f"cheaper or dearer when the means differ by more than {COST_STDERRS:g} standard errors of the difference and by "
              f"{COST_MIN_GAP:.0%} or more; otherwise no clear difference")
 NOTE_KINDS = ("settings", "install", "revert", "other")
+IDENTITY = ("case_id", "config_hash", "model", "suite", "check_rev", "label", "rep")  # as bench.IDENTITY
 
 
 class ImproveError(Exception):
@@ -222,24 +231,97 @@ def _pair(rows: list[dict]) -> list[int]:
     return [sum(row["outcome"] == "pass" for row in rows), len(rows)]
 
 
+def _split_counts(evaluation: dict) -> dict:
+    return {("held_out" if split == "held-out" else split): {
+        phase: _pair([row for row in evaluation.get(phase, []) if row["split"] == split]) for phase in ("before", "after")}
+        for split in ("tune", "held-out")}
+
+
+def _pair_key(row: dict) -> tuple:
+    """What a before row and an after row must share to be compared: the case, and the model and check revision that
+    produced and judged it (None matches only None: a result recorded by hand carries neither)."""
+    return row["case"], row.get("model"), row.get("check_rev")
+
+
+def paired(evaluation: dict) -> dict:
+    """The case-level comparison of before and after on the cases both sides ran under the same model and check
+    (`_pair_key`). A case passes in a phase when every one of its runs there passed. `gained`: failed before, passes
+    after; `regressed`: passed before, fails after; `unchanged_pass`, `unchanged_fail`; `unpaired`: a case run on one side
+    only, or under another model or check, with the side it has. `rows`: the evaluation reduced to the paired cases (the
+    verdict is decided on these)."""
+    sides = {phase: {} for phase in ("before", "after")}
+    for phase in sides:
+        for row in evaluation.get(phase, []):
+            sides[phase].setdefault(_pair_key(row), []).append(row)
+    both = [key for key in sides["before"] if key in sides["after"]]
+    found = {name: [] for name in ("gained", "regressed", "unchanged_pass", "unchanged_fail")}
+    for key in both:
+        before, after = (all(row["outcome"] == "pass" for row in sides[phase][key]) for phase in ("before", "after"))
+        name = ("unchanged_pass" if after else "regressed") if before else ("gained" if after else "unchanged_fail")
+        found[name].append(key[0])
+    unpaired = []
+    for phase, other in (("before", "after"), ("after", "before")):
+        cases_there = {key[0] for key in sides[other]}
+        for key in sides[phase]:
+            if key not in sides[other]:
+                unpaired.append({"case": key[0], "phase": phase, "model": key[1], "check_rev": key[2],
+                                 "why": "run under another model or check on the other side" if key[0] in cases_there
+                                 else f"run {phase} only"})
+    shared = set(both)
+    rows = {phase: [row for row in evaluation.get(phase, []) if _pair_key(row) in shared] for phase in ("before", "after")}
+    return {**found, "unpaired": unpaired, "counts": {name: len(found[name]) for name in found} | {"unpaired": len(unpaired)},
+            "rows": rows}
+
+
+def manifest(evaluation: dict) -> dict:
+    """The versions the results measured, per phase: every `config_hash`, `model`, `suite` and `check_rev` its rows carry
+    (bench imports carry them; results recorded by hand none). `problems`: a phase that mixes configs or models, the same
+    config on both sides (the change was not what ran), or checks that differ between the sides."""
+    found = {phase: {field: sorted({row[field] for row in evaluation.get(phase, []) if isinstance(row.get(field), str)})
+                     for field in ("config_hash", "model", "suite", "check_rev")} for phase in ("before", "after")}
+    problems = []
+    for phase in ("before", "after"):
+        for field in ("config_hash", "model"):
+            if len(found[phase][field]) > 1:
+                problems.append(f"the {phase} results mix {len(found[phase][field])} values of {field}")
+    if found["before"]["config_hash"] and found["before"]["config_hash"] == found["after"]["config_hash"]:
+        problems.append("before and after ran the same config_hash: the change was not what the after results measured")
+    if found["before"]["check_rev"] and found["after"]["check_rev"] and found["before"]["check_rev"] != found["after"]["check_rev"]:
+        problems.append("the check_rev differs between before and after: the checks changed between the runs")
+    return {**found, "consistent": not problems, "problems": problems}
+
+
+def verification(found: dict) -> str:
+    """`verified` only when the verdict is `better` on paired held-out cases, nothing regressed and the manifest is
+    consistent; `untested` when there is no paired held-out result to judge by (`not enough runs`); else `unverified`."""
+    if found["verdict"] == "not enough runs":
+        return "untested"
+    if found["verdict"] == "better" and not found["paired"]["counts"]["regressed"] and found["manifest"]["consistent"]:
+        return "verified"
+    return "unverified"
+
+
 def summary(evaluation: dict) -> dict:
-    """{"tune": {"before": [passes, runs], "after": [...]}, "held_out": {...}, "verdict", "text"} (rules: module
-    docstring)."""
-    counts = {}
-    for split in ("tune", "held-out"):
-        counts["held_out" if split == "held-out" else split] = {
-            phase: _pair([row for row in evaluation.get(phase, []) if row["split"] == split])
-            for phase in ("before", "after")}
+    """{"tune": {"before": [passes, runs], "after": [...]}, "held_out": {...} (all rows), "paired" (`paired`, with the
+    paired rows' counts), "manifest", "verdict", "verification", "text", "cost", "ranking"} (rules: module docstring)."""
+    counts = _split_counts(evaluation)
+    pairs = paired(evaluation)
+    rows = pairs.pop("rows")
+    on_pairs = _split_counts(rows)
+    pairs.update(held_out=on_pairs["held_out"], tune=on_pairs["tune"])
 
     def delta(side):
-        (bp, bt), (ap, at) = counts[side]["before"], counts[side]["after"]
+        (bp, bt), (ap, at) = on_pairs[side]["before"], on_pairs[side]["after"]
         return Fraction(ap, at) - Fraction(bp, bt) if bt and at else Fraction(0)
 
     held, tune = counts["held_out"], counts["tune"]
-    if held["before"][1] < MIN_HELD_OUT or held["after"][1] < MIN_HELD_OUT:
+    gained, regressed = pairs["counts"]["gained"], pairs["counts"]["regressed"]
+    if on_pairs["held_out"]["before"][1] < MIN_HELD_OUT or on_pairs["held_out"]["after"][1] < MIN_HELD_OUT:
         verdict = "not enough runs"
     elif delta("held_out") < 0 or delta("tune") < 0:
         verdict = "worse"
+    elif regressed:
+        verdict = "mixed" if gained else "worse"
     elif delta("held_out") > 0:
         verdict = "better"
     elif delta("tune") > 0:
@@ -247,9 +329,15 @@ def summary(evaluation: dict) -> dict:
     else:
         verdict = "no difference"
     text = (f"held-out {held['before'][0]}/{held['before'][1]} before, {held['after'][0]}/{held['after'][1]} after; "
-            f"tune {tune['before'][0]}/{tune['before'][1]} before, {tune['after'][0]}/{tune['after'][1]} after: {verdict}")
+            f"tune {tune['before'][0]}/{tune['before'][1]} before, {tune['after'][0]}/{tune['after'][1]} after: {verdict}; "
+            f"paired cases: {gained} gained, {regressed} regressed"
+            + (f" ({', '.join(pairs['regressed'][:10])})" if regressed else "")
+            + f", {pairs['counts']['unpaired']} unpaired")
     spent = cost_comparison(evaluation)
-    return {**counts, "verdict": verdict, "text": text, "cost": spent, "ranking": _ranking(evaluation, spent)}
+    found = {**counts, "paired": pairs, "manifest": manifest(evaluation), "verdict": verdict, "text": text, "cost": spent,
+             "ranking": _ranking(evaluation, spent)}
+    found["verification"] = verification(found)
+    return found
 
 
 def _number(value) -> bool:
@@ -310,7 +398,7 @@ def _ranking(evaluation: dict, spent: dict) -> dict:
             "text": f"same passes ({ap}/{at} after, {bp}/{bt} before); by cost: {spent['text']}"}
 
 
-def _result_row(case: str, outcome: str, cost, turns, source, weighted=None) -> dict:
+def _result_row(case: str, outcome: str, cost, turns, source, weighted=None, identity: dict | None = None) -> dict:
     if not isinstance(case, str) or not REFERENCE.fullmatch(case):
         raise ImproveError("a case id is letters, digits, '.', '_', '-' or ':' (at most 64), e.g. a `cases` id or a bench scenario")
     if outcome not in ("pass", "fail"):
@@ -323,6 +411,10 @@ def _result_row(case: str, outcome: str, cost, turns, source, weighted=None) -> 
            "source": _clip(source, 200) or None}
     if weighted is not None:
         row["weighted"] = weighted
+    for field in IDENTITY:  # the version the run measured, kept as the bench row gave it (`bench.replay_identity`)
+        value = (identity or {}).get(field)
+        if (isinstance(value, str) and value and len(value) <= 200) or (field == "rep" and type(value) is int):
+            row[field] = value
     return row
 
 
@@ -367,11 +459,11 @@ def _new_id(now: float) -> str:
     return time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + "-" + secrets.token_hex(2)
 
 
-def _references(values, what: str) -> list[str]:
+def _references(values, what: str, pattern: re.Pattern = REFERENCE, limit: int = 64) -> list[str]:
     found = []
     for value in values or []:
-        if not isinstance(value, str) or not REFERENCE.fullmatch(value):
-            raise ImproveError(f"a {what} is letters, digits, '.', '_', '-' or ':' (at most 64): {value!r}")
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            raise ImproveError(f"a {what} is letters, digits, '.', '_', '-' or ':' (at most {limit}): {value!r}")
         if value not in found:
             found.append(value)
     return found
@@ -405,7 +497,7 @@ def propose(home: Path, root: Path, title: str, why: str, changes: list[tuple[st
         entries.append({"path": relative, "base_sha256": _sha(current), "new_text": text})
     when = ledger._now(now)
     record = {"id": _new_id(when), "created": when, "title": title, "why": why,
-              "evidence": {"cases": _references(cases_, "case id"), "notes": _references(notes, "note id"),
+              "evidence": {"cases": _references(cases_, "case id"), "notes": _references(notes, "note id", NOTE_REFERENCE, 100),
                            "runs": _references(runs, "run id"),
                            "quotes": [_clip(q, QUOTE) for q in (quotes or [])[:5] if _clip(q, QUOTE)]},
               "changes": entries, "evaluation": {"before": [], "after": []}, "state": "drafted",
@@ -426,8 +518,11 @@ def add_results(home: Path, proposal_id: str, phase: str, rows: list[dict], *, n
         if record["state"] == "rejected":
             raise ImproveError(f"proposal {proposal_id} was rejected; no results can be added")
         existing = record["evaluation"][phase]
+        sides = _stored_splits(home)
         for row in rows:
             row = {**row, "time": ledger._now(now)}
+            if row["case"] in sides:  # a stored case's side is its task family's (`cases.case_split`), not its id's
+                row["split"] = sides[row["case"]]
             existing[:] = [old for old in existing if not (row["source"] and (old.get("source"), old.get("case")) == (row["source"], row["case"]))]
             existing.append(row)
         del existing[:-RESULTS_LIMIT]
@@ -435,6 +530,14 @@ def add_results(home: Path, proposal_id: str, phase: str, rows: list[dict], *, n
             _move(record, "evaluated", "command", f"{len(rows)} {phase} result(s)", now)
         _save(home, record)
     return record
+
+
+def _stored_splits(home: Path) -> dict[str, str]:
+    """{case id: split} of the cases stored in the home, read under the caller's lock; empty when none can be read."""
+    try:
+        return {item["id"]: item["split"] for item in cases.load(Path(home), lock=False)}
+    except (OSError, ValueError):
+        return {}
 
 
 def add_result(home: Path, proposal_id: str, phase: str, case: str, outcome: str, *, cost=None, turns=None,
@@ -446,7 +549,8 @@ def import_bench(home: Path, proposal_id: str, phase: str, label: str, results: 
                  now: float | None = None) -> tuple[dict, int]:
     """Bench result rows of `label` as results: the scenario name is the case, the row's check the outcome (a row
     with no check, such as a probe, is skipped). Each result also carries the run's weighted tokens when the row has token
-    counts (`bench.weighted_tokens`), next to its dollars."""
+    counts (`bench.weighted_tokens`), next to its dollars, and the version it measured (`bench.replay_identity`:
+    case_id, config_hash, model, suite, check_rev, label, rep) so before and after can be paired."""
     from . import bench
     try:
         rows = bench.read_rows(label, results)
@@ -460,7 +564,7 @@ def import_bench(home: Path, proposal_id: str, phase: str, label: str, results: 
         number = lambda value: value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
         found.append(_result_row(row["scenario"], "pass" if check["passed"] else "fail", number(row.get("cost")),
                                  number(row.get("turns")), f"bench:{label}:{row['scenario']}:r{row.get('rep', '?')}",
-                                 weighted=bench.weighted_tokens(row)))
+                                 weighted=bench.weighted_tokens(row), identity=bench.replay_identity(row)))
     if not found:
         raise ImproveError(f"bench label {label!r} has no scenario rows with a check")
     return add_results(home, proposal_id, phase, found, now=now), len(found)
@@ -598,15 +702,40 @@ def evaluation_metric(evaluation: dict) -> tuple[dict | None, dict | None, str |
     return before, after, "; ".join((_phase_text("before", before), _phase_text("after", after)))
 
 
+def _consumed_notes(home: Path, references: list[str]) -> list[str]:
+    """The feedback note ids a proposal's `notes` evidence names: a reference that is a note id names that note, one that
+    is a number names the notes filed at that time. Read under the caller's lock; unknown references name nothing."""
+    try:
+        notes = ledger._feedback_notes(home)
+    except OSError:
+        return []
+    found = []
+    for reference in references:
+        try:
+            when = float(reference)
+        except ValueError:
+            when = None
+        found += [item["id"] for item in notes if item["id"] == reference or (when is not None and item["time"] == when)]
+    return list(dict.fromkeys(found))[:ledger.EVIDENCE_IDS]
+
+
 def approve(home: Path, root: Path, proposal_id: str, *, who: str, note: str, force: bool = False,
             now: float | None = None) -> dict:
-    """Apply the proposal (see the module docstring). `who` is `user` (their words in `note`) or `command`."""
+    """Apply the proposal (see the module docstring). `who` is `user` (their words in `note`) or `command`. A proposal
+    whose evaluation is `worse` is refused unless `force`; the application records its `verification_status`
+    (`verification`, or `forced_override` for a forced worse one) and the feedback notes it consumed."""
     if who == "user" and not _clip(note):
         raise ImproveError("approval needs the user's own words (--by-user)")
     with ledger._lock(Path(home), writing=True):
         record = _load(home, proposal_id)
         if record["state"] not in ("drafted", "evaluated", "reverted"):
             raise ImproveError(f"proposal {proposal_id} is {record['state']}; only a drafted, evaluated or reverted one can be approved")
+        judged = summary(record["evaluation"])
+        if judged["verdict"] == "worse" and not force:
+            raise ImproveError(f"the evaluation says worse ({judged['text']}); nothing was written. Approve with --force to "
+                               f"apply it anyway: it is then recorded as a forced override")
+        status = "forced_override" if judged["verdict"] == "worse" else judged["verification"]
+        consumed = _consumed_notes(Path(home), record["evidence"].get("notes", []))
         plan = []
         for change in record["changes"]:
             target = safe_path(root, change["path"])
@@ -648,8 +777,9 @@ def approve(home: Path, root: Path, proposal_id: str, *, who: str, note: str, fo
                 written.append((target, current))
                 files.append({"path": change["path"], "before_sha256": _sha(current), "after_sha256": _sha(data)})
             record["applications"].append({"time": when, "backup": str(folder), "files": files, "created_dirs": created,
-                                           "forced": bool(force), "evaluation": summary(record["evaluation"]),
-                                           "reverted": None, "ledger_time": None})
+                                           "forced": bool(force), "evaluation": judged, "verification_status": status,
+                                           "consumed_feedback": consumed, "reverted": None, "ledger_time": None})
+            record["verification_status"] = status
             _move(record, "applied", who, note if who == "user" else (note or "approved"), when)
             _save(home, record)
         except BaseException as exc:
@@ -666,14 +796,14 @@ def approve(home: Path, root: Path, proposal_id: str, *, who: str, note: str, fo
     verdict = summary(record["evaluation"])["verdict"] if metric else "no results recorded"
     try:
         row = ledger.improved(Path(home), now, [change["path"] for change in record["changes"]],
-                              f"{record['title']} (proposal {record['id']}; {verdict})",
+                              f"{record['title']} (proposal {record['id']}; {verdict}; {status})",
                               signals=[f"proposal {record['id']}"] + [f"case {item}" for item in record["evidence"]["cases"][:5]],
-                              metric=metric, extra={
+                              metric=metric, seen_until=record["created"], evidence_ids=consumed, extra={
                                   "kind": "proposal", "proposal": record["id"], "by": who,
                                   "by_words": _clip(note) if who == "user" else None, "why": _clip(record["why"]),
                                   "metric_before": before, "metric_after": after, "unit": METRIC_UNIT,
                                   "files_sha256": {item["path"]: item["after_sha256"] for item in record["applications"][-1]["files"]},
-                                  "source": "improve approve"})
+                                  "source": "improve approve", "verification_status": status})
     except (OSError, ValueError) as exc:
         with ledger._lock(Path(home), writing=True):
             record = _load(home, proposal_id)
@@ -946,6 +1076,13 @@ def _show_text(shown: dict) -> str:
             lines.append(f"evidence {key}: {', '.join(evidence[key])}")
     lines.extend(f'quote: "{quote}"' for quote in evidence.get("quotes", []))
     lines.append("evaluation: " + shown["summary"]["text"])
+    pairs = shown["summary"]["paired"]
+    for name in ("gained", "regressed"):
+        if pairs[name]:
+            lines.append(f"{name}: {', '.join(pairs[name])}")
+    lines.append(f"verification: {shown.get('verification_status') if shown['state'] == 'applied' else shown['summary']['verification']}"
+                 + ("" if shown["summary"]["manifest"]["consistent"] else
+                    " (" + "; ".join(shown["summary"]["manifest"]["problems"]) + ")"))
     lines.append("ranking: " + shown["summary"]["ranking"]["text"])
     lines.append(COST_RULE)
     for phase in ("before", "after"):
@@ -1008,7 +1145,8 @@ def _parser() -> argparse.ArgumentParser:
     p = commands.add_parser("approve", parents=[common], help="apply a proposal (after a backup)")
     p.add_argument("id")
     p.add_argument("--by-user", required=True, metavar="WORDS", help="the user's own words approving it")
-    p.add_argument("--force", action="store_true", help="apply even if a file changed since drafting")
+    p.add_argument("--force", action="store_true", help="apply even if a file changed since drafting, or the evaluation "
+                   "says worse (recorded as a forced override)")
     p.add_argument("--line", action="store_true", help=line + "; it answers the proposal and is the user's own click")
     p = commands.add_parser("reject", parents=[common], help="reject a proposal; no file changes")
     p.add_argument("id")
@@ -1110,7 +1248,7 @@ def main(argv: list[str] | None = None) -> int:
             if line:
                 print(_one_line(show(home, root, args.id)))
             else:
-                print(f"applied {record['id']}; backup {record['applications'][-1]['backup']}")
+                print(f"applied {record['id']} ({record['verification_status']}); backup {record['applications'][-1]['backup']}")
                 print("evaluation: " + summary(record["evaluation"])["text"])
                 print("ranking: " + summary(record["evaluation"])["ranking"]["text"])
         elif args.command == "reject":

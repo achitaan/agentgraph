@@ -11,7 +11,8 @@ appends the event the change calls for (running: `dispatched` from pending, else
 passed: `evaluated`, `joined` for a join node; failed: `attempt`; blocked: `blocked`), sets `started` and `finished`,
 raises `updated`, and checks the result with `agentgraph check`'s rules against the graph's history
 (agentgraph.transitions). A write that would add a problem is refused, with the reason, and the file is left as it
-was. Writing the whole file by hand stays valid; this only makes the usual steps safe.
+was. Writing the whole file by hand stays valid; this only makes the usual steps safe. A write that would take the
+event log past `contract.MAX_EVENTS` (2000) is refused before anything is written.
 
 `graph event TASK completed` also marks the graph passed (the event is refused while the graph is not passed, so the
 helper makes it one step); `graph event TASK NODE invalidated` reopens the node as `set --invalidate` does.
@@ -28,7 +29,7 @@ from pathlib import Path
 
 from . import outputs, transitions
 from .check import _graph_and_issues, _raw_issues
-from .contract import EVENT_NAMES, NODE_STATUSES, VERDICTS
+from .contract import EVENT_NAMES, MAX_EVENTS, NODE_STATUSES, VERDICTS
 
 
 class Refused(outputs.OutputError):
@@ -62,6 +63,9 @@ def _attempts(spec: str, current: int) -> int:
 
 def _append(raw: dict, kind: str, node_id: str, note: str, now: float) -> None:
     events = raw.setdefault("events", [])
+    if isinstance(events, list) and len(events) >= MAX_EVENTS:
+        raise Refused(f"refused: the graph already holds {len(events)} events, the most `agentgraph check` accepts is "
+                      f"{MAX_EVENTS}; nothing was written. Finish this graph and start a new one for further work.")
     last = events[-1].get("time") if events and isinstance(events[-1], dict) else None
     at = max(now, last) if _number(last) else now
     events.append({"time": at, "node": node_id, "event": kind, "note": note})

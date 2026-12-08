@@ -24,6 +24,12 @@ NODE_STATUSES = ("pending", "running", "returned", "passed", "failed", "blocked"
 VERDICTS = ("confirmed", "refuted", "unverifiable")  # result of a gate node
 FAILURE_KINDS = ("code", "evaluation", "environment", "input", "limit")
 GRAPH_STATUSES = ("running", "passed", "blocked")
+# Optional structured attribution of a failure (`incident` on a node or an event); a graph without one stays valid.
+INCIDENT_MODES = ("missed_criterion", "bad_handoff", "stale_handoff", "no_progress_loop", "verifier_false_pass",
+                  "verifier_false_fail", "external", "other")
+INCIDENT_CONFIDENCE = ("low", "medium", "high")
+INCIDENT_FIELDS = ("failure_mode", "first_node_or_edge", "detection_point", "artifact_ref", "suspected_owner", "confidence")
+INCIDENT_TEXT = 500  # characters of each text field of an incident
 EVENT_NAMES = (
     "declared", "dispatched", "attempt", "returned", "evaluated", "retried", "stalled", "escalated",
     "blocked", "unblocked", "joined", "changed", "invalidated", "amended", "discovered", "completed",
@@ -190,6 +196,7 @@ class Node:
     spent: float | None = None  # dollars the node's runs have cost so far (at least, when some turns had no known price)
     unpriced: int | None = None  # turns of the node's runs whose cost is not known
     ended: float | None = None  # unix seconds the node's run ended
+    incident: dict | None = None  # optional failure attribution (INCIDENT_FIELDS), see `incident_issues`
 
 
 @dataclass
@@ -302,7 +309,8 @@ def node_busy(node: Node, busy_ids: Collection[str], controlled: Collection[str]
     return (node.loop_run in controlled and bool(node.loop_run)) or (node.session is not None and node.session in busy_ids)
 
 
-RUN_FIELDS = ("check", "verify", "e2e", "review_copy", "budget", "loop_run", "spent", "unpriced", "ended")  # a node's fields from `agentgraph node run`
+# A node's fields from `agentgraph node run`, and the optional `incident`: the snapshot leaves each out when it is empty.
+RUN_FIELDS = ("check", "verify", "e2e", "review_copy", "budget", "loop_run", "spent", "unpriced", "ended", "incident")
 LIVENESS = ("live", "quiet", "orphan", "unreported")
 # A passed or failed node's session is often reused for later work, so its being busy says nothing.
 _UNREPORTED_STATUSES = ("pending", "returned", "blocked")
@@ -860,6 +868,34 @@ def _dependency_issues(by_id: dict[str, Node], scope_keys: dict[str, list[list[i
     return issues
 
 
+def incident_issues(incident: object, label: str) -> list[str]:
+    """Problems with an optional `incident` (failure attribution) on a node or event named `label`: an object whose
+    `failure_mode` is one of INCIDENT_MODES; `first_node_or_edge`, `detection_point`, `artifact_ref` and
+    `suspected_owner` optional strings of at most INCIDENT_TEXT characters; `confidence` optional, one of
+    INCIDENT_CONFIDENCE; no other key. A graph without an incident has none of these problems."""
+    if not isinstance(incident, dict):
+        return [f"{label} incident must be an object"]
+    issues = []
+    if incident.get("failure_mode") not in INCIDENT_MODES:
+        issues.append(f"{label} incident failure_mode must be one of {', '.join(INCIDENT_MODES)}")
+    for key in ("first_node_or_edge", "detection_point", "artifact_ref", "suspected_owner"):
+        value = incident.get(key)
+        if key in incident and not (isinstance(value, str) and value.strip() and len(value) <= INCIDENT_TEXT):
+            issues.append(f"{label} incident {key} must be a non-blank string of at most {INCIDENT_TEXT} characters")
+    if "confidence" in incident and incident["confidence"] not in INCIDENT_CONFIDENCE:
+        issues.append(f"{label} incident confidence must be one of {', '.join(INCIDENT_CONFIDENCE)}")
+    unknown = sorted(str(key) for key in incident if key not in INCIDENT_FIELDS)
+    if unknown:
+        issues.append(f"{label} incident has an unknown key {unknown[0][:40]!r} ({', '.join(INCIDENT_FIELDS)})")
+    return issues
+
+
+def parse_incident(raw: object) -> dict | None:
+    """The incident a graph file gives, for a reader: the object as it is when it is one (so `validate` can report
+    what is wrong with it), else None. A reader sets `Node.incident` from it."""
+    return dict(raw) if isinstance(raw, dict) else None
+
+
 def validate(graph: TaskGraph) -> list[str]:
     """Report structural, lifecycle, and write-scope problems in a task graph."""
     ids = Counter(node.id for node in graph.nodes)
@@ -909,6 +945,8 @@ def validate(graph: TaskGraph) -> list[str]:
             issues.append(f"{node.id} passed with no evidence")
         if node.type == "gate" and node.status == "passed" and node.verdict != "confirmed":
             issues.append(f"{node.id} is a passed gate without a confirmed verdict")
+        if node.incident is not None:
+            issues.extend(incident_issues(node.incident, node.id))
 
         keys = scope_keys[node.id] = []
         for path in node.scope:

@@ -15,7 +15,11 @@ against anything: it counts as a pass and is never overturned by the graph or th
 `summary` is what `record` stores in the run (only when the graph has a verifier pass); `signal` is what `signals`
 shows: `verifier: K of N passes overturned` over the hand-edit window (default 14 days), due at 2 or more in 2 or more
 tasks, silenced by an improvement recorded for `verifier` (its name in the file, summary, signals or size change).
-Only plain names (handedits.OUTPUT_NAME) are stored; no text of a graph file is kept or printed."""
+Only plain names (handedits.OUTPUT_NAME) are stored; no text of a graph file is kept or printed.
+
+Each pass carries a `confidence`: `high` when an explicit `incident` on the gate or a covered node attributes the failure
+to the verifier (`failure_mode` `verifier_false_pass` or `verifier_false_fail`), else `low` (the ways above are a
+heuristic). An explicit attribution also overturns a pass no heuristic caught (`confirmed` counts those passes)."""
 from __future__ import annotations
 
 import json
@@ -33,6 +37,8 @@ LIST = 100       # passes kept in a run's summary
 COVERS = 20      # nodes kept for each pass
 RERUN = ("dispatched", "retried", "attempt", "escalated")
 WAYS = ("sent_back", "run_again", "edited", "feedback")
+VERIFIER_MODES = ("verifier_false_pass", "verifier_false_fail")  # incident modes that attribute a failure to the verifier
+CONFIDENCE = ("low", "high")
 _FAILED = re.compile(r"\b(refuted|failed|fail)\b", re.I)
 
 
@@ -71,8 +77,15 @@ def passes(graph: TaskGraph) -> list[dict]:
                     sent_back = sent_back or any(
                         event.event == "evaluated" and _num(event.time) and event.time > when
                         and _FAILED.search(event.note or "") for event in events.get(other.id, []))
-        found.append({"node": gate.id, "time": when, "covers": covers[:COVERS], "sent_back": sent_back, "run_again": run_again})
+        confirmed = any(_blames_verifier(node) for node in [gate, *(by_id[name] for name in covers)])
+        found.append({"node": gate.id, "time": when, "covers": covers[:COVERS], "sent_back": sent_back, "run_again": run_again,
+                      "confirmed": confirmed, "confidence": "high" if confirmed else "low"})
     return found[:LIST]
+
+
+def _blames_verifier(node) -> bool:
+    incident = getattr(node, "incident", None)
+    return isinstance(incident, dict) and incident.get("failure_mode") in VERIFIER_MODES
 
 
 def edit_log(home: Path, backups: Path | None = None) -> list[dict]:
@@ -97,8 +110,9 @@ def edit_log(home: Path, backups: Path | None = None) -> list[dict]:
 
 def ways(task: str, entries: list[dict], edits: list[dict], notes: list[dict]) -> list[set[str]]:
     """For each pass of a run, the ways it was overturned (a set of WAYS), from the graph's own flags kept with the
-    pass, the edit log and the feedback notes."""
-    found = [{way for way in ("sent_back", "run_again") if entry.get(way) is True} for entry in entries]
+    pass, the edit log and the feedback notes. `confirmed` (an explicit incident, see the module docstring) is in the set
+    too, so such a pass counts as overturned; it is not one of WAYS."""
+    found = [{way for way in ("sent_back", "run_again", "confirmed") if entry.get(way) is True} for entry in entries]
     for index, entry in enumerate(entries):
         when = entry.get("time")
         if when is None:
@@ -121,7 +135,8 @@ def _valid_entry(entry) -> bool:
             and (entry.get("time") is None or _num(entry["time"]))
             and isinstance(entry.get("covers"), list) and len(entry["covers"]) <= COVERS
             and all(isinstance(name, str) and OUTPUT_NAME.fullmatch(name) for name in entry["covers"])
-            and all(isinstance(entry.get(way), bool) for way in ("sent_back", "run_again")))
+            and all(isinstance(entry.get(way), bool) for way in ("sent_back", "run_again"))
+            and isinstance(entry.get("confirmed", False), bool) and entry.get("confidence", "low") in CONFIDENCE)
 
 
 def _entries(run: dict) -> list[dict]:
@@ -137,9 +152,13 @@ def summary(graph: TaskGraph, home: Path, notes: list[dict], backups: Path | Non
     if not entries:
         return None
     marked = ways(graph.task, entries, edit_log(home, backups), notes)
-    return {"passes": len(entries), "overturned": sum(bool(found) for found in marked),
-            "nodes": [entry["node"] for entry, found in zip(entries, marked) if found],
-            "ways": {way: sum(way in found for found in marked) for way in WAYS}, "list": entries}
+    overturned = [(entry, found) for entry, found in zip(entries, marked) if found]
+    return {"passes": len(entries), "overturned": len(overturned),
+            "nodes": [entry["node"] for entry, _ in overturned],
+            "ways": {way: sum(way in found for found in marked) for way in WAYS},
+            "confirmed": sum(entry["confirmed"] for entry, _ in overturned),
+            "confidence": {level: sum(entry["confidence"] == level for entry, _ in overturned) for level in CONFIDENCE},
+            "list": entries}
 
 
 def measure(runs: list[dict], edits: list[dict], notes: list[dict], since: float, cutoff: float | None) -> dict:
@@ -161,7 +180,7 @@ def measure(runs: list[dict], edits: list[dict], notes: list[dict], since: float
             if found:
                 overturned += 1
                 tasks.add(run["task"])
-                for way in found:
+                for way in found.intersection(WAYS):
                     counts[way] += 1
     return {"passes": total, "overturned": overturned, "tasks": len(tasks), "ways": counts}
 

@@ -326,5 +326,52 @@ class Safety(Scratch):
         self.assertEqual(overturned.signal_lines({"overturned": 0, "days": 14}), [])
 
 
+class Confidence(Scratch):
+    """Inferred overturns are tagged `low`; an explicit incident blaming the verifier makes them `high` (and is itself
+    an overturn)."""
+
+    def loaded(self, nodes, events, incidents):
+        from agentgraph.sources import graph_from_raw
+        loaded = graph_from_raw(graph("t", nodes, events), self.directory / "t.json")
+        for item in loaded.nodes:
+            item.incident = incidents.get(item.id)
+        return loaded
+
+    def test_a_heuristic_overturn_is_low_confidence(self):
+        loaded = self.loaded([worker(), gate()], [event("g", "evaluated", 0, "PASS"), event("w", "retried", 10)], {})
+        stored = overturned.summary(loaded, self.home, [])
+        self.assertEqual((stored["overturned"], stored["confirmed"]), (1, 0))
+        self.assertEqual(stored["list"][0]["confidence"], "low")
+        self.assertEqual(stored["confidence"], {"low": 1, "high": 0})
+
+    def test_an_incident_on_a_covered_node_confirms_it_as_high(self):
+        loaded = self.loaded([worker(), gate()], [event("g", "evaluated", 0, "PASS"), event("w", "retried", 10)],
+                             {"w": {"failure_mode": "verifier_false_pass", "suspected_owner": "verifier"}})
+        stored = overturned.summary(loaded, self.home, [])
+        self.assertEqual((stored["overturned"], stored["confirmed"]), (1, 1))
+        self.assertEqual(stored["confidence"], {"low": 0, "high": 1})
+        self.assertEqual(stored["ways"], {"sent_back": 0, "run_again": 1, "edited": 0, "feedback": 0})
+
+    def test_an_explicit_incident_alone_overturns_the_pass(self):
+        loaded = self.loaded([worker(), gate()], None, {"g": {"failure_mode": "verifier_false_fail"}})
+        stored = overturned.summary(loaded, self.home, [])
+        self.assertEqual((stored["passes"], stored["overturned"], stored["nodes"]), (1, 1, ["g"]))
+        self.assertEqual(stored["list"][0]["confidence"], "high")
+        self.assertEqual(sum(stored["ways"].values()), 0)
+        found = overturned.measure([{"task": "t", "recorded": NOW, "verifier": stored}], [], [], NOW - DAY * 30, None)
+        self.assertEqual((found["overturned"], found["ways"]), (1, {way: 0 for way in overturned.WAYS}))
+
+    def test_another_incident_mode_is_not_verifier_blame(self):
+        loaded = self.loaded([worker(), gate()], None, {"w": {"failure_mode": "bad_handoff"}})
+        stored = overturned.summary(loaded, self.home, [])
+        self.assertEqual((stored["overturned"], stored["list"][0]["confidence"]), (0, "low"))
+
+    def test_runs_recorded_before_confidence_still_read(self):
+        old = {"node": "g", "time": PASS_AT, "covers": ["w"], "sent_back": False, "run_again": True}
+        found = overturned.measure([{"task": "t", "recorded": NOW, "verifier": {"list": [old]}}], [], [], NOW - DAY * 30, None)
+        self.assertEqual(found["overturned"], 1)
+        self.assertFalse(overturned._valid_entry({**old, "confidence": "certain"}))
+
+
 if __name__ == "__main__":
     unittest.main()

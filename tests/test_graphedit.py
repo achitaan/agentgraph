@@ -218,5 +218,38 @@ class Edit(unittest.TestCase):
         self.assertIn("n1: pending", result.stdout)
 
 
+class EventLimit(Edit):
+    """`graph set|event` never takes a graph past `contract.MAX_EVENTS`, the most `agentgraph check` accepts."""
+
+    def fill(self, count):
+        raw = self.raw()
+        raw["events"] = [{"time": T, "node": "", "event": "declared", "note": "3 nodes"}] + [
+            {"time": T, "node": "", "event": "discovered", "note": f"note {i}"} for i in range(count - 1)]
+        self.file.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+    def test_a_write_at_the_limit_is_refused_and_the_file_is_left_as_it_was(self):
+        from agentgraph.contract import MAX_EVENTS
+        self.fill(MAX_EVENTS)
+        out = self.refused("set", "t", "n1", "--status", "running", "--session", "ses_1", "--attempts", "+1")
+        self.assertIn(str(MAX_EVENTS), out)
+        self.refused("event", "t", "discovered", "--note", "one more")
+        self.assertEqual(len(self.raw()["events"]), MAX_EVENTS)
+
+    def test_the_last_free_slot_can_be_used(self):
+        from agentgraph.contract import MAX_EVENTS
+        self.fill(MAX_EVENTS - 1)
+        self.assertEqual(self.run_cli("event", "t", "discovered", "--note", "the last one")[0], 0)
+        self.assertEqual(len(self.raw()["events"]), MAX_EVENTS)
+        self.refused("event", "t", "discovered", "--note", "one too many")
+
+    def test_apply_refuses_before_changing_anything_it_appends(self):
+        from agentgraph.contract import MAX_EVENTS
+        raw = graph()
+        raw["events"] = [{"time": T, "node": "", "event": "discovered", "note": ""}] * MAX_EVENTS
+        with self.assertRaises(graphedit.Refused):
+            graphedit.apply(raw, None, {"kind": "discovered", "note": "x"}, T + 5)
+        self.assertEqual(len(raw["events"]), MAX_EVENTS)
+
+
 if __name__ == "__main__":
     unittest.main()

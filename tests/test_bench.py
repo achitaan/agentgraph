@@ -600,6 +600,7 @@ class RunTests(Base):
         self.assertEqual(row["check"], {"passed": True, "detail": "matches"})
         self.assertEqual((row["exit_code"], row["error"], row["recovery"]), (0, "", None))
         self.assertEqual(len(row["config_hash"]), 16)
+        self.assertEqual(row["check_rev"], bench.check_rev(bench.load_scenario("t1", self.scenarios)))
         saved = [json.loads(line) for line in (self.results / "lab.jsonl").read_text().splitlines()]
         self.assertEqual(saved, [json.loads(json.dumps(row))])
 
@@ -1039,6 +1040,46 @@ class WeightedTokensTests(unittest.TestCase):
                     {"tokens": {"input": True, "cache_read": 0, "cache_write": 0, "output": 0}}):
             with self.subTest(row=row):
                 self.assertIsNone(bench.weighted_tokens(row))
+
+
+class ReplayIdentityTests(unittest.TestCase):
+    """What binds a bench row to the version it measured: `check_rev` and `replay_identity`."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "s1"
+        (self.dir / "hidden" / "sub").mkdir(parents=True)
+        (self.dir / "scenario.json").write_text(json.dumps({"prompt": "p", "check": "true"}), encoding="utf-8")
+        (self.dir / "hidden" / "expect.txt").write_text("right\n", encoding="utf-8")
+        (self.dir / "hidden" / "sub" / "more.txt").write_text("x\n", encoding="utf-8")
+        self.scenario = bench.load_scenario("s1", self.dir.parent)
+
+    def test_check_rev_is_stable_and_follows_the_check_files(self):
+        first = bench.check_rev(self.scenario)
+        self.assertRegex(first, r"^[0-9a-f]{16}$")
+        self.assertEqual(bench.check_rev(bench.load_scenario("s1", self.dir.parent)), first)
+        (self.dir / "hidden" / "sub" / "more.txt").write_text("y\n", encoding="utf-8")
+        second = bench.check_rev(self.scenario)
+        self.assertNotEqual(second, first)
+        (self.dir / "scenario.json").write_text(json.dumps({"prompt": "p", "check": "false"}), encoding="utf-8")
+        self.assertNotEqual(bench.check_rev(self.scenario), second)
+        (self.dir / "fixture").mkdir()
+        (self.dir / "fixture" / "f.txt").write_text("not part of the check", encoding="utf-8")
+        third = bench.check_rev(self.scenario)
+        (self.dir / "fixture" / "f.txt").write_text("still not", encoding="utf-8")
+        self.assertEqual(bench.check_rev(self.scenario), third)
+        self.assertIsNone(bench.check_rev(None))
+
+    def test_replay_identity_takes_the_row_fields_and_none_for_the_rest(self):
+        row = {"scenario": "s1", "config_hash": "ab" * 8, "model": "p/m", "suite": "core", "check_rev": "cd" * 8,
+               "label": "lab", "rep": 3, "cost": 1.0}
+        self.assertEqual(bench.replay_identity(row), {"case_id": "s1", "config_hash": "ab" * 8, "model": "p/m", "suite": "core",
+                                                      "check_rev": "cd" * 8, "label": "lab", "rep": 3})
+        self.assertEqual(set(bench.replay_identity(row)), set(bench.IDENTITY))
+        self.assertEqual(bench.replay_identity({"scenario": "s1", "rep": True, "model": 5}),
+                         {"case_id": "s1", "config_hash": None, "model": None, "suite": None, "check_rev": None,
+                          "label": None, "rep": None})
 
 
 if __name__ == "__main__":

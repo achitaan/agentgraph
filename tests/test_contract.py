@@ -1200,3 +1200,46 @@ class NodeLiveness(unittest.TestCase):
         self.assertEqual(self.liveness("running", "s", None)["n"], (None, None))
         self.assertEqual(self.liveness("running", None, None)["n"], ("orphan", None))  # no id is a fact of the graph
         self.assertEqual(self.liveness("pending", "s", None)["n"], (None, None))
+
+
+class Incident(unittest.TestCase):
+    """The optional `incident` on a node: checked when present, and a graph without one is as valid as before."""
+
+    def failed(self, incident):
+        item = node("n1", status="failed")
+        item.incident = incident
+        return graph([item])
+
+    def test_a_graph_without_an_incident_has_no_incident_problem(self):
+        self.assertFalse([issue for issue in validate(graph([node("n1")])) if "incident" in issue])
+        self.assertIsNone(node("n1").incident)
+
+    def test_a_full_incident_is_valid(self):
+        incident = {"failure_mode": "verifier_false_pass", "first_node_or_edge": "n1->g1", "detection_point": "review",
+                    "artifact_ref": ".opencode/artifacts/t/g1/r1/findings.md", "suspected_owner": "verifier", "confidence": "high"}
+        self.assertEqual(validate(self.failed(incident)), validate(self.failed(None)))
+        for mode in contract.INCIDENT_MODES:
+            self.assertEqual(contract.incident_issues({"failure_mode": mode}, "n1"), [])
+
+    def test_bad_incidents_are_reported(self):
+        cases = [
+            ("must be an object", "text"),
+            ("failure_mode", {"failure_mode": "oops"}),
+            ("failure_mode", {}),
+            ("confidence", {"failure_mode": "other", "confidence": "certain"}),
+            ("suspected_owner", {"failure_mode": "other", "suspected_owner": " "}),
+            ("artifact_ref", {"failure_mode": "other", "artifact_ref": "x" * (contract.INCIDENT_TEXT + 1)}),
+            ("first_node_or_edge", {"failure_mode": "other", "first_node_or_edge": 3}),
+            ("unknown key", {"failure_mode": "other", "blame": "me"}),
+        ]
+        for words, incident in cases:
+            with self.subTest(incident=incident):
+                issues = [issue for issue in validate(self.failed(incident)) if "incident" in issue]
+                self.assertEqual(len(issues), 1, issues)
+                self.assertIn(words, issues[0])
+                self.assertTrue(issues[0].startswith("n1 incident"))
+
+    def test_parse_incident_keeps_an_object_for_validation_and_drops_anything_else(self):
+        self.assertEqual(contract.parse_incident({"failure_mode": "other"}), {"failure_mode": "other"})
+        for raw in (None, "x", ["failure_mode"], 1):
+            self.assertIsNone(contract.parse_incident(raw))

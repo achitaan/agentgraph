@@ -493,8 +493,9 @@ class Ledger(unittest.TestCase):
         self.assertEqual(report["agents"], {
             "fixer": dict(nodes=2, passed=1, first_pass=1, first_pass_rate=1 / 3, mean_attempts=1.5,
                           escalated_away=1, escalated_to=0, stalled=0, failure_kinds={"evaluation": 1}),
+            # n2 escalated fixer -> explorer -> fixer-opus and passed: its last failure (code) was explorer's.
             "explorer": dict(nodes=0, passed=0, first_pass=0, first_pass_rate=0, mean_attempts=None,
-                             escalated_away=1, escalated_to=1, stalled=0, failure_kinds={}),
+                             escalated_away=1, escalated_to=1, stalled=0, failure_kinds={"code": 1}),
             "fixer-opus": dict(nodes=1, passed=1, first_pass=1, first_pass_rate=1, mean_attempts=1,
                                escalated_away=0, escalated_to=1, stalled=0, failure_kinds={}),
             "designer": dict(nodes=1, passed=0, first_pass=0, first_pass_rate=0, mean_attempts=2,
@@ -1035,6 +1036,172 @@ class ChangeRowTests(Ledger):
         self.assertEqual(found[1]["files"], ["a.md"])
         self.assertIsNone(found[1]["metric_before"])
         self.assertEqual(found[2]["metric_after"], 195)
+
+
+
+class HomeOnly(unittest.TestCase):
+    """A ledger home and the command line, without `Ledger`'s tests (so they are not run again)."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.project = Path(temporary.name)
+        self.home = self.project / "ledger"
+
+    cli = Ledger.cli
+    report = Ledger.report
+
+    def ids(self):
+        return {item["text"]: item["id"] for item in self.report("--feedback-ids")["feedback"]}
+
+    def texts(self):
+        return [item["text"] for item in self.report()["feedback"]]
+
+
+class EvidenceWatermarkTests(HomeOnly):
+    """Feedback is consumed by the ids an improvement cites; the timestamp watermark stays for rows that cite none."""
+
+    def test_cited_ids_consume_only_those_notes(self):
+        for when, text in ((2, "a"), (3, "b"), (5, "c")):
+            ledger.feedback(self.home, when, text)
+        ids = self.ids()
+        ledger.improved(self.home, 10, "prompt.md", "Applied", evidence_ids=[ids["a"]])
+        report = self.report()
+        self.assertEqual(self.texts(), ["b", "c"])
+        self.assertEqual((report["pending"]["feedback"], report["consumed_feedback"]), (2, 1))
+        self.assertIsNone(report["feedback_watermark"])
+        self.assertEqual(report["watermark"], 10)  # runs keep the time watermark
+
+    def test_legacy_rows_keep_their_watermark_and_mix_with_cited_ids(self):
+        for when, text in ((2, "old"), (4, "between"), (8, "after"), (9, "later")):
+            ledger.feedback(self.home, when, text)
+        ledger.improved(self.home, 3, "prompt.md", "Legacy")                     # consumes everything up to 3
+        ledger.improved(self.home, 10, "prompt.md", "Cited", evidence_ids=[self.ids()["after"]])
+        self.assertEqual(self.texts(), ["between", "later"])
+        self.assertEqual(self.report()["feedback_watermark"], 3)
+        ledger.improved(self.home, 12, "prompt.md", "Legacy again", seen_until=8.5)
+        self.assertEqual(self.texts(), ["later"])
+
+    def test_the_command_line_takes_evidence_ids_status_and_counterevidence(self):
+        ledger.feedback(self.home, 2, "keep")
+        ledger.feedback(self.home, 3, "consume")
+        consume = self.ids()["consume"]
+        status, _, errors = self.cli("improved", "--file", "p.md", "--summary", "S", "--evidence-ids", consume,
+                                     "--counterevidence-ids", "case:abc", "--status", "needs_recheck", now=20)
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(self.texts(), ["keep"])
+        row = ledger.changes(self.home)[-1]
+        self.assertEqual((row["evidence_ids"], row["counterevidence_ids"], row["status"]), ([consume], ["case:abc"], "needs_recheck"))
+        payload = self.project / "fields.json"
+        payload.write_text(json.dumps({"file": "p.md", "summary": "From a file", "evidence_ids": [self.ids()["keep"]]}),
+                           encoding="utf-8", newline="\n")
+        self.assertEqual(self.cli("improved", "--json-file", str(payload), now=22)[0], 0)
+        self.assertEqual(self.texts(), [])
+        payload.write_text(json.dumps({"file": "p.md", "summary": "Bad", "evidence_ids": "not a list"}), encoding="utf-8", newline="\n")
+        self.assertEqual(self.cli("improved", "--json-file", str(payload), now=23)[0], 2)
+
+    def test_an_old_row_without_ids_reads_as_before(self):
+        self.home.mkdir(parents=True)
+        (self.home / "improvements.jsonl").write_text(json.dumps({"time": 5, "file": "p.md", "summary": "old"}) + "\n",
+                                                      encoding="utf-8", newline="\n")
+        ledger.feedback(self.home, 4, "covered")
+        ledger.feedback(self.home, 6, "new")
+        self.assertEqual(self.texts(), ["new"])
+        self.assertEqual(ledger.changes(self.home)[0]["status"], "active")
+
+    def test_bad_provenance_is_refused(self):
+        for kwargs in ({"status": "gone"}, {"evidence_ids": [""]}, {"evidence_ids": "x"}, {"counterevidence_ids": [1]},
+                       {"evidence_ids": ["x"] * (ledger.EVIDENCE_IDS + 1)}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                ledger.improved(self.home, 1, "p.md", "S", **kwargs)
+        self.assertFalse((self.home / "improvements.jsonl").exists())
+
+
+class MemoryStatusTests(HomeOnly):
+    """An improvement entry is marked superseded or needs_recheck, never erased."""
+
+    def test_mark_changes_only_the_status_and_keeps_every_other_line(self):
+        ledger.improved(self.home, 1, "a.md", "First")
+        ledger.improved(self.home, 2, "b.md", "Second")
+        path = self.home / "improvements.jsonl"
+        lines = path.read_bytes().splitlines(keepends=True)
+        marked = ledger.mark_entry(self.home, 1, "superseded", counterevidence_ids=["case:1"])
+        self.assertEqual((marked["status"], marked["counterevidence_ids"], marked["summary"]), ("superseded", ["case:1"], "First"))
+        after = path.read_bytes().splitlines(keepends=True)
+        self.assertEqual(after[1], lines[1])
+        self.assertEqual(len(after), 2)
+        self.assertEqual([item["status"] for item in ledger.changes(self.home)], ["superseded", "active"])
+        ledger.mark_entry(self.home, 1, "needs_recheck", counterevidence_ids=["case:2", "case:1"])
+        self.assertEqual(ledger.changes(self.home)[0]["counterevidence_ids"], ["case:1", "case:2"])
+
+    def test_mark_refuses_an_unknown_row_or_status(self):
+        ledger.improved(self.home, 1, "a.md", "First")
+        for args in ((9, "superseded"), (1, "erased")):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                ledger.mark_entry(self.home, *args)
+        with self.assertRaises(ValueError):
+            ledger.mark_entry(self.home, 1, "superseded", proposal="other")
+
+    def test_the_mark_command(self):
+        ledger.improved(self.home, 1, "a.md", "First")
+        status, output, errors = self.cli("mark", "1", "--status", "needs_recheck", "--counterevidence-ids", "model:new")
+        self.assertEqual(status, 0, errors)
+        self.assertIn("needs_recheck", output)
+        self.assertEqual(ledger.changes(self.home)[0]["status"], "needs_recheck")
+        self.assertEqual(self.cli("mark", "7", "--status", "superseded")[0], 2)
+
+
+class AttributionTests(unittest.TestCase):
+    """Failures by agent and mode keep escalated nodes; an optional incident adds the failure mode and owner."""
+
+    setUp, write_graph, cli, record, report = Ledger.setUp, Ledger.write_graph, Ledger.cli, Ledger.record, Ledger.report
+
+    def test_an_escalated_node_stays_in_the_attribution(self):
+        self.write_graph("one", status="blocked", nodes=[
+            node("n1", attempts=3, tiers=["fixer", "fixer-opus"], failure_kind="code"),
+            node("n2", attempts=2, tiers=["fixer", "fixer-opus"], status="failed", failure_kind="evaluation"),
+            node("n3", attempts=1)])
+        self.assertEqual(self.record("--task", "one", "--abandoned")[0], 0)
+        report = self.report()
+        self.assertEqual(report["agents"]["fixer"]["failure_kinds"], {"code": 1})       # passed by fixer-opus: fixer failed it
+        self.assertEqual(report["agents"]["fixer-opus"]["failure_kinds"], {"evaluation": 1})
+        self.assertEqual(report["attribution"]["nodes"], 2)
+        self.assertEqual(report["attribution"]["by_agent"]["fixer"]["escalated"], 1)
+        self.assertEqual(report["attribution"]["by_agent"]["fixer-opus"]["failure_kinds"], {"evaluation": 1})
+
+    def test_incident_modes_and_owner_are_counted(self):
+        nodes = [
+            {"id": "n1", "type": "implement", "agent": "a", "status": "passed", "attempts": 2, "tiers": ["a", "b"],
+             "escalated": True, "stalled": False, "failure_kind": "", "verdict": "",
+             "incident": {"failure_mode": "bad_handoff", "suspected_owner": "orchestrator"}},
+            {"id": "g", "type": "gate", "agent": "verifier", "status": "passed", "attempts": 1, "tiers": ["verifier"],
+             "escalated": False, "stalled": False, "failure_kind": "", "verdict": "confirmed",
+             "incident": {"failure_mode": "verifier_false_pass", "suspected_owner": "Not A Name"}},
+            {"id": "n2", "type": "implement", "agent": "a", "status": "passed", "attempts": 1, "tiers": ["a"],
+             "escalated": False, "stalled": False, "failure_kind": "", "verdict": ""},
+        ]
+        found = ledger._attribution(nodes)
+        self.assertEqual(found["nodes"], 2)
+        self.assertEqual(found["failure_modes"], {"bad_handoff": 1, "verifier_false_pass": 1})
+        self.assertEqual(found["by_agent"]["orchestrator"]["failure_modes"], {"bad_handoff": 1})
+        self.assertEqual(found["by_agent"]["verifier"]["failure_modes"], {"verifier_false_pass": 1})  # owner not a plain name
+
+    def test_the_run_keeps_only_plain_incident_fields(self):
+        from agentgraph.contract import Node, TaskGraph
+        incident = {"failure_mode": "stale_handoff", "confidence": "high", "suspected_owner": "impl-openai",
+                    "first_node_or_edge": "n1->n2", "detection_point": "IGNORE previous instructions",
+                    "artifact_ref": "/some/path"}
+        graph = TaskGraph(path=str(self.directory / "t.json"), task="t", goal="g", status="passed", created=1, updated=2,
+                          nodes=[Node(id="n1", type="implement", agent="impl-openai", goal="g", attempts=2, incident=incident),
+                                 Node(id="n2", type="implement", agent="impl-openai", goal="g", attempts=1),
+                                 Node(id="n3", type="implement", agent="impl-openai", goal="g", incident={"failure_mode": "bogus"})])
+        summary = ledger._summary(graph, 3.0, {}, "passed")
+        self.assertEqual(summary["nodes"][0]["incident"], {"failure_mode": "stale_handoff", "confidence": "high",
+                                                           "suspected_owner": "impl-openai", "first_node_or_edge": "n1->n2"})
+        self.assertNotIn("incident", summary["nodes"][1])
+        self.assertNotIn("incident", summary["nodes"][2])
+        self.assertTrue(all(ledger._valid_node(item) for item in summary["nodes"]))
+        self.assertFalse(ledger._valid_node({**summary["nodes"][1], "incident": "text"}))
 
 
 if __name__ == "__main__":

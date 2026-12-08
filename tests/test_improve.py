@@ -557,15 +557,187 @@ class EvaluationTests(Base):
         code, _, err = self.cli("import-bench", self.record["id"], "--phase", "after", "--label", "nope", "--results", str(results))
         self.assertEqual(code, 1)
 
-    def test_approve_prints_and_records_the_summary_even_if_worse(self):
+    def test_a_worse_proposal_is_refused_unless_forced_then_recorded_as_a_forced_override(self):
         self.rows("before", "held-out", ["pass", "pass"])
         self.rows("after", "held-out", ["fail", "fail"])
-        code, out, _ = self.cli("approve", self.record["id"], "--by-user", "do it anyway")
+        code, _, err = self.cli("approve", self.record["id"], "--by-user", "do it anyway")
+        self.assertEqual(code, 1)
+        self.assertIn("worse", err)
+        self.assertIn("--force", err)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertEqual(improve._load(self.home, self.record["id"])["state"], "evaluated")
+        self.assertFalse((self.home / "improvements.jsonl").exists())
+        code, out, _ = self.cli("approve", self.record["id"], "--by-user", "do it anyway", "--force")
         self.assertEqual(code, 0)
         self.assertIn("worse", out)
+        self.assertIn("forced_override", out)
         saved = improve._load(self.home, self.record["id"])
         self.assertEqual(saved["applications"][-1]["evaluation"]["verdict"], "worse")
-        self.assertEqual(saved["state"], "applied")
+        self.assertEqual((saved["state"], saved["verification_status"]), ("applied", "forced_override"))
+        self.assertEqual(saved["applications"][-1]["verification_status"], "forced_override")
+        row = ledger.changes(self.home)[-1]
+        self.assertEqual(row["verification_status"], "forced_override")
+
+
+class PairedGateTests(Base):
+    """The paired, version-bound regression gate: case-level gains and regressions, and what approve records."""
+
+    def setUp(self):
+        super().setUp()
+        self.record = self.propose()
+        self.held = [case_id("held-out", 10_000 * (i + 1)) for i in range(4)]
+        self.tune = [case_id("tune", 10_000 * (i + 1)) for i in range(2)]
+
+    def add(self, phase, case, outcome, **identity):
+        return improve.add_results(self.home, self.record["id"], phase,
+                                   [improve._result_row(case, outcome, None, None, None, identity=identity or None)])
+
+    def judged(self):
+        return improve.summary(improve._load(self.home, self.record["id"])["evaluation"])
+
+    def test_gains_and_regressions_are_counted_per_case_and_a_regression_is_never_better(self):
+        for case, before, after in ((self.held[0], "fail", "pass"), (self.held[1], "fail", "pass"),
+                                    (self.held[2], "pass", "fail"), (self.held[3], "pass", "pass")):
+            self.add("before", case, before)
+            self.add("after", case, after)
+        found = self.judged()
+        self.assertEqual(found["paired"]["counts"],
+                         {"gained": 2, "regressed": 1, "unchanged_pass": 1, "unchanged_fail": 0, "unpaired": 0})
+        self.assertEqual(found["paired"]["regressed"], [self.held[2]])
+        self.assertEqual(found["verdict"], "mixed")
+        self.assertIn("2 gained, 1 regressed", found["text"])
+        self.assertIn(self.held[2], found["text"])
+        self.assertEqual(found["verification"], "unverified")
+
+    def test_a_regression_with_no_gain_is_worse_even_when_rates_tie(self):
+        for case, before, after in ((self.held[0], "pass", "fail"), (self.held[1], "fail", "fail")):
+            self.add("before", case, before)
+            self.add("after", case, after)
+        self.add("after", self.held[2], "pass")  # an unpaired pass does not hide the regression
+        self.assertEqual(self.judged()["verdict"], "worse")
+
+    def test_unpaired_rows_never_make_a_verdict(self):
+        self.add("before", self.held[0], "fail")
+        self.add("before", self.held[1], "fail")
+        self.add("after", self.held[2], "pass")
+        self.add("after", self.held[3], "pass")
+        found = self.judged()
+        self.assertEqual(found["held_out"], {"before": [0, 2], "after": [2, 2]})  # all rows are still shown
+        self.assertEqual(found["verdict"], "not enough runs")
+        self.assertEqual(found["paired"]["counts"]["unpaired"], 4)
+        self.assertEqual({item["why"] for item in found["paired"]["unpaired"]}, {"run before only", "run after only"})
+        self.assertEqual(found["verification"], "untested")
+
+    def test_rows_under_another_model_or_check_are_not_paired(self):
+        for case in self.held[:2]:
+            self.add("before", case, "fail", model="m1", check_rev="c1")
+            self.add("after", case, "pass", model="m2", check_rev="c1")
+        found = self.judged()
+        self.assertEqual(found["verdict"], "not enough runs")
+        self.assertTrue(all("another model or check" in item["why"] for item in found["paired"]["unpaired"]))
+        self.assertTrue(found["manifest"]["consistent"])  # each phase alone uses one model
+        for case in self.held[:2]:
+            self.add("after", case, "pass", model="m1", check_rev="c1")
+        found = self.judged()
+        self.assertEqual((found["verdict"], found["paired"]["counts"]["gained"]), ("better", 2))
+        self.assertIn("the after results mix 2 values of model", found["manifest"]["problems"])
+        self.assertEqual(found["verification"], "unverified")  # better, but the versions are mixed
+
+    def test_the_same_config_on_both_sides_cannot_verify(self):
+        for case in self.held[:2]:
+            self.add("before", case, "fail", config_hash="h1", model="m", check_rev="c")
+            self.add("after", case, "pass", config_hash="h1", model="m", check_rev="c")
+        found = self.judged()
+        self.assertEqual(found["verdict"], "better")
+        self.assertFalse(found["manifest"]["consistent"])
+        self.assertEqual(found["verification"], "unverified")
+
+    def test_import_bench_keeps_the_version_identifiers(self):
+        results = self.tmp / "results"
+        results.mkdir()
+        row = {"scenario": "s1", "label": "lab", "rep": 2, "check": {"passed": True}, "config_hash": "abcd" * 4,
+               "model": "provider/model-a", "suite": "core", "check_rev": "1234" * 4}
+        (results / "lab.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8", newline="\n")
+        improve.import_bench(self.home, self.record["id"], "before", "lab", results)
+        saved = improve._load(self.home, self.record["id"])["evaluation"]["before"][0]
+        self.assertEqual({key: saved[key] for key in improve.IDENTITY},
+                         {"case_id": "s1", "config_hash": "abcd" * 4, "model": "provider/model-a", "suite": "core",
+                          "check_rev": "1234" * 4, "label": "lab", "rep": 2})
+        shown = improve.summary(improve._load(self.home, self.record["id"])["evaluation"])["manifest"]
+        self.assertEqual(shown["before"]["config_hash"], ["abcd" * 4])
+        from agentgraph import bench
+        self.assertEqual(improve.IDENTITY, bench.IDENTITY)
+
+    def test_approve_records_verified_only_for_a_paired_held_out_gain_with_no_regression(self):
+        for case in self.held[:2]:
+            self.add("before", case, "fail", config_hash="old", model="m", check_rev="c")
+            self.add("after", case, "pass", config_hash="new", model="m", check_rev="c")
+        done = self.approve(self.record)
+        self.assertEqual((done["verification_status"], done["applications"][-1]["verification_status"]), ("verified", "verified"))
+        self.assertEqual(ledger.changes(self.home)[-1]["verification_status"], "verified")
+        code, out, _ = self.cli("show", self.record["id"])
+        self.assertIn("verification: verified", out)
+        self.assertIn(f"gained: {self.held[0]}", out)
+
+    def test_approve_without_paired_results_is_allowed_and_recorded_untested(self):
+        done = self.approve(self.record)
+        self.assertEqual(done["verification_status"], "untested")
+        self.assertIn("untested", ledger.changes(self.home)[-1]["title"])
+
+    def test_approve_of_a_mixed_result_is_allowed_and_recorded_unverified(self):
+        for case, before, after in ((self.held[0], "fail", "pass"), (self.held[1], "pass", "fail"), (self.held[2], "fail", "pass")):
+            self.add("before", case, before)
+            self.add("after", case, after)
+        self.assertEqual(self.judged()["verdict"], "mixed")
+        self.assertEqual(self.approve(self.record)["verification_status"], "unverified")
+
+    def test_a_stored_case_takes_its_task_familys_side(self):
+        # no store yet: the id decides
+        self.assertEqual(self.add("before", "0123456789abcdef", "pass")["evaluation"]["before"][-1]["split"],
+                         cases.split_of("0123456789abcdef"))
+        stored = {"version": 1, "id": "fedcba9876543210", "kind": "failure", "time": 1.0, "recorded": 1.0, "agent": "impl-openai",
+                  "type": "implement", "task": "fam", "node": "n1", "attempts": 2, "failure_kind": "", "why": ["attempts"],
+                  "base": None, "replayable": False, "why_not": None,
+                  "untrusted": {"goal": "", "scope": [], "done_when": "", "findings": [], "project": "proj", "graph": ""}}
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "cases.jsonl").write_text(json.dumps(stored) + "\n", encoding="utf-8", newline="\n")
+        expected = cases.split_of(stored["id"], cases.group_key("proj", "fam"))
+        row = self.add("after", stored["id"], "pass")["evaluation"]["after"][-1]
+        self.assertEqual(row["split"], expected)
+
+
+class FeedbackWatermarkTests(Base):
+    """Approving a proposal consumes the feedback notes it cites, not every note filed before the approval."""
+
+    def pending(self, now):
+        report = ledger.signals(self.home, now, feedback_ids=True)
+        return [item["text"] for item in report["feedback"]]
+
+    def test_a_note_filed_while_the_proposal_waited_is_not_swallowed_by_the_approval(self):
+        ledger.feedback(self.home, 10.0, "the designer talks too much", agent="designer", task="t")
+        cited = ledger.signals(self.home, 11.0, feedback_ids=True)["feedback"][0]["id"]
+        record = self.propose(notes=[cited], now=20.0)
+        ledger.feedback(self.home, 30.0, "the designer forgot the tests", agent="designer", task="t")
+        self.approve(record, now=40.0)
+        self.assertEqual(self.pending(50.0), ["the designer forgot the tests"])
+        row = ledger.changes(self.home)[-1]
+        self.assertEqual(row["evidence_ids"], [cited])
+        saved = improve._load(self.home, record["id"])
+        self.assertEqual(saved["applications"][-1]["consumed_feedback"], [cited])
+
+    def test_a_note_named_by_its_time_is_consumed_and_an_uncited_one_stays(self):
+        ledger.feedback(self.home, 10.0, "first", agent="designer", task="t")
+        ledger.feedback(self.home, 12.0, "second", agent="designer", task="t")
+        record = self.propose(notes=["10.0"], now=20.0)
+        self.approve(record, now=40.0)
+        self.assertEqual(self.pending(50.0), ["second"])
+
+    def test_a_run_recorded_after_drafting_stays_pending(self):
+        record = self.propose(now=20.0)
+        self.approve(record, now=40.0)
+        row = [json.loads(line) for line in (self.home / "improvements.jsonl").read_text(encoding="utf-8").splitlines()][-1]
+        self.assertEqual(row["seen_until"], 20.0)
+        self.assertEqual(ledger.signals(self.home, 50.0)["watermark"], 20.0)
 
 
 class CommandTests(Base):
