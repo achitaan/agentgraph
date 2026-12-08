@@ -1280,7 +1280,7 @@
 /* ---- A planet's model as a symbol, and a busy worker's last actions as tiny symbols (no words) ---- */
 .agentgraph { --ag-tree-line: var(--ag-line); }
 .agentgraph[data-ag-scheme="dark"] { --ag-tree-line: #7a685e; } /* the tree's lines read in the dark as in the light */
-.agentgraph .ag-model-mark, .agentgraph .ag-model-pip { pointer-events: none; }
+.agentgraph .ag-model-mark { pointer-events: none; }
 .agentgraph .ag-model-glyph { fill: none; stroke: var(--node-stroke); stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
 .agentgraph .ag-model-glyph * { vector-effect: non-scaling-stroke; }
 .agentgraph .ag-model-glyph .f, .agentgraph .ag-model-glyph .g { fill: var(--node-stroke); }
@@ -1289,18 +1289,14 @@
 .agentgraph .ag-agent:not(.ag-hub) > .ag-spark, .agentgraph .ag-seat-extra > .ag-spark { display: none; }
 .agentgraph .ag-agent:not([data-busy="0"]) .ag-model-mark .ag-model-glyph, .agentgraph .ag-seat-extra .ag-model-mark .ag-model-glyph { stroke: var(--ag-busy-ink); }
 .agentgraph .ag-agent:not([data-busy="0"]) .ag-model-mark .ag-model-glyph :is(.f, .g), .agentgraph .ag-seat-extra .ag-model-mark .ag-model-glyph :is(.f, .g) { fill: var(--ag-busy-ink); }
-/* With a live zone the zone mark holds the centre (the model's badge sits on the rim); a small seat keeps its model in the centre instead. */
-.agentgraph .ag-agent[data-zone]:not(.ag-hub):not(.ag-seat-node) > .ag-model-mark { display: none; }
-.agentgraph .ag-agent.ag-seat-node[data-zone] > .ag-zone-mark { display: none; }
-.agentgraph .ag-pip-disc { fill: var(--ag-paper); stroke: var(--ag-busy-stroke); stroke-width: 1.2; }
-.agentgraph .ag-model-pip .ag-model-glyph { stroke: var(--ag-work); stroke-width: 1.1; }
-.agentgraph .ag-model-pip .ag-model-glyph :is(.f, .g) { fill: var(--ag-work); }
+/* Busy, a smaller planet's centre is its tool's glyph (the zone mark); idle, its model's symbol. */
+.agentgraph .ag-agent[data-mark="zone"] > .ag-model-mark { display: none; }
+.agentgraph .ag-agent:not([data-mark="zone"]):not(.ag-hub) > .ag-zone-mark { display: none; }
+.agentgraph .ag-seat-extra .ag-model-mark { display: none; }
+.agentgraph .ag-sidemoon:not([data-busy="1"]) > .ag-zone-mark, .agentgraph .ag-sidemoon[data-busy="1"] > .ag-model-mark { display: none; }
+.agentgraph .ag-sidemoon .ag-zone-mark .ag-live-glyph { stroke: var(--ag-busy-ink); }
 .agentgraph .ag-sidemoon .ag-model-glyph { stroke: var(--ag-node-stroke); }
 .agentgraph .ag-sidemoon .ag-model-glyph :is(.f, .g) { fill: var(--ag-node-stroke); }
 .agentgraph .ag-sidemoon[data-busy="1"] .ag-model-glyph { stroke: var(--ag-busy-ink); }
 .agentgraph .ag-sidemoon[data-busy="1"] .ag-model-glyph :is(.f, .g) { fill: var(--ag-busy-ink); }
 .agentgraph .ag-sidemoon[data-under-name="1"] .ag-model-mark { opacity: .3; }
-.agentgraph .ag-worker-trail .ag-live-dot { cursor: default; }
-.agentgraph .ag-worker-trail .ag-live-ring { stroke-width: .9; }
-.agentgraph .ag-worker-trail .ag-live-glyph { stroke: var(--ag-z); stroke-width: .9; }
-.agentgraph[data-ag-view="3d"] .ag-worker-trail { display: none; }

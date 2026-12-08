@@ -293,13 +293,15 @@
       return intrusion(points, shapes.map(s => ({ ...s, r: s.r + margin, label: s.label && { left: s.label.left - margin, right: s.label.right + margin, top: s.label.top - margin, bottom: s.label.bottom + margin, width: s.label.width } })), [from, to]).worst > 0;
     }
     function assertLoopShapes(root) {
-      assert(!root.querySelector('rect'), 'network contains a box');
+      // (A planet's centre glyph, its tool's or its model's, is drawn with paths and boxes of its own: it is not an edge.)
+      const glyphless = selector => [...root.querySelectorAll(selector)].filter(shape => !shape.closest('.ag-zone-mark, .ag-model-mark'));
+      assert(!glyphless('rect').length, 'network contains a box');
       const shapes = agentShapes(root);
       // An ordinary edge is straight unless its straight chord would cross a third agent (Build 5: then it bends round it).
       const bent = shape => { const pair = (shape.dataset.edge || shape.dataset.overlayOf)?.split('->'); return !!pair && chordBlocked(root, pair[0], pair[1], 3, shapes); };
       // A loop's own click band (rule B) is the loop's shape again, invisible.
       const band = shape => shape.classList.contains('ag-line-hit') && !!shape.closest('[data-loop-id], [data-work-loop-id]') && getComputedStyle(shape).stroke.replace(/\s/g, '').match(/^(transparent|rgba\(0,0,0,0\))$/);
-      root.querySelectorAll('path, ellipse').forEach(shape => assert(shape.hasAttribute('data-loop') || shape.hasAttribute('data-work-loop') || band(shape) || bent(shape), 'curved edge is not a loop'));
+      glyphless('path, ellipse').forEach(shape => assert(shape.hasAttribute('data-loop') || shape.hasAttribute('data-work-loop') || band(shape) || bent(shape), 'curved edge is not a loop'));
       root.querySelectorAll('[data-edge]').forEach(edge => assert(edge.tagName.toLowerCase() === 'line' || bent(edge), 'ordinary edge is not straight'));
     }
     function assertLoopCorridors(root, data = loopFixture()) {
@@ -12728,50 +12730,56 @@
         assert(moon && moon.dataset.provider === 'openai' && inside(markBox(moon), markBox(root.querySelector('.ag-side-core')), 1), 'the side chat has no model symbol: ' + moon?.dataset.provider);
       });
     });
-    await test('model marks 2: a busy worker keeps its tool symbol in the centre, a round model badge on its rim and up to four tiny round action symbols (a red ring for a failed one, a title for each, no words); no name meets a symbol, at 1400, 440, 360 and 300 px; hidden in 3D', async () => {
+    await test('model marks 2: a busy smaller planet always shows one crisp glyph in its centre (every tool zone, thinking, and "at work" when no zone is known: never a plain dot), the model symbol when idle; nothing is added outside the planet; no name meets a planet at 1400, 440, 360 and 300 px', async () => {
       const data = workerFixture(), problems = [];
-      const recent = [{ zone: 'terminal', tool: 'shell', target: 'a made-up command', status: 'completed', seconds: 1.2 }, { zone: 'files', tool: 'edit', target: 'made-up.txt', status: 'error', seconds: .4 }, { zone: 'search', tool: 'grep', target: 'needle', status: 'completed', seconds: .1 }, { zone: 'web', tool: 'webfetch', target: 'example.test', status: 'completed', seconds: 2 }, { zone: 'tools', tool: 'extra', target: '', status: 'completed', seconds: 1 }];
       const by = name => data.agents.find(item => item.name === name);
       by('impl-openai').model = 'openai/gpt-5'; by('impl-claude').model = 'claude-sonnet'; by('impl-hard').model = 'gemini-flash';
-      by('impl-openai').activity.recent = recent; by('impl-claude').activity.recent = recent.slice(0, 2); by('impl-hard').activity.recent = [];
-      await using(data, async root => {
-        const danger = (() => { const probe = document.createElement('i'); probe.style.color = getComputedStyle(root).getPropertyValue('--ag-danger'); root.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value; })();
+      by('impl-hard').activity = null;
+      by('reviewer').model = 'claude-haiku';
+      await using(data, async (root, app) => {
         for (const width of [1400, 440, 360, 300]) {
           await resizeTo(root, width, 760); await settled(); await sleep(250); await settled();
           const label = width + ' px';
-          for (const [name, provider, dots] of [['impl-openai', 'openai', 4], ['impl-claude', 'claude', 2], ['impl-hard', 'gemini', 0]]) {
-            const node = nodeOf(root, name), core = markBox(node.querySelector('.ag-core')), zone = node.querySelector(':scope > .ag-zone-mark'), pip = node.querySelector(':scope > .ag-model-pip'), trail = node.querySelector(':scope > .ag-worker-trail');
-            if (!zone || !pip) { problems.push(label + ' ' + name + ': no tool symbol or model badge'); continue; }
-            if (pip.dataset.provider !== provider) problems.push(label + ' ' + name + ': badge is ' + pip.dataset.provider);
-            if (getComputedStyle(node.querySelector(':scope > .ag-model-mark')).display !== 'none') problems.push(label + ' ' + name + ': the model mark also shows in the centre');
-            const rim = markBox(pip), centre = { x: (rim.left + rim.right) / 2, y: (rim.top + rim.bottom) / 2 }, middle = { x: (core.left + core.right) / 2, y: (core.top + core.bottom) / 2 }, radius = core.width / 2;
-            if (Math.abs(Math.hypot(centre.x - middle.x, centre.y - middle.y) - radius) > 2 + radius * .1 || rim.width > core.width * .5 || rim.width < core.width * .18) problems.push(label + ' ' + name + ': the badge is not a small one on the rim (' + Math.round(rim.width) + ' of ' + Math.round(core.width) + ')');
-            if (pip.querySelector('text') || zone.querySelector('text') || (trail && trail.querySelector('text'))) problems.push(label + ' ' + name + ': a symbol has text');
-            if (dots === 0) { if (trail) problems.push(label + ' ' + name + ': a trail with no actions'); continue; }
-            const ring = trail && [...trail.querySelectorAll('.ag-live-dot')];
-            if (!ring || ring.length !== dots) { problems.push(label + ' ' + name + ': ' + (ring ? ring.length : 'no') + ' action symbols, not ' + dots); continue; }
-            if (!ring.every(dot => dot.querySelector('title')?.textContent && dot.querySelector('.ag-live-ring') && dot.querySelector('.ag-live-glyph'))) problems.push(label + ' ' + name + ': an action symbol has no ring, glyph or title');
-            const failed = ring.find(dot => dot.dataset.status === 'error');
-            if (failed && getComputedStyle(failed.querySelector('.ag-live-ring')).stroke !== danger) problems.push(label + ' ' + name + ': a failed action has no red ring');
-            const dotBoxes = ring.map(markBox);
-            if (dotBoxes.some(item => item.width > core.width * .3)) problems.push(label + ' ' + name + ': an action symbol is large (' + Math.round(Math.max(...dotBoxes.map(item => item.width))) + ' of ' + Math.round(core.width) + ')');
-            if (dotBoxes.some(item => meet(item, core))) problems.push(label + ' ' + name + ': the action symbols touch their planet');
-            for (const other of root.querySelectorAll('.ag-agent-name[data-shown="1"]')) { const text = markBox(other); if (dotBoxes.some(item => meet(item, text))) problems.push(label + ' ' + name + ': a name (' + other.textContent + ') covers an action symbol'); }
+          for (const name of ['impl-openai', 'impl-claude', 'impl-hard', 'reviewer']) {
+            const node = nodeOf(root, name), busy = name !== 'reviewer', core = markBox(node.querySelector('.ag-core'));
+            const zone = node.querySelector(':scope > .ag-zone-mark'), model = node.querySelector(':scope > .ag-model-mark');
+            const shown = busy ? zone : model, hidden = busy ? model : zone;
+            if (!shown || !(markBox(shown).width > 0)) { problems.push(label + ' ' + name + ': no centred glyph' + (busy ? ' while busy' : ' while idle')); continue; }
+            if (hidden && markBox(hidden).width > 0) problems.push(label + ' ' + name + ': two glyphs are drawn');
+            if (getComputedStyle(node.querySelector('.ag-spark')).display !== 'none') problems.push(label + ' ' + name + ': a plain dot is drawn');
+            const glyph = markBox(shown);
+            if (!inside(glyph, core, 1) || Math.abs((glyph.left + glyph.right) / 2 - (core.left + core.right) / 2) > 2 || Math.abs((glyph.top + glyph.bottom) / 2 - (core.top + core.bottom) / 2) > 2) problems.push(label + ' ' + name + ': the glyph is not centred inside its planet');
+            if (busy && name === 'impl-hard' && zone.dataset.zone !== 'working') problems.push(label + ' impl-hard: no "at work" glyph without a zone (' + zone.dataset.zone + ')');
+            if (busy && name !== 'impl-hard' && zone.dataset.zone !== node.dataset.zone) problems.push(label + ' ' + name + ': the glyph is not the zone\'s');
+            if (shown.querySelector('text')) problems.push(label + ' ' + name + ': the glyph has text');
+            // Nothing is added outside the planet: no badge, no row of dots.
+            if (node.querySelector(':scope > .ag-model-pip, :scope > .ag-worker-trail, :scope > .ag-live')) problems.push(label + ' ' + name + ': something extra is drawn outside the planet');
           }
           const names = [...root.querySelectorAll('.ag-agent-name[data-shown="1"]')].map(item => [item.textContent, markBox(item)]);
           names.forEach(([a, boxA], i) => names.slice(i + 1).forEach(([b, boxB]) => { if (meet(boxA, boxB)) problems.push(label + ': names ' + a + ' and ' + b + ' overlap'); }));
           [...root.querySelectorAll('.ag-agent')].forEach(node => { const core = markBox(node.querySelector('.ag-core')); names.forEach(([text, boxN]) => { if (text !== node.querySelector('.ag-agent-name').textContent && meet(boxN, { left: core.left + 2, right: core.right - 2, top: core.top + 2, bottom: core.bottom - 2 })) problems.push(label + ': the name ' + text + ' covers the planet ' + node.dataset.agent); }); });
-          assert(!/a made-up command|made-up\.txt|example\.test/.test([...root.querySelectorAll('.ag-drawing text')].map(item => item.textContent).join(' ')), 'a target is drawn as text on the canvas');
         }
-        await resizeTo(root, 1400, 900); await settled();
-        root.querySelector('.ag-viewport').focus({ preventScroll: true }); press(root.querySelector('.ag-viewport'), 'd');
-        for (let i = 0; i < 100 && !(root.dataset.agView === '3d' && root.dataset.agBlend === '1'); i++) await sleep(20);
-        await sleep(400); await settled();
-        const trail = nodeOf(root, 'impl-openai').querySelector(':scope > .ag-worker-trail');
-        if (trail && getComputedStyle(trail).display !== 'none') problems.push('the action symbols show in 3D');
-        const pip = nodeOf(root, 'impl-openai').querySelector(':scope > .ag-model-pip'), core = markBox(nodeOf(root, 'impl-openai').querySelector('.ag-core'));
-        if (!pip || !(markBox(pip).width > 0) || markBox(pip).left < core.left - 8 || markBox(pip).right > core.right + 8) problems.push('the badge is lost or off its planet in 3D');
-      });
+        // The glyph is the same size and weight whatever the zone: every zone, and thinking, drawn in turn.
+        await resizeTo(root, 1100, 760); await settled();
+        const sizes = new Set();
+        for (const zoneName of ['terminal', 'files', 'search', 'web', 'messaging', 'spawn', 'tasks', 'tools', 'thinking']) {
+          by('impl-openai').activity = { kind: zoneName === 'thinking' ? 'reasoning' : 'tool', tool: 'x', time: 995, zone: zoneName, status: 'running', target: 'made-up' };
+          await app.refresh(); await settled();
+          const node = nodeOf(root, 'impl-openai'), mark = node.querySelector(':scope > .ag-zone-mark');
+          if (!mark || mark.dataset.zone !== zoneName || !mark.querySelector('path, circle, rect, ellipse')) { problems.push(zoneName + ': no glyph'); continue; }
+          const glyph = markBox(mark), core = markBox(node.querySelector('.ag-core'));
+          sizes.add(mark.firstElementChild.getAttribute('transform'));
+          if (!inside(glyph, core, 1)) problems.push(zoneName + ': the glyph is outside its planet');
+          const style = getComputedStyle(mark.firstElementChild);
+          if (parseFloat(style.strokeWidth) !== 1.2) problems.push(zoneName + ': stroke ' + style.strokeWidth);
+        }
+        if (sizes.size > 1) problems.push('glyph sizes differ by zone: ' + [...sizes]);
+        // The side chat: its model's symbol idle, the "at work" glyph while it works.
+        const moon = () => root.querySelector('.ag-sidemoon');
+        if (moon()) {
+          if (!(markBox(moon().querySelector('.ag-model-mark')).width > 0) || markBox(moon().querySelector('.ag-zone-mark')).width > 0) problems.push('the idle side chat has no model symbol alone');
+        }
+      }, { motion: 'none' });
       assert(!problems.length, problems.slice(0, 8).join('; '));
     });
     await test('side panel 7: a step picked on the graph opens Steps once; shut by hand with the step still highlighted, a redraw leaves it shut', async () => {

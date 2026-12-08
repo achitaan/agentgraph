@@ -91,6 +91,8 @@
     tasks: [['path', { d: 'm2.5 3.8 1.2 1.2 2.1-2.3M2.5 9.3l1.2 1.2 2.1-2.3M8 4.2h4M8 9.7h4' }]],
     tools: [['path', { d: 'M7 1.5 12 4.3v5.4L7 12.5 2 9.7V4.3z' }], ['path', { d: 'M2 4.3 7 7.1l5-2.8M7 7.1v5.4' }]],
     replying: [['path', { d: 'M2 3h10v7H6.6L4 12.5V10H2z' }], ['path', { d: 'M4.5 5.5h5M4.5 7.5h3' }]],
+    // a planet busy with no zone to name (no activity from the back end yet): a loop arrow, "at work"
+    working: [['path', { d: 'M11.5 7a4.5 4.5 0 1 1-1.4-3.3' }], ['path', { d: 'M11.6 1.6v2.8H8.8' }]],
   };
   // The verb of a tool; a tool not listed gets its zone's verb and its own name beside it.
   const LIVE_VERBS = { webfetch: 'fetching', shell: 'running', bash: 'running', execute: 'running', read: 'reading', write: 'writing', edit: 'editing', multiedit: 'editing', patch: 'editing', apply_patch: 'editing', grep: 'searching', glob: 'searching', websearch: 'searching', codesearch: 'searching', question: 'asking', skill: 'loading', subagent: 'starting', task: 'starting' };
@@ -396,28 +398,6 @@
   function modelMarkOf(provider, R, className) {
     const mark = svg('g', { class: className, 'aria-hidden': 'true', 'data-provider': provider });
     mark.append(modelGlyph(provider, R)); return mark;
-  }
-  // A busy worker keeps its model in view as a small round badge on its rim (its zone mark holds the centre).
-  const modelPipR = r => Math.max(4, Math.min(6.5, (Number(r) || 0) * .27));
-  function modelPip(provider, r) {
-    const pr = modelPipR(r), pip = svg('g', { class: 'ag-model-pip', 'aria-hidden': 'true', 'data-provider': provider, transform: 'translate(' + (r * Math.SQRT1_2).toFixed(2) + ' ' + (r * Math.SQRT1_2).toFixed(2) + ')' });
-    pip.append(svg('circle', { class: 'ag-pip-disc', r: pr.toFixed(2) }), modelGlyph(provider, pr * .56)); return pip;
-  }
-  // A busy worker's last actions as a row of tiny round tool symbols (the orchestrator's trail, smaller; no words), above its circle,
-  // or below it when its name is above. Its box (local to the planet) is kept for the names to keep clear of.
-  const WORKER_TRAIL = 4, WORKER_DOT = 3.4, WORKER_GAP = 2.4;
-  function workerTrail(recent, r, below) {
-    const items = recent.slice(0, WORKER_TRAIL), sizes = items.map((_, i) => WORKER_DOT - i * .4);
-    const width = sizes.reduce((sum, size) => sum + 2 * size, 0) + WORKER_GAP * (items.length - 1), mid = below ? r + 5 + WORKER_DOT : -(r + 5 + WORKER_DOT);
-    const group = svg('g', { class: 'ag-worker-trail', 'aria-hidden': 'false' });
-    let x = -width / 2;
-    items.forEach((item, i) => {
-      const size = sizes[i], dot = svg('g', { class: 'ag-live-dot', 'data-zone': item.zone, 'data-status': item.status, transform: 'translate(' + (x + size).toFixed(2) + ' ' + mid.toFixed(2) + ')' });
-      dot.append(svg('circle', { class: 'ag-live-ring', r: size.toFixed(2) }), liveGlyph(item.zone, size * 1.3, true), svg('title', {}, liveTitle(item)));
-      group.append(dot); x += 2 * size + WORKER_GAP;
-    });
-    group.dataset.boxL = String(-width / 2 - 1); group.dataset.boxR = String(width / 2 + 1); group.dataset.boxT = String(mid - WORKER_DOT - 1); group.dataset.boxB = String(mid + WORKER_DOT + 1);
-    return group;
   }
   // ---- end model marks ----
   // What the database confirms about a step (WEB_API.md `nodes[].liveness`), against the status the graph reports. Only
@@ -2001,11 +1981,8 @@
           }
           item.senateSeat = extra;
           const agent = shownAgents.get(extra.agent), session = senateSessions(agent)[extra.slot] || null, name = agent ? fullName(agent) : extra.agent;
-          const provider = modelProvider(session?.model || modelOfAgent(agent));
-          if (item.querySelector(':scope > .ag-model-mark')?.dataset.provider !== provider || item.querySelector(':scope > .ag-model-mark')?.dataset.r !== String(senate.r)) {
-            item.querySelector(':scope > .ag-model-mark')?.remove();
-            const mark = modelMarkOf(provider, modelMarkR(senate.r), 'ag-model-mark'); mark.dataset.r = String(senate.r); item.querySelector('.ag-spark').after(mark);
-          }
+          // (every further session's seat is at work: its centre shows the "at work" glyph)
+          if (!item.querySelector(':scope > .ag-zone-mark')) { const mark = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': 'working' }); mark.append(liveGlyph('working', zoneMarkSize(senate.r), true)); item.querySelector('.ag-spark').after(mark); }
           const said = name + (session?.title ? ' · ' + text(session.title) : '');
           item.dataset.seatSession = session?.id || ''; item.dataset.group = agent?.group || 'council';
           item.querySelector('title').textContent = said; item.setAttribute('aria-label', said + ', working');
@@ -2034,7 +2011,7 @@
         const k = r / senate.r;
         item.querySelector('.ag-core').setAttribute('r', r.toFixed(2));
         item.querySelector('.ag-spark').setAttribute('r', (seatSpark(senate.r) * k).toFixed(2));
-        const seatMark = item.querySelector(':scope > .ag-model-mark');
+        const seatMark = item.querySelector(':scope > .ag-zone-mark');
         if (seatMark) { if (Math.abs(k - 1) > .005) seatMark.setAttribute('transform', 'scale(' + k.toFixed(3) + ')'); else seatMark.removeAttribute('transform'); }
         item.querySelector('.ag-halo').setAttribute('r', (in3d ? Math.max(seatHalo(r), MOON_PICK / ((camera.scale || 1) * s)) : seatHalo(r)).toFixed(2));
       });
@@ -2310,12 +2287,7 @@
       // What lies over the canvas (the figures on top, the controls) is an obstacle to an implementer's name as the chip is.
       const kk = camera.scale || 1, over = viewport.clientWidth > 0 ? coverRects().map(c => ({ left: (c.left - 4 - camera.x) / kk, right: (c.right + 4 - camera.x) / kk, top: (c.top - 4 - camera.y) / kk, bottom: (c.bottom + 4 - camera.y) / kk })) : [];
       items.forEach(item => { if (things.find(t => t.id === item.id)?.node.dataset.iloop) item.avoid = over; });
-      // The tiny action symbols under or over a busy worker are an obstacle to names, as the chip is (not drawn in 3D).
-      const trails = in3d ? [] : things.flatMap(t => {
-        const row = t.node.querySelector(':scope > .ag-worker-trail');
-        return row ? [{ left: t.p.x + Number(row.dataset.boxL), right: t.p.x + Number(row.dataset.boxR), top: t.p.y + Number(row.dataset.boxT), bottom: t.p.y + Number(row.dataset.boxB) }] : [];
-      });
-      const result = placeLabels(items, { now, hold: LABEL_HOLD, gap: LABEL_GAP, depth: in3d, chips: [...chips, ...trails], bounds });
+      const result = placeLabels(items, { now, hold: LABEL_HOLD, gap: LABEL_GAP, depth: in3d, chips, bounds });
       const seen = new Set();
       items.forEach(item => {
         const found = result.places[item.id];
@@ -2408,36 +2380,27 @@
         const zoneMark = node.querySelector(':scope > .ag-zone-mark');
         if (!live || !isHub) { shownLive?.remove(); }  // (the hub's chip is kept, or replaced below, never removed and left out)
         if (!live) delete node.dataset.zone;
-        if (!live || isHub) zoneMark?.remove();
+        // A smaller planet at work always shows one crisp glyph in its centre: the tool's zone, else "at work" (never a plain dot).
+        // Idle, it shows its model's symbol there instead (data-mark says which is drawn).
+        const markZone = isHub || !busy ? '' : live ? live.zone : 'working';
+        if (!markZone) zoneMark?.remove();
         else {
-          node.dataset.zone = live.zone;
-          if (!zoneMark || zoneMark.dataset.zone !== live.zone || zoneMark.dataset.r !== String(p.r)) {
-            const next = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': live.zone, 'data-r': String(p.r) });
-            const glyph = liveGlyph(live.zone, zoneMarkSize(p.r), true); next.append(glyph);
+          if (live) node.dataset.zone = live.zone;
+          if (!zoneMark || zoneMark.dataset.zone !== markZone || zoneMark.dataset.r !== String(p.r)) {
+            const next = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': markZone, 'data-r': String(p.r) });
+            const glyph = liveGlyph(markZone, zoneMarkSize(p.r), true); next.append(glyph);
             if (zoneMark) zoneMark.replaceWith(next); else node.querySelector('.ag-spark').after(next);
           }
         }
-        // The model as a symbol in the centre (the spark dot gives way to it); busy with a live zone, a badge of it on the rim and the
-        // last actions as tiny symbols (neither on a seat, which is small, nor in a crowded senate).
-        let modelMark = node.querySelector(':scope > .ag-model-mark'), modelPip0 = node.querySelector(':scope > .ag-model-pip'), workerRow = node.querySelector(':scope > .ag-worker-trail');
-        if (isHub) { modelMark?.remove(); modelPip0?.remove(); workerRow?.remove(); }
+        node.dataset.mark = isHub ? '' : markZone ? 'zone' : 'model';
+        if (isHub) delete node.dataset.mark;
+        let modelMark = node.querySelector(':scope > .ag-model-mark');
+        if (isHub) modelMark?.remove();
         else {
           const provider = modelProvider(modelOfAgent(agent));
           if (!modelMark || modelMark.dataset.provider !== provider || modelMark.dataset.r !== String(p.r)) {
             const next = modelMarkOf(provider, modelMarkR(p.r), 'ag-model-mark'); next.dataset.r = String(p.r);
             if (modelMark) modelMark.replaceWith(next); else node.querySelector('.ag-spark').after(next);
-          }
-          const pipped = !!live && !p.seat && !p.crowd;
-          if (!pipped) modelPip0?.remove();
-          else if (!modelPip0 || modelPip0.dataset.provider !== provider || modelPip0.dataset.r !== String(p.r)) {
-            const next = modelPip(provider, p.r); next.dataset.r = String(p.r);
-            if (modelPip0) modelPip0.replaceWith(next); else node.append(next);
-          }
-          const below = !!p.parent && p.dy < -1, trailed = pipped && live.recent.length > 0;
-          if (!trailed) workerRow?.remove();
-          else {
-            const stamp = JSON.stringify([live.recent, p.r, below]);
-            if (!workerRow || workerRow.dataset.stamp !== stamp) { const next = workerTrail(live.recent, p.r, below); next.dataset.stamp = stamp; if (workerRow) workerRow.replaceWith(next); else node.append(next); }
           }
         }
         if (live && isHub) {
@@ -7313,6 +7276,7 @@
         node.querySelector(':scope > .ag-model-mark')?.remove();
         node.querySelector('.ag-side-sphere').after(modelMarkOf(provider, SIDE_R * .45, 'ag-model-mark'));
       }
+      if (!node.querySelector(':scope > .ag-zone-mark')) { const at = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': 'working' }); at.append(liveGlyph('working', SIDE_R * .9, true)); node.querySelector('.ag-side-sphere').after(at); }
       node.dataset.busy = info.busy ? '1' : '0'; node.dataset.selected = String(selected?.type === 'sidechat'); node.setAttribute('aria-pressed', String(selected?.type === 'sidechat'));
       const reach = (Number(hub.r) || 29) + SIDE_GAP, a = side.angle, in3d = !!(orbit.shown && orbit.view);
       let x = hub.x + reach * Math.cos(a), y = hub.y + reach * Math.sin(a), scale = 1, depth = 1, z = 0, e = 0;
@@ -9009,8 +8973,6 @@
         const item = node.querySelector(kept);
         if (item) { if (Math.abs(k - 1) > .005) item.setAttribute('transform', 'scale(' + k.toFixed(3) + ')'); else item.removeAttribute('transform'); }
       }
-      const pip = node.querySelector(':scope > .ag-model-pip');
-      if (pip) { const rim = (was * Math.SQRT1_2 * k).toFixed(2); pip.setAttribute('transform', 'translate(' + rim + ' ' + rim + ') scale(' + k.toFixed(3) + ')'); }
       const mark = node.querySelector(':scope > .ag-alert'); if (mark) { mark.setAttribute('cx', -r * .72); mark.setAttribute('cy', -r * .72); }
       const badge = node.querySelector(':scope > .ag-busy-count'), corner = (r + 10) * Math.SQRT1_2;
       if (badge) { badge.setAttribute('x', corner); badge.setAttribute('y', -corner); }
