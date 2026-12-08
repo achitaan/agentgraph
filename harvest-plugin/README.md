@@ -1,0 +1,56 @@
+# Harvest plugin
+
+A tiny OpenCode server plugin that keeps session harvesting running by itself. When a session settles, and once shortly after OpenCode starts, it runs
+
+```
+agentgraph harvest --quiet --plugin-tick
+```
+
+in the background. It adds no model call and no cost, and it never blocks OpenCode.
+
+## What it does
+
+- **Startup catch-up.** About 5 seconds after start it runs one tick, so the heartbeat records `source: "plugin"` straight away and shows that the loop is alive.
+- **Settle triggers.** It watches OpenCode's event stream for `session.idle`, `session.status` with an idle status, `session.updated` carrying an `idle_outcome` or a settled status, `message.updated` with finish `stop`, and the end of an execution (`session.execution.succeeded`, `.interrupted`, `.failed`). Every other event is ignored.
+- **Debounce and throttle.** A burst of events becomes one run, 30 seconds after the first. Runs finish at least 60 seconds apart.
+- **Single flight.** Two runs never overlap. Events that arrive during a run queue at most one follow-up, which starts after the interval.
+- **Hard timeout.** A child that is still running after 30 seconds is killed and the lock is released.
+- **Fail-silent.** A missing or non-executable command, a spawn error, a broken event stream or a bad context is swallowed. Nothing is thrown into OpenCode, and every timer is unref'd, so the plugin never keeps the process alive.
+- **Clean disposal.** `dispose()` aborts the subscription, clears the timers, kills a running child and blocks further runs.
+
+## Liveness proof
+
+`--plugin-tick` tells `agentgraph harvest` that the run came from the plugin, so the heartbeat it writes carries `source: "plugin"`. A recent plugin heartbeat means harvesting is running without anyone typing a command.
+
+## Privacy
+
+The plugin reads only the **type** of each event, plus its status or finish field. It never reads, stores or passes on message text, tool output or file contents. The child gets no arguments except `harvest --quiet --plugin-tick` and the optional `--home` and `--db` paths below.
+
+## Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `AGENTGRAPH_HARVEST=off` (or `0`, `false`) | on | Disables the plugin completely: no subscription, no spawn |
+| `options.enabled` | `true` | `false` disables it the same way |
+| `options.bin` | none | Absolute path of the `agentgraph` command; a relative path is ignored |
+| `AGENTGRAPH_BIN` | none | Used when `options.bin` is not set |
+| (default command) | `~/.config/opencode/orchestration/bin/agentgraph` | Used when neither is set |
+| `options.startupDelayMs` | `5000` | Delay of the startup tick; `0` runs at once; `null` or `false` skips it |
+| `options.debounceMs` | `30000` | Window that coalesces a burst of settle events |
+| `options.minIntervalMs` | `60000` | Minimum time between the end of one run and the start of the next |
+| `options.timeoutMs` | `30000` | A child still running after this is killed |
+| `options.home` | none | Passed as `--home <path>` |
+| `options.db` | none | Passed as `--db <path>` |
+| `options.spawn` | `child_process.spawn` | For tests: a stand-in for spawn |
+
+## Install
+
+Add the folder to OpenCode's plugin list, the same way as the other plugins in this repository (`mode-plugin/`, `rollover-plugin/`). The plugin has no dependencies beyond Node's built-in modules.
+
+## Test
+
+```
+node harvest-plugin/test.js
+```
+
+It uses a fake event stream and a fake spawn: no Python, no database, no network.
