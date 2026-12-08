@@ -477,6 +477,14 @@ ones it uses: `implementer` has `engineering-delivery`, `code-assurance`, `supab
 `research-software-engineering` and `ml-experiment-standards`. They load with the Skill tool, as
 `agentgraph-panel:<name>`.
 
+**Project interview.** A tenth skill, `project-interview`, is for the main chat (the Chief of Staff) and its routing text
+tells it to run it before any new project or non-trivial task. It scores how much of the idea is still on a whim (0 to 3),
+reads the repo for the facts it can check, then asks rounds of 4 to 6 numbered questions with a bold recommended default
+across the design tree (intent and demo, the v1 cut line, UX and anti-preferences, data and integrations, constraints
+and privacy, the verification bar), asking more the more it is a whim. It ends in a frozen Project Breakdown (objective,
+must-haves, out of scope, decisions, constraints, done when) that the task breakdown starts from. It is skipped for tiny
+mechanical edits, in Auto mode, or when you say not to ask, and you can end it any time with "enough, build it".
+
 ## For developers
 
 `hooks/graph.ts` is the graph's pure core: types, ops, undo and hit-testing, with no imports. The canvas

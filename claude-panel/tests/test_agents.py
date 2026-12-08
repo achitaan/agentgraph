@@ -142,3 +142,16 @@ def test_the_council_and_its_seats_argue_adversarially_instead_of_agreeing_polit
         assert "load-bearing assumptions" in seat_text and "failure mode designed to kill it" in seat_text
         assert "Concede a point only when an actual refutation kills it, and name the exact proof or evidence" in seat_text
         assert "Never cave to the majority without concrete counter-evidence or a stronger proof" in seat_text
+
+
+def test_the_project_interview_skill_ships_and_the_chief_of_staff_is_told_to_run_it() -> None:
+    root = AGENTS.parent
+    skill = (root / "skills" / "project-interview" / "SKILL.md").read_text(encoding="utf-8")
+    head = skill.split("\n---\n")[0]
+    assert head.startswith("---\n") and "name: project-interview" in head and "description:" in head
+    for part in ("Step 1", "Step 2", "Step 3", "Step 4", "Project Breakdown", "enough"):
+        assert part in skill
+    routing = (root / "hooks" / "register.tsx").read_text(encoding="utf-8")
+    assert "agentgraph-panel:project-interview" in routing
+    assert "Pre-task interview" in routing
+    assert "project-interview" in (root / "README.md").read_text(encoding="utf-8")
