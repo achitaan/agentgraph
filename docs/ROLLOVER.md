@@ -20,7 +20,7 @@ no model writes it. The lane keeps its session id and carries on with the next s
    more; an old `rollover.json` that still has it loads, the key is ignored and one log line says so. OpenCode then asks the plugin for the
    summary; the plugin runs
    `agentgraph handoff build --newer-than <the later of the last rollover and the first request>`, which prints the lane's first
-   user message, the work folder, the files changed, the task-graph node if there is one, and the lane's notes word for word.
+   user message, the work folder, the files changed, the task-graph node (with its check command and reserved pointer block of pinned input artifacts and writer output path) if there is one, and the lane's notes word for word.
    OpenCode uses that text and makes no model call. The lane continues in the same run.
 
    **Why ask late and roll at once.** A lane reads in steps of about 25,000 tokens, one module each. Measured per-step contexts (k tokens):
