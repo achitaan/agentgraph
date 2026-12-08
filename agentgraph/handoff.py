@@ -21,7 +21,8 @@ The first user message is read from the session database read-only and goes into
 this module, and no log line, carries message text.
 
 **Size.** `build` stays under `--limit` characters (default 24,000). The task keeps its room first (up to 6,000
-characters), then the code-written parts and the notes share the rest. Notes over their room keep their head and their
+characters), then the task-graph node with its pointer block (`agentgraph.brief`: at most half of what the task leaves), then the notes,
+then the other code-written parts share the rest. Notes over their room keep their head and their
 last 2,000 characters (where the next step is) and lose the middle, with a mark.
 """
 from __future__ import annotations
@@ -392,6 +393,12 @@ def changed_files(directory: Path, since_ms: float | None = None) -> list[str] |
 
 def graph_node(directory: Path, session: str) -> dict | None:
     """The task-graph node whose `session` is this one, from `<dir>/.opencode/graph/*.json`."""
+    found = _graph_and_node(directory, session)
+    return found[1] if found else None
+
+
+def _graph_and_node(directory: Path, session: str) -> tuple[dict, dict] | None:
+    """(the graph, the node whose `session` is this one with the graph's `task`), or None."""
     folder = Path(directory) / ".opencode" / "graph"
     try:
         files = sorted(folder.glob("*.json"))
@@ -404,7 +411,7 @@ def graph_node(directory: Path, session: str) -> dict | None:
             continue
         for node in graph.get("nodes", []) if isinstance(graph, dict) else []:
             if isinstance(node, dict) and node.get("session") == session:
-                return {**node, "task": graph.get("task") or file.stem}
+                return graph, {**node, "task": graph.get("task") or file.stem}
     return None
 
 
@@ -412,7 +419,11 @@ def _inside(name: str, scope: list) -> bool:
     return any(isinstance(s, str) and s and (name == s.rstrip("/") or name.startswith(s.rstrip("/") + "/")) for s in scope)
 
 
-def _node_text(node: dict) -> str:
+def _node_text(node: dict, graph: dict | None = None, work: Path | None = None, size: int | None = None) -> str:
+    """The node as the lane was given it, then its check command and the pointer block (`brief.render`: the block a fresh dispatch carries,
+    with the input pins frozen for the active attempt when its run has them). Within `size` the pointer block keeps its room and the goal
+    and criteria are cut first."""
+    from . import brief
     lines = [f"Task graph `{node['task']}`, node `{node.get('id', '?')}` ({node.get('type', '?')}, agent {node.get('agent', '?')}, "
              f"status {node.get('status', '?')}, attempt {node.get('attempts', '?')})."]
     for label, key in (("Goal", "goal"), ("Done when", "done_when")):
@@ -420,7 +431,16 @@ def _node_text(node: dict) -> str:
             lines.append(f"{label}: {node[key]}")
     scope = node.get("scope")
     lines.append("Scope (files it may write): " + (", ".join(str(s) for s in scope) if isinstance(scope, list) and scope else "none, read-only"))
-    return "\n".join(lines)
+    if isinstance(node.get("check"), str) and node["check"].strip():
+        lines.append(f"Check (the controller runs it after each turn; frozen once dispatched): {node['check']}")
+    head = "\n".join(lines)
+    pins = brief.frozen_pins(work, node.get("task"), node) if work is not None else None
+    block = brief.render(graph if isinstance(graph, dict) else {"nodes": [node]}, node, project=work, pins=pins)
+    if size is not None and len(head) + len(block) + 2 > size:
+        if len(block) + 2 + 40 > size:
+            return cut_middle(head + "\n\n" + block, size)
+        head = cut_middle(head, size - len(block) - 2)
+    return head + "\n\n" + block
 
 
 def _files_text(names, scope) -> str:
@@ -480,7 +500,8 @@ def build(session: str, directory=None, *, db_path=None, notes_dir=None, limit: 
     task = task.strip()
     if not task:
         return NO_TASK_EXIT, ""
-    node = graph_node(work, session)
+    found = _graph_and_node(work, session)
+    graph, node = found if found else (None, None)
     try:
         names = changed_files(work, started)
     except GitTimeout:
@@ -491,11 +512,16 @@ def build(session: str, directory=None, *, db_path=None, notes_dir=None, limit: 
     room = max(0, limit - len(head) - 40)
     task_title = "The task as the lane was given it"
     task_block = f"## {task_title}\n\n" + cut_middle(task, min(task_chars, max(200, room // 2))) + "\n"   # reserved before the notes
+    node_title = "Task graph node"
+    node_block = ""
+    if node:  # reserved before the notes too: the node's pointer block is never dropped for them (at most half of what the task leaves)
+        node_head = f"## {node_title}\n\n"
+        node_block = node_head + _node_text(node, graph, work, max(40, (room - len(task_block)) // 2 - len(node_head) - 2)) + "\n"
     notes_head = "## Notes written by the lane (word for word)\n\n"
-    notes_part = notes_head + cut_notes(notes, room - len(task_block) - len(notes_head) - 4) + "\n"
-    left = room - len(task_block) - len(notes_part) - 2
+    notes_part = notes_head + cut_notes(notes, room - len(task_block) - len(node_block) - len(notes_head) - 4) + "\n"
+    left = room - len(task_block) - len(node_block) - len(notes_part) - 2
     sections = [("Work folder", str(work)),
-                ("Task graph node", _node_text(node) if node else None),
+                (node_title, None),
                 (task_title, None),
                 ("Last evidence on the node", cut_middle(str(node["evidence"]).strip(), EVIDENCE_CHARS) if node and node.get("evidence") else None),
                 ("Files changed in the work tree", _files_text(names, node.get("scope") if node else None))]
@@ -503,6 +529,10 @@ def build(session: str, directory=None, *, db_path=None, notes_dir=None, limit: 
     for title, body in sections:  # in order of importance: what is left after the task and the notes goes to the first ones
         if title == task_title:
             parts.append(task_block)
+            continue
+        if title == node_title:
+            if node_block:
+                parts.append(node_block)
             continue
         if body is None:
             continue

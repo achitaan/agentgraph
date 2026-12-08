@@ -46,6 +46,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import brief as briefs
 from . import graphedit, hosts, looprun, osproc, outputs, paths, transitions
 
 DEFAULT_ATTEMPTS = 3
@@ -385,14 +386,32 @@ def _flow_id(task: str, node: str) -> str:
     return ("node-" + re.sub(r"[^A-Za-z0-9_.-]+", "-", f"{task}-{node}"))[:80].rstrip("-.")
 
 
-def _goal(raw: dict, node: dict, brief: str | None) -> str:
+def _fit(text: str, size: int) -> str:
+    """`text` in at most `size` characters: the head and the end stay, the middle goes with a mark."""
+    if len(text) <= size:
+        return text
+    mark = f"\n[... cut here to fit the goal limit of {looprun.GOAL_LIMIT} characters ...]\n"
+    room = max(0, size - len(mark))
+    head = room * 2 // 3
+    return text[:head] + mark + text[len(text) - (room - head):] if room else text[:size]
+
+
+def _goal(raw: dict, node: dict, brief: str | None, project=None, pins: list | None = None) -> str:
+    """What the worker is sent as the goal: the task, its part, the criteria and the write scope, the pointer block (brief.render, the same
+    block a rollover carries) and the brief. The pointer block keeps its room; the rest is cut in the middle to keep the whole within the
+    loop's goal limit."""
     scope = node.get("scope") or []
     lines = [f"Task: {raw.get('goal', '')}".rstrip(), f"Your part (node {node.get('id')}): {node.get('goal', '')}",
              f"Done when: {node.get('done_when', '')}",
              "Files you may change: " + (", ".join(scope) if scope else "none (read only)")]
-    if brief:
-        lines += ["", "Brief:", brief.strip()]
-    return "\n".join(lines)
+    head = "\n".join(lines)
+    block = briefs.render(raw, node, project=project, pins=pins)
+    tail = "\n\nBrief:\n" + brief.strip() if brief else ""
+    room = looprun.GOAL_LIMIT - len(block) - 2
+    if len(head) + len(tail) > room:
+        head = _fit(head, max(room // 2, room - len(tail)))
+        tail = _fit(tail, room - len(head))
+    return head + "\n\n" + block + tail
 
 
 def _read_brief(name) -> str | None:
@@ -446,7 +465,11 @@ def run(task: str, node_id: str, *, directory=None, check=None, verify=None, att
         raise NodeRefused(f"the verifier must be a different agent from the worker ({worker})")
     if verifier and not AGENT.fullmatch(verifier):
         raise NodeRefused(f"{verifier!r} is not an agent name")
-    text = _goal(raw, node, _read_brief(brief))
+    pins = briefs.resolve_pins(raw, node)  # frozen for this attempt in definition.json: a rollover keeps them
+    refusal = briefs.dispatch_refusal(raw, node, pins, project)
+    if refusal:
+        raise NodeRefused(refusal)
+    text = _goal(raw, node, _read_brief(brief), project, pins)
     flow = _flow_id(task, node_id)
     # the controller is given what is left of the budget, not the whole of it
     limits = {"attempts": plan["attempts_left"], "attempt_seconds": attempt_seconds if attempt_seconds is not None else DEFAULT_ATTEMPT_SECONDS,
@@ -469,7 +492,7 @@ def run(task: str, node_id: str, *, directory=None, check=None, verify=None, att
     retry = node.get("status", "pending") != "pending"  # the graph wants a retry to count as an attempt from the start
     definition = {"version": looprun.VERSION, "run": run_id, "created": now, "flow": flow, "path": loop_path, "structure": "", "settings": settings,
                   "steps": steps, "steps_sha256": looprun.steps_hash(steps), "goal": text, "workdir": str(project), "project": str(project),
-                  "executor": executor_spec, "trial": False, "settings_sha256": hashlib.sha256(looprun._json(settings)).hexdigest(),
+                  "executor": executor_spec, "trial": False, "settings_sha256": hashlib.sha256(looprun._json(settings)).hexdigest(), "pins": pins,
                   "node": {"task": task, "node": node_id, "graph": str(path), "before": before, "retry": retry, "scope": list(node.get("scope") or []),
                            "check_sha256": _sha(command), "spent_before": plan["spent"], "unpriced_before": plan["unpriced"]}}
     try:
@@ -484,7 +507,7 @@ def run(task: str, node_id: str, *, directory=None, check=None, verify=None, att
         extra = {"loop_run": run_id, "check": command, "started": now, "ended": _DROP, "failure_kind": _DROP,
                  "budget": plan["budget"], **({"verify": verifier} if verifier else {})}
         _edit(path, node_id, {"status": "running", "attempts": str(before + retry), "stalled": False, "note": f"loop run {run_id}", "session": ""}, extra,
-              guard=lambda current, item: _plan(current, item, project, **given), amendment=plan["amendment"])
+              guard=lambda current, item: _guard(current, item, project, given, pins), amendment=plan["amendment"])
     except BaseException as exc:
         shutil.rmtree(folder, ignore_errors=True)  # nothing ran: the folder was never the node's run
         if isinstance(exc, (graphedit.Refused, outputs.OutputError)):
@@ -502,6 +525,17 @@ def run(task: str, node_id: str, *, directory=None, check=None, verify=None, att
     finally:
         log.close()
     return run_id, ""
+
+
+def _guard(raw: dict, node: dict, project: Path, given: dict, pins: list) -> None:
+    """Under the graph's lock, before the node is claimed: the plan still holds, and the inputs still resolve to the pins this attempt froze
+    (a producer that moved on meanwhile would leave the run on a revision the graph no longer means)."""
+    _plan(raw, node, project, **given)
+    if briefs.resolve_pins(raw, node) != pins:
+        raise NodeRefused(f"node {node.get('id')}'s inputs changed while the run was being started: run it again")
+    refusal = briefs.dispatch_refusal(raw, node, pins, project)
+    if refusal:
+        raise NodeRefused(refusal)
 
 
 def _snapshot(project: Path) -> tuple[dict, bool]:
