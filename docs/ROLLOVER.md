@@ -44,10 +44,15 @@ no model writes it. The lane keeps its session id and carries on with the next s
    task ends instead of 80,000 tokens later, in the middle of the next. Below `boundary_min` nothing happens, so a small chat is never
    compacted for a marker (notes written at 30,000 tokens that still cover the context at 35,000 roll then; notes that fall more than
    `notes_gap` behind do not, and the lane would have to write new ones). The notes must be written after the lane's previous step and after
-   the last rollover, so an old marker never rolls a lane twice. The summary is the usual `handoff build` text (task, node with its pointer
+   the last rollover, and notes that hold nothing but marker lines never trigger it (`handoff build` would answer exit 3 and a model summary would be paid for).
+   **An old marker never rolls a lane twice.** The plugin never edits the lane's notes (a write could race the lane's own). Instead it
+   keeps, in the session's state file, a hash of the notes up to and including the last marker line of the notes that rolled the lane
+   (`rolledMark`, saved only when the compaction ended well, so a failed one leaves the marker armed). Notes that only get text added below
+   that marker hash the same and do not roll the lane again; a new marker appended later, or notes rewritten before it, hash differently and do.
+   The marker line stays in the notes file and `build` leaves it out of each summary. The summary is the usual `handoff build` text (task, node with its pointer
    block, notes), and `build` leaves the marker line out of it (the marker is a signal, not content; notes that hold only the marker are exit 3).
    Notes without a marker follow `ask_at` exactly as before. Lanes only: a root chat in `chat_agents` ignores the marker. `boundary_min: 0`
-   turns it off. The lane is told to write the marker by its brief or prompt; the plugin never asks for it (it asks for notes only at `ask_at`).
+   turns it off; any other value must be 20,000 or more (a value from 1 to 19,999, or not a number, gives the default and a `settings_invalid` line). The lane is told to write the marker by its brief or prompt; the plugin never asks for it (it asks for notes only at `ask_at`).
 5. **Give up** (`hard_at`, default 160,000). If the notes still do not cover the context, the plugin logs why once and goes on asking
    (up to `max_asks`); notes that arrive late are still used. OpenCode's own compaction is the backstop.
 
