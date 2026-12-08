@@ -23,7 +23,7 @@ from typing import NamedTuple
 
 from .contract import (
     EVENT_NAMES, FAILURE_KINDS, GRAPH_LIMITS, GRAPH_STATUSES, MAX_NODE_LIST, NODE_LIST_FIELDS, NODE_STATUSES,
-    NODE_TYPES, VERDICTS, TaskGraph, objective_coverage, shape_advice, validate,
+    NODE_TYPES, VERDICTS, TaskGraph, incident_issues, objective_coverage, shape_advice, validate,
 )
 from .sources import find_graph_dir, graph_files, graph_from_raw, read_graph_text
 from .snapshot_json import flow_steps, hub_names, is_self_loop, load_structure
@@ -265,6 +265,8 @@ def _raw_issues(raw: dict) -> list[str]:
                     issues.append(f"{entry_label} revision must be a positive integer")
         if "attempts" in node and type(node["attempts"]) is not int:
             issues.append(f"{label} attempts must be an integer")
+        if "incident" in node:  # optional: a graph without one is as valid as before
+            issues += incident_issues(node["incident"], label)
         if "stalled" in node and not isinstance(node["stalled"], bool):
             issues.append(f"{label} stalled must be a boolean")
         session = node.get("session")

@@ -991,5 +991,87 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.run_check()[0], 0)
 
 
+class IncidentOnDisk(unittest.TestCase):
+    """An optional `incident` written in a graph file: loaded, checked by `agentgraph check`, kept by `record`."""
+
+    VALID = {"failure_mode": "bad_handoff", "first_node_or_edge": "n0->n1", "detection_point": "n1",
+             "artifact_ref": ".opencode/artifacts/test-task/n0/r1/handoff.md", "suspected_owner": "impl-openai",
+             "confidence": "medium"}
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.project = Path(temporary.name)
+        self.directory = self.project / ".opencode" / "graph"
+        self.directory.mkdir(parents=True)
+        self.home = self.project / "memory"
+
+    def write(self, incident, task="test-task"):
+        data = valid_graph()
+        data["task"] = task
+        node = data["nodes"][0]
+        node.update(attempts=2, tiers=["impl-openai", "impl-claude"], failure_kind="code")
+        if incident is not None:
+            node["incident"] = incident
+        path = self.directory / f"{task}.json"
+        path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+        return path
+
+    def check(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = main(["--dir", str(self.directory), "--no-history"])
+        return result, output.getvalue()
+
+    def test_a_valid_incident_loads_and_passes_check(self):
+        from agentgraph.check import read_graph
+        path = self.write(self.VALID)
+        graph, problems = read_graph(path)
+        self.assertEqual(problems, [])
+        self.assertEqual(graph.nodes[0].incident, self.VALID)
+        result, output = self.check()
+        self.assertEqual(result, 0, output)
+
+    def test_a_graph_without_an_incident_stays_valid_and_loads_none(self):
+        from agentgraph.check import read_graph
+        graph, problems = read_graph(self.write(None))
+        self.assertEqual((problems, graph.nodes[0].incident), ([], None))
+        self.assertEqual(self.check()[0], 0)
+
+    def test_an_invalid_incident_is_a_problem_on_disk(self):
+        for incident, words in (({"failure_mode": "blame-someone"}, "failure_mode must be one of"),
+                                ({"failure_mode": "other", "confidence": "sure"}, "confidence must be one of"),
+                                ({"failure_mode": "other", "who": "me"}, "unknown key"),
+                                ("missed the criterion", "incident must be an object")):
+            with self.subTest(incident=incident):
+                self.write(incident)
+                result, output = self.check()
+                self.assertEqual(result, 1, output)
+                self.assertIn("node 'n1' incident", output)
+                self.assertIn(words, output)
+                self.assertEqual(output.count("incident"), 1, output)  # reported once, not again by the graph rules
+
+    def test_record_keeps_the_incident_in_the_run_and_signals_attribution(self):
+        from agentgraph import ledger
+        self.write(self.VALID)
+        result = ledger.record(self.home, 100.0, self.directory, db_path=self.project / "missing.sqlite")
+        self.assertEqual(result.code, 0, result.notes)
+        run = json.loads((self.home / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(run["nodes"][0]["incident"], {
+            "failure_mode": "bad_handoff", "confidence": "medium", "suspected_owner": "impl-openai",
+            "first_node_or_edge": "n0->n1", "detection_point": "n1"})  # artifact_ref (a path) is not kept
+        attribution = ledger.signals(self.home, 200.0)["attribution"]
+        self.assertEqual(attribution["failure_modes"], {"bad_handoff": 1})
+        self.assertEqual(attribution["by_agent"]["impl-openai"]["failure_modes"], {"bad_handoff": 1})
+        self.assertEqual(attribution["by_agent"]["impl-openai"]["escalated"], 1)
+
+    def test_record_refuses_a_passed_graph_with_an_invalid_incident(self):
+        from agentgraph import ledger
+        self.write({"failure_mode": "nope"})
+        result = ledger.record(self.home, 100.0, self.directory, db_path=self.project / "missing.sqlite")
+        self.assertEqual(result.code, 1)
+        self.assertFalse((self.home / "runs.jsonl").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1001,5 +1001,29 @@ class Wear(unittest.TestCase):
         self.assertIsNone(getattr(snap.root, "wear", None))
 
 
+class IncidentLoading(unittest.TestCase):
+    """`incident` is read from a graph file as it is (an object), else None; the snapshot shows it only when present."""
+
+    def node(self, **extra):
+        return {"id": "n1", "type": "implement", "agent": "impl-openai", "goal": "g", "status": "failed",
+                "done_when": "tests pass", **extra}
+
+    def test_an_object_is_kept_and_anything_else_is_none(self):
+        incident = {"failure_mode": "no_progress_loop", "confidence": "low"}
+        loaded = sources.graph_from_raw({"nodes": [self.node(incident=incident), self.node(), self.node(incident="text"),
+                                                   self.node(incident=["x"])]}, Path("t.json"))
+        self.assertEqual([node.incident for node in loaded.nodes], [incident, None, None, None])
+        self.assertIsNot(loaded.nodes[0].incident, incident)  # a copy, not the decoded object itself
+
+    def test_the_snapshot_lists_incident_only_when_present(self):
+        from agentgraph import snapshot_json
+        loaded = sources.graph_from_raw({"task": "t", "goal": "g", "status": "running", "created": 1, "updated": 2,
+                                         "nodes": [self.node(incident={"failure_mode": "external"}), self.node(id="n2")]},
+                                        Path("t.json"))
+        document = snapshot_json._graph_document(loaded, set(), set())
+        self.assertEqual(document["nodes"][0]["incident"], {"failure_mode": "external"})
+        self.assertNotIn("incident", document["nodes"][1])
+
+
 if __name__ == "__main__":
     unittest.main()

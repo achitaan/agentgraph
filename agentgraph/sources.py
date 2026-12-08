@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import fileio, osfs
 from .contract import Agent, Event, Node, Objective, Session, Snapshot, TaskGraph, POOL, group_of
-from .contract import Artifact, ArtifactInput
+from .contract import Artifact, ArtifactInput, parse_incident
 from .contract import GRAPH_LIMITS, MAX_NODE_LIST
 
 CONFIG_DIR = Path.home() / ".config" / "opencode"
@@ -380,6 +380,7 @@ def _node(raw: dict, over: Counter | None = None) -> Node:
         spent=_opt_num(raw.get("spent")),
         unpriced=_int(raw.get("unpriced"), 0) or None,
         ended=_opt_num(raw.get("ended")),
+        incident=parse_incident(raw.get("incident")),
         artifacts=[Artifact(entry["id"], entry["path"], entry["revision"])
                    for entry in _artifact_entries(_capped(raw, "artifacts", over), ("id", "path"))],
         inputs=[ArtifactInput(entry["from"], entry["artifact"], entry["revision"])
