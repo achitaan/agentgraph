@@ -467,6 +467,84 @@ function ok(name) { n++; console.log("ok " + name); }
     ok("dispose stops the reconnect and keepalive timers: zero spawns afterwards");
   }
 
+
+  // ---- reconnect pauses: capped, and reset by a healthy event ----
+  // a context whose subscribe is `make(callIndex, signal)` and that records the time of every subscribe call
+  const timedCtx = (opts, make) => {
+    const t = { times: [], ctx: null };
+    t.ctx = { options: { bin: BIN, startupDelayMs: null, keepaliveMs: null, spawn: () => new EventEmitter(), ...opts },
+      event: { subscribe: ({ signal }) => { t.times.push(Date.now()); return make(t.times.length, signal); } } };
+    t.gaps = () => t.times.slice(1).map((x, i) => x - t.times[i]);
+    return t;
+  };
+  {
+    const t = timedCtx({ reconnectBaseMs: 25, reconnectMaxMs: 50 }, () => { throw new Error("down"); });
+    const d = await plugin.setup(t.ctx);
+    while (t.times.length < 6) await sleep(10);
+    d();
+    const g = t.gaps();                     // capped: 25, 50, 50, 50, 50; uncapped: 25, 50, 100, 200, 400
+    assert.ok(g[0] >= 20 && g[0] < 45, "first pause is the base: " + g);
+    assert.ok(g[1] >= 40, "the pause doubles: " + g);
+    for (const x of g.slice(2)) assert.ok(x >= 40 && x < 90, "the pause stays near reconnectMaxMs: " + g);
+    ok("reconnect pauses double and are capped at reconnectMaxMs");
+  }
+  {
+    // two failures grow the pause (base, 2*base, next would be 4*base); the third connection delivers one event and ends: the pause is the base again
+    const t = timedCtx({ reconnectBaseMs: 40, reconnectMaxMs: 1000 }, (call, signal) => {
+      if (call <= 2) throw new Error("down");
+      if (call === 3) return (async function* () { yield { type: "message.part.updated", data: {} }; })();
+      return (async function* () { await new Promise((r) => signal.addEventListener("abort", r)); })();
+    });
+    const d = await plugin.setup(t.ctx);
+    while (t.times.length < 4) await sleep(10);
+    d();
+    const g = t.gaps();                     // 40, 80, then 40 (reset); without the reset it would be 160
+    assert.ok(g[1] >= 65, "the pause had grown: " + g);
+    assert.ok(g[2] >= 30 && g[2] < 110, "a healthy event resets the pause to the base: " + g);
+    ok("a healthy event resets the reconnect pause to reconnectBaseMs");
+  }
+  {
+    const h = harness({ keepaliveMs: 0, debounceMs: 5, minIntervalMs: 5 }, { noEvent: true });
+    const d = await plugin.setup(h.ctx);
+    await sleep(120);
+    assert.strictEqual(h.calls.length, 0);
+    d();
+    ok("keepaliveMs 0 turns the keepalive off");
+  }
+  {
+    // every timer the plugin starts is unref'd and, at dispose, cleared
+    const made = [], cleared = new Set();
+    const real = { st: global.setTimeout, si: global.setInterval, ct: global.clearTimeout, ci: global.clearInterval };
+    const track = (fn, kind) => (...a) => {
+      const handle = fn(...a);
+      const rec = { kind, handle, unref: false };
+      const orig = handle.unref ? handle.unref.bind(handle) : null;
+      handle.unref = () => { rec.unref = true; return orig ? orig() : handle; };
+      made.push(rec);
+      return handle;
+    };
+    const untrack = (fn) => (h) => { cleared.add(h); return fn(h); };
+    let d;
+    try {
+      global.setTimeout = track(real.st, "timeout"); global.setInterval = track(real.si, "interval");
+      global.clearTimeout = untrack(real.ct); global.clearInterval = untrack(real.ci);
+      const h = harness({ startupDelayMs: 5000, keepaliveMs: 5000, reconnectBaseMs: 5000, debounceMs: 5000, timeoutMs: 5000 }, { subscribeThrows: true });
+      d = await plugin.setup(h.ctx);
+      d.trigger();                                         // the debounce timer
+      const kinds = made.map((r) => r.kind);
+      assert.ok(kinds.filter((k) => k === "timeout").length >= 3 && kinds.includes("interval"), "startup, reconnect, debounce timers and the keepalive exist: " + kinds);
+      d();
+      for (const r of made) {
+        assert.strictEqual(r.unref, true, r.kind + " timer is unref'd");
+        assert.ok(cleared.has(r.handle), r.kind + " timer is cleared at dispose");
+      }
+    } finally {
+      Object.assign(global, { setTimeout: real.st, setInterval: real.si, clearTimeout: real.ct, clearInterval: real.ci });
+      if (d) d();
+    }
+    ok("every timer (startup, debounce, reconnect, keepalive) is unref'd and cleared by dispose");
+  }
+
   // ---- dispose ----
   {
     const h = harness({ startupDelayMs: 40 });
