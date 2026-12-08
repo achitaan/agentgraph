@@ -8,7 +8,7 @@ Set in `~/.config/opencode/oh-my-opencode-slim.json`, the same in every preset. 
 
 | Agent | Skills |
 |---|---|
-| `orchestrator` | `improve-orchestration`, `improve-orchestration-2`, `engineering-delivery`, `code-assurance`, `verification-planning`, `step-back`, `opencode`, `oh-my-opencode-slim`, `browser`, `project-interview` |
+| `orchestrator` | `improve-orchestration`, `improve-orchestration-2`, `engineering-delivery`, `code-assurance`, `verification-planning`, `step-back`, `opencode`, `oh-my-opencode-slim`, `browser`, `project-interview`, `graph-engineering` |
 | `oracle` | `math-research`, `performance-speedup`, `engineering-delivery` |
 | `explorer` | `codebase-map` |
 | `designer` | `design-taste-frontend`, `ui-ux-pro-max`, `impeccable`, `playwright-cli` |

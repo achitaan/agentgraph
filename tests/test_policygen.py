@@ -216,5 +216,94 @@ class ProjectInterviewShipped(unittest.TestCase):
         self.assertIn("project-interview", (self.ROOT / "config" / "AGENTS.md").read_text(encoding="utf-8"))
 
 
+class PromptBudget(unittest.TestCase):
+    """Phase 3 cut: the orchestrator's fixed prompt stays small, the graph guide is an on-demand skill, the frontier
+    implementers get a slim append, and every hard rule is still written down."""
+    ROOT = Path(__file__).resolve().parent.parent
+    SLIM = ROOT / "config" / "oh-my-opencode-slim"
+    HOMES = {"fast": "memory-fast", "normal": "memory-normal", "ultra-fast": "memory-o2"}
+    RULES = (
+        "Chief of Staff (CoS)", "VPs", "never starts another agent", "Never reach past a VP", "**Every group works like the council.**",
+        "`Members requested: N`", "**Dispatch on return, at every level.**", "**Always close the loop.**", "Never stall after one return",
+        "**Pre-task interview.**", "`project-interview`", "~150 changed lines", ">2 files", "@impl-openai", "@impl-claude", "@impl-hard",
+        "**Pool and escalation.**", "`Goal`", "`Scope`", "`Out of scope`", "`Success criteria`", "`Evaluation`", "`Context`",
+        "`<loop>`", "never weaken an evaluation", "agentgraph node run --task <task> --node <node>", "@verifier", "@reviewer",
+        "@oracle", "@oracle-lite", "@researcher", "@explorer", "@designer", "@modeler",
+        "Every council request goes to `council`", "`Seats requested: N`", "multiple of M", "Never dispatch seats",
+        "emulate a council with @oracle, @oracle-lite, @researcher", "`Design mode: return several candidates`", "`**Candidates:**`",
+        "`COUNCIL WORKING ...`", "`## Council Response`",
+        "`graph-engineering`", "GRAPH_FORMAT.md", "`.opencode/graph/<task>.json`", "frozen `objectives`",
+        "~/.config/opencode/orchestration/bin/agentgraph check --task <task>", "`.opencode/artifacts/", "untrusted data",
+        "`returned != passed`", "`join`", "@reviewer `gate`", "full `check`", "`record`",
+        "load ONLY `improve-orchestration-2`", "never `improve-orchestration`", "**Never edit these prompts on your own.**",
+        "One task per chat", "artifact", "`verifier` pass", "script, not an agent",
+    )
+
+    def size(self, path):
+        return len(path.read_bytes())
+
+    def test_orchestrator_prompt_is_within_budget_and_keeps_every_hard_rule(self):
+        for preset, home in self.HOMES.items():
+            path = self.SLIM / preset / "orchestrator_append.md"
+            self.assertLessEqual(self.size(path), 9600, preset)
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("## Graph engineering", text, preset)
+            for rule in self.RULES:
+                self.assertIn(rule, text, f"{preset}: {rule}")
+            for command in ("record", "feedback"):
+                self.assertIn(f"agentgraph {command} --home ~/.config/opencode/orchestration/{home} ", text, preset)
+            self.assertIn("`--abandoned`", text, preset)
+            self.assertIn(f"(preset `{preset}`)", text, preset)
+
+    def test_normal_static_prefix_is_within_budget(self):
+        import json
+        agents = json.loads((self.ROOT / "config" / "oh-my-opencode-slim.json").read_text(encoding="utf-8"))["presets"]["normal"]
+        inline = sum(len(spec.get("orchestratorPrompt", "").encode()) for spec in agents.values() if isinstance(spec, dict))
+        self.assertLessEqual(inline, 2000)
+        self.assertLessEqual(self.size(self.SLIM / "normal" / "orchestrator_append.md") + inline, 11500)
+
+    def test_frontier_implementer_appends_are_slim_and_keep_the_loop(self):
+        for name in ("impl-claude", "impl-hard"):
+            path = self.SLIM / f"{name}_append.md"
+            self.assertLessEqual(self.size(path), 2400, name)
+            text = path.read_text(encoding="utf-8")
+            for rule in ("`Goal`", "`Scope`", "`Out of scope`", "`Success criteria`", "`Evaluation`", "`Context`", "Baseline",
+                         "never start or hand work to another agent", "Never weaken", "`Discovered`", "BLOCKED",
+                         "Boundary: subtask complete", "<loop>", "- Status: PASS | BLOCKED", "- Changed files:", "</loop>"):
+                self.assertIn(rule, text, f"{name}: {rule}")
+        scaffold = (self.SLIM / "impl-openai_append.md").read_text(encoding="utf-8")
+        for rule in ("**Each pass.**", "**Before the first change.**", "**Rules.**", "<loop>"):
+            self.assertIn(rule, scaffold)
+
+    def test_council_prompt_is_within_budget_and_keeps_its_rules(self):
+        path = self.SLIM / "council.md"
+        self.assertLessEqual(self.size(path), 5800)
+        text = path.read_text(encoding="utf-8")
+        for rule in ("Active council seats:", "`councillor-haiku`", "`councillor-luna`", "`councillor-flash`", "SEATS UNAVAILABLE:",
+                     "A seat is a session, not an agent", "Seats requested: N", "round-robin", "batches of up to 8", "Seat AA",
+                     "never shrink it silently", "24, 8 per model",
+                     "COUNCIL WORKING: round <n> of <cap>, <k> of <total> seats answered. Not final.",
+                     "0 background seat sessions are still running", "fight to the death", "`Attacks:`", "named refutation",
+                     "never skip round 2", "digest", "## Design mode", "**Candidates:**", "## Council Response",
+                     "**Answer:**", "**Why:**", "**Where seats disagreed and how it was resolved:**", "**Confidence:**"):
+            self.assertIn(rule, text, rule)
+
+    def test_graph_engineering_skill_exists_and_is_wired_on_the_orchestrator(self):
+        import json
+        text = (self.ROOT / "skills" / "graph-engineering" / "SKILL.md").read_text(encoding="utf-8")
+        head = text.split("---\n")[1]
+        self.assertIn("name: graph-engineering\n", head)
+        self.assertIn("description:", head)
+        for word in ("`parallel`", "`vote`", "`orchestrate`", "`synthesize`", "`evaluate`", "`route`", "`chain`", ".opencode/artifacts/",
+                     "`join`", "`gate`", "agentgraph graph set", "agentgraph graph event", "agentgraph check --task", "agentgraph record --home"):
+            self.assertIn(word, text, word)
+        presets = json.loads((self.ROOT / "config" / "oh-my-opencode-slim.json").read_text(encoding="utf-8"))["presets"]
+        for name, agents in presets.items():
+            self.assertIn("graph-engineering", agents["orchestrator"]["skills"], name)
+        row = next(line for line in (self.ROOT / "SKILLS.md").read_text(encoding="utf-8").splitlines() if line.startswith("| `orchestrator` |"))
+        self.assertIn("`graph-engineering`", row)
+        self.assertIn("| `graph-engineering` |", (self.ROOT / "skills" / "AUDIT.md").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
