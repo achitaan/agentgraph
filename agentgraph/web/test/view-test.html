@@ -12544,7 +12544,7 @@
       const states = [
         [{ loop_health: { state: 'stalled', active_loops: 0, stalled_loops: 1, quiet_nodes: 0, max_round: 2, last_activity: Date.now() / 1000 - 300, age_seconds: 300 }, learning: sideLearning(sideHarvest({ due: true, due_reasons: ['tool_errors'] })) }, 'stalled', /Stalled · 1 stuck · 5m quiet/, 'due', /Change due · 42 sessions/],
         [{ loop_health: { state: 'idle', active_loops: 0, stalled_loops: 0, quiet_nodes: 0, max_round: 0, last_activity: null, age_seconds: null }, learning: sideLearning(sideHarvest({ alive: false, last_harvest: null, age_seconds: null, source: 'none' })) }, 'idle', /Idle · 0 active/, 'stale', /Stale · no recent harvest/],
-        [{ learning: sideLearning(sideHarvest({ last_error: 'disk full' })) }, null, /Idle|active|Stalled/, 'stale', /last error: disk full/],
+        [{ learning: sideLearning(sideHarvest({ last_error: 'disk full' })) }, null, /Idle|active|Stalled/, 'error', /Error · last harvest 2m ago.*last error: disk full/],
         [{}, null, /Idle|active|Stalled/, 'unknown', /Not reporting/]
       ];
       for (const [extra, loopState, loopText, learnState, learnText] of states) {
@@ -12556,6 +12556,42 @@
           assert(b.dataset.state === learnState && learnText.test(b.textContent), 'self-learning: ' + b.dataset.state + ' · ' + b.textContent);
         });
       }
+    });
+    await test('side panel 6: malformed or missing loop_health and harvest fields never stop the details drawing; a harvest error shows in the danger colour with a short note and the line returns to Live when it clears', async () => {
+      const bad = [
+        { loop_health: 'broken' }, { loop_health: 5 }, { loop_health: [] }, { loop_health: { state: { a: 1 }, active_loops: 'many', stalled_loops: -3, quiet_nodes: NaN, max_round: null, last_activity: 'yesterday', age_seconds: {} } },
+        { learning: sideLearning('nope') }, { learning: sideLearning([]) }, { learning: sideLearning({}) }, { learning: sideLearning({ alive: 'yes', last_harvest: 'x', total_14d: 'lots', triggers: [], agents: 'none', due_reasons: 4 }) },
+        { learning: sideLearning({ triggers: { tool_errors: null, cache_compaction: 3, cost_outliers: { count: 'x', threshold: null }, delegation: [] }, agents: { a: null, b: 'x', c: { sessions: 'n', avg_cache_share: 'q' } }, last_error: { code: 7 } }) },
+        { learning: sideLearning(sideHarvest({ last_error: 42 })) }, { learning: { total: 'x', harvest: sideHarvest() } }, { learning: 'broken' }, { loop_health: null, learning: null }
+      ];
+      for (const extra of bad) {
+        await uiMount(uiFixture(extra), async root => {
+          const label = JSON.stringify(extra).slice(0, 90);
+          await n10Open(root);
+          const rows = uiAll(root, '.ag-beat [data-beat-row]');
+          assert(rows.length === 2 && rows.every(row => row.textContent.trim()), 'the liveness card did not draw for ' + label);
+          assert(n10Q(root, '[data-run-fold="steps"]') && n10Q(root, '[data-run-section="working"]'), 'the rest of the details did not draw for ' + label);
+          if (extra.learning && typeof extra.learning === 'object') {
+            await n10Click(root, '[data-beat-row="learning"]');
+            assert(n10Q(root, '.ag-harvest') && /Learning/.test(uiLabel(root, '.ag-detail-title')), 'the learning details did not draw for ' + label);
+          }
+        });
+      }
+      const data = uiFixture({ learning: sideLearning(sideHarvest({ last_error: 'disk full while writing the harvest\nsecond line ' + 'x'.repeat(200) })) });
+      await using(data, async (root, app) => {
+        await n10Open(root);
+        const row = () => n10Q(root, '[data-beat-row="learning"]'), dot = () => getComputedStyle(row().querySelector('.ag-beat-dot')).backgroundColor;
+        assert(row().dataset.state === 'error' && /last error: disk full/.test(row().textContent) && row().textContent.length < 330 && !/\n/.test(row().querySelector('.ag-beat-sub').textContent), 'the error is not shown briefly: ' + row().textContent);
+        const danger = getComputedStyle(root).getPropertyValue('--ag-danger').trim(), ink = dot();
+        const probe = document.createElement('i'); probe.style.color = danger; root.append(probe); const dangerRgb = getComputedStyle(probe).color; probe.remove();
+        assert(ink === dangerRgb, 'the error dot is not the danger colour: ' + ink + ' vs ' + dangerRgb);
+        await n10Click(root, '[data-beat-row="learning"]');
+        assert(/Last error: disk full/.test(uiLabel(root, '.ag-harvest-error')) && n10Q(root, '.ag-harvest-state').dataset.state === 'error', 'the harvest panel does not show the error');
+        data.learning.harvest.last_error = null; data.learning.harvest.alive = true; await app.refresh(); await settled();
+        assert(!n10Q(root, '.ag-harvest-error') && n10Q(root, '.ag-harvest-state').dataset.state === 'live', 'the panel did not go back to healthy: ' + n10Q(root, '.ag-harvest-state')?.dataset.state);
+        root.querySelector('.ag-close').click(); await settled(); await n10Open(root);
+        assert(row().dataset.state === 'live' && /^Live/.test(row().querySelector('.ag-beat-text').textContent) && getComputedStyle(row().querySelector('.ag-beat-dot')).backgroundColor !== dangerRgb, 'the line did not go back to Live');
+      });
     });
     await test('side panel 2: Steps is a dropdown, shut by default with its progress on the heading; it opens on a press, and a step picked from the list opens it', async () => {
       const data = uiFixture(); data.graph.nodes.push({ ...data.graph.nodes[0], id: 'free-step', agent: 'user', goal: 'Free work', status: 'running', busy: true, session: '' });

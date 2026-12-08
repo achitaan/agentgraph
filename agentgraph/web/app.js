@@ -6258,9 +6258,9 @@
       const live = work.filter(loop => loop.active ?? loop.state === 'working').length + review.filter(loop => loop.active ?? ['working', 'checking'].includes(loop.state)).length + impl.filter(loop => loop.state === 'working').length;
       const stuck = work.filter(loop => loop.state === 'stuck').length + impl.filter(loop => loop.state === 'stuck').length;
       const quiet = (graph?.nodes || []).filter(unconfirmed).length;
-      const round = Math.max(0, ...work.map(loop => countOf(loop.rounds)), ...review.map(loop => countOf(loop.rounds)), ...impl.map(loop => countOf(loop.rounds)));
+      const round = [...work, ...review, ...impl].reduce((top, loop) => Math.max(top, countOf(loop?.rounds)), 0);
       const times = (graph?.events || []).map(event => Number(event.time)).filter(time => Number.isFinite(time) && time > 0);
-      return { state: stuck || quiet ? 'stalled' : live ? 'active' : 'idle', active: live, stalled: stuck, quiet, round, age: times.length ? ageOfStamp(Math.max(...times)) : null, summary: '' };
+      return { state: stuck || quiet ? 'stalled' : live ? 'active' : 'idle', active: live, stalled: stuck, quiet, round, age: times.length ? ageOfStamp(times.reduce((a, b) => Math.max(a, b), 0)) : null, summary: '' };
     }
     function loopReadout(graph) {
       const h = loopHealthOf(graph), when = h.age === null ? '' : h.state === 'stalled' ? spanWords(h.age) + ' quiet' : agoWords(h.age);
@@ -6273,19 +6273,33 @@
       const triggers = harvest.triggers && typeof harvest.triggers === 'object' ? harvest.triggers : {};
       return TRIGGERS.filter(([, key]) => triggers[key] && typeof triggers[key] === 'object').map(([label, key, field]) => label + ' ' + countOf(triggers[key][field]) + '/' + countOf(triggers[key].threshold)).join(' · ');
     }
-    function harvestReadout() {
-      const harvest = snapshot?.learning?.harvest;
-      if (!harvest || typeof harvest !== 'object') return { state: 'unknown', text: snapshot?.learning ? 'No heartbeat reported' : 'Not reporting', sub: '', title: '' };
-      const age = ageOfStamp(harvest.last_harvest, harvest.age_seconds), sessions = countOf(harvest.total_14d) + (countOf(harvest.total_14d) === 1 ? ' session' : ' sessions');
-      const failed = typeof harvest.last_error === 'string' && harvest.last_error ? text(harvest.last_error) : '';
-      const state = failed || !harvest.alive ? 'stale' : harvest.due ? 'due' : 'live';
-      const text0 = state === 'stale' ? ['Stale', failed ? '' : age === null ? 'no recent harvest' : 'last harvest ' + agoWords(age), failed ? '' : sessions + ' (14d)'] : state === 'due' ? ['Change due', sessions, age === null ? '' : agoWords(age)] : ['Live', sessions + ' (14d)', age === null ? '' : agoWords(age)];
-      const reasons = Array.isArray(harvest.due_reasons) ? harvest.due_reasons.filter(item => typeof item === 'string' && item).join(', ') : '';
-      return { state, text: text0.filter(Boolean).join(' · '), sub: failed ? 'last error: ' + failed : triggerLine(harvest), title: [reasons && 'Due: ' + reasons, failed].filter(Boolean).join('\n') };
+    // A harvest error as one short line: a string as it is, an object by its message, anything else as "unknown error"; cut to 120 characters.
+    function errorNote(value) {
+      if (value === null || value === undefined || value === false || value === '') return '';
+      const raw = typeof value === 'string' ? value : typeof value?.message === 'string' ? value.message : value === true || typeof value === 'object' || typeof value === 'number' ? 'unknown error' : String(value);
+      const one = raw.replace(/\s+/g, ' ').trim();
+      return one ? (one.length > 120 ? one.slice(0, 119) + '…' : one) : '';
     }
+    // The heartbeat's state is worked out from the snapshot every time it is drawn: an error shows red while `last_error` is set, and the
+    // line goes back to Live the moment it clears with the harvest alive.
+    function harvestReadout() {
+      const learning = snapshot?.learning, harvest = learning && typeof learning === 'object' ? learning.harvest : null;
+      if (!harvest || typeof harvest !== 'object' || Array.isArray(harvest)) return { state: 'unknown', text: learning ? 'No heartbeat reported' : 'Not reporting', sub: '', title: '' };
+      const age = ageOfStamp(harvest.last_harvest, harvest.age_seconds), total = countOf(harvest.total_14d), sessions = total + (total === 1 ? ' session' : ' sessions');
+      const failed = errorNote(harvest.last_error), alive = harvest.alive === true;
+      const state = failed ? 'error' : !alive ? 'stale' : harvest.due === true ? 'due' : 'live';
+      const parts = state === 'error' ? ['Error', age === null ? 'no harvest yet' : 'last harvest ' + agoWords(age), sessions + ' (14d)']
+        : state === 'stale' ? ['Stale', age === null ? 'no recent harvest' : 'last harvest ' + agoWords(age), sessions + ' (14d)']
+        : state === 'due' ? ['Change due', sessions, age === null ? '' : agoWords(age)] : ['Live', sessions + ' (14d)', age === null ? '' : agoWords(age)];
+      const reasons = Array.isArray(harvest.due_reasons) ? harvest.due_reasons.filter(item => typeof item === 'string' && item).join(', ') : '';
+      return { state, text: parts.filter(Boolean).join(' · '), sub: failed ? 'last error: ' + failed : triggerLine(harvest), title: [reasons && 'Due: ' + reasons, failed && 'Last error: ' + failed].filter(Boolean).join('\n') };
+    }
+    // Nothing here may stop the run details from drawing: a readout that cannot be worked out says so quietly.
+    function safely(work, fallback) { try { return work(); } catch (_) { return fallback; } }
+    const LOOPS_FALLBACK = { state: 'unknown', text: 'Not available', title: '' }, HARVEST_FALLBACK = { state: 'unknown', text: 'Not available', sub: '', title: '' };
     function renderLiveness(graph) {
       const card = el('div', 'ag-beat'); card.dataset.beat = ''; card.setAttribute('role', 'group'); card.setAttribute('aria-label', 'Loop liveness');
-      const rows = [['loops', 'Agent loops', loopReadout(graph), 'Show the loops'], ['learning', 'Self-learning', harvestReadout(), 'Open the learning details']];
+      const rows = [['loops', 'Agent loops', safely(() => loopReadout(graph), LOOPS_FALLBACK), 'Show the loops'], ['learning', 'Self-learning', safely(harvestReadout, HARVEST_FALLBACK), 'Open the learning details']];
       rows.forEach(([key, label, info, hint]) => {
         const row = el('button', 'ag-beat-row'); row.type = 'button'; row.dataset.beatRow = key; row.dataset.state = info.state;
         const text = el('span', 'ag-beat-text', info.text); text.dataset.beatText = '';
@@ -6306,22 +6320,36 @@
         liveTimer = null;
         if (!snapshot || detail.hidden || selected?.type !== 'run' || !detailScroll.querySelector('[data-beat]')) return;
         const loopsRow = detailScroll.querySelector('[data-beat-row="loops"]'), learnRow = detailScroll.querySelector('[data-beat-row="learning"]');
-        const a = loopReadout(snapshot.graph), b = harvestReadout();
-        [[loopsRow, a], [learnRow, b]].forEach(([row, info]) => { if (!row) return; row.dataset.state = info.state; const textNode = row.querySelector('[data-beat-text]'); if (textNode && textNode.textContent !== info.text) textNode.textContent = info.text; });
+        const a = safely(() => loopReadout(snapshot.graph), LOOPS_FALLBACK), b = safely(harvestReadout, HARVEST_FALLBACK);
+        [[loopsRow, a], [learnRow, b]].forEach(([row, info]) => {
+          if (!row) return;
+          row.dataset.state = info.state;
+          const copy = row.querySelector('.ag-beat-copy'), textNode = row.querySelector('[data-beat-text]');
+          if (textNode && textNode.textContent !== info.text) textNode.textContent = info.text;
+          let sub = row.querySelector('.ag-beat-sub');
+          if (info.sub) { if (!sub) { sub = el('span', 'ag-beat-sub'); copy?.append(sub); } if (sub.textContent !== info.sub) { sub.textContent = info.sub; sub.title = info.sub; } }
+          else sub?.remove();
+          row.setAttribute('aria-label', (row.dataset.beatRow === 'loops' ? 'Agent loops' : 'Self-learning') + ': ' + info.text + (info.sub ? '. ' + info.sub : ''));
+        });
         liveSchedule();
       }, 15000);
     }
     // The session harvest's heartbeat, in the Learning details: whether it is alive and where it reads from, how many sessions it
     // has seen, each trigger's count against its threshold, and the agents it has seen most of.
     function renderHarvestDetail(learning) {
-      const harvest = learning?.harvest;
       const block = section(detailScroll, 'Session harvest & heartbeat'); block.classList.add('ag-harvest'); block.dataset.harvest = '';
-      if (!harvest || typeof harvest !== 'object') { block.append(el('p', 'ag-run-empty', 'No heartbeat reported yet')); return; }
+      // Malformed fields never reach renderDetail(): the section keeps its heading and says it cannot be shown.
+      try { renderHarvestBody(block, learning); } catch (_) { block.replaceChildren(el('h3', '', 'Session harvest & heartbeat'), el('p', 'ag-run-empty', 'The heartbeat could not be shown')); }
+    }
+    function renderHarvestBody(block, learning) {
+      const harvest = learning?.harvest;
+      if (!harvest || typeof harvest !== 'object' || Array.isArray(harvest)) { block.append(el('p', 'ag-run-empty', 'No heartbeat reported yet')); return; }
       const info = harvestReadout(), age = ageOfStamp(harvest.last_harvest, harvest.age_seconds);
       const head = el('p', 'ag-harvest-state', info.text); head.dataset.state = info.state; block.append(head);
       const source = harvest.source === 'plugin' ? 'plugin' : harvest.source === 'cli' ? 'cli' : 'none';
-      cells(block, [['Alive', harvest.alive ? 'yes' : 'no'], ['Source', source], ['Last harvest', age === null ? '—' : agoWords(age)], ['Today', String(countOf(harvest.today))], ['Last 14 days', String(countOf(harvest.total_14d))], ['In the graph', String(countOf(harvest.in_graph_14d))]]);
-      if (typeof harvest.last_error === 'string' && harvest.last_error) { const bad = el('p', 'ag-form-error', 'Last error: ' + text(harvest.last_error)); bad.setAttribute('role', 'status'); block.append(bad); }
+      cells(block, [['Alive', harvest.alive === true ? 'yes' : 'no'], ['Source', source], ['Last harvest', age === null ? '—' : agoWords(age)], ['Today', String(countOf(harvest.today))], ['Last 14 days', String(countOf(harvest.total_14d))], ['In the graph', String(countOf(harvest.in_graph_14d))]]);
+      const failed = errorNote(harvest.last_error);
+      if (failed) { const bad = el('p', 'ag-harvest-error', 'Last error: ' + failed); bad.setAttribute('role', 'status'); bad.title = failed; block.append(bad); }
       const triggers = harvest.triggers && typeof harvest.triggers === 'object' ? harvest.triggers : {};
       const meters = el('div', 'ag-meters');
       [['Tool errors', 'tool_errors', 'count', 'top_agent'], ['Cache and compaction', 'cache_compaction', 'count', 'top_agent'], ['Cost outliers', 'cost_outliers', 'count', 'top_agent'], ['Delegation', 'delegation', 'over_solo', '']].forEach(([label, key, field, who]) => {
@@ -9806,7 +9834,11 @@
     function render(data) {
       const previousTeam = activeTeam;
       snapshot = { ...data, agents: prepareRoster(data) };
-      const stamp = JSON.stringify([data.agents, data.graph, data.warnings, data.totals, data.escalation, data.root?.wear, data.structure, data.skill_warnings, data.skills, data.roster, data.mcp, data.sidechat, data.spend, data.setup]);
+      // The liveness fields count as a change (a cleared harvest error must redraw the details), but not their ages, which move with every poll.
+      const plain = value => value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+      const beat = plain(data.loop_health) ? { ...data.loop_health, age_seconds: 0 } : data.loop_health;
+      const learned = plain(data.learning) ? { ...data.learning, harvest: plain(data.learning.harvest) ? { ...data.learning.harvest, age_seconds: 0 } : data.learning.harvest } : data.learning;
+      const stamp = JSON.stringify([data.agents, data.graph, data.warnings, data.totals, data.escalation, data.root?.wear, data.structure, data.skill_warnings, data.skills, data.roster, data.mcp, data.sidechat, data.spend, data.setup, beat, learned, data.implementer_loops]);
       if (stamp !== renderStamp) { renderStamp = stamp; renderRevision++; }
       // The host's answer stands for an agent's skills only until a snapshot shows the same list.
       skillOverride.forEach((list, name) => { const agent = (data.agents || []).find(item => item?.name === name); if (!agent || JSON.stringify(agent.skills) === JSON.stringify(list)) skillOverride.delete(name); });

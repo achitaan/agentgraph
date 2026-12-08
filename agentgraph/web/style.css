@@ -1242,15 +1242,17 @@
 .agentgraph .ag-beat-sub { display: block; margin-top: 1px; color: var(--ag-muted); font-size: 10px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .agentgraph .ag-beat-row[data-state="live"] .ag-beat-dot { background: var(--ag-live); }
 .agentgraph .ag-beat-row:is([data-state="active"], [data-state="due"]) .ag-beat-dot { background: var(--ag-work); }
-.agentgraph .ag-beat-row:is([data-state="stalled"], [data-state="stale"]) .ag-beat-dot { background: var(--ag-danger); }
-.agentgraph .ag-beat-row:is([data-state="stalled"], [data-state="stale"]) .ag-beat-text { color: var(--ag-danger); }
+.agentgraph .ag-beat-row:is([data-state="stalled"], [data-state="stale"], [data-state="error"]) .ag-beat-dot { background: var(--ag-danger); }
+.agentgraph .ag-beat-row:is([data-state="stalled"], [data-state="stale"], [data-state="error"]) .ag-beat-text { color: var(--ag-danger); }
 .agentgraph .ag-beat-row[data-state="active"] .ag-beat-text, .agentgraph .ag-beat-row[data-state="live"] .ag-beat-text { color: var(--ag-ink); }
 .agentgraph[data-ag-motion="full"] .ag-beat-row[data-state="active"] .ag-beat-dot { animation: ag-beat-pulse 1.8s ease-out infinite; }
 @keyframes ag-beat-pulse { 0% { box-shadow: 0 0 0 0 var(--ag-busy-halo-stroke); } 70%, 100% { box-shadow: 0 0 0 6px transparent; } }
 @media (prefers-reduced-motion: reduce) { .agentgraph .ag-beat-row .ag-beat-dot { animation: none !important; } }
 /* The session harvest's heartbeat (Learning details). */
 .agentgraph .ag-harvest .ag-harvest-state { margin: 0 0 4px; color: var(--ag-ink); }
-.agentgraph .ag-harvest .ag-harvest-state[data-state="stale"] { color: var(--ag-danger); }
+.agentgraph .ag-harvest .ag-harvest-state:is([data-state="stale"], [data-state="error"]) { color: var(--ag-danger); }
+.agentgraph .ag-harvest-error { margin: 2px 0 6px; padding-left: 8px; border-left: 2px solid var(--ag-danger); color: var(--ag-danger); overflow-wrap: anywhere; }
+.agentgraph .ag-beat-row[data-state="error"] .ag-beat-sub { color: var(--ag-danger); }
 .agentgraph .ag-harvest .ag-harvest-state[data-state="due"] { color: var(--ag-work); }
 .agentgraph .ag-harvest .ag-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 4px 0 6px; row-gap: 6px; }
 .agentgraph .ag-meters { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
