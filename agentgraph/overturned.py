@@ -17,9 +17,11 @@ shows: `verifier: K of N passes overturned` over the hand-edit window (default 1
 tasks, silenced by an improvement recorded for `verifier` (its name in the file, summary, signals or size change).
 Only plain names (handedits.OUTPUT_NAME) are stored; no text of a graph file is kept or printed.
 
-Each pass carries a `confidence`: `high` when an explicit `incident` on the gate or a covered node attributes the failure
-to the verifier (`failure_mode` `verifier_false_pass` or `verifier_false_fail`), else `low` (the ways above are a
-heuristic). An explicit attribution also overturns a pass no heuristic caught (`confirmed` counts those passes)."""
+Each pass carries a `confidence`: `high` when an explicit `incident` on the gate or a covered node says the verifier
+passed work it should not have (`failure_mode` `verifier_false_pass`), else `low` (the ways above are a heuristic). That
+attribution also overturns a pass no heuristic caught (`confirmed` counts those passes). The opposite mistake, a verifier
+that failed work it should have passed (`verifier_false_fail` on a verifier gate or a node one covers), is never an
+overturned pass: `summary` counts it apart (`false_fails`, `false_fail_nodes`)."""
 from __future__ import annotations
 
 import json
@@ -37,7 +39,8 @@ LIST = 100       # passes kept in a run's summary
 COVERS = 20      # nodes kept for each pass
 RERUN = ("dispatched", "retried", "attempt", "escalated")
 WAYS = ("sent_back", "run_again", "edited", "feedback")
-VERIFIER_MODES = ("verifier_false_pass", "verifier_false_fail")  # incident modes that attribute a failure to the verifier
+FALSE_PASS = "verifier_false_pass"  # the only incident mode that overturns a verifier pass
+FALSE_FAIL = "verifier_false_fail"  # a verifier failed good work: counted apart, never as an overturned pass
 CONFIDENCE = ("low", "high")
 _FAILED = re.compile(r"\b(refuted|failed|fail)\b", re.I)
 
@@ -77,15 +80,25 @@ def passes(graph: TaskGraph) -> list[dict]:
                     sent_back = sent_back or any(
                         event.event == "evaluated" and _num(event.time) and event.time > when
                         and _FAILED.search(event.note or "") for event in events.get(other.id, []))
-        confirmed = any(_blames_verifier(node) for node in [gate, *(by_id[name] for name in covers)])
+        confirmed = any(_mode(node) == FALSE_PASS for node in [gate, *(by_id[name] for name in covers)])
         found.append({"node": gate.id, "time": when, "covers": covers[:COVERS], "sent_back": sent_back, "run_again": run_again,
                       "confirmed": confirmed, "confidence": "high" if confirmed else "low"})
     return found[:LIST]
 
 
-def _blames_verifier(node) -> bool:
+def _mode(node) -> str | None:
     incident = getattr(node, "incident", None)
-    return isinstance(incident, dict) and incident.get("failure_mode") in VERIFIER_MODES
+    return incident.get("failure_mode") if isinstance(incident, dict) else None
+
+
+def false_fails(graph: TaskGraph) -> list[str]:
+    """The nodes whose incident says a verifier failed work it should have passed (`verifier_false_fail`): a verifier
+    gate, or a node a verifier gate covers (its `feedback_to`, else its `depends_on`). Plain names only, at most LIST."""
+    covered = {name for gate in graph.nodes if gate.type == "gate" and gate.agent == AGENT
+               for name in (gate.feedback_to or gate.depends_on)}
+    return [node.id for node in graph.nodes
+            if _mode(node) == FALSE_FAIL and OUTPUT_NAME.fullmatch(node.id)
+            and ((node.type == "gate" and node.agent == AGENT) or node.id in covered)][:LIST]
 
 
 def edit_log(home: Path, backups: Path | None = None) -> list[dict]:
@@ -146,10 +159,12 @@ def _entries(run: dict) -> list[dict]:
 
 
 def summary(graph: TaskGraph, home: Path, notes: list[dict], backups: Path | None = None) -> dict | None:
-    """What `record` keeps in a run for its verifier passes (None without any): the counts, the ids of the overturned
-    passes, the ways, and the passes themselves (so `signals` can add what happens after the record)."""
+    """What `record` keeps in a run for its verifier passes (None without any pass or false fail): the counts, the ids of
+    the overturned passes, the ways, the passes themselves (so `signals` can add what happens after the record), and the
+    verifier's false fails apart (`false_fails`, `false_fail_nodes`), which never count as overturned passes."""
     entries = passes(graph)
-    if not entries:
+    wrongly_failed = false_fails(graph)
+    if not entries and not wrongly_failed:
         return None
     marked = ways(graph.task, entries, edit_log(home, backups), notes)
     overturned = [(entry, found) for entry, found in zip(entries, marked) if found]
@@ -158,7 +173,7 @@ def summary(graph: TaskGraph, home: Path, notes: list[dict], backups: Path | Non
             "ways": {way: sum(way in found for found in marked) for way in WAYS},
             "confirmed": sum(entry["confirmed"] for entry, _ in overturned),
             "confidence": {level: sum(entry["confidence"] == level for entry, _ in overturned) for level in CONFIDENCE},
-            "list": entries}
+            "false_fails": len(wrongly_failed), "false_fail_nodes": wrongly_failed, "list": entries}
 
 
 def measure(runs: list[dict], edits: list[dict], notes: list[dict], since: float, cutoff: float | None) -> dict:

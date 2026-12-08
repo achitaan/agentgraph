@@ -702,6 +702,11 @@ def evaluation_metric(evaluation: dict) -> tuple[dict | None, dict | None, str |
     return before, after, "; ".join((_phase_text("before", before), _phase_text("after", after)))
 
 
+def _run_watermark(home: Path) -> float | None:
+    """The ledger's run watermark now (`ledger._watermark`), read under the caller's lock."""
+    return ledger._watermark(ledger._records(ledger._read(home / ledger._IMPROVEMENTS, ledger._valid_improvement)))
+
+
 def _consumed_notes(home: Path, references: list[str]) -> list[str]:
     """The feedback note ids a proposal's `notes` evidence names: a reference that is a note id names that note, one that
     is a number names the notes filed at that time. Read under the caller's lock; unknown references name nothing."""
@@ -736,6 +741,9 @@ def approve(home: Path, root: Path, proposal_id: str, *, who: str, note: str, fo
                                f"apply it anyway: it is then recorded as a forced override")
         status = "forced_override" if judged["verdict"] == "worse" else judged["verification"]
         consumed = _consumed_notes(Path(home), record["evidence"].get("notes", []))
+        # Runs are seen through the draft time, but never through less than the ledger already is: a reverted proposal
+        # approved again, or an older one approved after a newer one, must not reopen runs already handled.
+        seen_until = max(record["created"], _run_watermark(Path(home)) or record["created"])
         plan = []
         for change in record["changes"]:
             target = safe_path(root, change["path"])
@@ -798,7 +806,7 @@ def approve(home: Path, root: Path, proposal_id: str, *, who: str, note: str, fo
         row = ledger.improved(Path(home), now, [change["path"] for change in record["changes"]],
                               f"{record['title']} (proposal {record['id']}; {verdict}; {status})",
                               signals=[f"proposal {record['id']}"] + [f"case {item}" for item in record["evidence"]["cases"][:5]],
-                              metric=metric, seen_until=record["created"], evidence_ids=consumed, extra={
+                              metric=metric, seen_until=seen_until, evidence_ids=consumed, extra={
                                   "kind": "proposal", "proposal": record["id"], "by": who,
                                   "by_words": _clip(note) if who == "user" else None, "why": _clip(record["why"]),
                                   "metric_before": before, "metric_after": after, "unit": METRIC_UNIT,

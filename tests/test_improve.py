@@ -740,6 +740,55 @@ class FeedbackWatermarkTests(Base):
         self.assertEqual(ledger.signals(self.home, 50.0)["watermark"], 20.0)
 
 
+class RunWatermarkTests(Base):
+    """Approving never moves the run watermark back: runs already handled stay handled."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = "oh-my-opencode-slim/fast/other.md"
+        (self.root / self.other).write_text("Other agent.\n", encoding="utf-8", newline="\n")
+
+    def propose_other(self, now):
+        return improve.propose(self.home, self.root, "Other", "why", [(self.other, "Other agent, shorter.\n")], now=now)
+
+    def last_row(self):
+        return [json.loads(line) for line in (self.home / "improvements.jsonl").read_text(encoding="utf-8").splitlines()][-1]
+
+    def pending_runs(self, recorded):
+        improvements = ledger.changes(self.home)  # only to be sure the ledger reads; the rule is ledger._pending
+        self.assertTrue(improvements)
+        rows = sorted(ledger._records(ledger._read(self.home / "improvements.jsonl", ledger._valid_improvement)),
+                      key=lambda item: item["time"])
+        runs = [{"recorded": when} for when in recorded]
+        return [run["recorded"] for run in ledger._pending(runs, [], rows, set())[0]]
+
+    def test_revert_then_reapprove_keeps_the_watermark(self):
+        first = self.propose(now=20.0)
+        self.approve(first, now=30.0)
+        second = self.propose_other(now=50.0)
+        self.approve(second, now=60.0)
+        self.assertEqual(ledger.signals(self.home, 61.0)["watermark"], 50.0)
+        improve.revert(self.home, self.root, first["id"], now=70.0)
+        self.approve(first, now=80.0)  # the reverted proposal again: drafted at 20
+        self.assertEqual(self.last_row()["seen_until"], 50.0)
+        self.assertEqual(ledger.signals(self.home, 90.0)["watermark"], 50.0)
+        self.assertEqual(self.pending_runs([25.0, 45.0, 55.0]), [55.0])
+
+    def test_an_older_proposal_approved_after_a_newer_one_keeps_the_watermark(self):
+        older = self.propose(now=20.0)
+        newer = self.propose_other(now=30.0)
+        self.approve(newer, now=40.0)
+        self.approve(older, now=50.0)
+        self.assertEqual(self.last_row()["seen_until"], 30.0)
+        self.assertEqual(ledger.signals(self.home, 60.0)["watermark"], 30.0)
+        self.assertEqual(self.pending_runs([25.0, 35.0]), [35.0])
+
+    def test_a_proposal_drafted_after_the_watermark_is_seen_through_its_draft(self):
+        self.approve(self.propose_other(now=10.0), now=15.0)
+        self.approve(self.propose(now=20.0), now=40.0)
+        self.assertEqual(self.last_row()["seen_until"], 20.0)
+
+
 class CommandTests(Base):
     def test_full_cycle_through_the_command_line(self):
         code, out, _ = self.cli("propose", "--title", "Shorter", "--why", "too long", "--change", f"{self.rel}={self.newfile}",

@@ -352,14 +352,46 @@ class Confidence(Scratch):
         self.assertEqual(stored["confidence"], {"low": 0, "high": 1})
         self.assertEqual(stored["ways"], {"sent_back": 0, "run_again": 1, "edited": 0, "feedback": 0})
 
-    def test_an_explicit_incident_alone_overturns_the_pass(self):
-        loaded = self.loaded([worker(), gate()], None, {"g": {"failure_mode": "verifier_false_fail"}})
+    def test_an_explicit_false_pass_alone_overturns_the_pass(self):
+        loaded = self.loaded([worker(), gate()], None, {"g": {"failure_mode": "verifier_false_pass"}})
         stored = overturned.summary(loaded, self.home, [])
-        self.assertEqual((stored["passes"], stored["overturned"], stored["nodes"]), (1, 1, ["g"]))
+        self.assertEqual((stored["passes"], stored["overturned"], stored["nodes"], stored["confirmed"]), (1, 1, ["g"], 1))
         self.assertEqual(stored["list"][0]["confidence"], "high")
         self.assertEqual(sum(stored["ways"].values()), 0)
+        self.assertEqual((stored["false_fails"], stored["false_fail_nodes"]), (0, []))
         found = overturned.measure([{"task": "t", "recorded": NOW, "verifier": stored}], [], [], NOW - DAY * 30, None)
         self.assertEqual((found["overturned"], found["ways"]), (1, {way: 0 for way in overturned.WAYS}))
+
+    def test_a_false_fail_is_never_an_overturned_pass_and_is_counted_apart(self):
+        # The usual case: the verifier wrongly failed the work, which then passed. That is not an overturned pass.
+        for where in ("g", "w"):
+            with self.subTest(on=where):
+                loaded = self.loaded([worker(), gate()], None, {where: {"failure_mode": "verifier_false_fail"}})
+                stored = overturned.summary(loaded, self.home, [])
+                self.assertEqual((stored["passes"], stored["overturned"], stored["confirmed"]), (1, 0, 0))
+                self.assertEqual(stored["list"][0]["confidence"], "low")
+                self.assertEqual(stored["confidence"], {"low": 0, "high": 0})
+                self.assertEqual((stored["false_fails"], stored["false_fail_nodes"]), (1, [where]))
+                found = overturned.measure([{"task": "t", "recorded": NOW, "verifier": stored}], [], [], NOW - DAY * 30, None)
+                self.assertEqual(found["overturned"], 0)
+
+    def test_a_false_fail_on_a_refuted_gate_is_kept_without_any_pass(self):
+        refuted = gate(status="failed", verdict="refuted")
+        loaded = self.loaded([worker(), refuted], [event("g", "evaluated", 0, "refuted")], {"g": {"failure_mode": "verifier_false_fail"}})
+        stored = overturned.summary(loaded, self.home, [])
+        self.assertEqual((stored["passes"], stored["overturned"], stored["false_fails"], stored["false_fail_nodes"]), (0, 0, 1, ["g"]))
+        self.assertIsNone(overturned.summary(self.loaded([worker(), refuted], None, {}), self.home, []))
+        # a node no verifier gate covers is not the verifier's false fail
+        self.assertEqual(overturned.false_fails(self.loaded([worker(), worker("x"), gate()], None,
+                                                            {"x": {"failure_mode": "verifier_false_fail"}})), [])
+
+    def test_a_false_pass_and_a_false_fail_in_one_graph_are_told_apart(self):
+        nodes = [worker(), worker("w2"), gate(), gate("g2", covers=("w2",), status="failed", verdict="refuted")]
+        loaded = self.loaded(nodes, None, {"w": {"failure_mode": "verifier_false_pass"},
+                                           "w2": {"failure_mode": "verifier_false_fail"}})
+        stored = overturned.summary(loaded, self.home, [])
+        self.assertEqual((stored["passes"], stored["overturned"], stored["confirmed"]), (1, 1, 1))
+        self.assertEqual((stored["false_fails"], stored["false_fail_nodes"]), (1, ["w2"]))
 
     def test_another_incident_mode_is_not_verifier_blame(self):
         loaded = self.loaded([worker(), gate()], None, {"w": {"failure_mode": "bad_handoff"}})

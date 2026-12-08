@@ -1019,21 +1019,18 @@ def _metrics(runs: list[dict]) -> dict:
 
 
 def _watermark(improvements: list[dict]) -> float | None:
-    """The time runs are seen through: the latest row that does not keep the watermark (its `seen_until`, else its time)."""
-    for item in reversed(improvements):
-        if item.get("keep_watermark") is not True:
-            return item.get("seen_until", item["time"])
-    return None
+    """The time runs are seen through: the highest `seen_until` (else time) of the rows that do not keep the watermark.
+    The highest, not the newest row's, so a later row seen through an earlier time (a reverted proposal approved again,
+    an older proposal approved after a newer one) never moves it back and reopens runs already handled."""
+    return max((item.get("seen_until", item["time"]) for item in improvements if item.get("keep_watermark") is not True),
+               default=None)
 
 
 def _feedback_watermark(improvements: list[dict]) -> float | None:
-    """The time feedback is seen through by the legacy rule: as `_watermark`, but only over rows that cite no
-    `evidence_ids`. A row that cites ids consumes exactly those notes, so a note filed after a proposal was drafted and
-    before it was approved stays pending."""
-    for item in reversed(improvements):
-        if item.get("keep_watermark") is not True and "evidence_ids" not in item:
-            return item.get("seen_until", item["time"])
-    return None
+    """The time feedback is seen through by the legacy rule: as `_watermark` (the highest, so it never moves back), but
+    only over rows that cite no `evidence_ids`. A row that cites ids consumes exactly those notes, so a note filed after a
+    proposal was drafted and before it was approved stays pending."""
+    return _watermark([item for item in improvements if "evidence_ids" not in item])
 
 
 def _consumed(improvements: list[dict]) -> set[str]:

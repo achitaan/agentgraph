@@ -1058,6 +1058,40 @@ class HomeOnly(unittest.TestCase):
         return [item["text"] for item in self.report()["feedback"]]
 
 
+class MonotonicWatermarkTests(HomeOnly):
+    """The run (and legacy feedback) watermark is the highest `seen_until`, never the newest row's: it never moves back."""
+
+    def rows(self):
+        return sorted(ledger._records(ledger._read(self.home / "improvements.jsonl", ledger._valid_improvement)),
+                      key=lambda item: item["time"])
+
+    def test_a_later_row_seen_through_an_earlier_time_does_not_move_it_back(self):
+        ledger.improved(self.home, 60, "p.md", "Newer proposal", seen_until=50)
+        ledger.improved(self.home, 70, "p.md", "Reverted one approved again", seen_until=20)
+        self.assertEqual(ledger._watermark(self.rows()), 50)
+        self.assertEqual(self.report()["watermark"], 50)
+        runs = [{"recorded": when} for when in (25, 45, 55)]
+        self.assertEqual([run["recorded"] for run in ledger._pending(runs, [], self.rows(), set())[0]], [55])
+
+    def test_rows_out_of_order_in_the_file_give_the_same_watermark(self):
+        self.home.mkdir(parents=True)
+        lines = [{"time": 40, "file": "p.md", "summary": "approved later, drafted earlier", "seen_until": 10},
+                 {"time": 30, "file": "p.md", "summary": "approved first", "seen_until": 30},
+                 {"time": 50, "file": "p.md", "summary": "batch", "keep_watermark": True}]
+        (self.home / "improvements.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines),
+                                                      encoding="utf-8", newline="\n")
+        self.assertEqual(self.report()["watermark"], 30)
+
+    def test_the_legacy_feedback_watermark_never_moves_back_either(self):
+        for when, text in ((2, "old"), (6, "middle"), (9, "new")):
+            ledger.feedback(self.home, when, text)
+        ledger.improved(self.home, 10, "p.md", "Seen through 7", seen_until=7)
+        ledger.improved(self.home, 11, "p.md", "Seen through 3", seen_until=3)
+        report = self.report()
+        self.assertEqual(report["feedback_watermark"], 7)
+        self.assertEqual(self.texts(), ["new"])
+
+
 class EvidenceWatermarkTests(HomeOnly):
     """Feedback is consumed by the ids an improvement cites; the timestamp watermark stays for rows that cite none."""
 
