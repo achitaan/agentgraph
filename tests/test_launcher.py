@@ -73,6 +73,15 @@ class LauncherTableTests(unittest.TestCase):
         self.assertEqual(cli.resolve(["--home", "D"]), (cli.DEFAULT_MODULE, ["--home", "D"]))
         self.assertEqual(cli.resolve(["snapshot"]), ("agentgraph.snapshot_json", ["--no-activity-detail"]))
 
+    def test_recipe_and_mark_are_routed(self):
+        # `recipe` drops its word for agentgraph.recipes; `mark` keeps it, as the ledger's own subcommand
+        self.assertEqual(cli.resolve(["recipe", "list"]), ("agentgraph.recipes", ["list"]))
+        self.assertEqual(cli.resolve(["mark", "1", "--status", "superseded"]),
+                         ("agentgraph.ledger", ["mark", "1", "--status", "superseded"]))
+        table, _default, _home = parse_launcher()
+        self.assertEqual(table["recipe"], ("agentgraph.recipes", True, ()))
+        self.assertEqual(table["mark"], ("agentgraph.ledger", False, ()))
+
     def test_running_the_module_gives_the_command_its_own_help_and_status(self):
         env = dict(os.environ, PYTHONPATH=str(ROOT))
         done = subprocess.run([sys.executable, "-P", "-m", "agentgraph.cli", "check", "--help"],
