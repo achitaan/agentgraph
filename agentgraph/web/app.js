@@ -642,10 +642,18 @@
     // Lines and a polyline only: the view's own checks keep every path in the picture for a loop's edge.
     mcpIcon.append(svg('line', { x1: 6, y1: 2, x2: 6, y2: 5 }), svg('line', { x1: 10, y1: 2, x2: 10, y2: 5 }), svg('polyline', { points: '4.5,5 11.5,5 11.5,8 10.4,10.3 8,11.2 5.6,10.3 4.5,8 4.5,5' }), svg('line', { x1: 8, y1: 11.2, x2: 8, y2: 14.5 }));
     mcpButton.append(mcpIcon);
+    // The usage button, beside the others: a few bars with a line over them (no words); it opens the usage and telemetry details.
+    const telemetryButton = el('button', 'ag-control ag-telemetry-toggle');
+    telemetryButton.type = 'button'; telemetryButton.hidden = true; telemetryButton.setAttribute('aria-label', 'Usage & telemetry'); telemetryButton.title = 'Usage & telemetry';
+    telemetryButton.setAttribute('aria-pressed', 'false'); telemetryButton.dataset.active = 'false';
+    const telemetryIcon = svg('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true', focusable: 'false' });
+    // Lines and a polyline only, as the plug's: the view's own checks keep every path in the picture for a loop's edge.
+    telemetryIcon.append(svg('line', { x1: 3, y1: 14, x2: 3, y2: 10 }), svg('line', { x1: 7, y1: 14, x2: 7, y2: 7 }), svg('line', { x1: 11, y1: 14, x2: 11, y2: 9 }), svg('polyline', { points: '1.8,6.4 5,4.2 8.4,5.4 14,1.8' }));
+    telemetryButton.append(telemetryIcon);
     const mcpPanel = el('div', 'ag-mcp-panel');
     mcpPanel.hidden = true; mcpPanel.tabIndex = -1; mcpPanel.setAttribute('role', 'region'); mcpPanel.setAttribute('aria-label', 'MCP servers');
     mcpButton.setAttribute('aria-controls', 'ag-mcp-panel-' + uid); mcpPanel.id = 'ag-mcp-panel-' + uid;
-    controls.append(plus, fit, mcpButton, runDetails);
+    controls.append(plus, fit, telemetryButton, mcpButton, runDetails);
     const status = el('div', 'ag-status');
     const attention = el('button', 'ag-attention');
     attention.type = 'button'; attention.hidden = true; attention.setAttribute('aria-label', 'Needs attention');
@@ -2978,7 +2986,7 @@
       const selecting = !!selected && ['agent', 'work-loop'].includes(selected.type);
       const chosenFlow = selected?.type === 'flow' ? selected.key : '';
       if (pickedFlow && !routeById(pickedFlow)) pickedFlow = '';
-      routeLayer.dataset.selecting = String(!!selected && !['run', 'learning'].includes(selected.type));
+      routeLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry'].includes(selected.type));
       routeViews.forEach((view, id) => {
         const marked = chosenFlow === id || pickedFlow === id;
         view.group.dataset.selected = String(marked); view.group.setAttribute('aria-pressed', String(marked));
@@ -2989,7 +2997,7 @@
         const related = selecting && (pair.edge.from === selected.key || pair.edge.to === selected.key);
         pair.line.dataset.related = String(!!related); pair.flow.dataset.related = String(!!related);
       });
-      loopLayer.dataset.selecting = String(!!selected && !['run', 'learning'].includes(selected.type));
+      loopLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry'].includes(selected.type));
       loopViews.forEach((view, id) => {
         const related = selected?.type === 'loop' ? selected.key === id : selecting && [view.loop.worker, view.loop.evaluator].includes(selected.key);
         view.group.dataset.related = String(!!related);
@@ -3023,14 +3031,14 @@
       if (step) { openSteps.add(step); openFolds.add('steps'); }
       if (detail.hidden) rememberClosedView();
       detailSignature = ''; detail.hidden = false; root.classList.add('ag-details-open'); renderDetail(); chatSync(); updateEdges(); scheduleResize();
-      reveal();
+      reveal(); telemetryPaint();
       close.focus({ preventScroll: true });
       if (step) Array.from(detailScroll.querySelectorAll('[data-step]')).find(row => row.dataset.step === step)?.scrollIntoView({ block: 'nearest' });
     }
     function closeDetails() {
       failedDraft = null; agentTexts.clear();
       if (draft && !draft.pending) { draft = null; drawDraft(); }
-      selected = null; highlightedStep = ''; pickedSession = null; detail.hidden = true; root.classList.remove('ag-details-open'); detailSignature = ''; chatSync(); updateEdges(); scheduleResize();
+      selected = null; highlightedStep = ''; pickedSession = null; detail.hidden = true; root.classList.remove('ag-details-open'); detailSignature = ''; telemetryPaint(); chatSync(); updateEdges(); scheduleResize();
       if (selectedOrigin && selectedOrigin.isConnected) selectedOrigin.focus({ preventScroll: true });
       else viewport.focus({ preventScroll: true });
     }
@@ -6429,6 +6437,142 @@
       }
     }
     // ---- end liveness ----
+    // ---- usage & telemetry (the usage button in the dock): charts and figures, almost no words ----
+    let telemetryMetric = 'spend';
+    const TELE_METRICS = [['spend', 'Spend'], ['sessions', 'Sessions'], ['cache', 'Cache %']];
+    const known = value => { const n = Number(value); return value !== null && value !== undefined && value !== '' && value !== false && Number.isFinite(n) ? n : null; };
+    const percent = value => Math.round(value * 100) + '%';
+    // The last 14 days of the harvest, whatever came: entries that are not objects are left out, a figure that is not a number is 0
+    // (a cache share that is missing stays unknown).
+    function dailyOf(harvest) {
+      const list = harvest && typeof harvest === 'object' && Array.isArray(harvest.daily) ? harvest.daily : [];
+      return list.filter(item => item && typeof item === 'object' && !Array.isArray(item)).slice(-14).map(item => {
+        const share = known(item.cache_share);
+        return { day: text(item.day).replace(/[^0-9A-Za-z-]/g, '').slice(0, 10), sessions: countOf(item.sessions), cost: Math.max(0, known(item.cost) ?? 0), tokens: countOf(item.tokens), cache: share === null ? null : Math.min(1, Math.max(0, share > 1 ? share / 100 : share)), errors: countOf(item.errors) };
+      });
+    }
+    const dot = (x, y, className) => svg('line', { class: className, x1: x.toFixed(2), y1: y.toFixed(2), x2: (x + .01).toFixed(2), y2: y.toFixed(2) });
+    function teleChart(days) {
+      const metric = telemetryMetric, W = 280, H = 84;
+      const value = day => metric === 'spend' ? day.cost : metric === 'sessions' ? day.sessions : day.cache ?? 0;
+      const top = metric === 'cache' ? 1 : days.reduce((most, day) => Math.max(most, value(day)), metric === 'spend' ? .01 : 1);
+      const format = amountOf => metric === 'spend' ? cost(amountOf) : metric === 'sessions' ? String(Math.round(amountOf)) : percent(amountOf);
+      const chart = svg('svg', { class: 'ag-tele-chart', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Last 14 days: ' + TELE_METRICS.find(item => item[0] === metric)[1] });
+      chart.append(svg('line', { class: 'ag-tele-grid', x1: 0, y1: H - .5, x2: W, y2: H - .5 }), svg('line', { class: 'ag-tele-grid', x1: 0, y1: .5, x2: W, y2: .5 }));
+      const step = W / days.length, at = (i) => (i + .5) * step, up = day => Math.max(0, value(day)) / top * (H - 6);
+      if (metric === 'cache') {
+        const points = days.map((day, i) => day.cache === null ? null : [at(i), H - 3 - up(day)]).filter(Boolean);
+        if (points.length > 1) chart.append(svg('polyline', { class: 'ag-tele-line', points: points.map(point => point[0].toFixed(1) + ',' + point[1].toFixed(1)).join(' ') }));
+        points.forEach(point => chart.append(dot(point[0], point[1], 'ag-tele-dot')));
+      } else days.forEach((day, i) => { const high = value(day) > 0 ? Math.max(1.5, up(day)) : 0; if (high) chart.append(svg('line', { class: 'ag-tele-bar', x1: at(i).toFixed(2), y1: H, x2: at(i).toFixed(2), y2: (H - high).toFixed(2), 'stroke-width': (step * .62).toFixed(2) })); });
+      days.forEach((day, i) => {
+        const hit = svg('line', { class: 'ag-tele-hit', x1: at(i).toFixed(2), y1: 0, x2: at(i).toFixed(2), y2: H, 'stroke-width': step.toFixed(2) });
+        hit.append(svg('title', {}, [day.day, cost(day.cost), day.sessions + (day.sessions === 1 ? ' session' : ' sessions'), day.cache === null ? '' : percent(day.cache) + ' cache'].filter(Boolean).join(' · ')));
+        chart.append(hit);
+      });
+      const plot = el('div', 'ag-tele-plot'), axis = el('div', 'ag-tele-axis'), edge = day => day ? day.day.slice(-5) : '';
+      axis.append(el('span', '', format(top)), el('span', '', format(0)));
+      const dates = el('div', 'ag-tele-dates'); dates.append(el('span', '', edge(days[0])), el('span', '', edge(days[days.length - 1])));
+      plot.append(axis, chart, el('span'), dates);
+      return plot;
+    }
+    // Without a history: this session's tokens in and out as one bar, and its cost.
+    function teleNow(box) {
+      const sent = countOf(snapshot.totals?.tokens_in), got = countOf(snapshot.totals?.tokens_out), all = sent + got;
+      if (all) { const bar = el('div', 'ag-tele-stack'); const a = el('i'), b = el('i'); a.style.width = (sent / all * 100) + '%'; b.style.width = (got / all * 100) + '%'; bar.append(a, b); bar.title = amount(sent) + ' in · ' + amount(got) + ' out · ' + cost(snapshot.totals?.cost); box.append(bar); }
+      box.append(el('p', 'ag-tele-note', 'No 14d history yet'));
+    }
+    function teleContext(box) {
+      const info = wearOf(snapshot.root);
+      if (!info) { const used = countOf(snapshot.root?.context); box.append(el('div', 'ag-tele-read', used ? 'ctx ' + amount(used) : 'ctx —')); return; }
+      const wear = info.wear, positive = amountOf => known(amountOf) > 0 ? Number(amountOf) : 0;
+      const history = (Array.isArray(wear.history) ? wear.history : []).map(Number).filter(Number.isFinite).slice(-60);
+      const ask = positive(wear.ask_at) || (info.toNext ? info.limit : 0), hard = positive(wear.hard_at);
+      const W = 280, H = 52, top = Math.max(1, info.context, hard, ask, info.limit, ...history.slice(-60));
+      const y = amountOf => H - 3 - Math.max(0, amountOf) / top * (H - 6);
+      const chart = svg('svg', { class: 'ag-tele-chart ag-tele-ctx', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Context over the session' });
+      if (ask) chart.append(svg('line', { class: 'ag-tele-ceil', x1: 0, y1: y(ask).toFixed(1), x2: W, y2: y(ask).toFixed(1) }));
+      if (hard) chart.append(svg('line', { class: 'ag-tele-ceil ag-tele-hard', x1: 0, y1: y(hard).toFixed(1), x2: W, y2: y(hard).toFixed(1) }));
+      const points = history.map((amountOf, i) => [history.length > 1 ? i / (history.length - 1) * (W - 6) + 3 : W / 2, y(amountOf)]);
+      if (points.length > 1) chart.append(svg('polyline', { class: 'ag-tele-line', points: points.map(point => point[0].toFixed(1) + ',' + point[1].toFixed(1)).join(' ') }));
+      if (points.length) chart.append(dot(points[points.length - 1][0], points[points.length - 1][1], 'ag-tele-dot'));
+      const read = el('div', 'ag-tele-read'); read.append(el('span', '', amount(info.context) + ' / ' + amount(hard || ask || info.limit)), el('span', '', info.summaries ? '↺ ' + info.summaries : ''));
+      read.title = 'context now / ceiling' + (info.summaries ? ' · summarized ' + plural(info.summaries, 'time', 'times') : '');
+      box.append(chart, read);
+    }
+    function teleSplit(box) {
+      const given = snapshot.spend && typeof snapshot.spend === 'object' ? snapshot.spend : {}, hub = hubName ? agentsByName.get(hubName) : null;
+      let chat = known(given.chat), workers = known(given.workers);
+      if (chat === null && workers === null) { chat = hub ? usageOf(hub.sessions || []).cost : 0; workers = Math.max(0, (known(snapshot.totals?.cost) ?? 0) - chat); }
+      chat = Math.max(0, chat ?? 0); workers = Math.max(0, workers ?? 0);
+      const all = chat + workers, bar = el('div', 'ag-tele-split'), a = el('i'), b = el('i');
+      a.style.width = all ? chat / all * 100 + '%' : '0%'; b.style.width = all ? workers / all * 100 + '%' : '0%'; bar.append(a, b);
+      const figures = el('div', 'ag-tele-figures'), one = (label, amountOf, className) => { const item = el('span'); item.append(el('i', className), el('span', '', label + ' ' + cost(amountOf))); return item; };
+      figures.append(one('Chat', chat, 'ag-tele-chat'), one('Workers', workers, 'ag-tele-workers'));
+      box.append(bar, figures);
+    }
+    function renderTelemetry() {
+      eyebrow.textContent = '';
+      detailScroll.append(el('h2', 'ag-detail-title', 'Usage'));
+      const learning = snapshot.learning && typeof snapshot.learning === 'object' ? snapshot.learning : null, harvest = learning && learning.harvest && typeof learning.harvest === 'object' && !Array.isArray(learning.harvest) ? learning.harvest : null;
+      const days = safely(() => dailyOf(harvest), []);
+      const fromTotals = known(snapshot.totals?.cache_read) !== null && countOf(snapshot.totals?.cache_read) + countOf(snapshot.totals?.tokens_in) > 0 ? countOf(snapshot.totals.cache_read) / (countOf(snapshot.totals.cache_read) + countOf(snapshot.totals.tokens_in)) : null;
+      const lastCache = [...days].reverse().find(day => day.cache !== null)?.cache ?? fromTotals;
+      const rate = known(snapshot.spend?.rate);
+      cells(detailScroll, [['Spent', cost(snapshot.totals?.cost)], ['Burn $/hr', rate === null ? '—' : cost(rate)], ['Cache %', lastCache === null ? '—' : percent(lastCache)], ['Sessions 14d', harvest ? String(countOf(harvest.total_14d)) : '—']]);
+      detailScroll.lastElementChild.classList.add('ag-tele-kpi');
+      // The 14 days.
+      const chart = el('section', 'ag-detail-section ag-tele'); chart.dataset.tele = 'days';
+      const head = el('div', 'ag-tele-head'), pills = el('div', 'ag-tele-pills'); pills.setAttribute('role', 'group'); pills.setAttribute('aria-label', 'Chart');
+      TELE_METRICS.forEach(([key, label]) => {
+        const pill = el('button', 'ag-tele-pill', label); pill.type = 'button'; pill.dataset.teleMetric = key; pill.setAttribute('aria-pressed', String(telemetryMetric === key));
+        pill.addEventListener('click', () => { telemetryMetric = key; forceDetail(); detailScroll.querySelector('[data-tele-metric="' + key + '"]')?.focus({ preventScroll: true }); });
+        pills.append(pill);
+      });
+      head.append(el('h3', '', '14 days'), pills); chart.append(head);
+      if (days.length) safely(() => { chart.append(teleChart(days)); return 0; }, 0); else teleNow(chart);
+      if (days.length && !chart.querySelector('.ag-tele-chart')) teleNow(chart);
+      detailScroll.append(chart);
+      const context = el('section', 'ag-detail-section ag-tele'); context.dataset.tele = 'context'; context.append(el('h3', '', 'Context'));
+      safely(() => teleContext(context), 0); detailScroll.append(context);
+      const split = el('section', 'ag-detail-section ag-tele'); split.dataset.tele = 'spend'; split.append(el('h3', '', 'Spend'));
+      safely(() => teleSplit(split), 0);
+      const totals = snapshot.totals || {}, root0 = snapshot.root || {}, cacheOf = key => known(totals[key]) ?? known(root0[key]);
+      const figure = amountOf => amountOf === null ? '—' : amount(amountOf);
+      cells(split, [['Input', figure(known(totals.tokens_in))], ['Output', figure(known(totals.tokens_out))], ['Cache read', figure(cacheOf('cache_read'))], ['Cache write', figure(cacheOf('cache_write'))]]);
+      detailScroll.append(split);
+      const agentsBox = el('section', 'ag-detail-section ag-tele ag-tele-agents'); agentsBox.dataset.tele = 'agents'; agentsBox.append(el('h3', '', 'By agent'));
+      const spenders = safely(() => visibleAgents.map(agent => ({ name: agent.name, used: usageOf(agent.sessions || []) })).filter(item => item.used.cost > 0).sort((a, b) => b.used.cost - a.used.cost).slice(0, 8), []);
+      const most = spenders[0]?.used.cost || 1, byAgent = harvest && harvest.agents && typeof harvest.agents === 'object' ? harvest.agents : {};
+      if (!spenders.length) agentsBox.append(el('p', 'ag-run-empty', '—'));
+      spenders.forEach(item => {
+        const row = el('button', 'ag-spend-row'); row.type = 'button'; row.dataset.flowPeer = item.name;
+        const bar = el('span', 'ag-spend-bar'), fill = el('i'); fill.style.width = Math.max(2, item.used.cost / most * 100) + '%'; bar.append(fill);
+        const share = known(byAgent[item.name]?.avg_cache_share), turns = countOf(byAgent[item.name]?.sessions);
+        const tail = [cost(item.used.cost), share === null ? '' : percent(Math.min(1, Math.max(0, share > 1 ? share / 100 : share)))].filter(Boolean).join(' · ');
+        row.title = item.name + ' · ' + tail + (turns ? ' · ' + turns + ' sessions' : '');
+        row.append(el('span', 'ag-spend-name', item.name), bar, el('span', 'ag-spend-cost', tail)); agentsBox.append(row);
+      });
+      detailScroll.append(agentsBox);
+      // Health: the harvest's four triggers as one-line meters, the heartbeat and the loops.
+      const health = el('section', 'ag-detail-section ag-tele'); health.dataset.tele = 'health'; health.append(el('h3', '', 'Health'));
+      safely(() => {
+        const triggers = harvest && harvest.triggers && typeof harvest.triggers === 'object' ? harvest.triggers : {}, meters = el('div', 'ag-meters');
+        [['Tool errors', 'tool_errors', 'count'], ['Cache/compact', 'cache_compaction', 'count'], ['Cost outliers', 'cost_outliers', 'count'], ['Delegation', 'delegation', 'over_solo']].forEach(([label, key, field]) => {
+          const trigger = triggers[key]; if (!trigger || typeof trigger !== 'object') return;
+          const count = countOf(trigger[field]), limit = countOf(trigger.threshold), row = el('div', 'ag-meter'); row.dataset.trigger = key; row.dataset.due = String(trigger.due === true);
+          const bar = el('span', 'ag-meter-bar'), fill = el('i'); fill.style.width = (limit ? Math.min(100, count / limit * 100) : count ? 100 : 0) + '%'; bar.append(fill);
+          row.append(el('span', 'ag-meter-label', label), bar, el('span', 'ag-meter-count', count + '/' + limit)); meters.append(row);
+        });
+        if (meters.childNodes.length) health.append(meters);
+        const beat = harvestReadout(), source = harvest && (harvest.source === 'plugin' || harvest.source === 'cli') ? harvest.source : '', age = harvest ? ageOfStamp(harvest.last_harvest, harvest.age_seconds) : null;
+        const loopsNow = loopHealthOf(snapshot.graph);
+        cells(health, [['Heartbeat', harvest ? [source, age === null ? '' : spanWords(age)].filter(Boolean).join(' · ') || beat.state : '—'], ['Loops', loopsNow.active + ' active' + (loopsNow.stalled || loopsNow.quiet ? ' · ' + (loopsNow.stalled + loopsNow.quiet) + ' stuck' : '')]]);
+        const line = health.querySelector('.ag-stats'); if (line) line.dataset.state = beat.state;
+      }, 0);
+      detailScroll.append(health);
+    }
+    // ---- end usage & telemetry ----
     function renderRunDetail(graph) {
       eyebrow.textContent = '';
       detailScroll.append(el('h2', 'ag-detail-title ag-run-title', 'Run'));
@@ -7455,6 +7599,7 @@
       } else if (selected.type === 'new-agent') renderNewAgent();
       else if (selected.type === 'new-skill') renderNewSkill(selected.key);
       else if (selected.type === 'skill') renderSkill(selected.key);
+      else if (selected.type === 'telemetry') renderTelemetry();
       else if (selected.type === 'work-loop') {
         eyebrow.textContent = 'Loop';
         detailScroll.append(el('h2', 'ag-detail-title', workLoop ? workLoop.agent : 'Unavailable'));
@@ -8510,6 +8655,7 @@
     function orbitStore(value) { if (orbit.fixed) return null; try { const store = positionStore(); if (store) { if (value === undefined) return store.getItem(ORBIT_KEY); store.setItem(ORBIT_KEY, value); } } catch (_) { /* no storage (the Desktop panel may have none) */ } return null; }
     function orbitMark() {
       root.dataset.agView = orbit.want;
+      orbitDockPlace(); // (the dock follows the controls' width at once: the usage button waits out 3D in a narrow pane)
       orbitButton.setAttribute('aria-pressed', String(orbit.want === '3d'));
       // What the camera is doing, for tests and hosts (no text in the graph area): the blend (0 flat, 1 3D), the angle,
       // the frames drawn and the mean time of the last ones, in ms.
@@ -9455,6 +9601,12 @@
       if (next === null) return;
       event.preventDefault(); event.stopPropagation(); setDetailWidth(next, true);
     });
+    // The usage button opens the usage view and shuts the details when pressed again; it shows pressed while that view is open.
+    function telemetryPaint() {
+      const open = selected?.type === 'telemetry' && !detail.hidden;
+      telemetryButton.setAttribute('aria-pressed', String(open)); telemetryButton.dataset.active = String(open);
+    }
+    listen(telemetryButton, 'click', () => { if (selected?.type === 'telemetry' && !detail.hidden) closeDetails(); else select('telemetry', '', telemetryButton); });
     listen(runDetails, 'click', () => select('run', '', runDetails));
     listen(usage, 'click', () => select('run', '', usage));
     listen(modePill, 'click', () => { select('run', '', modePill); detailScroll.querySelector('[data-run-section="mode"]')?.scrollIntoView({ block: 'start' }); });
@@ -9909,6 +10061,7 @@
       if (activeTeam !== previousTeam) { rememberTeam(previousTeam); restoreTeam(activeTeam); }
       if (trail.some(name => !shownAgents.has(name))) dropTrail();
       const graph = data.graph;
+      telemetryButton.hidden = false;
       runDetails.dataset.notices = String(data.warnings.length + (graph ? graph.problems.length : 0) > 0 || !!data.learning?.due);
       renderActivity(); updatePlus(); updateMcp();
       orbitRuns();
@@ -10054,11 +10207,11 @@
       visibleAgents = []; hubName = ''; openSteps.clear(); openFolds.clear(); teamViews.clear(); positions.clear(); nodes.clear(); lines.clear(); loopViews.clear(); workLoopViews.clear();
       agentsByName.clear(); stepsByAgent.clear(); stepsById.clear(); nodeOwners.clear(); shownAgents.clear();
       nodeLayer.replaceChildren(); spokeLayer.replaceChildren(); escalationLayer.replaceChildren(); flowLayer.replaceChildren(); loopLayer.replaceChildren(); routeLayer.replaceChildren(); teamLayer.replaceChildren(); trailLayer.replaceChildren();
-      detailScroll.replaceChildren(); detail.hidden = true; root.classList.remove('ag-details-open'); chat.choice.clear(); chat.drafts.clear(); chatSync();
+      detailScroll.replaceChildren(); detail.hidden = true; root.classList.remove('ag-details-open'); telemetryPaint(); chat.choice.clear(); chat.drafts.clear(); chatSync();
       root.style.removeProperty('--ag-sheet-height');
       delete root.dataset.team; root.dataset.state = 'loading';
       notice.hidden = true; notice.textContent = ''; notice.title = '';
-      activity.hidden = true; activity.textContent = ''; attention.hidden = true; statusNoteTimer++; statusNote.hidden = true; statusNote.textContent = ''; usage.hidden = true; delete runDetails.dataset.notices;
+      activity.hidden = true; activity.textContent = ''; attention.hidden = true; statusNoteTimer++; statusNote.hidden = true; statusNote.textContent = ''; usage.hidden = true; telemetryButton.hidden = true; delete runDetails.dataset.notices;
       showEmpty();
       Object.assign(camera, { x: 0, y: 0, scale: 1, initialized: false, touched: false, width: 0, height: 0 }); transform();
       return refresh();

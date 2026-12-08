@@ -1111,7 +1111,7 @@
           assert(!root.querySelector('.ag-header') && !root.querySelector('.ag-footer') && !root.querySelector('.ag-brand') && !root.querySelector('.ag-title'), width + 'px page chrome remains');
           const text = root.textContent;
           for (const phrase of ['Agent graph', 'Demo', 'Live', 'agentgraph desktop', 'Drag to move', 'click to inspect', 'Scroll for more', 'More agents', 'Coordinating the run', 'Session active', 'Open in chat', 'Team at rest', 'Retrying', '%']) assert(!text.includes(phrase), width + 'px excess text remains: ' + phrase);
-          assert([...root.querySelectorAll('.ag-controls button')].filter(button => button.getClientRects().length).length === 2, width + 'px has more than two visible controls');
+          assert([...root.querySelectorAll('.ag-controls button')].filter(button => button.getClientRects().length && !button.matches('.ag-telemetry-toggle')).length === 2, width + 'px has more than two visible controls (besides the usage button)');
         }
         assert(!root.querySelector('.ag-header'), 'page header remains in the sidebar');
         assert(!root.querySelector('.ag-zoom') && !root.querySelector('.ag-hint'), 'removed hint or zoom readout remains in the sidebar DOM');
@@ -1123,7 +1123,7 @@
           assert(!root.textContent.includes(phrase), 'removed sidebar text remains in the DOM: ' + phrase);
         }
         assert(root.querySelector('.ag-activity').textContent === '1 working', 'status is not compact');
-        assert([...root.querySelectorAll('.ag-controls button')].filter(button => button.getClientRects().length).length === 2, 'sidebar has more than two visible controls');
+        assert([...root.querySelectorAll('.ag-controls button')].filter(button => button.getClientRects().length && !button.matches('.ag-telemetry-toggle')).length === 2, 'sidebar has more than two visible controls (besides the usage button)');
         assert(root.querySelectorAll('.ag-group-label').length === 0, 'group headings remain in the sidebar');
         root.querySelector('.ag-run-button').click(); await sleep(150);
         assert(!root.querySelector('.ag-detail').hidden, 'icon cannot open Run details');
@@ -12808,6 +12808,111 @@
       const lum = css => { const m = css.match(/\d+/g).map(Number); return (m[0] + m[1] + m[2]) / 3; };
       assert(seen.dark[0] === seen.dark[1] && lum(seen.dark[0]) >= 100, 'the dark trunk is still dim: ' + seen.dark);
       assert(lum(seen.light[0]) < 235 && lum(seen.light[0]) > 150, 'the light trunk changed: ' + seen.light);
+    });
+    // ==== usage & telemetry: the dock button and its view ====
+    function teleDays(count = 14) { return Array.from({ length: count }, (_, i) => ({ day: '2026-11-' + String(10 + i).padStart(2, '0'), sessions: 1 + i % 6, cost: 0.5 + i * .25, tokens: 1000 * (i + 1), cache_share: .4 + i * .03, errors: i % 3 })); }
+    function teleFixture(daily, extra = {}) {
+      const data = uiFixture({ learning: sideLearning(sideHarvest(daily === undefined ? {} : { daily })), loop_health: { state: 'active', active_loops: 2, stalled_loops: 0, quiet_nodes: 0, max_round: 3, last_activity: Date.now() / 1000 - 12, age_seconds: 12 }, ...extra });
+      data.spend = { limit: 50, warn: 45, rate: 4.2, chat: 2.41, workers: 5.24 };
+      data.totals = { ...data.totals, tokens_in: 12000, tokens_out: 3400, cache_read: 50000, cache_write: 2000 };
+      data.root = { agent: 'orchestrator', context: 90000, wear: { context: 90000, window: 200000, compact_at: 150000, ask_at: 150000, hard_at: 180000, summaries: 2, turns: 30, history: Array.from({ length: 30 }, (_, i) => 20000 + i * 2400) } };
+      data.agents.find(a => a.name === 'impl-openai').sessions = [{ id: 's1', title: 'Work', busy: true, model: 'Test model', cost: 3.2 }];
+      data.agents.find(a => a.name === 'reviewer').sessions = [{ id: 's4', title: 'Old', busy: false, model: 'Test model', cost: 1.1 }];
+      return data;
+    }
+    const teleView = root => n10Detail(root);
+    const noNaN = root => ![...teleView(root).querySelectorAll('svg *')].some(item => [...item.attributes].some(attribute => /NaN|undefined|Infinity/.test(attribute.value)));
+    await test('usage 1: the dock has a usage button (26 px, a 16 px line icon, named, no words): it opens the Usage view, shows pressed, and a second press shuts the details; the other views still open from it', async () => {
+      await using(teleFixture(teleDays()), async root => {
+        await resizeTo(root, 1100, 760); await settled();
+        const button = root.querySelector('.ag-controls .ag-telemetry-toggle');
+        assert(button && !button.hidden && button.getAttribute('aria-label') === 'Usage & telemetry' && button.title === 'Usage & telemetry' && !button.textContent.trim(), 'no named usage button in the dock');
+        const size = button.getBoundingClientRect(), icon = button.querySelector('svg').getBoundingClientRect(), others = [...root.querySelectorAll('.ag-controls .ag-control')].filter(item => !item.hidden);
+        assert(Math.round(size.width) === 26 && Math.round(size.height) === 26 && Math.round(icon.width) === 16 && getComputedStyle(button.querySelector('svg')).strokeWidth === '1.3px', 'size ' + size.width + 'x' + size.height + ', icon ' + icon.width);
+        assert(others.includes(button) && others.indexOf(button) === others.length - 2 && !button.querySelector('path, rect, ellipse'), 'the button is not beside the others');
+        assert(button.getAttribute('aria-pressed') === 'false' && button.dataset.active === 'false', 'it starts pressed');
+        button.click(); await settled();
+        const detail = root.querySelector('.ag-detail');
+        assert(!detail.hidden && /^Usage$/.test(detail.querySelector('.ag-detail-title')?.textContent) && button.getAttribute('aria-pressed') === 'true' && button.dataset.active === 'true', 'it did not open the usage view');
+        assert(detail.querySelector('.ag-tele-chart') && noNaN(root), 'the view has no chart or has a bad number');
+        button.click(); await settled();
+        assert(detail.hidden && button.getAttribute('aria-pressed') === 'false' && button.dataset.active === 'false', 'a second press did not shut the details');
+        root.querySelector('.ag-run-button').click(); await settled();
+        assert(!detail.hidden && /^Run$/.test(detail.querySelector('.ag-detail-title').textContent) && button.getAttribute('aria-pressed') === 'false', 'Run no longer opens, or the button stays pressed');
+        button.click(); await settled(); assert(/^Usage$/.test(detail.querySelector('.ag-detail-title').textContent), 'it did not switch from Run to Usage');
+        press(detail.querySelector('.ag-close'), 'Escape'); detail.querySelector('.ag-close').click(); await settled();
+        assert(detail.hidden && button.dataset.active === 'false', 'closing left it pressed');
+      });
+      await using(teleFixture(teleDays()), async root => { assert(!root.querySelector('.ag-telemetry-toggle').hidden, 'hidden with a snapshot'); });
+    });
+    await test('usage 2: the 14-day chart switches Spend, Sessions and Cache %, with a title per day, the axis ends and bars or a line; a missing or malformed history shows this session and "No 14d history yet", never a broken chart; the figures, context, spend split, agents and health are there', async () => {
+      await using(teleFixture(teleDays(20)), async root => {
+        await resizeTo(root, 1100, 760); await settled();
+        root.querySelector('.ag-telemetry-toggle').click(); await settled();
+        const view = teleView(root), pills = () => [...view.querySelectorAll('[data-tele-metric]')];
+        assert(pills().map(item => item.dataset.teleMetric).join() === 'spend,sessions,cache' && pills().map(item => item.textContent).join() === 'Spend,Sessions,Cache %' && pills()[0].getAttribute('aria-pressed') === 'true', 'the pills');
+        assert(view.querySelectorAll('.ag-tele-bar').length === 14 && view.querySelectorAll('.ag-tele-hit').length === 14, 'the chart does not hold the last 14 days: ' + view.querySelectorAll('.ag-tele-bar').length);
+        const titles = [...view.querySelectorAll('.ag-tele-hit title')].map(item => item.textContent);
+        assert(titles[13] === '2026-11-29 · $3.75 · 2 sessions · 79% cache' || /^2026-11-\d\d · \$\d+\.\d\d · \d+ sessions? · \d+% cache$/.test(titles[13]), 'a day\'s title: ' + titles[13]);
+        const axis = () => [...view.querySelectorAll('.ag-tele-axis span')].map(item => item.textContent).join('|');
+        assert(/^\$\d+\.\d\d\|\$0\.00$/.test(axis()), 'spend axis ' + axis());
+        const heights = () => [...view.querySelectorAll('.ag-tele-bar')].map(item => Math.abs(Number(item.getAttribute('y2')) - Number(item.getAttribute('y1'))));
+        const spendHeights = heights();
+        pills()[1].click(); await settled();
+        assert(pills()[1].getAttribute('aria-pressed') === 'true' && pills()[0].getAttribute('aria-pressed') === 'false' && /^\d+\|0$/.test(axis()) && view.querySelectorAll('.ag-tele-bar').length === 14 && heights().join() !== spendHeights.join(), 'Sessions did not switch: ' + axis());
+        assert(document.activeElement === pills()[1], 'the pill lost the focus');
+        pills()[2].click(); await settled();
+        assert(axis() === '100%|0%' && !view.querySelector('.ag-tele-bar') && view.querySelector('[data-tele="days"] polyline.ag-tele-line') && view.querySelectorAll('[data-tele="days"] .ag-tele-dot').length === 14, 'Cache % is not a line with dots: ' + axis());
+        assert(noNaN(root), 'a bad number in the chart');
+        pills()[0].click(); await settled();
+        const labels = [...view.querySelectorAll('.ag-tele-kpi .ag-stat-label')].map(item => item.textContent).join();
+        assert(labels === 'Spent,Burn $/hr,Cache %,Sessions 14d', 'the figures: ' + labels);
+        assert(/\$4\.20/.test(view.querySelector('.ag-tele-kpi').textContent) && /42/.test(view.querySelector('.ag-tele-kpi').textContent), 'the figures are not filled');
+        assert(view.querySelector('[data-tele="context"] polyline.ag-tele-line') && view.querySelectorAll('[data-tele="context"] .ag-tele-ceil').length === 2 && /90\.0k \/ 180k/.test(uiLabel(root, '[data-tele="context"] .ag-tele-read')) && /2/.test(uiLabel(root, '[data-tele="context"] .ag-tele-read')), 'the context curve');
+        assert(view.querySelectorAll('.ag-tele-split i').length === 2 && /Chat \$2\.41/.test(uiLabel(root, '.ag-tele-figures')) && /Workers \$5\.24/.test(uiLabel(root, '.ag-tele-figures')), 'the spend split');
+        assert([...view.querySelectorAll('[data-tele="spend"] .ag-stat-label')].map(item => item.textContent).join() === 'Input,Output,Cache read,Cache write', 'the token figures');
+        const rows = [...view.querySelectorAll('.ag-tele-agents .ag-spend-row')];
+        assert(rows.length >= 2 && rows[0].dataset.flowPeer === 'impl-openai' && /\$3\.20/.test(rows[0].textContent), 'the agents: ' + rows.map(row => row.dataset.flowPeer));
+        assert([...view.querySelectorAll('[data-tele="health"] .ag-meter')].map(item => item.dataset.trigger).join() === 'tool_errors,cache_compaction,cost_outliers,delegation' && /plugin/.test(uiLabel(root, '[data-tele="health"]')) && /2 active/.test(uiLabel(root, '[data-tele="health"]')), 'the health lines');
+        for (const item of view.querySelectorAll('.ag-tele-bar, .ag-tele-line, .ag-tele-dot, .ag-tele-split i, .ag-tele-pill')) { const style = getComputedStyle(item); assert(!chatGreen(style.stroke) && !chatGreen(style.fill) && !chatGreen(style.backgroundColor) && !chatGreen(style.color), 'a green in the usage view: ' + item.className.baseVal ?? item.className); }
+        rows[0].click(); await settled();
+        assert(/impl-openai/.test(root.querySelector('.ag-detail-title').textContent), 'an agent in the list did not open');
+      });
+      const bad = [undefined, [], 'nope', 5, [null, 5, 'x'], [{ day: 3, cost: 'x', sessions: {}, cache_share: 'q' }], [{ day: '2026-11-01', cost: -4, sessions: 1e9, cache_share: 400 }], { not: 'a list' }];
+      for (const daily of bad) {
+        await using(teleFixture(daily === undefined ? undefined : daily), async root => {
+          await resizeTo(root, 1100, 760); root.querySelector('.ag-telemetry-toggle').click(); await settled();
+          const view = teleView(root), label = JSON.stringify(daily);
+          assert(/^Usage$/.test(view.querySelector('.ag-detail-title').textContent) && view.querySelector('[data-tele="health"]'), 'the view did not draw for ' + label);
+          const chart = view.querySelector('[data-tele="days"]');
+          assert(chart && noNaN(root), 'a bad number or no chart section for ' + label);
+          const drawn = chart.querySelector('.ag-tele-chart');
+          assert(drawn || /No 14d history yet/.test(chart.textContent), 'neither a chart nor the caption for ' + label);
+          if (!drawn) assert(/No 14d history yet/.test(chart.textContent) && chart.querySelector('.ag-tele-stack'), 'no fallback bar for ' + label);
+          [...view.querySelectorAll('[data-tele-metric]')].forEach(pill => pill.click());
+        });
+      }
+      const odd = teleFixture(teleDays()); odd.learning = 'broken'; odd.spend = 'x'; odd.root = { agent: 'orchestrator', wear: 'x' }; odd.totals = {}; odd.loop_health = 7;
+      await using(odd, async root => { root.querySelector('.ag-telemetry-toggle').click(); await settled(); assert(/^Usage$/.test(teleView(root).querySelector('.ag-detail-title').textContent) && noNaN(root), 'the view broke on missing sections'); });
+    });
+    await test('usage 3: at 300, 360 and 440 px and wide, the usage view has no sideways scroll and nothing cut off at the right', async () => {
+      const problems = [];
+      for (const width of [300, 360, 440, 1100]) {
+        await using(teleFixture(teleDays()), async root => {
+          await resizeTo(root, width, 900); await settled();
+          root.querySelector('.ag-telemetry-toggle').click(); await settled();
+          const view = teleView(root), scroll = view.querySelector('.ag-detail-scroll'), frame = view.getBoundingClientRect();
+          if (!scroll || view.hidden) { problems.push(width + ': the view is not open'); return; }
+          if (scroll.scrollWidth > scroll.clientWidth + 1) problems.push(width + ': it scrolls sideways (' + scroll.scrollWidth + ' > ' + scroll.clientWidth + ')');
+          for (const item of view.querySelectorAll('.ag-tele, .ag-tele-chart, .ag-tele-pills, .ag-tele-pill, .ag-tele-plot, .ag-tele-split, .ag-tele-figures, .ag-tele-kpi, .ag-spend-row, .ag-meter, .ag-stat')) {
+            const box = item.getBoundingClientRect();
+            if (box.width && (box.right > frame.right + .5 || box.left < frame.left - .5)) problems.push(width + ': ' + (item.className.baseVal ?? item.className) + ' is cut off');
+          }
+          if (view.querySelector('.ag-tele-chart').getBoundingClientRect().width < 90) problems.push(width + ': the chart is too narrow');
+          [...view.querySelectorAll('[data-tele-metric]')].forEach(pill => { if (pill.getBoundingClientRect().width < 20) problems.push(width + ': a pill is squeezed'); });
+        });
+      }
+      assert(!problems.length, problems.slice(0, 8).join('; '));
     });
     // ==== calm rows and the preset builder: end ====
 

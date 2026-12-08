@@ -299,6 +299,8 @@
 .agentgraph .ag-orbit-toggle[aria-pressed="true"] { background: var(--ag-control-hover); color: var(--ag-ink); }
 .agentgraph .ag-mcp-toggle svg { display: block; width: 16px; height: 16px; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
 .agentgraph .ag-mcp-toggle[aria-expanded="true"] { background: var(--ag-control-hover); color: var(--ag-ink); }
+.agentgraph .ag-telemetry-toggle svg { display: block; width: 16px; height: 16px; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
+.agentgraph .ag-telemetry-toggle[aria-pressed="true"] { background: var(--ag-control-hover); color: var(--ag-ink); }
 .agentgraph .ag-mcp-panel { position: absolute; right: 8px; bottom: 40px; z-index: 6; box-sizing: border-box; width: min(340px, calc(100% - 16px)); max-height: min(360px, calc(100% - 56px)); overflow: auto; padding: 4px 10px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-paper); box-shadow: 0 10px 30px var(--ag-panel-shadow); font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; font-size: 11px; }
 .agentgraph .ag-mcp-panel[hidden] { display: none; }
 .agentgraph .ag-mcp-panel:focus { outline: none; }
@@ -1300,3 +1302,43 @@
 .agentgraph .ag-sidemoon[data-busy="1"] .ag-model-glyph { stroke: var(--ag-busy-ink); }
 .agentgraph .ag-sidemoon[data-busy="1"] .ag-model-glyph :is(.f, .g) { fill: var(--ag-busy-ink); }
 .agentgraph .ag-sidemoon[data-under-name="1"] .ag-model-mark { opacity: .3; }
+
+/* ---- Usage & telemetry: charts and figures, almost no words ---- */
+.agentgraph .ag-tele-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 6px; }
+.agentgraph .ag-tele-head h3 { margin: 0; }
+.agentgraph .ag-tele-pills { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--ag-control-border); border-radius: 7px; background: var(--ag-badge-bg); }
+.agentgraph .ag-tele-pill { padding: 1px 7px; border: 1px solid transparent; border-radius: 5px; background: none; color: var(--ag-badge-ink); font: inherit; font-size: 10px; line-height: 1.5; white-space: nowrap; cursor: pointer; }
+.agentgraph .ag-tele-pill:hover { background: var(--ag-control-hover); color: var(--ag-ink); }
+.agentgraph .ag-tele-pill[aria-pressed="true"] { border-color: var(--ag-control-hover-border); background: var(--ag-control-bg); color: var(--ag-ink); font-weight: 600; }
+.agentgraph .ag-tele-pill:focus-visible { outline: 2px solid var(--ag-work); outline-offset: 1px; }
+.agentgraph .ag-tele-plot { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 6px; font-variant-numeric: tabular-nums; }
+.agentgraph .ag-tele-axis { display: flex; flex-direction: column; justify-content: space-between; color: var(--ag-muted); font-size: 9px; line-height: 1; text-align: right; }
+.agentgraph .ag-tele-dates { display: flex; justify-content: space-between; margin-top: 2px; color: var(--ag-muted); font-size: 9px; }
+.agentgraph .ag-tele-chart { display: block; width: 100%; height: 84px; overflow: visible; }
+.agentgraph .ag-tele-chart.ag-tele-ctx { height: 52px; }
+.agentgraph .ag-tele-grid { stroke: var(--ag-divider); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.agentgraph .ag-tele-bar { stroke: var(--ag-work); stroke-linecap: butt; opacity: .85; }
+.agentgraph .ag-tele-line { fill: none; stroke: var(--ag-ink); stroke-width: 1.3; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.agentgraph .ag-tele-dot { stroke: var(--ag-ink); stroke-width: 4; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.agentgraph .ag-tele-ceil { stroke: var(--ag-muted); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+.agentgraph .ag-tele-hard { stroke: var(--ag-danger); }
+.agentgraph .ag-tele-hit { stroke: transparent; pointer-events: stroke; }
+.agentgraph .ag-tele-hit:hover { stroke: var(--ag-control-hover); opacity: .5; }
+.agentgraph .ag-tele-note { margin: 4px 0 0; color: var(--ag-muted); }
+.agentgraph .ag-tele-stack, .agentgraph .ag-tele-split { display: flex; height: 6px; border-radius: 3px; background: var(--ag-divider); overflow: hidden; }
+.agentgraph .ag-tele-stack i:first-child { background: var(--ag-ink); }
+.agentgraph .ag-tele-stack i:last-child, .agentgraph .ag-tele-split i:last-child { background: var(--ag-work); }
+.agentgraph .ag-tele-split i:first-child { background: var(--ag-ink); }
+.agentgraph .ag-tele-split i, .agentgraph .ag-tele-stack i { display: block; height: 100%; }
+.agentgraph .ag-tele-figures { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 4px 0 6px; color: var(--ag-muted); font-variant-numeric: tabular-nums; }
+.agentgraph .ag-tele-figures > span { display: inline-flex; align-items: center; gap: 5px; }
+.agentgraph .ag-tele-figures i { width: 7px; height: 7px; border-radius: 50%; background: var(--ag-ink); }
+.agentgraph .ag-tele-figures i.ag-tele-workers { background: var(--ag-work); }
+.agentgraph .ag-tele-read { display: flex; justify-content: space-between; gap: 8px; margin-top: 3px; color: var(--ag-muted); font-variant-numeric: tabular-nums; }
+.agentgraph .ag-tele-agents .ag-spend-row { grid-template-columns: minmax(0, 6.5em) minmax(0, 1fr) auto; }
+.agentgraph .ag-tele .ag-stats { margin: 4px 0 2px; }
+.agentgraph .ag-tele .ag-meters { margin: 0 0 6px; }
+.agentgraph .ag-tele-kpi .ag-stat, .agentgraph .ag-tele .ag-stat { justify-content: space-between; }
+.agentgraph .ag-tele[data-tele="health"] .ag-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* A narrow pane in 3D keeps every name clear of the dock: the usage button waits for the flat view there (the dock is wider by one button). */
+@container (max-width: 460px) { .agentgraph[data-ag-view="3d"] .ag-telemetry-toggle { display: none; } }
