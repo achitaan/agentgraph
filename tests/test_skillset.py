@@ -430,5 +430,18 @@ class SkillsetTest(unittest.TestCase):
         self.assertIn("after a restart", text)
 
 
+
+class ProjectInterviewListed(unittest.TestCase):
+    def test_the_orchestrator_lists_it_in_every_preset_and_the_map_names_it(self):
+        presets = json.loads(skillset.CONFIG.read_bytes())["presets"]
+        self.assertTrue(presets)
+        for name, agents in presets.items():
+            self.assertIn("project-interview", agents["orchestrator"]["skills"], name)
+        self.assertTrue((ROOT / "skills" / "project-interview" / "SKILL.md").is_file())
+        row = next(line for line in skillset.MAP.read_text(encoding="utf-8").splitlines()
+                   if line.startswith("| `orchestrator` |"))
+        self.assertIn("`project-interview`", row)
+
+
 if __name__ == "__main__":
     unittest.main()

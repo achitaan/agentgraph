@@ -194,5 +194,27 @@ class CommandTests(unittest.TestCase):
         self.assertIn("fast vs ultra-fast: 1 lines differ", out)
 
 
+
+class ProjectInterviewShipped(unittest.TestCase):
+    """The pre-task interview skill is real, listed, and named in every generated orchestrator prompt."""
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def test_the_skill_file_has_valid_frontmatter_and_the_four_steps(self):
+        text = (self.ROOT / "skills" / "project-interview" / "SKILL.md").read_text(encoding="utf-8")
+        head = text.split("---\n")[1]
+        self.assertIn("name: project-interview\n", head)
+        self.assertIn("description:", head)
+        for step in ("Step 1", "Step 2", "Step 3", "Step 4"):
+            self.assertIn(step, text)
+
+    def test_every_generated_orchestrator_prompt_names_the_skill(self):
+        folder = self.ROOT / "config" / "oh-my-opencode-slim"
+        for preset in ("fast", "normal", "ultra-fast"):
+            text = (folder / preset / "orchestrator_append.md").read_text(encoding="utf-8")
+            self.assertIn("**Pre-task interview.**", text, preset)
+            self.assertIn("`project-interview`", text, preset)
+        self.assertIn("project-interview", (self.ROOT / "config" / "AGENTS.md").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

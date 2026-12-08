@@ -157,5 +157,14 @@ class Rendering(unittest.TestCase):
         self.assertIn("$AGENTGRAPH_ROOT/bin/agentgraph check", skill)
 
 
+
+class ProjectInterviewExport(unittest.TestCase):
+    def test_the_interview_rule_reaches_the_orchestrator_and_the_skill(self):
+        rendered = claudeexport.render()
+        for name in ("agents/orchestrator.md", "skills/orchestrate/SKILL.md"):
+            self.assertIn("**Pre-task interview.**", rendered[name], name)
+            self.assertIn("`project-interview`", rendered[name], name)
+
+
 if __name__ == "__main__":
     unittest.main()
