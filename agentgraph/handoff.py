@@ -20,6 +20,11 @@ no summary is printed and the caller falls back to a normal one; 1 any other fai
 The first user message is read from the session database read-only and goes into the summary only: no other output of
 this module, and no log line, carries message text.
 
+**Subtask boundary.** A line of the notes that says `Boundary: subtask complete` or `<!-- rollover:boundary -->` (any case) tells the
+plugin the lane has just finished a subtask, so it rolls the lane over at that step end (from `boundary_min`) instead of waiting for
+`ask_at`. The line is a signal, not content: `build` leaves it out of the summary (`strip_boundary`), and notes that hold nothing else
+are exit 3.
+
 **Size.** `build` stays under `--limit` characters (default 24,000). The task keeps its room first (up to 6,000
 characters), then the task-graph node with its pointer block (`agentgraph.brief`: at most half of what the task leaves), then the notes,
 then the other code-written parts share the rest. Notes over their room keep their head and their
@@ -46,6 +51,9 @@ CHAT_LIMIT, USER_MESSAGE_CHARS, USER_CHARS, SUBAGENT_CHARS, GRAPH_CHARS = 30_000
 CHAT_NOTES_MIN, REPORT_CHARS = 300, 8_000
 # the topics the chat ask names; notes that mention fewer than 3 of them (or are under CHAT_NOTES_MIN characters) are not a handoff
 NOTE_TOPICS = (("objective", "goal"), ("requirement", "limit", "rule"), ("decision", "approv"), ("done", "running", "blocked", "state"), ("next",), ("file",))
+# A line of the notes that marks a finished subtask (rollover-plugin/index.js rolls the lane over at once when fresh notes carry one; a test compares
+# the two). It is a signal for the plugin, not content: `build` leaves it out of the summary.
+BOUNDARY_LINE = re.compile(r"^[ \t]*(?:<!--\s*rollover:boundary\s*-->|boundary:[ \t]*subtask complete\.?)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
 WHY = [""]   # why the last build gave exit 3 (for the one line on stderr)
 GIT_SECONDS = 5
 GIT_TIMED_OUT = "git timed out"
@@ -334,6 +342,28 @@ def graphs_text(directory: Path, size: int) -> str:
     return cut_middle("\n".join(lines), size)
 
 
+def has_boundary(text: str) -> bool:
+    """True when the notes carry the subtask-boundary marker line (`Boundary: subtask complete` or `<!-- rollover:boundary -->`)."""
+    return bool(BOUNDARY_LINE.search(text))
+
+
+def strip_boundary(text: str) -> str:
+    """The notes without their boundary marker lines; the blank line that held one is not left behind as a gap of three or more."""
+    if not BOUNDARY_LINE.search(text):
+        return text
+    kept: list[str] = []
+    dropped = False
+    for line in text.split("\n"):
+        if BOUNDARY_LINE.match(line):
+            dropped = True
+            continue
+        if dropped and not line.strip() and (not kept or not kept[-1].strip()):
+            continue   # the blank line after a removed marker would double the one before it (or open the text)
+        dropped = False
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 def cut_notes(text: str, size: int) -> str:
     """Notes cut to `size`: the head and the last NOTES_TAIL characters stay (the next step is at the end), the middle goes."""
     if size <= 0:
@@ -489,7 +519,10 @@ def build(session: str, directory=None, *, db_path=None, notes_dir=None, limit: 
             return STALE_EXIT, ""
     elif state["state"] == "stale" and not allow_stale:
         return STALE_EXIT, ""
-    notes = path.read_text(encoding="utf-8", errors="replace").strip()
+    notes = strip_boundary(path.read_text(encoding="utf-8", errors="replace").strip())
+    if not notes:   # a note that was only the marker says nothing to carry on from
+        WHY[0] = "the notes hold nothing but the boundary marker"
+        return STALE_EXIT, ""
     if chat:
         try:
             notes_ms = path.stat().st_mtime * 1000

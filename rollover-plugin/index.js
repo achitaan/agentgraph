@@ -4,7 +4,8 @@
 // built by `agentgraph handoff build` (the lane's notes plus what code knows), so no model call is made. The hook also answers a
 // compaction OpenCode starts itself (automatic, at about 150k) when the same freshness rule holds (notes written after the last ask
 // and covering the context), and a second compaction that arrives before any step has ended since the last rollover gets the same
-// summary again. In every other case the plugin sets nothing and OpenCode's normal model summary is made. Root chats and the
+// summary again. A lane that marks a finished subtask in fresh notes (a line `Boundary: subtask complete` or `<!-- rollover:boundary -->`) is
+// rolled over at that step end as soon as the context is at or above boundary_min (default 35k), instead of waiting for ask_at; no marker, no change. In every other case the plugin sets nothing and OpenCode's normal model summary is made. Root chats and the
 // orchestrating agents are never touched, unless an agent is named in chat_agents (default none): its ROOT chat then gets a chat-shaped ask
 // and the summary of `handoff build --chat` (the user's messages word for word, late subagent reports, the notes). See docs/ROLLOVER.md.
 // Files: the lane's notes in <session folder>/.opencode/handoff/<session>.md (with a .gitignore of `*`); everything else (state,
@@ -20,6 +21,7 @@ const cp = require("node:child_process");
 
 const DEFAULTS = {
   enabled: true,
+  boundary_min: 35000,   // tokens of context: a lane whose fresh notes carry the subtask-boundary marker rolls over at the step end where they cover the context, from this much on (0 = off; below ask_at, so a tiny chat is never compacted for it)
   ask_at: 115000,        // tokens of context: ask the lane to write its notes; the rollover starts at the first step end at or above this where the notes cover the context
   hard_at: 160000,       // tokens of context: notes still do not cover it, so give up and log why (OpenCode's own compaction is the backstop)
   workers_only: true,    // act only on sessions that have a parent session
@@ -47,7 +49,7 @@ const DEFAULTS = {
 };
 // keys that are numbers, with their allowed range; thresholds must be at least 20,000
 const RANGES = {
-  ask_at: [20000, 5e6], hard_at: [20000, 5e6], cache_seconds: [0, 86400], pause_min: [0, 5e6], notes_gap: [1000, 1e6],
+  boundary_min: [0, 5e6], ask_at: [20000, 5e6], hard_at: [20000, 5e6], cache_seconds: [0, 86400], pause_min: [0, 5e6], notes_gap: [1000, 1e6],
   reask_steps: [1, 50], reask_growth: [1000, 1e6], max_asks: [1, 20], chat_message_chars: [200, 100000], chat_user_chars: [1000, 500000], build_timeout_ms: [1000, 120000], hook_growth: [1000, 1e6], compaction_patience_ms: [100, 3600000],
 };
 const BOOLS = new Set(["enabled", "workers_only", "skip_leads"]);
@@ -71,6 +73,8 @@ const family = (modelID) => { const m = String(modelID || "").toLowerCase(); ret
 const contextOf = (t) => (isObj(t) ? num(t.input) + (isObj(t.cache) ? num(t.cache.read) + num(t.cache.write) : 0) : 0);
 const shortError = (e) => String((e && e.message) || e).replace(/\s+/g, " ").slice(0, 200);
 const validId = (v) => typeof v === "string" && SESSION_ID.test(v);
+// a line of the notes that says the lane has just finished a subtask (the same two forms agentgraph/handoff.py strips from the summary; a test compares them)
+const BOUNDARY_LINE = /^[ \t]*(?:<!--\s*rollover:boundary\s*-->|boundary:[ \t]*subtask complete\.?)[ \t]*\r?$/im;
 const orderOk = (c) => c.ask_at < c.hard_at;
 
 // a notes folder must be a folder UNDER .opencode/ of the session's folder (it gets a .gitignore of `*`, so ".", "src" or ".opencode" itself would hide real work from git);
@@ -248,7 +252,7 @@ module.exports = {
       if (!s) {
         s = { sid, info: null, infoFailAt: 0, scoped: false, agent: null, model: null, family: "other", lastCtx: 0, lastEnd: 0, touched: Date.now(), steps: 0,
           asked: null, firstAskAt: 0, askCount: 0, rolling: null, supplied: null, ownRoll: null, lastStart: 0, lastSummary: null, noTask: false, stamp: "", fellBack: false, lastRollover: 0, notesMtime: 0, notesCtx: null,
-          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set() };
+          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, v: false } };
         sessions.set(sid, s);
       }
       s.touched = Date.now();
@@ -301,6 +305,14 @@ module.exports = {
         if (isChat(s) && notesThin(fs.readFileSync(notesFile(s), "utf8"))) return 0;
         return Math.floor(st.mtimeMs);
       } catch { return 0; }
+    };
+    // whether the notes file (as of its modification time `m`) carries the subtask-boundary marker; read once per version of the file, never throws
+    const hasBoundary = (s, m) => {
+      if (s.boundary.m === m) return s.boundary.v;
+      let v = false;
+      try { v = BOUNDARY_LINE.test(fs.readFileSync(notesFile(s), "utf8").slice(0, 262144)); } catch { /* unreadable: no marker */ }
+      s.boundary = { m, v };
+      return v;
     };
     const thinNotes = (s) => {
       if (!isChat(s) || !s.asked) return false;
@@ -535,6 +547,9 @@ module.exports = {
       if (s.waitSteps > 0) { s.waitSteps -= 1; return; }
       const ctxNow = s.lastCtx, isCovered = covered(s, lim);
       if (isCovered && ctxNow >= num(lim.ask_at)) { requestCompaction(s, "context " + ctxNow); return; }
+      // a subtask boundary: fresh notes that cover the context and say the lane has just finished a subtask roll it over now, below ask_at, once the context is
+      // worth replacing (boundary_min); the lane's own notes are the summary, built by `handoff build` as for any other roll. Lanes only: a chat's notes are not marked this way.
+      if (isCovered && !isChat(s) && num(lim.boundary_min) > 0 && ctxNow >= num(lim.boundary_min) && ctxNow < num(lim.ask_at) && hasBoundary(s, s.notesMtime)) { requestCompaction(s, "boundary " + ctxNow); return; }
       if (ctxNow >= num(lim.hard_at) && !isCovered && !s.fellBack) { s.fellBack = true; log(s, "fell_back", { reason: notWhy(s, lim) + " at hard_at; OpenCode's own compaction will run, with a model summary" }); }
       // a chat is asked at the end of its answer too: the ask is delivered to the running turn or waits for the next one, and says what to do in both cases
       if (ctxNow >= num(lim.ask_at) && !isCovered) await maybeAsk(s, lim, d.finish === "tool-calls" || isChat(s));

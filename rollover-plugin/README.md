@@ -34,6 +34,10 @@ When OpenCode itself starts a compaction (automatic, at about 150k) the plugin s
 has ended since a rollover gets the same summary again (no build). A `handoff build` exit 4 (task unreadable) leaves that session alone for the rest of the process. When OpenCode asks for the summary the plugin checks coverage again (`hook_growth`, default 15,000). Several OpenCode processes on one session are safe: the state
 file is reloaded when another process changed it.
 
+**Subtask boundary:** a lane whose fresh notes carry a line `Boundary: subtask complete` (or `<!-- rollover:boundary -->`) and cover the context is rolled over at that
+step end when the context is at or above `boundary_min` (default 35,000, below `ask_at`; `0` turns it off), with no ask, so the lane does not carry a finished subtask into the next one.
+Notes without the marker follow `ask_at` as above; `handoff build` leaves the marker line out of the summary. See `docs/ROLLOVER.md`, "Subtask boundary".
+
 **Turn off:** `"enabled": false`, or `AGENTGRAPH_ROLLOVER=off`, or remove the folder.
 
 **Audit:** `agentgraph handoff log [--session ID]` shows the decision log (asked, rolled, skipped, fell back, compaction_failed, ...);
