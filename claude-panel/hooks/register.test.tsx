@@ -3826,7 +3826,10 @@ test('orchestration: the meter is a last section of the system prompt only while
   const sections = async () => (await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['desktop'], tools: ['Read', 'Edit', 'Bash', 'Agent'], outputStyle: null, traits: [] } as never)).sections
   // At the start there is nothing to read, so the prompt carries the team and no meter.
   expect((await sections()).map(x => x.id)).toEqual(['core', TEAM_SECTION])
-  // A minute and a half on, the meter reads the whole minute, after the team's section.
+  // The mock clock reads 0 here, as when the clock is unavailable: nothing is pinned to it, so the count starts at the first prompt with a time.
+  await w.clock.advance(30_000)
+  expect((await sections()).map(x => x.id)).toEqual(['core', TEAM_SECTION])
+  // A minute and a half after that, the meter reads the whole minute (not the time since 1970 or since the first, clockless prompt), after the team's section.
   await w.clock.advance(90_000)
   const later = await sections()
   expect(later.map(x => x.id)).toEqual(['core', TEAM_SECTION, 'agentgraph-panel:meter'])

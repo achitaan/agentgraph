@@ -4977,7 +4977,7 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
       '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong, then change the approach or the member.',
       `- Stay inside your team: never start an agent that is not listed above, never a member of a sub-VP's team (call the sub-VP), and never the VP above you. Keep the chain short: Claude Code allows three layers of subagents.`,
       '- Never hand the driving back: do not ask whoever started you to start your members, pick the next step or run a loop for you. Decide inside your brief, or report BLOCKED with the one question you cannot settle.',
-      '- Return one settled, verified result to whoever started you: the answer, why, and the evidence, and what was verified and what was not.',
+      '- Return one settled, verified result to whoever started you: the answer, why, and the evidence, and what was verified and what was not. Do not hand back the members\' transcripts.',
       ...(as === 'tool' && modeSentence(mode) ? [`- ${modeSentence(mode)}`] : []),
     )
     return out.join('\n')
@@ -5072,10 +5072,11 @@ export function meterLine(m: { spent?: number; elapsedMs?: number; active?: numb
 /** The meter as it reads now. Time goes by whole minutes, so the prompt changes at most once a minute. */
 async function meterNow($: Api): Promise<string> {
   const now = Number(await $.clock.now().catch(() => 0)) || 0
-  sessionAt ??= now
+  // No clock (now is 0) pins nothing: the count starts at the first prompt that has one.
+  if (now > 0) sessionAt ??= now
   const spent = (await read($, runs)).list.reduce((a, r) => a + (r.cost > 0 ? r.cost : 0), 0)
   const active = (await $.agent.list().catch(() => [])).filter(a => isAtWork(a) && !sides.has(a.id)).length
-  return meterLine({ spent, elapsedMs: Math.floor(Math.max(0, now - sessionAt) / 60_000) * 60_000, active })
+  return meterLine({ spent, elapsedMs: Math.floor(Math.max(0, sessionAt === undefined ? 0 : now - sessionAt) / 60_000) * 60_000, active })
 }
 
 type ToolArgs = Record<string, unknown>
