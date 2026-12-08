@@ -420,9 +420,9 @@ def problems(prev: dict, raw: dict, now: float | None = None) -> list[str]:
 
 
 def warnings(raw: dict, path) -> list[str]:
-    """What looks wrong without any history; never fails `check`. The task name against the file's name, a passed
-    node's declared artifact file missing on disk, two agents sharing one session, a node with many attempts that is
-    not marked stalled."""
+    """What looks wrong without any history; never fails `check`. The task name against the file's name, a passed or
+    returned node's declared artifact file missing on disk, two agents sharing one session, a node with many attempts
+    that is not marked stalled."""
     from .outputs import project_of  # outputs imports the contract; keep this module cheap to import
     found: list[str] = []
     path = Path(path)
@@ -431,8 +431,9 @@ def warnings(raw: dict, path) -> list[str]:
         found.append(f"task {raw['task']!r} differs from the file name {path.name!r}")
     project = project_of(path)
     if project is not None:
-        missing = [f"{node_id} artifact {entry.get('id')!r}: {entry.get('path')} does not exist"
-                   for node_id, node in nodes.items() if node.get("status") == "passed"
+        # `returned` too: `node run` ends a node there, and a consumer is dispatched on what it declared
+        missing = [f"{node_id} artifact {entry.get('id')!r}: {entry.get('path')} does not exist ({node.get('status')})"
+                   for node_id, node in nodes.items() if node.get("status") in ("passed", "returned")
                    for entry in _dicts(node.get("artifacts"))
                    if isinstance(entry.get("path"), str) and not os.path.lexists(project / entry["path"])]
         found += _capped(missing, "missing artifacts")
