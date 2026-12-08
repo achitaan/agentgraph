@@ -9,7 +9,7 @@
   const RING_GAP = 124, RING_MIN = 82, RING_MIN_NARROW = 66, RING_MS = 240;
   // Out of the canvas counts against a place, but less than running into a circle or a name (n103).
   const RING_OUT = .25;
-  const DETAIL_WIDTH = 340; // the details panel beside a wide graph (style.css: .ag-details-open .ag-network margin)
+  const DETAIL_WIDTH = 340; // the details panel's default width beside a wide graph (style.css: --ag-detail-width); the user can drag it wider
   const READABLE_FULL = 11 / 12; // agent names are 12 px: the automatic view never shows them under 11 px; it pans instead
   // ...down to a panel 360 px wide. Narrower than that the whole picture shrinks with the panel (names 11 px at 360, about
   // 6 px at 200): the floor follows the width, never under half size.
@@ -469,6 +469,9 @@
     const moves = loadMoves();
     // The details sheet's height in a narrow pane (n103 item 7): the user's share of the pane (null: the default),
     // kept for the page and, where storage works, across reloads; clamped to the pane whenever it is used.
+    // The side panel's width on a wide pane: dragged from its left edge (or with the arrow keys), kept in the page's storage.
+    const DETAIL_KEY = 'agentgraph.detailWidth', DETAIL_MIN = 260, DETAIL_STEP = 24;
+    let detailPx = loadDetailWidth(), detailDrag = null;
     const SHEET_KEY = POSITIONS_KEY + '.sheet', SHEET_MIN = 120, SHEET_GRAPH = 100, SHEET_FIGURES = 28;
     let sheetShare = loadSheetShare(), sheetDrag = null;
     // Presses since the last drag that moved something: a double-click counts only when its two clicks were clean.
@@ -655,7 +658,11 @@
     // The sheet's grab handle (narrow panes only): dragging it or its arrow keys resize the sheet, nothing else.
     const sheetHandle = el('div', 'ag-sheet-handle');
     sheetHandle.tabIndex = 0; sheetHandle.setAttribute('role', 'separator'); sheetHandle.setAttribute('aria-orientation', 'horizontal'); sheetHandle.setAttribute('aria-label', 'Details height');
-    detail.append(sheetHandle, detailHeader, detailScroll); root.append(notice, network, detail);
+    // The side panel's grab handle (wide panes only): a drag on its left edge, or Arrow keys, set the panel's width.
+    const widthHandle = el('div', 'ag-width-handle');
+    widthHandle.tabIndex = 0; widthHandle.setAttribute('role', 'separator'); widthHandle.setAttribute('aria-orientation', 'vertical'); widthHandle.setAttribute('aria-label', 'Sidebar width');
+    widthHandle.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End'); widthHandle.title = 'Drag to resize · double-click to reset';
+    detail.append(widthHandle, sheetHandle, detailHeader, detailScroll); root.append(notice, network, detail);
 
     function renderActivity() {
       const working = snapshot ? visibleAgents.filter(agent => agent.busy > 0).length : 0;
@@ -1251,7 +1258,7 @@
       let half = Infinity, halfY = Infinity;
       // A narrow one as its fit shows it with the details open: as small as names stay readable (n114: the fit counts the
       // loops, so it zooms out that far for them), keeping 2 px each side and 8 px top and bottom.
-      (canvas.wide ? [canvas.width, canvas.width + DETAIL_WIDTH] : [canvas.width]).forEach(w => {
+      (canvas.wide ? [canvas.width, canvas.width + detailWidth()] : [canvas.width]).forEach(w => {
         const side = canvas.wide ? EDGE : 2, top = canvas.wide ? EDGE + 44 : 8;
         const s = canvas.wide ? clamp(Math.min((w - 2 * side) / across, (canvas.height - 2 * top) / high), READABLE, 1.3) : READABLE;
         // Less the room the view keeps round each circle and name when it brings one into view (extentOf).
@@ -1467,7 +1474,26 @@
       captured.forEach(id => { if (viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id); });
       viewport.dataset.dragging = 'false';
     }
+    function loadDetailWidth() {
+      try { const width = Number(JSON.parse(positionStore()?.getItem('agentgraph.detailWidth') || 'null')); return Number.isFinite(width) && width > 0 ? width : null; } catch (_) { return null; }
+    }
+    // The widest the panel goes: up to 760 px, always leaving the graph 180 px (never under the 420 px a roomy pane allows).
+    function detailMax() { return Math.max(420, Math.min(760, root.clientWidth - 180)); }
+    function detailWidth() { return clamp(detailPx === null ? DETAIL_WIDTH : detailPx, DETAIL_MIN, detailMax()); }
+    function paintDetailWidth() {
+      if (root.classList.contains('ag-compact')) { root.style.removeProperty('--ag-detail-width'); return; }
+      const width = detailWidth();
+      root.style.setProperty('--ag-detail-width', width + 'px');
+      widthHandle.setAttribute('aria-valuemin', String(DETAIL_MIN)); widthHandle.setAttribute('aria-valuemax', String(detailMax())); widthHandle.setAttribute('aria-valuenow', String(Math.round(width)));
+    }
+    function setDetailWidth(width, keep) {
+      detailPx = width === null ? null : clamp(width, DETAIL_MIN, detailMax());
+      paintDetailWidth(); scheduleResize();
+      if (!keep) return;
+      try { if (detailPx === null) positionStore()?.removeItem(DETAIL_KEY); else positionStore()?.setItem(DETAIL_KEY, JSON.stringify(Math.round(detailPx))); } catch (_) { /* no storage: kept for the page */ }
+    }
     function updateDetailSpace() {
+      paintDetailWidth();
       if (root.classList.contains('ag-compact') && !detail.hidden) {
         const height = sheetHeight(), { min, max } = sheetStops(), pane = root.clientHeight || 1;
         root.style.setProperty('--ag-sheet-height', height + 'px');
@@ -1609,10 +1635,10 @@
       const sheetOpen = compact && root.classList.contains('ag-details-open'), sheetHigh = Math.max(0, Math.min(root.clientHeight * .4, root.clientHeight - 112));
       const full = viewport.clientHeight + (sheetOpen ? (parseFloat(getComputedStyle(root).getPropertyValue('--ag-sheet-height')) || 0) + 28 : 0);
       const canvasHeight = Math.max(1, Math.round(compact ? full - sheetHigh - 28 : viewport.clientHeight));
-      // Wide: the oval is shaped for the canvas the details panel (DETAIL_WIDTH) leaves, open or not, so opening it
+      // Wide: the oval is shaped for the canvas the details panel (detailWidth()) leaves, open or not, so opening it
       // never re-lays out the agents and they still fit at a readable size beside it.
       // A canvas the details leave taller than wide (n103: 760 px) gets a taller oval, chosen below once its size is known.
-      const open = (rect.width - DETAIL_WIDTH) / rect.height, tall = open < 1;
+      const open = (rect.width - detailWidth()) / rect.height, tall = open < 1;
       const aspect = Math.round(clamp(open, 1, 1.3) * 20) / 20;
       const byAgent = new Map(agents.map(a => [a.name, a])), orbit = satellites(byAgent), rings = loopRings(byAgent, orbit);
       const isSeat = a => { const lead = a.parent && a.parent !== a.name && a.parent !== hubName && byAgent.get(a.parent); return !!lead && !(lead.parent && byAgent.has(lead.parent)); };
@@ -1712,7 +1738,7 @@
           // Of the ovals from tall to round, the one the open canvas shows largest (names either side, the seats above
           // and the names below, the figures on top), while the closed canvas, as high and wider, still fits it at a
           // readable size.
-          const across = rect.width - DETAIL_WIDTH - 2 * EDGE, high = rect.height - 2 * EDGE;
+          const across = rect.width - detailWidth() - 2 * EDGE, high = rect.height - 2 * EDGE;
           let best = -Infinity;
           for (let step = 0; step <= 12; step++) {
             const a = .4 + step * .05, value = oval(a), w = 2 * a * value + 110, h = 2 * value + depth + 60;
@@ -1804,7 +1830,7 @@
       settle();
       const placed = new Map(bodies.map(body => [body.name, body]));
       // Full loops: their moving agents go onto an even circle, in path order, in free space (placeRings); nothing else moves.
-      if (rings.length) placeRings(rings, placed, targets, placedByUser, compact ? { width: rect.width, height: canvasHeight } : { width: rect.width - DETAIL_WIDTH, height: rect.height, wide: true });
+      if (rings.length) placeRings(rings, placed, targets, placedByUser, compact ? { width: rect.width, height: canvasHeight } : { width: rect.width - detailWidth(), height: rect.height, wide: true });
       const before = new Map(Array.from(positions, ([name, point]) => [name, { x: point.x, y: point.y }]));
       // What this layout moved: agents new to the picture, and those going onto, off or along a loop's circle (`steady`
       // when nothing else moved: then the camera stays where it is, see settleCamera).
@@ -3849,6 +3875,8 @@
       if (row.open) build();
       parent.append(row);
     }
+    // An empty block is one short row: its name on the left, a quiet None on the right (data-empty; style.css).
+    function runNone(block) { block.dataset.empty = 'true'; block.append(el('p', 'ag-run-empty', 'None')); }
     function runSection(label, key) {
       const item = section(detailScroll, label);
       item.classList.add('ag-run-section'); item.dataset.runSection = key;
@@ -4444,8 +4472,9 @@
     }
     function renderSavedBlock() {
       const setup = setupOf(); if (!setup) return;
-      const block = runSection('Saved setups', 'setups');
       const saved = (Array.isArray(setup.saved) ? setup.saved : []).filter(item => item && typeof item.name === 'string' && item.name).slice(0, LIST_LIMIT);
+      // Tucked in a fold like Models and Files, with how many are kept on its heading; a press inside it keeps it open.
+      runFold('Saved setups', 'setups', saved.length, block => {
       const list = el('ul', 'ag-setup-list'); block.append(list);
       saved.forEach(item => {
         const row = el('li', 'ag-setup-row ag-saved-row'); row.dataset.savedSetup = item.name; const damaged = item.damaged === true || (typeof item.damaged === 'string' && item.damaged !== ''); row.dataset.damaged = String(damaged);
@@ -4504,6 +4533,7 @@
         actions.append(buttons); field.append(actions); block.append(field);
       }
       setupSaid(block, 'saved');
+      });
     }
     // The blocks, below the totals of the run details. Not drawn without the snapshot's field or the host's action.
     function renderSetupPlace() { renderModeBlock(); renderLimitBlock(); renderPresetBlock(); renderModelsFold(); renderFilesFold(); renderSavedBlock(); }
@@ -4553,6 +4583,8 @@
       const needle = files.filter.trim().toLowerCase(), shown = needle ? found.entries.filter(entry => filesMatch(rootName, entry, needle, depth)) : found.entries;
       if (!shown.length) { if (!depth) { const note = el('p', 'ag-file-note', 'No matching files'); note.dataset.filesNone = ''; parent.append(note); } return; }
       shown.forEach(entry => {
+        // Each entry is an item holding its row and, when it is an open folder, its branch: the item draws the connector to its row.
+        const item = el('div', 'ag-file-item');
         const row = el('button', 'ag-file-row'); row.type = 'button'; row.title = entry.path;
         if (entry.kind === 'dir') {
           const key = rootName + ':' + entry.path, open = files.open.has(key), deep = depth >= FILES_DEPTH;
@@ -4563,15 +4595,16 @@
             if (files.open.has(key)) files.open.delete(key); else files.open.add(key);
             filesDraw(() => [...detailScroll.querySelectorAll('[data-file-dir]')].find(item => item.dataset.fileDir === entry.path));
           });
-          parent.append(row);
-          if (open && !deep) { const children = el('div', 'ag-file-children'); children.setAttribute('role', 'group'); children.setAttribute('aria-label', entry.name); filesTree(children, rootName, entry.path, depth + 1); parent.append(children); }
+          item.append(row);
+          if (open && !deep) { const children = el('div', 'ag-file-children'); children.setAttribute('role', 'group'); children.setAttribute('aria-label', entry.name); filesTree(children, rootName, entry.path, depth + 1); item.append(children); }
         } else {
           row.classList.add('ag-file-leaf'); row.dataset.fileOpen = entry.path;
           row.append(el('span', 'ag-file-chev', ''), el('span', 'ag-file-name', entry.name));
           const size = fileSize(entry.size); if (size) row.append(el('span', 'ag-file-size', size));
           row.addEventListener('click', () => filesRead(rootName, entry.path));
-          parent.append(row);
+          item.append(row);
         }
+        parent.append(item);
       });
     }
     const FILES_KEYS = ['fileDir', 'fileOpen', 'filesRoot', 'filesRefresh', 'fileBack', 'fileCopy', 'filesFilterClear'];
@@ -6206,6 +6239,115 @@
       return item;
     }
     // ---- end blocks ----
+    // ---- liveness: is each loop still turning? Two readouts at the top of the run details, from the snapshot's own fields ----
+    // The agent loops (snapshot.loop_health, worked out from the graph and the implementer loops when an older snapshot lacks it)
+    // and the self-learning loop (snapshot.learning.harvest, the session harvest's heartbeat).
+    const spanWords = seconds => seconds < 5 ? 'just now' : seconds < 90 ? Math.round(seconds) + 's' : seconds < 5400 ? Math.round(seconds / 60) + 'm' : seconds < 129600 ? Math.round(seconds / 3600) + 'h' : Math.round(seconds / 86400) + 'd';
+    const agoWords = seconds => seconds < 5 ? 'just now' : spanWords(seconds) + ' ago';
+    const countOf = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.floor(Number(value)) : 0;
+    function ageOfStamp(stamp, age) {
+      if (Number.isFinite(Number(stamp)) && stamp !== null && Number(stamp) > 0) return Math.max(0, Date.now() / 1000 - Number(stamp));
+      return Number.isFinite(Number(age)) && age !== null ? Math.max(0, Number(age)) : null;
+    }
+    function loopHealthOf(graph) {
+      const given = snapshot?.loop_health;
+      if (given && typeof given === 'object') {
+        return { state: ['active', 'stalled', 'idle'].includes(given.state) ? given.state : 'idle', active: countOf(given.active_loops), stalled: countOf(given.stalled_loops), quiet: countOf(given.quiet_nodes), round: countOf(given.max_round), age: ageOfStamp(given.last_activity, given.age_seconds), summary: typeof given.summary === 'string' ? given.summary : '' };
+      }
+      const work = canvasWorkLoops(), review = canvasLoops(), impl = implRings();
+      const live = work.filter(loop => loop.active ?? loop.state === 'working').length + review.filter(loop => loop.active ?? ['working', 'checking'].includes(loop.state)).length + impl.filter(loop => loop.state === 'working').length;
+      const stuck = work.filter(loop => loop.state === 'stuck').length + impl.filter(loop => loop.state === 'stuck').length;
+      const quiet = (graph?.nodes || []).filter(unconfirmed).length;
+      const round = Math.max(0, ...work.map(loop => countOf(loop.rounds)), ...review.map(loop => countOf(loop.rounds)), ...impl.map(loop => countOf(loop.rounds)));
+      const times = (graph?.events || []).map(event => Number(event.time)).filter(time => Number.isFinite(time) && time > 0);
+      return { state: stuck || quiet ? 'stalled' : live ? 'active' : 'idle', active: live, stalled: stuck, quiet, round, age: times.length ? ageOfStamp(Math.max(...times)) : null, summary: '' };
+    }
+    function loopReadout(graph) {
+      const h = loopHealthOf(graph), when = h.age === null ? '' : h.state === 'stalled' ? spanWords(h.age) + ' quiet' : agoWords(h.age);
+      const parts = h.state === 'stalled' ? ['Stalled', h.stalled ? h.stalled + ' stuck' : '', h.quiet ? h.quiet + (h.quiet === 1 ? ' quiet step' : ' quiet steps') : '', when]
+        : h.state === 'active' ? [h.active + ' active', h.round ? 'round ' + h.round : '', when] : ['Idle', h.active + ' active', h.round && when ? 'round ' + h.round : '', when];
+      return { state: h.state, text: parts.filter(Boolean).join(' · '), title: h.summary };
+    }
+    const TRIGGERS = [['errors', 'tool_errors', 'count'], ['cache', 'cache_compaction', 'count'], ['cost', 'cost_outliers', 'count'], ['solo', 'delegation', 'over_solo']];
+    function triggerLine(harvest) {
+      const triggers = harvest.triggers && typeof harvest.triggers === 'object' ? harvest.triggers : {};
+      return TRIGGERS.filter(([, key]) => triggers[key] && typeof triggers[key] === 'object').map(([label, key, field]) => label + ' ' + countOf(triggers[key][field]) + '/' + countOf(triggers[key].threshold)).join(' · ');
+    }
+    function harvestReadout() {
+      const harvest = snapshot?.learning?.harvest;
+      if (!harvest || typeof harvest !== 'object') return { state: 'unknown', text: snapshot?.learning ? 'No heartbeat reported' : 'Not reporting', sub: '', title: '' };
+      const age = ageOfStamp(harvest.last_harvest, harvest.age_seconds), sessions = countOf(harvest.total_14d) + (countOf(harvest.total_14d) === 1 ? ' session' : ' sessions');
+      const failed = typeof harvest.last_error === 'string' && harvest.last_error ? text(harvest.last_error) : '';
+      const state = failed || !harvest.alive ? 'stale' : harvest.due ? 'due' : 'live';
+      const text0 = state === 'stale' ? ['Stale', failed ? '' : age === null ? 'no recent harvest' : 'last harvest ' + agoWords(age), failed ? '' : sessions + ' (14d)'] : state === 'due' ? ['Change due', sessions, age === null ? '' : agoWords(age)] : ['Live', sessions + ' (14d)', age === null ? '' : agoWords(age)];
+      const reasons = Array.isArray(harvest.due_reasons) ? harvest.due_reasons.filter(item => typeof item === 'string' && item).join(', ') : '';
+      return { state, text: text0.filter(Boolean).join(' · '), sub: failed ? 'last error: ' + failed : triggerLine(harvest), title: [reasons && 'Due: ' + reasons, failed].filter(Boolean).join('\n') };
+    }
+    function renderLiveness(graph) {
+      const card = el('div', 'ag-beat'); card.dataset.beat = ''; card.setAttribute('role', 'group'); card.setAttribute('aria-label', 'Loop liveness');
+      const rows = [['loops', 'Agent loops', loopReadout(graph), 'Show the loops'], ['learning', 'Self-learning', harvestReadout(), 'Open the learning details']];
+      rows.forEach(([key, label, info, hint]) => {
+        const row = el('button', 'ag-beat-row'); row.type = 'button'; row.dataset.beatRow = key; row.dataset.state = info.state;
+        const text = el('span', 'ag-beat-text', info.text); text.dataset.beatText = '';
+        const copy = el('span', 'ag-beat-copy'); copy.append(el('span', 'ag-beat-label', label), text);
+        if (info.sub) { const sub = el('span', 'ag-beat-sub', info.sub); sub.title = info.sub; copy.append(sub); }
+        row.append(el('span', 'ag-beat-dot'), copy);
+        row.title = [hint, info.title].filter(Boolean).join('\n'); row.setAttribute('aria-label', label + ': ' + info.text + (info.sub ? '. ' + info.sub : ''));
+        card.append(row);
+      });
+      detailScroll.append(card);
+      liveSchedule();
+    }
+    // The ages say how long ago, so they are redrawn every 15 s while the card is shown (no new snapshot is needed to see a loop go quiet).
+    let liveTimer = null;
+    function liveSchedule() {
+      if (liveTimer !== null) return;
+      liveTimer = later(() => {
+        liveTimer = null;
+        if (!snapshot || detail.hidden || selected?.type !== 'run' || !detailScroll.querySelector('[data-beat]')) return;
+        const loopsRow = detailScroll.querySelector('[data-beat-row="loops"]'), learnRow = detailScroll.querySelector('[data-beat-row="learning"]');
+        const a = loopReadout(snapshot.graph), b = harvestReadout();
+        [[loopsRow, a], [learnRow, b]].forEach(([row, info]) => { if (!row) return; row.dataset.state = info.state; const textNode = row.querySelector('[data-beat-text]'); if (textNode && textNode.textContent !== info.text) textNode.textContent = info.text; });
+        liveSchedule();
+      }, 15000);
+    }
+    // The session harvest's heartbeat, in the Learning details: whether it is alive and where it reads from, how many sessions it
+    // has seen, each trigger's count against its threshold, and the agents it has seen most of.
+    function renderHarvestDetail(learning) {
+      const harvest = learning?.harvest;
+      const block = section(detailScroll, 'Session harvest & heartbeat'); block.classList.add('ag-harvest'); block.dataset.harvest = '';
+      if (!harvest || typeof harvest !== 'object') { block.append(el('p', 'ag-run-empty', 'No heartbeat reported yet')); return; }
+      const info = harvestReadout(), age = ageOfStamp(harvest.last_harvest, harvest.age_seconds);
+      const head = el('p', 'ag-harvest-state', info.text); head.dataset.state = info.state; block.append(head);
+      const source = harvest.source === 'plugin' ? 'plugin' : harvest.source === 'cli' ? 'cli' : 'none';
+      cells(block, [['Alive', harvest.alive ? 'yes' : 'no'], ['Source', source], ['Last harvest', age === null ? '—' : agoWords(age)], ['Today', String(countOf(harvest.today))], ['Last 14 days', String(countOf(harvest.total_14d))], ['In the graph', String(countOf(harvest.in_graph_14d))]]);
+      if (typeof harvest.last_error === 'string' && harvest.last_error) { const bad = el('p', 'ag-form-error', 'Last error: ' + text(harvest.last_error)); bad.setAttribute('role', 'status'); block.append(bad); }
+      const triggers = harvest.triggers && typeof harvest.triggers === 'object' ? harvest.triggers : {};
+      const meters = el('div', 'ag-meters');
+      [['Tool errors', 'tool_errors', 'count', 'top_agent'], ['Cache and compaction', 'cache_compaction', 'count', 'top_agent'], ['Cost outliers', 'cost_outliers', 'count', 'top_agent'], ['Delegation', 'delegation', 'over_solo', '']].forEach(([label, key, field, who]) => {
+        const trigger = triggers[key]; if (!trigger || typeof trigger !== 'object') return;
+        const count = countOf(trigger[field]), limit = countOf(trigger.threshold);
+        const row = el('div', 'ag-meter'); row.dataset.trigger = key; row.dataset.due = String(!!trigger.due);
+        const bar = el('span', 'ag-meter-bar'), fill = el('i'); fill.style.width = (limit ? Math.min(100, count / limit * 100) : count ? 100 : 0) + '%'; bar.append(fill);
+        bar.setAttribute('role', 'meter'); bar.setAttribute('aria-label', label); bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', String(limit)); bar.setAttribute('aria-valuenow', String(count));
+        const note = [who && typeof trigger[who] === 'string' ? trigger[who] : '', key === 'tool_errors' && typeof trigger.top_tool === 'string' ? trigger.top_tool : '', key === 'delegation' && countOf(trigger.unverified_impl) ? countOf(trigger.unverified_impl) + ' unverified' : ''].filter(Boolean).map(text).join(' · ');
+        row.append(el('span', 'ag-meter-label', label), bar, el('span', 'ag-meter-count', count + '/' + limit));
+        if (note) row.append(el('span', 'ag-meter-note', note));
+        meters.append(row);
+      });
+      if (meters.childNodes.length) block.append(meters);
+      const agents = harvest.agents && typeof harvest.agents === 'object' ? Object.entries(harvest.agents).filter(([, item]) => item && typeof item === 'object').sort((a, b) => countOf(b[1].sessions) - countOf(a[1].sessions)) : [];
+      if (agents.length) {
+        const list = el('div', 'ag-harvest-agents');
+        appendList(list, agents, ([name, item]) => {
+          const row = el('div', 'ag-harvest-agent'); row.dataset.agent = name;
+          const facts = [countOf(item.sessions) + (countOf(item.sessions) === 1 ? ' session' : ' sessions'), countOf(item.tool_error_sessions) ? countOf(item.tool_error_sessions) + ' with errors' : '', countOf(item.failed_sessions) ? countOf(item.failed_sessions) + ' failed' : '', countOf(item.compactions) ? countOf(item.compactions) + ' compactions' : '', Number.isFinite(Number(item.avg_cache_share)) && item.avg_cache_share !== null ? 'cache ' + Math.round(Number(item.avg_cache_share) * 100) + '%' : '', Number(item.total_cost) > 0 ? cost(Number(item.total_cost)) : ''].filter(Boolean);
+          row.append(el('span', 'ag-harvest-name', text(name)), el('span', 'ag-harvest-facts', facts.join(' · '))); list.append(row);
+        });
+        block.append(el('h4', 'ag-harvest-sub', 'Agents seen'), list);
+      }
+    }
+    // ---- end liveness ----
     function renderRunDetail(graph) {
       eyebrow.textContent = '';
       detailScroll.append(el('h2', 'ag-detail-title ag-run-title', 'Run'));
@@ -6216,6 +6358,7 @@
         choice.value = activeTeam; field.append(el('span', '', 'Team'), choice); detailScroll.append(field);
       }
       stats(detailScroll, { cost: snapshot.totals?.cost, sent: snapshot.totals?.tokens_in, received: snapshot.totals?.tokens_out, context: snapshot.root?.context || 0 });
+      renderLiveness(graph);
       renderSetupPlace(); // n10: the spend limit, the preset and the saved setups
       const wearInfo = wearOf(snapshot.root);
       if (wearInfo) renderWearDetail(wearInfo);
@@ -6238,7 +6381,7 @@
         const busy = graph.nodes.filter(node => node.busy), busyAgents = new Set(busy.map(node => nodeOwners.get(node.id) || node.agent));
         const live = busy.map(node => ({ title: nodeOwners.get(node.id) || node.agent, detail: node.goal, meta: node.id, step: node.id }));
         visibleAgents.filter(agent => agent.busy && !busyAgents.has(agent.name)).forEach(agent => live.push({ title: agent.name, meta: 'Working' }));
-        if (!live.length) running.append(el('p', 'ag-run-empty', 'None'));
+        if (!live.length) runNone(running);
         appendList(running, live, item => runRow(running, item));
 
         const attention = runSection('Needs attention', 'attention');
@@ -6247,14 +6390,14 @@
         const issues = trouble.map(node => ({ title: nodeOwners.get(node.id) || node.agent, detail: node.goal, meta: node.stalled ? 'Stuck' : node.verdict === 'refuted' ? 'Sent back' : state(node.status), step: node.id }));
         canvasLoops().filter(loop => loop.state === 'sent_back' && !loop.pairs.some(pair => troubleIDs.has(pair[1]))).forEach(loop => issues.push({ title: loop.worker, detail: loop.evaluator, meta: 'Sent back · ' + loop.rounds, review: loop.id }));
         canvasWorkLoops().filter(loop => loop.state === 'stuck' && !loop.nodes.some(id => troubleIDs.has(id))).forEach(loop => issues.push({ title: loop.agent, detail: 'Work loop', meta: 'Stuck · ' + loop.rounds, work: loop.agent }));
-        if (!issues.length) attention.append(el('p', 'ag-run-empty', 'None'));
+        if (!issues.length) runNone(attention);
         else { const key = el('p', 'ag-run-empty ag-attention-key', '“! ' + attentionAgents().size + '” above the graph · a red dot on each'); key.title = 'A step failed, is blocked or stuck, or work was sent back.'; attention.append(key); }
         appendList(attention, issues, item => runRow(attention, item));
 
         const spend = runSection('Spend', 'spend');
         const spenders = visibleAgents.map(agent => ({ name: agent.name, used: usageOf(agent.sessions) })).filter(item => item.used.cost > 0).sort((a, b) => b.used.cost - a.used.cost);
         const most = spenders[0]?.used.cost || 1;
-        if (!spenders.length) spend.append(el('p', 'ag-run-empty', 'None'));
+        if (!spenders.length) runNone(spend);
         appendList(spend, spenders, item => {
           const row = el('button', 'ag-spend-row'); row.type = 'button'; row.dataset.flowPeer = item.name;
           const bar = el('span', 'ag-spend-bar'), fill = el('i'); fill.style.width = Math.max(2, item.used.cost / most * 100) + '%'; bar.append(fill);
@@ -6263,29 +6406,33 @@
 
         const circuits = runSection('Loops', 'loops');
         const loopItems = [...canvasWorkLoops().map(loop => ({ title: loop.agent, detail: 'Work · ' + named(WORK_LOOP_STATES, loop.state), meta: loop.rounds + (loop.rounds === 1 ? ' round' : ' rounds'), work: loop.agent, active: loop.active })), ...canvasLoops().map(loop => ({ title: loop.worker + ' ↔ ' + loop.evaluator, detail: 'Review · ' + named(LOOP_STATES, loop.state), meta: loop.rounds + (loop.rounds === 1 ? ' round' : ' rounds'), review: loop.id, active: loop.active }))].sort((a, b) => Number(b.active) - Number(a.active));
-        if (!loopItems.length) circuits.append(el('p', 'ag-run-empty', 'None'));
+        if (!loopItems.length) runNone(circuits);
         appendList(circuits, loopItems, item => runRow(circuits, item));
 
         const objectives = runSection('Objectives', 'objectives'), list = el('ul', 'ag-objectives'); objectives.append(list);
-        if (!graph.objectives.length) objectives.append(el('p', 'ag-run-empty', 'None'));
+        if (!graph.objectives.length) runNone(objectives);
         appendList(objectives, graph.objectives, objective => {
           const item = el('li', 'ag-objective'); item.dataset.complete = String(!!objective.delivered);
           item.setAttribute('aria-label', (objective.delivered ? 'Complete: ' : 'Not complete: ') + objective.text);
           item.append(el('span', 'ag-objective-mark', objective.delivered ? '✓' : '○'), el('span', '', objective.text)); list.append(item);
         });
 
-        const steps = runSection('Steps', 'steps');
         const states = ['In progress', 'Reported running', 'Ready for review', 'Needs attention', 'Waiting', 'Passed'];
         const groupOf = node => unconfirmed(node) ? states[1] : node.status === 'running' ? states[0] : node.status === 'returned' ? states[2] : ['failed', 'blocked'].includes(node.status) ? states[3] : node.status === 'passed' ? states[5] : states[4];
         const ordered = [...graph.nodes].sort((a, b) => states.indexOf(groupOf(a)) - states.indexOf(groupOf(b)));
         const highlighted = ordered.findIndex(node => node.id === highlightedStep);
         if (highlighted >= LIST_LIMIT) ordered.unshift(...ordered.splice(highlighted, 1));
-        const groups = new Map();
-        if (!ordered.length) steps.append(el('p', 'ag-run-empty', 'None'));
-        appendList(steps, ordered, node => {
-          const key = groupOf(node);
-          if (!groups.has(key)) { const group = el('div', 'ag-step-group'); group.dataset.state = key; const heading = el('h4', '', key); heading.append(el('span', '', String(graph.nodes.filter(n => groupOf(n) === key).length))); group.append(heading); steps.append(group); groups.set(key, group); }
-          stepRow(groups.get(key), node, true);
+        // A step picked on the graph opens the list to it; shut, the heading still says how far the run is.
+        if (highlightedStep) openFolds.add('steps');
+        const working = graph.nodes.filter(node => groupOf(node) === states[0]).length;
+        runFold('Steps', 'steps', (working ? working + ' active · ' : '') + graph.progress.passed + '/' + graph.progress.total, steps => {
+          const groups = new Map();
+          if (!ordered.length) steps.append(el('p', 'ag-run-empty', 'None'));
+          appendList(steps, ordered, node => {
+            const key = groupOf(node);
+            if (!groups.has(key)) { const group = el('div', 'ag-step-group'); group.dataset.state = key; const heading = el('h4', '', key); heading.append(el('span', '', String(graph.nodes.filter(n => groupOf(n) === key).length))); group.append(heading); steps.append(group); groups.set(key, group); }
+            stepRow(groups.get(key), node, true);
+          });
         });
       }
       const catalogue = snapshot.skills || [];
@@ -7185,6 +7332,7 @@
         if (learning) {
           const line = el('p', 'ag-detail-intro ag-learning-line', learningLine(learning)); line.dataset.due = String(!!learning.due); detailScroll.append(line);
           cells(detailScroll, [['Notes', text(learning.total)], ['New', text(learning.pending)], ['Applied', text(learning.improvements)], ['Runs', text(learning.runs)]]);
+          renderHarvestDetail(learning);
           const rate = side => learning.trend?.[side]?.first_pass_rate == null ? '—' : Math.round(learning.trend[side].first_pass_rate * 100) + '%';
           const rounds = side => learning.trend?.[side]?.mean_attempts == null ? '—' : Number(learning.trend[side].mean_attempts).toFixed(1);
           if (learning.trend) cells(section(detailScroll, 'Since the last change'), [['First pass', rate('before') + ' → ' + rate('after')], ['Rounds', rounds('before') + ' → ' + rounds('after')]]);
@@ -9189,12 +9337,47 @@
       if (next === null) return;
       event.preventDefault(); event.stopPropagation(); setSheet(next, true);
     });
+    // The width handle: a drag on it only resizes the panel (it never pans, picks or closes); Arrow keys step 24 px (Left
+    // widens, Right narrows), Home and End go to the narrowest and widest, a double click to the default.
+    listen(widthHandle, 'pointerdown', event => {
+      event.stopPropagation();
+      if (event.button !== 0 || root.classList.contains('ag-compact')) return;
+      event.preventDefault(); widthHandle.focus({ preventScroll: true });
+      try { widthHandle.setPointerCapture(event.pointerId); } catch (_) { /* a synthetic pointer */ }
+      detailDrag = { id: event.pointerId, x: event.clientX, from: detailWidth() }; widthHandle.dataset.dragging = 'true'; root.dataset.agResizing = 'true';
+    });
+    listen(widthHandle, 'pointermove', event => {
+      event.stopPropagation();
+      if (!detailDrag || event.pointerId !== detailDrag.id) return;
+      event.preventDefault(); setDetailWidth(detailDrag.from + detailDrag.x - event.clientX, false);
+    });
+    const endWidthDrag = event => {
+      event.stopPropagation();
+      if (!detailDrag || event.pointerId !== detailDrag.id) return;
+      detailDrag = null; widthHandle.dataset.dragging = 'false'; delete root.dataset.agResizing; setDetailWidth(detailWidth(), true);
+    };
+    listen(widthHandle, 'pointerup', endWidthDrag); listen(widthHandle, 'pointercancel', endWidthDrag);
+    listen(widthHandle, 'click', event => event.stopPropagation());
+    listen(widthHandle, 'dblclick', event => { event.stopPropagation(); if (!root.classList.contains('ag-compact')) setDetailWidth(null, true); });
+    listen(widthHandle, 'keydown', event => {
+      if (root.classList.contains('ag-compact') || event.altKey || event.ctrlKey || event.metaKey) return;
+      const now = detailWidth(), steps = { ArrowLeft: DETAIL_STEP, ArrowRight: -DETAIL_STEP };
+      const next = event.key in steps ? now + steps[event.key] : event.key === 'Home' ? DETAIL_MIN : event.key === 'End' ? detailMax() : null;
+      if (next === null) return;
+      event.preventDefault(); event.stopPropagation(); setDetailWidth(next, true);
+    });
     listen(runDetails, 'click', () => select('run', '', runDetails));
     listen(usage, 'click', () => select('run', '', usage));
     listen(modePill, 'click', () => { select('run', '', modePill); detailScroll.querySelector('[data-run-section="mode"]')?.scrollIntoView({ block: 'start' }); });
     listen(attention, 'click', () => { select('run', '', attention); detailScroll.querySelector('[data-run-section="attention"]')?.scrollIntoView({ block: 'start' }); });
     listen(detailScroll, 'change', event => { if (event.target.matches('[data-run-team]')) switchTeam(event.target.value); });
     listen(detailScroll, 'click', event => {
+      const liveLink = event.target.closest('[data-beat-row]');
+      if (liveLink) {
+        if (liveLink.dataset.beatRow === 'learning') select('learning', '', liveLink);
+        else detailScroll.querySelector('[data-run-section="loops"]')?.scrollIntoView({ block: 'start' });
+        return;
+      }
       const stepLink = event.target.closest('[data-run-step]');
       if (stepLink) { const node = stepsById.get(stepLink.dataset.runStep), owner = node && nodeOwners.get(node.id); if (node) select(owner ? 'agent' : 'run', owner || '', nodes.get(owner) || runDetails, node.id); return; }
       const reviewLink = event.target.closest('[data-run-review]');
@@ -9794,7 +9977,7 @@
       if (!alive) return;
       alive = false; generation++; stopLayout(); if (resizeFrame !== null) cancelAnimationFrame(resizeFrame); clearInterval(timer); timers.forEach(clearTimeout); timers.clear(); ceilings.forEach(id => clock.clearTimeout(id)); ceilings.clear(); resize.disconnect(); schemeObserver.disconnect(); cleanups.forEach(fn => fn());
       pointers.forEach((_, id) => { if (viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id); });
-      pointers.clear(); teamViews.clear(); root.replaceChildren(); root.classList.remove('agentgraph', 'ag-compact', 'ag-canvas-compact', 'ag-details-open'); root.style.removeProperty('--ag-sheet-height'); root.style.removeProperty('--ag-header-height'); delete root.dataset.state; delete root.dataset.team; delete root.dataset.agScheme; delete root.dataset.agSchemeSource; delete root.dataset.agMotion; delete root.dataset.agFlows; delete root.dataset.agTrail;
+      pointers.clear(); teamViews.clear(); root.replaceChildren(); root.classList.remove('agentgraph', 'ag-compact', 'ag-canvas-compact', 'ag-details-open'); root.style.removeProperty('--ag-sheet-height'); root.style.removeProperty('--ag-detail-width'); root.style.removeProperty('--ag-header-height'); delete root.dataset.state; delete root.dataset.team; delete root.dataset.agScheme; delete root.dataset.agSchemeSource; delete root.dataset.agMotion; delete root.dataset.agFlows; delete root.dataset.agTrail;
     } };
   }
   window.AgentGraph = { mount, placeLabels, placeChip, labelOrder };

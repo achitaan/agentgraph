@@ -431,8 +431,8 @@
       const data = fixture(); let probes = 0;
       data.agents.forEach(a => { a.sessions = new Proxy(a.sessions, { get(target, key, receiver) { if (['map', 'some', 'forEach', Symbol.iterator].includes(key)) probes++; return Reflect.get(target, key, receiver); } }); });
       data.graph.nodes = Array.from({ length: 150 }, (_, i) => step('n' + i, i % 2 ? 'user' : 'impl-openai', { session: i % 3 ? 'missing-' + i : 's1' }));
-      await using(data, root => {
-        root.querySelector('.ag-run-button').click();
+      await using(data, async root => {
+        root.querySelector('.ag-run-button').click(); await stepsOpen(root);
         assert(probes <= data.agents.length * 5, 'nested session scans: ' + probes);
         assert(root.querySelector('[data-step="n1"]'), 'unassigned step lost');
       });
@@ -786,10 +786,13 @@
       data.graph.amendments = many; data.graph.lessons = many; data.graph.problems = many; data.warnings = many;
       await using(data, async (root, app) => {
         root.querySelector('.ag-run-button').click();
+        assert(!root.querySelector('.ag-step') && !root.querySelector('[data-run-fold="steps"]').open, 'the Steps dropdown built its list while shut');
+        await stepsOpen(root);
         assert(root.querySelectorAll('.ag-step').length === 200, 'unassigned step summaries were not capped');
         assert(!root.querySelector('.ag-step-body'), 'unassigned steps eagerly built bodies');
         root.querySelectorAll('.ag-run-fold').forEach(fold => { fold.open = true; }); await sleep(30);
-        for (const name of ['Objectives', 'Recent activity', 'Amendments', 'Lessons', 'Validation', 'Warnings', 'Steps']) {
+        assert(root.querySelector('[data-run-fold="steps"]').textContent.includes('+4800 more'), 'Steps lost its overflow count');
+        for (const name of ['Objectives', 'Recent activity', 'Amendments', 'Lessons', 'Validation', 'Warnings']) {
           const section = [...root.querySelectorAll('.ag-detail-section')].find(item => item.querySelector('h3').textContent === name);
           assert(section.textContent.includes('+4800 more'), name + ' lost its overflow count');
           assert(section.querySelectorAll('li').length <= 200, name + ' built too many list items');
@@ -1045,9 +1048,10 @@
         assert(root.querySelector('[data-run-section="attention"]')?.textContent.includes('Waiting for a decision'), 'blocked work is not prominent');
         assert(root.querySelector('[data-run-section="loops"]')?.textContent.includes('3 rounds'), 'loop rounds are not summarized');
         assert(root.querySelectorAll('.ag-objective[data-complete="true"]').length === 1 && root.querySelectorAll('.ag-objective[data-complete="false"]').length === 1, 'objective status is unclear');
-        assert(root.querySelectorAll('.ag-step-group').length >= 2 && root.querySelector('.ag-step-compact'), 'steps are not grouped compactly by state');
         const folds = [...root.querySelectorAll('.ag-run-fold')];
-        assert(folds.length === 4 && folds.every(fold => !fold.open), 'supporting history is not collapsed');
+        assert(folds.length === 5 && folds.every(fold => !fold.open) && folds[0].dataset.runFold === 'steps', 'Steps and the supporting history are not collapsed');
+        await stepsOpen(root);
+        assert(root.querySelectorAll('.ag-step-group').length >= 2 && root.querySelector('.ag-step-compact'), 'steps are not grouped compactly by state');
         assert(!root.querySelector('.ag-step-body'), 'Run details eagerly built step bodies');
         const row = root.querySelector('[data-step="blocked-step"]'); row.open = true; await sleep(30);
         assert(row.querySelector('.ag-step-body'), 'compact run step cannot expand');
@@ -1594,6 +1598,9 @@
     const hover = (root, p) => pointerOn(root.querySelector('.ag-viewport'), 'pointermove', 1, p);
     const nodeOf = (root, name) => root.querySelector('[data-agent="' + name + '"]');
     const routeOf = (root, id) => root.querySelector('[data-route="' + id + '"]');
+    // Steps and Saved setups are dropdowns in the run details, shut at first: open them as a press would.
+    async function foldOpen(root, key) { const row = root.querySelector('.ag-detail [data-run-fold="' + key + '"]'); if (row && !row.open) { row.open = true; await sleep(30); } return row; }
+    function stepsOpen(root) { return foldOpen(root, 'steps'); }
     const press = (target, key, extra = {}) => target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra }));
     const settle = () => sleep(40);
     const settled = async () => { await settle(); await settle(); await settle(); };
@@ -7585,7 +7592,7 @@
         'a group lead': async root => { open(root, 'impl-claude'); },
         'a path': async root => { openStep(root, 'f1', 0); },
         'a skill file': async root => { open(root, 'reviewer'); await settle(); skillOpener(root, 'gamma').click(); },
-        'the run details: spend limit, preset and saved setups (n10)': async root => { root.querySelector('.ag-usage').click(); },
+        'the run details: spend limit, preset and saved setups (n10)': async root => { root.querySelector('.ag-usage').click(); await settled(); await foldOpen(root, 'setups'); },
         'a rejected proposal open in the learning panel (n24)': async root => {
           root.querySelector('.ag-usage').click(); await settled();
           for (let i = 0; i < 40 && !root.querySelector('.ag-detail [data-proposal="p-rej"]'); i++) await sleep(25);
@@ -7624,7 +7631,7 @@
           // Fields first, then the buttons that act here, then those that open something else, remove, or close.
           const rank = item => item.matches('input, textarea, select') ? 0 : item.matches('.ag-close') ? 4
             : /^(Delete|Remove this)/.test(item.getAttribute('aria-label') || item.textContent) ? 3
-            : item.matches('summary, .ag-skill-open, .ag-family-link, .ag-flow-row, [data-output-open], [data-team-start], [data-skill-new], .ag-proposal-head') ? 2 : 1;
+            : item.matches('summary, [data-beat-row], .ag-skill-open, .ag-family-link, .ag-flow-row, [data-output-open], [data-team-start], [data-skill-new], .ag-proposal-head') ? 2 : 1;
           controls.sort((a, b) => rank(a) - rank(b));
           for (const item of controls) {
             if (!shown(item)) continue;
@@ -9442,7 +9449,7 @@
     await test('n10 saved 1: the saved setups list name, date and preset; a damaged one is marked and cannot be restored; Save current as… follows the name rule and sends no revision for a new name', async () => {
       const data = setupFixture();
       await n10Mount(data, async (root, fakes) => {
-        await n10Open(root);
+        await n10Open(root); await foldOpen(root, 'setups');
         const rows = [...n10Detail(root).querySelectorAll('[data-saved-setup]')];
         assert(rows.map(r => r.dataset.savedSetup).join() === 'cheap-week,full-power,broken', 'rows ' + rows.map(r => r.dataset.savedSetup));
         assert(/2026-11-02/.test(rows[0].textContent) && /preset fast/.test(rows[0].textContent), 'date or preset missing: ' + rows[0].textContent);
@@ -9463,7 +9470,7 @@
     await test('n10 saved 2: restore and remove each ask once and say what they change, carry the setup\'s revision, and each has one Undo of its own record', async () => {
       const data = setupFixture();
       await n10Mount(data, async (root, fakes) => {
-        await n10Open(root);
+        await n10Open(root); await foldOpen(root, 'setups');
         await n10Click(root, '[data-setup-restore="cheap-week"]');
         assert(!fakes.calls.length && /replaces/.test(n10Q(root, '[data-saved-setup="cheap-week"] .ag-setup-ask').textContent), 'restore did not ask first, or did not say what it replaces');
         await n10Click(root, '[data-setup-cancel]'); assert(!fakes.calls.length, 'cancel wrote');
@@ -9484,7 +9491,7 @@
     await test('n10 refusal: a refusal is shown as the back end said it, nothing changes and no Undo is offered; a 409 is said plainly and the view is brought up to date', async () => {
       const data = setupFixture(), line = "'cheap-week' is damaged: a file is missing from it; save it again (setups/cheap-week)";
       await n10Mount(data, async (root, fakes) => {
-        await n10Open(root);
+        await n10Open(root); await foldOpen(root, 'setups');
         const before = JSON.stringify(data);
         await n10Click(root, '[data-setup-use="fast"]'); await n10Click(root, '[data-setup-confirm="preset"]');
         assert(n10Said(root).includes(line) && n10Q(root, '[data-setup-line]').dataset.setupLine === 'error', 'the refusal is not shown: ' + n10Said(root));
@@ -9494,7 +9501,7 @@
       }, { refuse: line, mount: { motion: 'none' } });
       const stale = setupFixture();
       await n10Mount(stale, async (root, fakes) => {
-        await n10Open(root);
+        await n10Open(root); await foldOpen(root, 'setups');
         await n10Click(root, '[data-setup-remove="cheap-week"]');
         stale.setup.saved[0].rev = 'r-elsewhere'; // changed elsewhere after the question was drawn
         await n10Click(root, '[data-setup-confirm="remove"]');
@@ -9508,7 +9515,7 @@
     await test('n10 3D: every write here (limit, preset, save, restore, remove, undo) is refused in 3D with the look-only sentence and asks nothing; back in 2D it works', async () => {
       const data = setupFixture();
       await n10Mount(data, async (root, fakes) => {
-        await n10Open(root);
+        await n10Open(root); await foldOpen(root, 'setups');
         n10Type(root, '[data-setup-field="save"]', 'new-one'); n10Type(root, '[data-setup-field="limit"]', '60');
         viewportOf(root).focus(); press(viewportOf(root), 'd'); await chatUntil(() => n10in3d(root));
         for (const selector of ['[data-setup-limit="set"]', '[data-setup-limit="off"]', '[data-setup-save]', '[data-setup-use="fast"]', '[data-setup-restore="cheap-week"]', '[data-setup-remove="cheap-week"]']) {
@@ -9527,7 +9534,7 @@
       data.setup.presets.push(evil); data.setup.saved.push({ name: evil, saved: '<b>2026</b>', preset: '<i>p</i>', rev: 'r-e' }); data.setup.preset = evil;
       window.n10pwned = 0;
       await using(data, async root => {
-        await n10Open(root);
+        await n10Open(root); await foldOpen(root, 'setups');
         assert(!n10Detail(root).querySelector('img, b, i[class=""], script') && window.n10pwned === 0, 'markup was built from a name');
         assert(n10Detail(root).textContent.includes(evil) && n10Detail(root).textContent.includes('<i>p</i>'), 'the names are not shown as text');
         assert(!n10Detail(root).querySelector('[data-setup-use], [data-setup-restore], [data-setup-remove], [data-setup-save], [data-setup-limit], [data-setup-field]'), 'a write control shows without a host action');
@@ -9539,7 +9546,7 @@
       const data = setupFixture(); data.totals.cost = 46; data.setup.saved[0].name = 'a-very-long-setup-name-' + 'x'.repeat(40);
       for (const scheme of ['light', 'dark']) for (const width of [1400, 620, 420]) {
         await n10Mount(data, async root => {
-          await resizeTo(root, width, 800); await n10Open(root);
+          await resizeTo(root, width, 800); await n10Open(root); await foldOpen(root, 'setups');
           const box = n10Detail(root).getBoundingClientRect(), scroll = n10Q(root, '.ag-detail-scroll');
           const parts = [...n10Detail(root).querySelectorAll('.ag-limit-line, .ag-limit-bar, .ag-limit-bar *, .ag-setup-list, .ag-setup-list *, .ag-setup-active, .ag-setup-save, .ag-setup-save *, .ag-limit-field, .ag-limit-field *, .ag-wear-fact')];
           assert(parts.length > 30 && n10Q(root, '[data-spend-rate]'), 'the places are not drawn at ' + scheme + ' ' + width);
@@ -10101,7 +10108,7 @@
       const label = (root, id) => root.querySelector('[data-step="' + id + '"] .ag-status');
       const group = (root, id) => { const row = root.querySelector('[data-step="' + id + '"]'); assert(row, id + ' is not listed in: ' + root.textContent.slice(root.textContent.indexOf('Steps'), root.textContent.indexOf('Steps') + 400)); return row.closest('.ag-step-group')?.dataset.state; };
       await using(make(), async root => {
-        root.querySelector('.ag-run-button').click(); await settle();
+        root.querySelector('.ag-run-button').click(); await settle(); await stepsOpen(root);
         assert(group(root, 's-live') === 'In progress', 'a live step is not In progress: ' + group(root, 's-live'));
         assert(group(root, 's-quiet') === 'Reported running' && group(root, 's-orphan') === 'Reported running', 'quiet and orphan steps are in ' + group(root, 's-quiet') + ' and ' + group(root, 's-orphan'));
         assert(group(root, 's-silent') === 'Waiting', 'an unreported step moved out of Waiting: ' + group(root, 's-silent'));
@@ -10124,7 +10131,7 @@
         assert(rows.includes('s-quiet:Reported running · idle 12m') && rows.includes('s-live:Working'), 'the agent details: ' + rows.join(' | '));
       });
       await using(make(false), async root => {
-        root.querySelector('.ag-run-button').click(); await settle();
+        root.querySelector('.ag-run-button').click(); await settle(); await stepsOpen(root);
         for (const id of ['s-live', 's-quiet', 's-orphan']) {
           assert(group(root, id) === 'In progress' && label(root, id).textContent === 'Working', id + ' without the field: ' + group(root, id) + ' / ' + label(root, id).textContent);
         }
@@ -12430,7 +12437,7 @@
           if (rows.length < 4) problems.push('only ' + rows.length + ' rows');
           rows.forEach(item => { if (calmBoxed(item)) problems.push(item.className || item.tagName + ' is boxed like a button'); });
           const fold = n10Q(root, '.ag-run-fold'); if (!fold || getComputedStyle(fold).borderTopWidth !== '1px') problems.push('the folds have no hairline between them');
-          const order = [n10Q(root, '[data-run-section="preset"]'), n10Q(root, '[data-run-fold="models"]'), n10Q(root, '[data-run-fold="files"]'), n10Q(root, '[data-run-section="setups"]')];
+          const order = [n10Q(root, '[data-run-section="preset"]'), n10Q(root, '[data-run-fold="models"]'), n10Q(root, '[data-run-fold="files"]'), n10Q(root, '[data-run-fold="setups"]')];
           if (order.some(item => !item)) problems.push('a place is missing: ' + order.map(Boolean));
           else if (!order.every((item, at) => !at || (order[at - 1].compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING))) problems.push('Files is not right under Presets and Models');
           for (const item of uiAll(root, '.ag-text-button, .ag-pill-btn, .ag-seg')) { const style = getComputedStyle(item); if (!(parseFloat(style.borderTopWidth) >= 1)) problems.push(item.className + ' lost its button border'); }
@@ -12445,7 +12452,7 @@
         const top = n10Q(root, '[data-file-dir="agents"]'), mid = n10Q(root, '[data-file-dir="agents/nested"]'), deep = n10Q(root, '[data-file-open="agents/nested/deep.txt"]');
         assert(top && mid && deep, 'the tree did not open');
         const branches = uiAll(root, '.ag-file-children');
-        assert(branches.length >= 2 && branches.every(item => getComputedStyle(item).borderLeftWidth !== '0px' && getComputedStyle(item).borderLeftStyle === 'solid'), 'a branch has no guide line');
+        assert(branches.length >= 2 && branches.every(item => [...item.children].filter(child => child.classList.contains('ag-file-item')).every(child => getComputedStyle(child, '::before').content !== 'none' && parseFloat(getComputedStyle(child, '::before').width) === 1)), 'a branch has no guide line');
         assert(mid.closest('.ag-file-children') && deep.closest('.ag-file-children') !== mid.closest('.ag-file-children') && mid.closest('.ag-file-children').contains(deep), 'the branches are not nested');
         const left = item => item.getBoundingClientRect().left;
         assert(left(mid) > left(top) + 8 && left(deep) > left(mid) + 8, 'the levels are not tabbed in: ' + [left(top), left(mid), left(deep)].map(Math.round));
@@ -12496,15 +12503,162 @@
     await test('calm rows 5: at 300, 360 and 440 px the run details with the preset builder and the file tree open have no sideways scroll and nothing cut off at the right', async () => {
       const problems = [];
       for (const width of [300, 360, 440]) {
-        const data = uiFixture(); data.setup.agent_models['a-long-agent-name-for-narrow-panes'] = 'someprovider/an-unusually-long-model-name-that-has-to-fit#xhigh';
+        const data = uiFixture({ loop_health: { state: 'stalled', active_loops: 1, stalled_loops: 2, quiet_nodes: 3, max_round: 12, last_activity: Date.now() / 1000 - 4000, age_seconds: 4000 }, learning: sideLearning(sideHarvest({ last_error: 'a-very-long-error-message-that-has-to-wrap-in-the-narrow-pane-' + 'x'.repeat(60) })) }); data.setup.agent_models['a-long-agent-name-for-narrow-panes'] = 'someprovider/an-unusually-long-model-name-that-has-to-fit#xhigh';
         await uiMount(data, async root => {
           await resizeTo(root, width, 900); await n10Open(root);
           await n10Click(root, '[data-preset-new]'); await uiFold(root, 'files'); await settled();
           await n10Click(root, '[data-file-dir="agents"]'); await n10Click(root, '[data-file-dir="agents/nested"]');
           const scroll = n10Q(root, '.ag-detail-scroll') || n10Detail(root).querySelector('.ag-detail-scroll'), frame = n10Detail(root).getBoundingClientRect();
           if (scroll.scrollWidth > scroll.clientWidth + 1) problems.push(width + ': the details scroll sideways (' + scroll.scrollWidth + ' > ' + scroll.clientWidth + ')');
-          uiAll(root, '.ag-preset-agent, .ag-preset-agent select, [data-preset-default-model], .ag-file-row, .ag-file-children, .ag-run-fold > summary').forEach(item => { const box = item.getBoundingClientRect(); if (box.width && (box.right > frame.right + .5 || box.left < frame.left - .5)) problems.push(width + ': ' + (item.className || item.tagName) + ' is cut off'); });
+          uiAll(root, '.ag-preset-agent, .ag-preset-agent select, [data-preset-default-model], .ag-file-row, .ag-file-children, .ag-file-item, .ag-run-fold > summary, .ag-beat, .ag-beat-row, .ag-beat-sub').forEach(item => { const box = item.getBoundingClientRect(); if (box.width && (box.right > frame.right + .5 || box.left < frame.left - .5)) problems.push(width + ': ' + (item.className || item.tagName) + ' is cut off'); });
         });
+      }
+      assert(!problems.length, problems.slice(0, 8).join('; '));
+    });
+    // ==== side panel: liveness, Steps dropdown, width handle, connected files tree ====
+    function sideLearning(harvest, extra = {}) { return { total: 2, pending: 1, due: false, runs: 1, improvements: 0, lessons: [], notes: [], ...(harvest ? { harvest } : {}), ...extra }; }
+    function sideHarvest(extra = {}) { return { alive: true, last_harvest: Date.now() / 1000 - 120, age_seconds: 120, last_error: null, source: 'plugin', today: 5, total_14d: 42, qa_only_14d: 3, in_graph_14d: 30, due: false, due_reasons: [],
+      triggers: { tool_errors: { count: 1, threshold: 3, due: false, top_agent: 'impl-openai', top_tool: 'bash' }, cache_compaction: { count: 2, threshold: 5, due: false, top_agent: 'reviewer', median_cache_share: 0.4 }, cost_outliers: { count: 0, threshold: 3, due: false, top_agent: '' }, delegation: { over_solo: 1, unverified_impl: 0, threshold: 3, due: false } },
+      agents: { 'impl-openai': { sessions: 20, tool_error_sessions: 4, failed_sessions: 1, avg_cache_share: 0.5, compactions: 2, total_cost: 3.2 }, reviewer: { sessions: 9, tool_error_sessions: 0, failed_sessions: 0, avg_cache_share: 0.7, compactions: 0, total_cost: 0.4 } }, ...extra }; }
+    await test('side panel 1: the run details open with a Loop liveness card: one line for the agent loops and one for the self-learning loop, each with a state dot, an age and what it counts; a press goes to the loops or to the learning, with the harvest heartbeat and its four meters; both lines degrade when the snapshot lacks the fields', async () => {
+      const data = uiFixture({ loop_health: { state: 'active', active_loops: 2, stalled_loops: 0, quiet_nodes: 0, max_round: 3, last_activity: Date.now() / 1000 - 12, age_seconds: 12, summary: 'two loops turning' }, learning: sideLearning(sideHarvest()) });
+      await uiMount(data, async root => {
+        await n10Open(root);
+        const rows = uiAll(root, '.ag-beat [data-beat-row]');
+        assert(rows.map(row => row.dataset.beatRow).join() === 'loops,learning', 'the card has no two rows: ' + rows.length);
+        const stats = n10Q(root, '.ag-stats'), card = n10Q(root, '.ag-beat'), setup = n10Q(root, '[data-run-section="mode"]');
+        assert((stats.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING) && (card.compareDocumentPosition(setup) & Node.DOCUMENT_POSITION_FOLLOWING), 'the card is not between the totals and the setup');
+        assert(rows[0].dataset.state === 'active' && /2 active/.test(rows[0].textContent) && /round 3/.test(rows[0].textContent) && /12s ago/.test(rows[0].textContent), 'the agent loops line: ' + rows[0].textContent);
+        assert(rows[1].dataset.state === 'live' && /Live/.test(rows[1].textContent) && /42 sessions \(14d\)/.test(rows[1].textContent) && /2m ago/.test(rows[1].textContent) && /errors 1\/3 · cache 2\/5 · cost 0\/3 · solo 1\/3/.test(rows[1].textContent), 'the self-learning line: ' + rows[1].textContent);
+        assert(getComputedStyle(rows[0].querySelector('.ag-beat-dot')).backgroundColor !== getComputedStyle(rows[1].querySelector('.ag-beat-dot')).backgroundColor, 'the dots do not differ by state');
+        await n10Click(root, '[data-beat-row="loops"]');
+        assert(n10Q(root, '[data-run-section="loops"]'), 'the loops block is gone');
+        await n10Click(root, '[data-beat-row="learning"]');
+        assert(/Learning/.test(uiLabel(root, '.ag-detail-title')) && n10Q(root, '.ag-harvest'), 'the learning details did not open with the harvest');
+        const harvest = n10Q(root, '.ag-harvest');
+        assert(/Session harvest & heartbeat/.test(harvest.textContent) && /plugin/.test(harvest.textContent) && /yes/.test(harvest.textContent) && /2m ago/.test(harvest.textContent), 'the heartbeat facts: ' + harvest.textContent);
+        assert(/42/.test(harvest.textContent) && /30/.test(harvest.textContent), 'the counts: ' + harvest.textContent);
+        assert(uiAll(root, '.ag-meter').map(item => item.dataset.trigger).join() === 'tool_errors,cache_compaction,cost_outliers,delegation' && uiAll(root, '.ag-meter [role="meter"]').length === 4, 'the four meters are not shown');
+        assert(uiAll(root, '.ag-harvest-agent').length === 2 && /impl-openai/.test(harvest.textContent), 'the agents are not shown');
+      });
+      const states = [
+        [{ loop_health: { state: 'stalled', active_loops: 0, stalled_loops: 1, quiet_nodes: 0, max_round: 2, last_activity: Date.now() / 1000 - 300, age_seconds: 300 }, learning: sideLearning(sideHarvest({ due: true, due_reasons: ['tool_errors'] })) }, 'stalled', /Stalled · 1 stuck · 5m quiet/, 'due', /Change due · 42 sessions/],
+        [{ loop_health: { state: 'idle', active_loops: 0, stalled_loops: 0, quiet_nodes: 0, max_round: 0, last_activity: null, age_seconds: null }, learning: sideLearning(sideHarvest({ alive: false, last_harvest: null, age_seconds: null, source: 'none' })) }, 'idle', /Idle · 0 active/, 'stale', /Stale · no recent harvest/],
+        [{ learning: sideLearning(sideHarvest({ last_error: 'disk full' })) }, null, /Idle|active|Stalled/, 'stale', /last error: disk full/],
+        [{}, null, /Idle|active|Stalled/, 'unknown', /Not reporting/]
+      ];
+      for (const [extra, loopState, loopText, learnState, learnText] of states) {
+        await uiMount(uiFixture(extra), async root => {
+          await n10Open(root);
+          const [a, b] = uiAll(root, '.ag-beat [data-beat-row]');
+          assert(a && b, 'a row is missing for ' + JSON.stringify(Object.keys(extra)));
+          assert((!loopState || a.dataset.state === loopState) && loopText.test(a.textContent), 'agent loops: ' + a.dataset.state + ' · ' + a.textContent);
+          assert(b.dataset.state === learnState && learnText.test(b.textContent), 'self-learning: ' + b.dataset.state + ' · ' + b.textContent);
+        });
+      }
+    });
+    await test('side panel 2: Steps is a dropdown, shut by default with its progress on the heading; it opens on a press, and a step picked from the list opens it', async () => {
+      const data = uiFixture(); data.graph.nodes.push({ ...data.graph.nodes[0], id: 'free-step', agent: 'user', goal: 'Free work', status: 'running', busy: true, session: '' });
+      data.graph.progress = { passed: 1, total: 3 };
+      await uiMount(data, async root => {
+        await n10Open(root);
+        const fold = n10Q(root, '[data-run-fold="steps"]');
+        assert(fold && !fold.open && !n10Q(root, '.ag-step'), 'Steps is not a shut dropdown');
+        assert(/^Steps/i.test(fold.querySelector('summary').textContent) && /1\/3/.test(fold.querySelector('.ag-fold-count').textContent), 'the heading has no progress: ' + fold.querySelector('summary').textContent);
+        assert(!n10Q(root, '[data-run-section="steps"]'), 'Steps is still a plain section');
+        await uiFold(root, 'steps');
+        assert(n10Q(root, '[data-run-fold="steps"]').open && uiAll(root, '.ag-step').length >= 2, 'it did not open to its steps');
+        await uiFold(root, 'steps', false);
+        assert(!n10Q(root, '[data-run-fold="steps"]').open, 'it did not shut');
+      });
+      await uiMount(data, async root => {
+        await n10Open(root);
+        const link = n10Q(root, '[data-run-step="free-step"]'); assert(link, 'no link to the step from Working now');
+        link.click(); await settled();
+        const picked = n10Q(root, '[data-step="free-step"]');
+        assert(n10Q(root, '[data-run-fold="steps"]')?.open && picked && picked.dataset.highlighted === 'true', 'the step picked did not open Steps and show highlighted');
+      });
+    });
+    await test('side panel 3: empty blocks are one short row (name left, None right), and Saved setups is a dropdown with every control inside', async () => {
+      await uiMount(uiFixture(), async root => {
+        await n10Open(root);
+        for (const key of ['attention', 'spend', 'loops']) {
+          const block = n10Q(root, '[data-run-section="' + key + '"]');
+          if (!block || block.dataset.empty !== 'true') continue;
+          assert(block.getBoundingClientRect().height <= 34 && /None/.test(block.textContent), key + ' is not one short row: ' + Math.round(block.getBoundingClientRect().height));
+        }
+        assert(uiAll(root, '[data-run-section][data-empty="true"]').length >= 1, 'no empty block was compact');
+        const fold = n10Q(root, '[data-run-fold="setups"]');
+        assert(fold && !fold.open && /Saved setups/i.test(fold.querySelector('summary').textContent) && fold.querySelector('.ag-fold-count').textContent === '3' && !n10Q(root, '[data-saved-setup]'), 'Saved setups is not a shut dropdown with its count');
+        await uiFold(root, 'setups');
+        assert(uiAll(root, '[data-saved-setup]').length === 3 && n10Q(root, '[data-setup-save]') && n10Q(root, '[data-setup-restore="cheap-week"]') && n10Q(root, '[data-setup-remove="cheap-week"]'), 'the controls are not inside');
+      });
+    });
+    await test('side panel 4: a wide panel has a width handle on its left edge: a drag widens it (the graph keeps room), the width is set on --ag-detail-width and kept, Left and Right step it, Home and End go to the stops, a double click resets; a narrow pane has none', async () => {
+      const problems = [], key = 'agentgraph.detailWidth';
+      try { localStorage.removeItem(key); } catch (_) { /* no storage */ }
+      await uiMount(uiFixture(), async root => {
+        await resizeTo(root, 1100, 760); await n10Open(root); await settled();
+        const detail = n10Detail(root), handle = detail.querySelector('.ag-width-handle'), network = root.querySelector('.ag-network');
+        if (!handle || !handle.getClientRects().length) { problems.push('no width handle'); return; }
+        if (handle.getAttribute('role') !== 'separator' || handle.getAttribute('aria-orientation') !== 'vertical' || handle.getAttribute('aria-label') !== 'Sidebar width' || handle.tabIndex !== 0) problems.push('the handle is not a named, focusable vertical separator');
+        if (getComputedStyle(handle).cursor !== 'ew-resize' || handle.getBoundingClientRect().width < 10) problems.push('cursor ' + getComputedStyle(handle).cursor + ', width ' + handle.getBoundingClientRect().width);
+        const width = () => Math.round(detail.getBoundingClientRect().width);
+        if (width() !== 340) problems.push('the default width is ' + width());
+        const p = middleOf(handle);
+        pointerOn(handle, 'pointerdown', 91, p); pointerOn(handle, 'pointermove', 91, { x: p.x - 60, y: p.y }); pointerOn(handle, 'pointermove', 91, { x: p.x - 120, y: p.y }); pointerOn(handle, 'pointerup', 91, { x: p.x - 120, y: p.y });
+        await settled();
+        if (Math.abs(width() - 460) > 2) problems.push('a drag of 120 px gave ' + width());
+        if (root.style.getPropertyValue('--ag-detail-width') !== width() + 'px') problems.push('--ag-detail-width is ' + root.style.getPropertyValue('--ag-detail-width'));
+        if (Math.abs(root.getBoundingClientRect().width - width() - network.getBoundingClientRect().width) > 2 || network.getBoundingClientRect().width < 180) problems.push('the graph did not move over: ' + network.getBoundingClientRect().width);
+        if (JSON.parse(localStorage.getItem(key) || 'null') !== width()) problems.push('the width was not kept: ' + localStorage.getItem(key));
+        handle.focus(); press(handle, 'ArrowLeft'); await settled(); if (Math.abs(width() - 484) > 2) problems.push('ArrowLeft gave ' + width());
+        press(handle, 'ArrowRight'); await settled(); if (Math.abs(width() - 460) > 2) problems.push('ArrowRight gave ' + width());
+        press(handle, 'Home'); await settled(); if (width() !== 260) problems.push('Home gave ' + width());
+        press(handle, 'End'); await settled(); if (width() > 1100 - 180 || width() < 420) problems.push('End gave ' + width());
+        pointerOn(handle, 'pointerdown', 92, middleOf(handle)); pointerOn(handle, 'pointermove', 92, { x: middleOf(handle).x - 900, y: middleOf(handle).y }); pointerOn(handle, 'pointerup', 92, { x: 0, y: 0 }); await settled();
+        if (root.getBoundingClientRect().width - width() < 180) problems.push('the graph was left ' + (root.getBoundingClientRect().width - width()));
+        handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); await settled();
+        if (width() !== 340) problems.push('a double click gave ' + width());
+        press(handle, 'ArrowLeft'); await settled();
+      });
+      // Kept for the next page: the width comes back, and a pane too narrow to hold it leaves the graph its 180 px.
+      try { localStorage.setItem(key, '364'); } catch (_) { /* no storage */ }
+      const later = host(), app = AgentGraph.mount(later, { fetchSnapshot: async () => stampRevs(uiFixture()), intervalMs: 60000, motion: 'none' });
+      try {
+        const root = later; await app.refresh(); await resizeTo(root, 1100, 760); await n10Open(root); await settled();
+        if (Math.round(n10Detail(root).getBoundingClientRect().width) !== 364) problems.push('the kept width did not come back: ' + n10Detail(root).getBoundingClientRect().width);
+        await resizeTo(root, 700, 760); await settled();
+        const narrow = n10Detail(root); if (!narrow.querySelector('.ag-width-handle') || getComputedStyle(narrow.querySelector('.ag-width-handle')).display === 'none') problems.push('no handle at 700 px');
+        await resizeTo(root, 560, 760); await settled();
+        const sheet = n10Detail(root).querySelector('.ag-width-handle'); if (sheet && getComputedStyle(sheet).display !== 'none') problems.push('a narrow pane still shows the width handle');
+      } finally { app.destroy(); later.remove(); }
+      try { localStorage.removeItem(key); } catch (_) { /* no storage */ }
+      assert(!problems.length, problems.slice(0, 8).join('; '));
+    });
+    await test('side panel 5: Files is a connected tree: each entry has a vertical trunk piece and a tick to its row, the last entry\'s trunk stops at its row, at every depth, in light and dark', async () => {
+      const problems = [];
+      for (const scheme of ['light', 'dark']) {
+        await uiMount(uiFixture(), async root => {
+          await n10Open(root); await uiFold(root, 'files'); await settled();
+          await n10Click(root, '[data-file-dir="agents"]'); await n10Click(root, '[data-file-dir="agents/nested"]');
+          const items = uiAll(root, '.ag-file-children > .ag-file-item');
+          if (items.length < 3) { problems.push(scheme + ': only ' + items.length + ' nested items'); return; }
+          const trunk = (item, which) => getComputedStyle(item, which);
+          for (const item of items) {
+            const before = trunk(item, '::before'), after = trunk(item, '::after'), row = item.querySelector(':scope > .ag-file-row');
+            if (!row || !row.dataset.fileDir && !row.dataset.fileOpen) problems.push(scheme + ': an item has no file row');
+            if (parseFloat(before.width) !== 1 || before.backgroundColor === 'rgba(0, 0, 0, 0)' || parseFloat(after.height) !== 1 || parseFloat(after.width) < 6 || after.backgroundColor === 'rgba(0, 0, 0, 0)') problems.push(scheme + ': no connector on ' + (row?.dataset.fileDir || row?.dataset.fileOpen));
+            const last = item === item.parentElement.lastElementChild;
+            const trunkEnd = last ? parseFloat(before.height) : item.getBoundingClientRect().height;
+            if (last && Math.abs(trunkEnd - parseFloat(after.top) - 0) > 1.5) problems.push(scheme + ': the last trunk does not stop at its tick (' + trunkEnd + ' vs ' + after.top + ')');
+            if (!last && before.bottom !== '0px') problems.push(scheme + ': a middle trunk does not run through (' + before.bottom + ')');
+            const mid = row.getBoundingClientRect().top - item.getBoundingClientRect().top + row.getBoundingClientRect().height / 2;
+            if (Math.abs(mid - parseFloat(after.top) - .5) > 1.5) problems.push(scheme + ': the tick is not at the row\'s middle (' + mid + ' vs ' + after.top + ')');
+          }
+          const depths = new Set(items.map(item => { let d = 0; for (let n = item.parentElement; n && n !== root; n = n.parentElement) if (n.classList?.contains('ag-file-children')) d++; return d; }));
+          if (depths.size < 2) problems.push(scheme + ': only one depth was checked');
+        }, { mount: { scheme } });
       }
       assert(!problems.length, problems.slice(0, 8).join('; '));
     });
