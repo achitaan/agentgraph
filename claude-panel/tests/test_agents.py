@@ -155,3 +155,30 @@ def test_the_project_interview_skill_ships_and_the_chief_of_staff_is_told_to_run
     assert "agentgraph-panel:project-interview" in routing
     assert "Pre-task interview" in routing
     assert "project-interview" in (root / "README.md").read_text(encoding="utf-8")
+
+
+# council.md as it was before it was tightened: 10562 bytes. The tightened one keeps every rule above in at least 30% less.
+COUNCIL_BYTES_BEFORE = 10562
+
+
+def test_the_council_brief_is_at_least_30_percent_leaner_and_keeps_its_rules() -> None:
+    size = len((AGENTS / "council.md").read_bytes())
+    assert size <= COUNCIL_BYTES_BEFORE * 0.70, f"council.md is {size} bytes, not 30% under {COUNCIL_BYTES_BEFORE}"
+    text = body("council")
+    for rule in (
+        "Seats requested: N",
+        "round N up to the next multiple of M",
+        "Never refuse or quietly shrink the number asked for",
+        "If zero seat sessions are still running",
+        "A seat never caves to a majority",
+        "Do not skip round 2 on a non-trivial question",
+        "**Candidates:**",
+        "**Confidence:**",
+    ):
+        assert rule in text or rule in front_matter("council")["description"], rule
+
+
+def test_the_meter_is_a_bare_readout_in_the_panel_hook() -> None:
+    hook = (AGENTS.parent / "hooks" / "register.tsx").read_text(encoding="utf-8")
+    assert "export function meterLine" in hook
+    assert "Meter: ${bits.join(' · ')}" in hook

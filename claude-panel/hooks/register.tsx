@@ -4975,9 +4975,9 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
       '- Dispatch on return, always: when a member returns, evaluate the result at once and give out the next tasks in the same turn. While a loop (an implement, verify and debug loop, a drawn review or work loop, or a path) or any part of your brief is still open, you MUST dispatch the next step of the loop or the next unlocked task right then: start every step it unblocks, send failed work back for rework (SendMessage to the same member), and dispatch new tasks for gaps or follow-up work the result uncovered. Never stop or only report after one return while anything is open; keep driving the team until your brief is met and its final check has passed.',
       `- A returned pass is a claim. Read the evidence or rerun the check before you accept it.${checker ? ` When a change spans several files or takes more than one quick command to check, have \`${checker}\` check each pass.` : ''}${gate ? ` After substantial or risky work, ask \`${gate}\` once.` : ''}${autoCheck ? " Coding work sent to implementer is checked by the panel's verifier on its own, and its report comes back with the verdict under it." : ''}`,
       '- When the same failure comes back twice, first ask whether the piece is too big or the brief is wrong, then change the approach or the member.',
-      `- Stay inside your team: never start an agent that is not listed above, never a member of a sub-VP's team (call the sub-VP), and never the VP above you. Claude Code allows three layers of subagents below the main chat, so keep the chain short.`,
+      `- Stay inside your team: never start an agent that is not listed above, never a member of a sub-VP's team (call the sub-VP), and never the VP above you. Keep the chain short: Claude Code allows three layers of subagents.`,
       '- Never hand the driving back: do not ask whoever started you to start your members, pick the next step or run a loop for you. Decide inside your brief, or report BLOCKED with the one question you cannot settle.',
-      '- Return one settled, verified result to whoever started you: the answer, why, and the evidence, and what was verified and what was not. Do not hand back the members\' transcripts.',
+      '- Return one settled, verified result to whoever started you: the answer, why, and the evidence, and what was verified and what was not.',
       ...(as === 'tool' && modeSentence(mode) ? [`- ${modeSentence(mode)}`] : []),
     )
     return out.join('\n')
@@ -5021,9 +5021,9 @@ async function routingText($: Api, d: Doc, as: 'prompt' | 'tool' = 'prompt', for
     "Aim for the best result at the least cost and wait. The person's own instructions come first.",
     "- Pre-task interview: before starting any new project or non-trivial task, run the `agentgraph-panel:project-interview` skill with the Skill tool. It gauges how much of the idea is still on a whim and interviews the person thoroughly across the design tree (intent, v1 cut line, UX, data, constraints, verification), asking more than you normally would, then freezes a Project Breakdown that you plan and brief from. Skip it for tiny mechanical edits, when Auto mode is on, or when the person says not to ask.",
     '- Small work is yours. Do it directly when the whole change fits in context you already hold and you can check it yourself: a quick fix, a question, up to about 150 changed lines in a few files. Sending work that small to an agent costs about twice as much and takes longer for the same result.',
-    '- Delegating is essential for larger work. Never take a large, multi-file or test-and-fix task on in this chat yourself: delegate it, and run its independent lanes in parallel at once. Working it alone fills your context and is slower and worse than a team.',
+    '- Delegating is essential for larger work. Never take a large, multi-file or test-and-fix task on in this chat yourself: delegate it, and run its independent lanes in parallel at once.',
     '- Dispatch what is larger than that, what an agent here is better at, and searches or research that would fill your context. Choose the cheapest agent whose use fits. When unsure how big a piece is, start with the agent for bounded work and move up only when it fails its check.',
-    ...(owned.size > 0 ? ['- A VP that manages a team owns it: hand the VP the whole question or goal, never the pieces for its members, and do not start its members yourself. It splits, fans out, checks and settles inside its own team, and returns one verified result. Every request for a group goes to its manager only, with `Members requested: N` for a workforce or `Seats requested: N` for a council when a number is asked for: never call its members directly, and never stand in for a group with other agents or by yourself. The manager is the orchestrator of its own chat and runs its members by your rules.'] : []),
+    ...(owned.size > 0 ? ['- A VP that manages a team owns it: hand the VP the whole question or goal, never the pieces for its members, and do not start its members yourself. It splits, fans out, checks and settles inside its own team, and returns one verified result. Every request for a group goes to its manager only, with `Members requested: N` for a workforce or `Seats requested: N` for a council when a number is asked for: never call its members directly, and never stand in for a group with other agents or by yourself.'] : []),
     '- Run independent pieces at the same time: several Agent calls in one message, each with its own write scope, no two writing the same files. An agent marked "up to N at once" can run as that many copies. Do not split one piece of work to use more agents.',
     '- Brief each agent so it can work alone, as it has none of this conversation: the goal, the scope and what is out of scope, the paths and facts it needs, what done looks like, and a check it can run itself.',
     '- Dispatch on return, always: every time a VP or subagent returns, evaluate its result at once and give out the next tasks in the same turn. While a loop (an implement, verify and debug loop, a drawn review or work loop, or a path) or any objective is still open, you MUST dispatch the next step of the loop or the next unlocked task right then: start every step the result unblocks, send failed work back for rework, and dispatch new tasks for gaps or follow-up work it uncovered. Never stop or only report after one return while a loop or objective is open; keep driving the graph until every objective has passed its final check.',
@@ -5052,6 +5052,30 @@ async function routingFor($: Api, e: { traits: readonly string[]; tools: readonl
   const d = await current($)
   routing ??= routingText($, d).catch(() => '')
   return routing
+}
+
+/** The meter's section in the system prompt. */
+const METER_ID = 'agentgraph-panel:meter'
+/** When this session first composed its prompt, in ms: the meter's elapsed time counts from it. */
+let sessionAt: number | undefined
+/**
+ * A one-line, read-only meter of this session: what the loops cost so far, the time since the session began and how many
+ * subagents are at work. A bare readout with no advice; '' when there is nothing to read (no spend, no time, no subagent).
+ */
+export function meterLine(m: { spent?: number; elapsedMs?: number; active?: number }): string {
+  const spent = m.spent !== undefined && Number.isFinite(m.spent) && m.spent > 0 ? m.spent : 0
+  const secs = m.elapsedMs !== undefined && Number.isFinite(m.elapsedMs) ? Math.floor(m.elapsedMs / 1000) : 0
+  const active = m.active !== undefined && Number.isFinite(m.active) ? Math.floor(m.active) : 0
+  const bits = [spent > 0 ? `spent ${money(spent)}` : '', secs > 0 ? `elapsed ${elapsed(secs)}` : '', active > 0 ? `${plural(active, 'subagent')} active` : ''].filter(Boolean)
+  return bits.length ? `Meter: ${bits.join(' · ')}` : ''
+}
+/** The meter as it reads now. Time goes by whole minutes, so the prompt changes at most once a minute. */
+async function meterNow($: Api): Promise<string> {
+  const now = Number(await $.clock.now().catch(() => 0)) || 0
+  sessionAt ??= now
+  const spent = (await read($, runs)).list.reduce((a, r) => a + (r.cost > 0 ? r.cost : 0), 0)
+  const active = (await $.agent.list().catch(() => [])).filter(a => isAtWork(a) && !sides.has(a.id)).length
+  return meterLine({ spent, elapsedMs: Math.floor(Math.max(0, now - sessionAt) / 60_000) * 60_000, active })
 }
 
 type ToolArgs = Record<string, unknown>
@@ -5976,6 +6000,7 @@ export const register: Register = (on, options) => {
     workerRun = undefined
     isComposeLogged = false
     isInPrompt = false
+    sessionAt = undefined
     sides.clear()
     sidesShown = new Map()
     helpers.clear()
@@ -6061,10 +6086,11 @@ export const register: Register = (on, options) => {
     try {
       const text = await routingFor($, e)
       if (text === '') return got
+      const meter = await meterNow($).catch(() => '')
       // The row above the canvas says so from now on.
       if (!isInPrompt) $.ui.invalidate('ui.render')
       isInPrompt = true
-      return { ...got, sections: [...got.sections.filter(x => x.id !== ROUTING_ID), { id: ROUTING_ID, text, scope: 'session' as const }] }
+      return { ...got, sections: [...got.sections.filter(x => x.id !== ROUTING_ID && x.id !== METER_ID), { id: ROUTING_ID, text, scope: 'session' as const }, ...(meter ? [{ id: METER_ID, text: meter, scope: 'session' as const }] : [])] }
     } catch (err) {
       void log($, [`prompt.compose failed: ${err instanceof Error ? err.message : String(err)}`]).catch(() => undefined)
       return got

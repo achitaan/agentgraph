@@ -5,7 +5,7 @@ import * as core from './graph'
 import { applyOp, centreOf, clash, cleanGraph, cycleKey, cycles, DEFAULT_LOOP, discBoxes, emptyGraph, footprint, freeShift, freeSpot, invertOp, isPair, MODELS, PAIR_SPAN, pairBox, PLANET_R, radiusOf, SUN_R } from './graph'
 import type { Graph, Kind, Op } from './graph'
 import * as canvasModule from './canvas'
-import { builder, chatLayer, checkLines, cleanChat, heardTurn, isCodingBrief, loopFailed, migrateImplementers, platformOf, promptOf, pythonCandidates, runVerifierLoop, sameChat, spoiledPass, verdictOf, waitHeld, waitSlice } from './register'
+import { builder, chatLayer, checkLines, cleanChat, heardTurn, isCodingBrief, loopFailed, meterLine, migrateImplementers, platformOf, promptOf, pythonCandidates, runVerifierLoop, sameChat, spoiledPass, verdictOf, waitHeld, waitSlice } from './register'
 import type { Check } from './register'
 import type { ChatRec } from './register'
 import { CANVAS } from './canvas-key'
@@ -3805,6 +3805,33 @@ test('default implementer: only coding spawns are swapped; research, a question 
   // Only the coding one is looped on: a report of the plain helpers is untouched.
   expect((await r.report($, { agentId: 'ag-1', subagentType: 'general-purpose', text: 'Found it.' })).text).toBe('Found it.')
   expect(r.started).toHaveLength(3)
+})
+
+test('meterLine: a bare one-line readout of spend, time and active subagents, and nothing when there is nothing to read', () => {
+  expect(meterLine({ spent: 1.5, elapsedMs: 185_000 })).toBe('Meter: spent $1.50 · elapsed 3m 05s')
+  expect(meterLine({ spent: 0.2, elapsedMs: 42_000, active: 1 })).toBe('Meter: spent $0.20 · elapsed 42s · 1 subagent active')
+  expect(meterLine({ elapsedMs: 600_000, active: 3 })).toBe('Meter: elapsed 10m 00s · 3 subagents active')
+  expect(meterLine({ spent: 2 })).toBe('Meter: spent $2.00')
+  // No telemetry, or telemetry that is not a number: no line at all.
+  for (const none of [{}, { spent: 0, elapsedMs: 0, active: 0 }, { spent: -1, elapsedMs: -5, active: -2 }, { spent: NaN, elapsedMs: Infinity, active: NaN }]) expect(meterLine(none)).toBe('')
+  // A pure readout: one line, no advice or imperative.
+  const line = meterLine({ spent: 3, elapsedMs: 90_000, active: 2 })
+  expect(line.includes('\n')).toBe(false)
+  expect(line).not.toMatch(/\b(?:must|should|never|always|stop|avoid|limit|budget)\b/i)
+})
+
+test('orchestration: the meter is a last section of the system prompt only while something is spent, running or has gone by', async ($, on) => {
+  const w = world(on, teamFiles())
+  const ui = await pane($, w)
+  const sections = async () => (await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['desktop'], tools: ['Read', 'Edit', 'Bash', 'Agent'], outputStyle: null, traits: [] } as never)).sections
+  // At the start there is nothing to read, so the prompt carries the team and no meter.
+  expect((await sections()).map(x => x.id)).toEqual(['core', TEAM_SECTION])
+  // A minute and a half on, the meter reads the whole minute, after the team's section.
+  await w.clock.advance(90_000)
+  const later = await sections()
+  expect(later.map(x => x.id)).toEqual(['core', TEAM_SECTION, 'agentgraph-panel:meter'])
+  expect(later.at(-1)!.text).toBe('Meter: elapsed 1m 00s')
+  await ui.unmount()
 })
 
 test('isCodingBrief: briefs that ask for a change are coding, research and read-only ones are not', () => {
