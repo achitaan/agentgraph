@@ -1,5 +1,6 @@
 {
   "enabled": true,
+  "boundary_min": 35000,
   "ask_at": 550000,
   "hard_at": 600000,
   "workers_only": true,

@@ -956,6 +956,66 @@ const cases = {
     assert.equal(gets(h.sid), 2, "the idle session was dropped from memory and looked up again"); assert.equal(gets(b.sid), 1, "the busy one was kept");
     assert.equal(h.state().steps, 3, "its saved state was read back, not lost"); h.stop();
   },
+  // ---- subtask boundary: notes with a marker roll the lane over below ask_at, from boundary_min ----
+  async "boundary: fresh covering notes with the marker roll at or above boundary_min, with no ask"() {
+    const h = await harness({}); await h.step(30000); h.notes(h.sid, 0, 5, "Done: the limiter.\nBoundary: subtask complete\nNext: docs\n"); await h.step(36000);
+    assert.equal(h.calls.compact.length, 1); assert.equal(h.calls.synthetic.length, 0, "no ask: the notes were already there");
+    assert.ok(h.has("roll_requested", /^boundary 36000$/));
+    const event = await h.hook(); assert.equal(event.result && event.result.summary.trim(), "SUMMARY"); assert.ok(h.has("summary_supplied"));
+    await h.emit("session.compaction.ended", { reason: "manual", text: "x" }); assert.ok(h.has("rolled")); h.stop();
+  },
+  async "boundary: the other marker form, any case, and the line must stand alone"() {
+    const a = await harness({}); await a.step(30000); a.notes(a.sid, 0, 5, "x\n  <!-- rollover:boundary -->  \ny"); await a.step(40000); assert.equal(a.calls.compact.length, 1); a.stop();
+    const b = await harness({}); await b.step(30000); b.notes(b.sid, 0, 5, "BOUNDARY: Subtask Complete."); await b.step(40000); assert.equal(b.calls.compact.length, 1); b.stop();
+    const c = await harness({}); await c.step(30000); c.notes(c.sid, 0, 5, "I think the boundary: subtask complete line is next, not yet"); await c.step(40000);
+    assert.equal(c.calls.compact.length, 0, "a sentence that merely contains the words is not a marker"); c.stop();
+  },
+  async "boundary: below boundary_min the marker rolls nothing"() {
+    const h = await harness({}); await h.step(25000); h.notes(h.sid, 0, 5, "Boundary: subtask complete"); await h.step(30000); await h.step(34999);
+    assert.equal(h.calls.compact.length, 0, "the notes cover the context but it is under boundary_min"); assert.equal(h.calls.synthetic.length, 0);
+    await h.step(35000); assert.equal(h.calls.compact.length, 1, "the same notes roll at the first step end at boundary_min while they still cover the context"); h.stop();
+  },
+  async "boundary: notes without the marker follow ask_at unchanged"() {
+    const h = await harness({}); await h.step(30000); h.notes(h.sid, 0, 5, "Done: the limiter.\nNext: docs"); await h.step(36000); await h.step(40000); await h.step(100000);
+    assert.equal(h.calls.compact.length, 0); assert.equal(h.calls.synthetic.length, 0);
+    await h.step(115000); assert.equal(h.calls.synthetic.length, 1, "asked at ask_at as before"); h.stop();
+    const f = await harness({}); await f.step(100000); f.notes(f.sid, 0, 5, "Done"); await f.step(110000); assert.equal(f.calls.compact.length, 0);
+    await f.step(116000); assert.equal(f.calls.compact.length, 1, "covering notes roll at ask_at as before"); f.stop();
+  },
+  async "boundary: a marker in notes that do not cover the context, or that are older than the last rollover, rolls nothing"() {
+    const g = await harness({}); await g.step(30000); g.notes(g.sid, 0, 5, "Boundary: subtask complete"); await g.step(33000); await g.step(50000);
+    assert.equal(g.calls.compact.length, 0, "the notes were 17,000 tokens behind the step that crossed boundary_min"); g.stop();
+    const r = await harness({}); await r.step(30000); r.notes(r.sid, 0, 5, "Boundary: subtask complete"); await r.step(36000); await r.hook(); await r.emit("session.compaction.ended", { reason: "manual", text: "x" });
+    await r.step(37000); await r.step(45000); assert.equal(r.calls.compact.length, 1, "the old marker does not roll the lane a second time"); r.stop();
+  },
+  async "boundary: a marker is read once per version of the notes and rewriting the notes without it stops it"() {
+    const h = await harness({}); await h.step(30000); h.notes(h.sid, 0, 5, "Boundary: subtask complete"); h.notes(h.sid, 0, 5, "Done: more, no marker now"); await h.step(36000);
+    assert.equal(h.calls.compact.length, 0); h.stop();
+  },
+  async "boundary: boundary_min 0 turns it off; a bad value is the default with one log line; ask_at still decides"() {
+    const off = await harness({ boundary_min: 0 }); await off.step(30000); off.notes(off.sid, 0, 5, "Boundary: subtask complete"); await off.step(40000); assert.equal(off.calls.compact.length, 0); off.stop();
+    const bad = await harness({ boundary_min: "5000" }); await bad.step(30000); bad.notes(bad.sid, 0, 5, "Boundary: subtask complete"); await bad.step(36000);
+    assert.equal(bad.calls.compact.length, 1, "35,000 is the default"); assert.ok(bad.has("settings_invalid", /boundary_min/)); bad.stop();
+    const own = await harness({ boundary_min: 50000 }); await own.step(40000); own.notes(own.sid, 0, 5, "Boundary: subtask complete"); await own.step(45000); assert.equal(own.calls.compact.length, 0);
+    await own.step(50000); assert.equal(own.calls.compact.length, 1); own.stop();
+  },
+  async "boundary: the family override moves it; a boundary_min at or over ask_at changes nothing"() {
+    const f = await harness({ families: { opus: { boundary_min: 25000 } } }); await f.emit("session.step.started", { agent: "impl-openai", model: { id: "claude-opus-5" } });
+    await f.step(20000); f.notes(f.sid, 0, 5, "Boundary: subtask complete"); await f.step(26000); assert.equal(f.calls.compact.length, 1); f.stop();
+    const o = await harness({ boundary_min: 200000 }); await o.step(30000); o.notes(o.sid, 0, 5, "Boundary: subtask complete"); await o.step(110000); await o.step(116000);
+    assert.equal(o.calls.compact.length, 1, "the ordinary roll at ask_at"); assert.ok(o.has("roll_requested", /^context 116000$/)); o.stop();
+  },
+  async "boundary: a root chat of chat_agents is not rolled by the marker"() {
+    const h = await harness({ chat_agents: ["orchestrator"] }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(30000, "stop", c.sid); h.notes(c.sid, 0, 5, "Boundary: subtask complete"); await h.step(40000, "stop", c.sid); assert.equal(h.calls.compact.length, 0); h.stop();
+  },
+  async "boundary: while a compaction is pending, or after failures wait, the marker adds no second request"() {
+    const h = await harness({}); await h.step(30000); h.notes(h.sid, 0, 5, "Boundary: subtask complete"); await h.step(36000); await h.step(37000); await h.step(38000);
+    assert.equal(h.calls.compact.length, 1); h.stop();
+  },
+  async "boundary: rollover.json lists boundary_min with the default 35,000"() {
+    const s = JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8")); assert.equal(s.boundary_min, 35000); assert.ok(s.boundary_min < s.ask_at);
+  },
   async "a torn or empty state file is ignored and replaced by a whole one"() {
     for (const torn of ['{"lastEnd": 12, "notesC', "", "[1,2", "null"]) {
       const dir = path.join(root, "torn" + n++), home = path.join(dir, "home"); fs.mkdirSync(path.join(home, "state"), { recursive: true });

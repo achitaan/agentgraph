@@ -37,7 +37,18 @@ no model writes it. The lane keeps its session id and carries on with the next s
 3. **Pause** (`cache_seconds`, default 300; `pause_min`, default 60,000). A new turn that starts more than `cache_seconds` after the
    lane's last step has lost its prompt cache, so it would pay full price to re-read a big context. If the context is over
    `pause_min` and the notes cover it (the same rule as the roll), the plugin rolls over before the first model step of that turn.
-4. **Give up** (`hard_at`, default 160,000). If the notes still do not cover the context, the plugin logs why once and goes on asking
+4. **Subtask boundary** (`boundary_min`, default 35,000). A lane that has just finished a subtask can say so in the notes it writes, with one
+   line on its own: `Boundary: subtask complete` or `<!-- rollover:boundary -->` (any case; a sentence that merely contains the words
+   is not a marker). At the first step end where those notes cover the context (the rule below) and the context is at or above
+   `boundary_min` and still below `ask_at`, the plugin starts the same compaction as the roll, with no ask: the lane is rolled over where one
+   task ends instead of 80,000 tokens later, in the middle of the next. Below `boundary_min` nothing happens, so a small chat is never
+   compacted for a marker (notes written at 30,000 tokens that still cover the context at 35,000 roll then; notes that fall more than
+   `notes_gap` behind do not, and the lane would have to write new ones). The notes must be written after the lane's previous step and after
+   the last rollover, so an old marker never rolls a lane twice. The summary is the usual `handoff build` text (task, node with its pointer
+   block, notes), and `build` leaves the marker line out of it (the marker is a signal, not content; notes that hold only the marker are exit 3).
+   Notes without a marker follow `ask_at` exactly as before. Lanes only: a root chat in `chat_agents` ignores the marker. `boundary_min: 0`
+   turns it off. The lane is told to write the marker by its brief or prompt; the plugin never asks for it (it asks for notes only at `ask_at`).
+5. **Give up** (`hard_at`, default 160,000). If the notes still do not cover the context, the plugin logs why once and goes on asking
    (up to `max_asks`); notes that arrive late are still used. OpenCode's own compaction is the backstop.
 
 **One rule for "the notes cover the context".** The notes cover it when they were written after the previous step ended (never merely
@@ -121,6 +132,7 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 |---|---|---|
 | `enabled` | `true` | `false` turns it all off |
 | `ask_at`, `hard_at` | 550000, 600000 (code fallback 115000, 160000) | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
+| `boundary_min` | 35000 | tokens of context from which fresh notes with the subtask-boundary marker (see "Subtask boundary") roll the lane over below `ask_at`; `0` is off, otherwise 20,000 or more. Can be set per family |
 | `families` | `{}` | overrides per model family, e.g. `{"opus": {"ask_at": 140000, "hard_at": 170000}}` (`opus`, `sonnet`, `other`) |
 | `skip_agents` | orchestrator, build, plan, side-chat, council | agent names never touched |
 | `skip_leads` | `true` | also skip the hubs, council leads and team leads that `agentgraph handoff leads` prints (read once at start) |
@@ -358,6 +370,7 @@ finished. A lane started through the task tool is seen, rolled over and finishes
 - The lane's own decisions survive only if it writes them into the notes (the first user message is always kept). A lane told
   to keep something out of files lost it in a probe.
 - The summary replaces only the old part; the last `keep.tokens` of messages stay word for word.
+- A boundary roll depends on the lane writing the marker itself (nothing in the plugin asks for it below `ask_at`), and on the notes being written in the step that finishes the subtask; it is covered by the fake-event tests, not by a live run.
 - A rollover starts at a step boundary at or above `ask_at`, so the context can pass it by one step (about 10,000 to 25,000 tokens).
 - After a kill during a rollover, OpenCode may re-run the queued compaction in the next process with a model summary of the small
   context ($0.03 measured).

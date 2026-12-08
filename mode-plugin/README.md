@@ -38,6 +38,19 @@ folder, else `agentgraph-personal/` in the config folder) when it has a `structu
 (the checkout the install puts there). The config folder is the mode file's. A lead also needs the permission to start its members:
 `agentgraph team add|members|remove` and the page do that in the preset file (`agentgraph team sync-permissions` on its own).
 
+**Meter line.** The same hook adds ONE more read-only line at the very end of `event.system` when it has real figures to show, for every agent:
+`Meter: ctx 42k/200k (84% cached) · spent $0.38 · elapsed 2m10s` (at most 100 characters). It states where the session stands and nothing else:
+no rule, no advice. Every part is left out when it is not known (never a made-up zero) and with no figures at all no line is added. The figures
+come from, in this order for each one: the hook's event (`tokens` or `usage` as `{input, cache: {read, write}}` or a number, `context` as a
+number or `{tokens, limit}`, `window`, `cost` as a number or `{total}`, `elapsedMs`, `startedAt` as epoch ms or a date, or the same inside `event.session`); `ctx.options.meter` (a function
+that gets the event and returns such an object, an absolute path of a JSON stats file with the same names, read again only when it changes and looked
+at once per 2 seconds, or `{file, window}`); and the step events (`session.step.started` / `session.step.ended`: tokens, `cost`) of the sessions the
+host's event stream reports, kept in memory for the last 200 sessions, matched by `event.sessionID`; there `elapsed` counts from the first step this
+plugin saw of the session, and `spent` is the sum of the costs the steps reported. Context is plain input + cache read + cache write, the cached share is cache read of that. The line
+is rebuilt each turn, updated in place if one is already there, and a failing source leaves the prompt as it was. Off: `ctx.options.meter: false` or
+`AGENTGRAPH_MODE_METER=off` (`AGENTGRAPH_MODE_PLUGIN=off` removes it with the rest). The telemetry names the host really passes on the `context` hook are
+not confirmed by a live run (only `system` and `agent` are), so the meter shows what it is given and nothing otherwise.
+
 **Applies at once.** The file is checked with one `stat` per turn (modification time and size) and read again only when that changes, so a
 switch made in the page applies on the very next turn, with no restart of OpenCode.
 

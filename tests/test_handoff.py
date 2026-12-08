@@ -795,6 +795,46 @@ class RealLayout(unittest.TestCase):
         self.assertNotIn("stored as a user row", out); self.assertEqual(out.count("# Handoff summary"), 1)
 
 
+class Boundary(Base):
+    MARKERS = ("Boundary: subtask complete", "boundary: Subtask Complete.", "<!-- rollover:boundary -->", "  <!--rollover:boundary-->  ")
+
+    def test_marker_forms_and_non_markers(self):
+        for marker in self.MARKERS:
+            self.assertTrue(handoff.has_boundary(f"## Done\nthe limiter\n{marker}\n## Next step\nx\n"), marker)
+        self.assertTrue(handoff.has_boundary("a\r\nBoundary: subtask complete\r\nb"))
+        for text in ("Boundary: subtask complete soon", "not a Boundary: subtask complete", "the boundary: of the subtask", "rollover:boundary", "", NOTES):
+            self.assertFalse(handoff.has_boundary(text), text)
+
+    def test_strip_removes_only_the_marker_lines_and_one_gap(self):
+        self.assertEqual(handoff.strip_boundary("a\n\nBoundary: subtask complete\n\nb"), "a\n\nb")
+        self.assertEqual(handoff.strip_boundary("<!-- rollover:boundary -->\n\nx\nBoundary: subtask complete.\n"), "x")
+        self.assertEqual(handoff.strip_boundary("a\nBoundary: subtask complete\nb"), "a\nb")
+        self.assertEqual(handoff.strip_boundary("a\n<!-- rollover:boundary -->\nb\nBoundary: subtask complete"), "a\nb")
+
+    def test_text_without_a_marker_is_returned_untouched(self):
+        text = "a\n\n\n\nb  \n"
+        self.assertEqual(handoff.strip_boundary(text), text)
+
+    def test_the_summary_keeps_the_notes_and_leaves_the_marker_out(self):
+        for marker in self.MARKERS:
+            self.notes(f"## Done\nthe limiter is finished\n\n{marker}\n\n## Next step\nstart the docs subtask\n")
+            code, out, _ = self.build()
+            self.assertEqual(code, 0)
+            self.assertNotIn("subtask complete", out.lower()); self.assertNotIn("rollover:boundary", out)
+            self.assertIn("the limiter is finished\n\n## Next step\nstart the docs subtask", out)
+
+    def test_notes_that_are_only_the_marker_are_not_a_handoff(self):
+        self.notes("Boundary: subtask complete\n")
+        code, out, _ = self.build()
+        self.assertEqual((code, out), (3, ""))
+
+    def test_the_plugin_and_python_agree_on_the_marker(self):
+        source = (ROOT / "rollover-plugin" / "index.js").read_text(encoding="utf-8")
+        line = next(x for x in source.splitlines() if x.startswith("const BOUNDARY_LINE = "))
+        self.assertIn("rollover:boundary", line); self.assertIn("boundary:[ \\t]*subtask complete", line)
+        self.assertEqual(line.count("boundary:"), 1)
+
+
 @unittest.skipUnless(shutil.which("node"), "node missing")
 class PluginScript(unittest.TestCase):
     def test_fake_event_test_passes(self):

@@ -329,6 +329,131 @@ const cases = {
     assert.ok(e.system[2].text.endsWith("The group's instruction: " + made.text));
     assert.ok(made.text.includes("orchestrator of the group's own chat"));
   },
+  // ---- the meter line ----
+  async "meter: the full line, context with its window and cached share, spend and elapsed time, in the stated shape"() {
+    const h = await harness({ mode: "ask" });
+    const e = { agent: "impl-openai", system: parts(), tokens: { input: 6720, cache: { read: 35280, write: 0 } }, window: 200000, cost: 0.376, elapsedMs: 130000 };
+    h.hook()(e);
+    assert.equal(e.system.length, 3); assert.deepEqual(e.system[2], { type: "text", text: "Meter: ctx 42k/200k (84% cached) · spent $0.38 · elapsed 2m10s" });
+    assert.ok(e.system[2].text.length <= 100); assert.deepEqual(e.system.slice(0, 2), parts());
+  },
+  async "meter: it is a readout, not advice: no instruction words, one line"() {
+    const line = plugin.meterText({ ctx: 42000, window: 200000, cachePct: 84, cost: 0.38, elapsedMs: 130000 });
+    assert.ok(!line.includes("\n")); assert.ok(line.length <= 100);
+    assert.ok(!/\b(should|must|never|always|please|try|avoid|consider|do not|don't)\b/i.test(line), line);
+  },
+  async "meter: partial fields leave out only what is unknown, and never invent a zero"() {
+    const h = await harness({ mode: "ask" });
+    const last = (extra) => { const e = { system: parts(), ...extra }; h.hook()(e); return e.system.length === 3 ? e.system[2].text : null; };
+    assert.equal(last({ tokens: { input: 42000 } }), "Meter: ctx 42k", "no window, no cache figure");
+    assert.equal(last({ tokens: { input: 42000 }, window: 200000 }), "Meter: ctx 42k/200k");
+    assert.equal(last({ tokens: { input: 1200, cache: { read: 800 } } }), "Meter: ctx 2k (40% cached)");
+    assert.equal(last({ cost: 1.5 }), "Meter: spent $1.50");
+    assert.equal(last({ elapsedMs: 45000 }), "Meter: elapsed 45s");
+    assert.equal(last({ cost: 0.2, elapsedMs: 3725000 }), "Meter: spent $0.20 · elapsed 1h02m");
+    assert.equal(last({ window: 200000, cost: 0.05 }), "Meter: spent $0.05", "a window alone is not a context figure");
+    assert.equal(last({ context: { tokens: 90000, limit: 1000000 } }), "Meter: ctx 90k/1M");
+    assert.equal(last({ usage: { input: 300 }, elapsedMs: 5000 }), "Meter: ctx 300 · elapsed 5s");
+  },
+  async "meter: no telemetry, or telemetry that is not a figure, adds no line"() {
+    const h = await harness({ mode: "ask" });
+    for (const extra of [{}, { tokens: null }, { tokens: "lots" }, { tokens: {} }, { cost: "free" }, { cost: -1 }, { cost: NaN }, { window: 200000 }, { elapsedMs: -5 }, { startedAt: "never" },
+      { startedAt: Date.now() + 1e9 }, { session: {} }, { session: "x" }, { context: [] }, { usage: [1] }, { tokens: { input: Infinity } }]) {
+      const e = { system: parts(), ...extra }; h.hook()(e); assert.equal(e.system.length, 2, JSON.stringify(extra));
+    }
+  },
+  async "meter: startedAt (epoch ms or a date string) and session.time.created give the elapsed time"() {
+    const h = await harness({ mode: "ask" });
+    const text = (extra) => { const e = { system: parts(), ...extra }; h.hook()(e); return e.system[2] && e.system[2].text; };
+    assert.match(text({ startedAt: Date.now() - 130500 }), /^Meter: elapsed 2m1\ds$/);
+    assert.match(text({ startedAt: new Date(Date.now() - 65500).toISOString() }), /^Meter: elapsed 1m0[5-6]s$/);
+    assert.match(text({ session: { time: { created: Date.now() - 20500 } } }), /^Meter: elapsed (20|21)s$/);
+  },
+  async "meter: it comes last, after Auto mode, the council's seats and a group block, and those stay exactly as they were"() {
+    const h = await harness({ mode: "auto" });
+    fs.writeFileSync(path.join(h.dir, "oh-my-opencode-slim.json"), JSON.stringify({ council: { default_preset: "p", presets: { p: { fable: {}, astra: {} } } } }));
+    putTeam(path.join(h.dir, "orchestration", "structure", "teams"), "council-grp", "lead: council\nmembers: designer\n\nThe group text.\n");
+    const plain = { agent: "council", system: parts() }; h.hook()(plain);
+    const meter = { agent: "council", system: parts(), tokens: { input: 1000 }, cost: 0.1 }; h.hook()(meter);
+    assert.equal(meter.system.length, plain.system.length + 1);
+    assert.deepEqual(meter.system.slice(0, -1), plain.system, "seat line, group block and AUTO are byte for byte the same");
+    assert.deepEqual(meter.system[meter.system.length - 1], { type: "text", text: "Meter: ctx 1k · spent $0.10" });
+    assert.equal(meter.system.filter((x) => x.text === AUTO).length, 1); assert.ok(meter.system.some((x) => x.text.startsWith("Active council seats:")));
+    assert.ok(meter.system.some((x) => x.text.startsWith("You lead the group council-grp:")));
+  },
+  async "meter: called again on the same list it is updated in place, never added twice"() {
+    const h = await harness({ mode: "auto" });
+    const e = { system: parts(), tokens: { input: 1000 } }; h.hook()(e); h.hook()(e); assert.equal(e.system.length, 4); assert.equal(e.system[3].text, "Meter: ctx 1k");
+    e.tokens = { input: 2000 }; h.hook()(e); assert.equal(e.system.length, 4); assert.equal(e.system[3].text, "Meter: ctx 2k");
+    delete e.tokens; h.hook()(e); assert.equal(e.system.length, 4, "an earlier line is not removed when nothing is known now");
+  },
+  async "meter: options.meter as a callback, as a stats file, with a window; the event's own figure wins"() {
+    const reg = []; let calls = 0;
+    const setup = async (meter, extra = {}) => { const r = []; await plugin.setup({ options: { file: path.join(root, "meter-mode.json"), meter, ...extra }, session: { hook: async (name, fn) => { r.push(fn); return {}; } } }); return r[0]; };
+    const viaFn = await setup((event) => { calls += 1; return { tokens: { input: 500 }, cost: 0.02 }; });
+    const a = { sessionID: "ses_a", system: parts() }; viaFn(a); assert.equal(a.system[2].text, "Meter: ctx 500 · spent $0.02");
+    const b = { sessionID: "ses_a", system: parts(), cost: 9 }; viaFn(b); assert.equal(b.system[2].text, "Meter: ctx 500 · spent $9.00", "event first, callback for the rest"); assert.equal(calls, 1, "the callback's answer is kept for the same session");
+    viaFn({ sessionID: "ses_b", system: parts() }); assert.equal(calls, 2, "another session asks again");
+    const stats = path.join(root, "meter-stats.json"); fs.writeFileSync(stats, JSON.stringify({ tokens: { input: 1000, cache: { read: 3000 } }, context: { limit: 8000 }, cost: { total: 0.5 } }));
+    const viaFile = await setup(stats); const c = { system: parts() }; viaFile(c); assert.equal(c.system[2].text, "Meter: ctx 4k/8k (75% cached) · spent $0.50");
+    const viaWindow = await setup({ window: 200000 }); const d = { system: parts(), tokens: { input: 50000 } }; viaWindow(d); assert.equal(d.system[2].text, "Meter: ctx 50k/200k");
+  },
+  async "meter: a stats file is looked at once per interval and a damaged or missing one adds nothing"() {
+    const setup = async (meter) => { const r = []; await plugin.setup({ options: { file: path.join(root, "meter-mode.json"), meter }, session: { hook: async (name, fn) => { r.push(fn); return {}; } } }); return r[0]; };
+    const file = path.join(root, "meter-rate.json"); fs.writeFileSync(file, JSON.stringify({ cost: 1 }));
+    const hook = await setup(file); const run = () => { const e = { system: parts() }; hook(e); return e.system[2] && e.system[2].text; };
+    assert.equal(run(), "Meter: spent $1.00");
+    fs.writeFileSync(file, JSON.stringify({ cost: 2 })); const t = new Date(Date.now() + 9000); fs.utimesSync(file, t, t);
+    assert.equal(run(), "Meter: spent $1.00", "the file is not looked at again inside the interval");
+    for (const bad of [path.join(root, "no-such-stats.json"), root]) { const e = { system: parts() }; (await setup(bad))(e); assert.equal(e.system.length, 2); }
+    const torn = path.join(root, "meter-torn.json"); fs.writeFileSync(torn, "{\"cost\": 1,"); const e = { system: parts() }; (await setup(torn))(e); assert.equal(e.system.length, 2);
+    const relative = { system: parts() }; (await setup("stats.json"))(relative); assert.equal(relative.system.length, 2, "only an absolute path is read");
+  },
+  async "meter: the host's step events give the context, cached share, summed cost and time since the session was first seen"() {
+    const queue = []; let wake = null;
+    const ctx = { options: { file: path.join(root, "meter-mode.json") }, event: { subscribe: ({ signal }) => ({ [Symbol.asyncIterator]() { return { next: () => new Promise((resolve) => {
+      const step = () => { if (queue.length) return resolve({ value: queue.shift(), done: false }); if (signal.aborted) return resolve({ done: true }); wake = step; }; step(); }) }; } }) },
+      session: { hook: async (name, fn) => { ctx.fn = fn; return {}; } } };
+    const dispose = await plugin.setup(ctx);
+    const emit = async (type, data) => { queue.push({ type, data }); if (wake) { const w = wake; wake = null; w(); } await new Promise((r) => setTimeout(r, 15)); };
+    const line = (sid) => { const e = { sessionID: sid, system: parts() }; ctx.fn(e); return e.system[2] && e.system[2].text; };
+    assert.equal(line("ses_x"), null, "nothing seen yet: no line");
+    await emit("session.step.started", { sessionID: "ses_x", model: { id: "m", limit: { context: 200000 } } });
+    assert.match(line("ses_x"), /^Meter: elapsed 0s$/);
+    await emit("session.step.ended", { sessionID: "ses_x", tokens: { input: 10, output: 99, cache: { read: 6990, write: 3000 } }, cost: 0.1 });
+    await emit("session.step.ended", { sessionID: "ses_x", tokens: { input: 20, output: 5, cache: { read: 7980, write: 2000 } }, cost: 0.25 });
+    assert.match(line("ses_x"), /^Meter: ctx 10k\/200k \(80% cached\) · spent \$0\.35 · elapsed \d+s$/);
+    assert.equal(line("ses_y"), null, "another session's figures are not shown here");
+    assert.equal((() => { const e = { system: parts() }; ctx.fn(e); return e.system.length; })(), 2, "an event with no session id gets nothing from the tracker");
+    await emit("session.step.ended", { sessionID: "ses_z", tokens: { output: 5 } }); assert.match(line("ses_z"), /^Meter: elapsed \d+s$/, "no usable token figure: no ctx, not even a zero");
+    await emit("session.step.ended", { sessionID: "ses_w", tokens: { input: 5000 } }); assert.match(line("ses_w"), /^Meter: ctx 5k · elapsed \d+s$/, "no cost reported: no cost shown");
+    await emit("session.deleted", { sessionID: "ses_x" }); assert.equal(line("ses_x"), null);
+    dispose();
+  },
+  async "meter: options.meter false and AGENTGRAPH_MODE_METER=off switch it off; AGENTGRAPH_MODE_PLUGIN=off still removes everything"() {
+    const off = []; await plugin.setup({ options: { file: path.join(root, "meter-mode.json"), meter: false }, session: { hook: async (n, fn) => { off.push(fn); return {}; } } });
+    const a = { system: parts(), cost: 1 }; off[0](a); assert.equal(a.system.length, 2);
+    const h = await harness({ mode: "auto" });
+    process.env.AGENTGRAPH_MODE_METER = "off";
+    try { const e = { system: parts(), cost: 1 }; h.hook()(e); assert.equal(e.system.length, 3, "the Auto entry stays, the meter goes"); } finally { delete process.env.AGENTGRAPH_MODE_METER; }
+    process.env.AGENTGRAPH_MODE_PLUGIN = "off";
+    try { const e = { system: parts(), cost: 1 }; h.hook()(e); assert.equal(e.system.length, 2); } finally { delete process.env.AGENTGRAPH_MODE_PLUGIN; }
+  },
+  async "meter: resilient: a throwing callback, a throwing getter, a frozen list and a missing list change nothing and throw nothing"() {
+    const r = []; await plugin.setup({ options: { file: path.join(root, "meter-mode.json"), meter: () => { throw new Error("boom"); } }, session: { hook: async (n, fn) => { r.push(fn); return {}; } } });
+    const e = { system: parts() }; r[0](e); assert.equal(e.system.length, 2);
+    const asyncFn = []; await plugin.setup({ options: { file: path.join(root, "meter-mode.json"), meter: async () => ({ cost: 1 }) }, session: { hook: async (n, fn) => { asyncFn.push(fn); return {}; } } });
+    const p = { system: parts() }; asyncFn[0](p); assert.equal(p.system.length, 2, "a promise is not waited for");
+    const h = await harness({ mode: "auto" });
+    const getter = { system: parts() }; Object.defineProperty(getter, "tokens", { get() { throw new Error("no"); } }); h.hook()(getter); assert.equal(getter.system.length, 3, "Auto still applied");
+    const frozen = { system: Object.freeze(parts()), cost: 1 }; assert.doesNotThrow(() => h.hook()(frozen)); assert.equal(frozen.system.length, 2);
+    for (const bad of [null, undefined, 5, "x", [], {}, { system: "no" }, { system: null, cost: 1 }]) assert.doesNotThrow(() => h.hook()(bad));
+    const noStream = await plugin.setup({ options: { file: path.join(root, "meter-mode.json") }, event: { subscribe() { throw new Error("no stream"); } }, session: { hook: async () => ({}) } }); noStream();
+    const badStream = await plugin.setup({ options: { file: path.join(root, "meter-mode.json") }, event: { subscribe: () => ({ [Symbol.asyncIterator]() { return { next: () => Promise.reject(new Error("x")) }; } }) }, session: { hook: async () => ({}) } }); badStream();
+  },
+  async "meter: the line stays within 100 characters for the biggest figures"() {
+    const line = plugin.meterText({ ctx: 99e12, window: 99e12, cachePct: 100, cost: 123456789.123, elapsedMs: 99e9 }); assert.ok(line.length <= 100, line);
+  },
   async "the entry is short and says what it must"() {
     assert.ok(AUTO.length < 500); assert.ok(AUTO.includes("AUTO")); assert.ok(AUTO.includes("question tool")); assert.ok(AUTO.includes("destructive/irreversible"));
   },

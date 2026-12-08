@@ -12,6 +12,11 @@
 // folder (`<structure>/teams/<id>.md`: `lead:`, `members:`, a blank line, the group's instruction), one block at the end of its system
 // prompt names the group and its members, says the lead is the orchestrator of the group's own chat and how to run it, then adds the
 // group's instruction (bounded, control characters dropped). Only team files are read (cached by modification time and size).
+// And a read-only meter: ONE compact line at the very end of the system prompt, `Meter: ctx 42k/200k (84% cached) · spent $0.38 · elapsed 2m10s`,
+// built only from telemetry that is really there (the fields the hook's event carries, `options.meter`, or the token and cost figures of this
+// session's step events, which the plugin watches when the host offers an event stream). A figure that is not known is left out, never made up as a
+// zero; nothing known means no line. A readout, never advice: it carries no rule and no instruction. It is rebuilt each turn, never added twice,
+// and nothing about it can throw into OpenCode. Off: options.meter = false, or AGENTGRAPH_MODE_METER=off.
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
@@ -35,6 +40,13 @@ const TEAM_TEXT_LIMIT = 2000;
 const AGENT_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 const TEAM_ID = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const GROUP_PREFIX = "You lead the group ";
+
+// the meter line
+const METER_PREFIX = "Meter: ";
+const METER_MAX = 100;                 // characters in the whole line
+const METER_FILE_LIMIT = 64 * 1024;    // bytes read of a stats file named in options.meter
+const METER_RECHECK_MS = 2000;         // a stats file is looked at (one stat) at most this often; a callback's answer is kept this long
+const METER_SESSIONS = 200;            // sessions whose step figures are kept in memory (the oldest go first)
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
@@ -250,11 +262,133 @@ function applyMode(event, mode) {
   return true;
 }
 
+// ---- the meter ----
+const known = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const first = (...values) => values.find((v) => v !== undefined && v !== null);
+
+// the context figures a usage/tokens object gives: {ctx, cachePct}; the same sum the rollover plugin uses (plain input + cache read + cache write)
+function tokenFigures(t) {
+  if (known(t)) return { ctx: t };
+  if (!isObj(t)) return {};
+  const cache = isObj(t.cache) ? t.cache : {};
+  const read = first(cache.read, t.cacheRead, t.cache_read), write = first(cache.write, t.cacheWrite, t.cache_write);
+  const parts = [t.input, read, write];
+  if (!parts.some(known)) return known(t.context) ? { ctx: t.context } : {};
+  const ctx = parts.filter(known).reduce((a, b) => a + b, 0);
+  return { ctx, cachePct: known(read) && ctx > 0 ? Math.min(100, Math.round((100 * read) / ctx)) : undefined };
+}
+
+// every figure one source (the event, a stats document, the tracked step figures) knows; unknown ones are absent
+function meterFigures(src) {
+  const out = {};
+  if (!isObj(src)) return out;
+  const session = isObj(src.session) ? src.session : {};
+  const model = isObj(src.model) ? src.model : isObj(session.model) ? session.model : {};
+  const ctxField = src.context;
+  for (const t of [src.tokens, src.usage, session.tokens, session.usage, ctxField]) {
+    const f = tokenFigures(isObj(t) && !("input" in t || "cache" in t || "cacheRead" in t) && "tokens" in t ? t.tokens : t);
+    if (f.ctx !== undefined && out.ctx === undefined) { out.ctx = f.ctx; if (f.cachePct !== undefined) out.cachePct = f.cachePct; }
+  }
+  const win = first(src.window, src.contextWindow, isObj(ctxField) ? first(ctxField.limit, ctxField.window, ctxField.max) : undefined, isObj(model.limit) ? model.limit.context : undefined);
+  if (known(win) && win > 0) out.window = win;
+  const cost = first(src.cost, src.spent, session.cost);
+  const total = known(cost) ? cost : isObj(cost) && known(cost.total) ? cost.total : undefined;
+  if (total !== undefined) out.cost = total;
+  const elapsed = first(src.elapsedMs, src.elapsed_ms);
+  if (known(elapsed)) out.elapsedMs = elapsed;
+  else {
+    const started = first(src.startedAt, src.started_at, isObj(session.time) ? session.time.created : undefined);
+    const at = typeof started === "string" ? Date.parse(started) : started;
+    if (known(at) && at <= Date.now()) out.elapsedMs = Date.now() - at;
+  }
+  return out;
+}
+
+const tokensText = (n) => {
+  if (n >= 1e6) return (Math.round(n / 1e5) / 10).toString().replace(/\.0$/, "") + "M";
+  return n >= 1000 ? Math.round(n / 1000) + "k" : String(Math.round(n));
+};
+function elapsedText(ms) {
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
+  return Math.floor(s / 3600) + "h" + String(Math.floor((s % 3600) / 60)).padStart(2, "0") + "m";
+}
+
+// the one line for what is known ("" when nothing is): ctx used, of the window when known, the cached share when known; spend; elapsed time
+function meterText(f) {
+  const bits = [];
+  if (known(f.ctx)) bits.push("ctx " + tokensText(f.ctx) + (known(f.window) ? "/" + tokensText(f.window) : "") + (known(f.cachePct) ? ` (${f.cachePct}% cached)` : ""));
+  if (known(f.cost)) bits.push("spent $" + f.cost.toFixed(2));
+  if (known(f.elapsedMs)) bits.push("elapsed " + elapsedText(f.elapsedMs));
+  return bits.length ? (METER_PREFIX + bits.join(" · ")).slice(0, METER_MAX) : "";
+}
+
+// a stats file (JSON, the same field names as the event) read again only when its modification time or size changes, and looked at once per METER_RECHECK_MS; never throws
+function makeStatsReader(file) {
+  let cache = { stamp: null, checked: 0, doc: null };
+  return () => {
+    try {
+      if (Date.now() - cache.checked < METER_RECHECK_MS) return cache.doc;
+      cache.checked = Date.now();
+      let stamp = "missing";
+      try { const st = fs.statSync(file); stamp = st.isFile() ? st.mtimeMs + ":" + st.size : "other"; } catch (e) { if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) throw e; }
+      if (stamp !== cache.stamp) {
+        let doc = null;
+        if (stamp !== "missing" && stamp !== "other") {
+          try { doc = JSON.parse(readHead(file, METER_FILE_LIMIT).toString("utf8")); } catch { doc = null; }
+        }
+        cache = { stamp, checked: cache.checked, doc: isObj(doc) ? doc : null };
+      }
+    } catch { /* an unreadable file leaves the last answer in force */ }
+    return cache.doc;
+  };
+}
+
+// the step figures of each session the host's event stream reports: last context and cache share, the sum of the costs that were reported, the first time seen
+function makeTracker() {
+  const sessions = new Map();
+  const entry = (sid) => {
+    let e = sessions.get(sid);
+    if (!e) { e = { startedAt: Date.now() }; if (sessions.size >= METER_SESSIONS) sessions.delete(sessions.keys().next().value); }
+    sessions.delete(sid); sessions.set(sid, e);   // most recently used last
+    return e;
+  };
+  return {
+    note(ev) {
+      if (!isObj(ev) || typeof ev.type !== "string" || !isObj(ev.data) || typeof ev.data.sessionID !== "string") return;
+      const sid = ev.data.sessionID, d = ev.data;
+      if (ev.type === "session.deleted") { sessions.delete(sid); return; }
+      if (ev.type === "session.step.started") {
+        const e = entry(sid), win = isObj(d.model) && isObj(d.model.limit) ? d.model.limit.context : undefined;
+        if (known(win) && win > 0) e.window = win;
+      } else if (ev.type === "session.step.ended") {
+        const e = entry(sid), f = tokenFigures(d.tokens);
+        if (f.ctx !== undefined) { e.ctx = f.ctx; e.cachePct = f.cachePct; }
+        if (known(d.cost)) e.cost = (e.cost || 0) + d.cost;
+      }
+    },
+    figures(sid) { const e = typeof sid === "string" ? sessions.get(sid) : null; return e ? { ctx: e.ctx, cachePct: e.cachePct, window: e.window, cost: e.cost, elapsedMs: Date.now() - e.startedAt } : {}; },
+  };
+}
+
+// the hook, for every agent: the meter line last in event.system (an earlier one is updated in place, not added again); nothing known adds nothing
+const sessionOf = (event) => { try { return isObj(event) ? first(event.sessionID, isObj(event.session) ? event.session.id : undefined) : undefined; } catch { return undefined; } };
+
+function applyMeter(event, line) {
+  if (!line || !isObj(event) || !Array.isArray(event.system)) return false;
+  const old = event.system.find((part) => isObj(part) && part.type === "text" && typeof part.text === "string" && part.text.startsWith(METER_PREFIX));
+  if (old) { if (old.text === line) return false; old.text = line; return true; }
+  event.system.push({ type: "text", text: line });
+  return true;
+}
+
 module.exports = {
   id: "agentgraph-mode",
   AUTO_TEXT,
   seatsText,
   groupText,
+  meterText,
   async setup(ctx) {
     const options = isObj(ctx) ? ctx.options : undefined;
     const file = modeFile(options);
@@ -262,17 +396,51 @@ module.exports = {
     const readSeats = makeSeatReader(path.join(path.dirname(file), CONFIG_NAME));
     const readTeams = makeTeamReader(() => structureDir(options, path.dirname(file)));
     const off = () => String(process.env.AGENTGRAPH_MODE_PLUGIN || "").toLowerCase() === "off";
+    // the meter: its sources, in the order they win a figure: the event's own fields, options.meter (a callback, a stats file, or {file, window}), the tracked step figures
+    const meterOpt = isObj(ctx) && isObj(options) ? options.meter : undefined;
+    const meterOn = () => meterOpt !== false && String(process.env.AGENTGRAPH_MODE_METER || "").toLowerCase() !== "off";
+    const statsFile = typeof meterOpt === "string" && path.isAbsolute(meterOpt) ? meterOpt : isObj(meterOpt) && typeof meterOpt.file === "string" && path.isAbsolute(meterOpt.file) ? meterOpt.file : null;
+    const readStats = statsFile ? makeStatsReader(statsFile) : () => null;
+    const tracker = makeTracker();
+    let called = { at: 0, sid: null, value: null };
+    const callback = (event) => {
+      if (typeof meterOpt !== "function") return null;
+      const sid = sessionOf(event);
+      if (Date.now() - called.at < METER_RECHECK_MS && called.sid === sid) return called.value;
+      let value = null;
+      try { const got = meterOpt(event); value = isObj(got) ? got : null; } catch { value = null; }   // an answer that is a promise is not waited for
+      called = { at: Date.now(), sid, value };
+      return value;
+    };
+    const meterLine = (event) => {
+      if (!meterOn()) return "";
+      const sources = [meterFigures(event), meterFigures(callback(event)), meterFigures(readStats()), isObj(meterOpt) && known(meterOpt.window) ? { window: meterOpt.window } : {}, tracker.figures(sessionOf(event))];
+      const merged = {};
+      for (const src of sources) {
+        for (const k of ["window", "cost", "elapsedMs"]) if (merged[k] === undefined && known(src[k])) merged[k] = src[k];
+        if (merged.ctx === undefined && known(src.ctx)) { merged.ctx = src.ctx; merged.cachePct = src.cachePct; }   // the cached share belongs to the context figure it came with
+      }
+      return meterText(merged);
+    };
     const handler = (event) => {
+      if (off()) return;
       try {
-        if (off()) return;
         applySeats(event, readSeats);
         applyGroups(event, readTeams);
         applyMode(event, read());
       } catch { /* never into OpenCode */ }
+      try { applyMeter(event, meterLine(event)); } catch { /* the meter is optional: a failure leaves the prompt as it was */ }
     };
+    const stop = new AbortController();
+    try {
+      if (meterOn() && isObj(ctx) && isObj(ctx.event) && typeof ctx.event.subscribe === "function") {
+        const stream = ctx.event.subscribe({ signal: stop.signal });
+        void (async () => { try { for await (const ev of stream) tracker.note(ev); } catch { /* the stream ended */ } })();
+      }
+    } catch { /* no event stream: the meter uses the event's own fields and options.meter */ }
     let registration = null;
     try { registration = await ctx.session.hook("context", handler); } catch { /* no hook: the agents run as they always did */ }
-    const dispose = () => { try { if (registration && typeof registration.dispose === "function") registration.dispose(); } catch { /* nothing */ } registration = null; };
+    const dispose = () => { try { stop.abort(); } catch { /* nothing */ } try { if (registration && typeof registration.dispose === "function") registration.dispose(); } catch { /* nothing */ } registration = null; };
     dispose.handler = handler;   // so a test can call it directly
     return dispose;
   },
