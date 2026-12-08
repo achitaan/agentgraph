@@ -12,11 +12,13 @@
 // folder (`<structure>/teams/<id>.md`: `lead:`, `members:`, a blank line, the group's instruction), one block at the end of its system
 // prompt names the group and its members, says the lead is the orchestrator of the group's own chat and how to run it, then adds the
 // group's instruction (bounded, control characters dropped). Only team files are read (cached by modification time and size).
-// And a read-only meter: ONE compact line at the very end of the system prompt, `Meter: ctx 42k/200k (84% cached) · spent $0.38 · elapsed 2m10s`,
+// And, only when asked for (OFF by default), a read-only meter: ONE compact line at the very end of the system prompt, `Meter: ctx 40k/200k (80% cached) · spent $0.25 · elapsed 5m`,
 // built only from telemetry that is really there (the fields the hook's event carries, `options.meter`, or the token and cost figures of this
-// session's step events, which the plugin watches when the host offers an event stream). A figure that is not known is left out, never made up as a
-// zero; nothing known means no line. A readout, never advice: it carries no rule and no instruction. It is rebuilt each turn, never added twice,
-// and nothing about it can throw into OpenCode. Off: options.meter = false, or AGENTGRAPH_MODE_METER=off.
+// session's step events). The system prompt is the start of what a provider's prompt cache matches, so a figure that changed on every call would
+// cost the whole context at the cache-write price on every call: that is why it is opt-in (AGENTGRAPH_MODE_METER=on, or a truthy options.meter) and
+// why every figure is rounded down to a coarse step (context 10k, cached share 10%, spend $0.25, elapsed 5 minutes), so the line is byte for byte the
+// same on every turn until a step is crossed. A figure that is not known, or is under its first step, is left out, never made up as a zero; nothing
+// to show means no line. A readout, never advice. Nothing about it can throw into OpenCode. Off: options.meter = false, or AGENTGRAPH_MODE_METER=off.
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
@@ -308,19 +310,20 @@ const tokensText = (n) => {
   if (n >= 1e6) return (Math.round(n / 1e5) / 10).toString().replace(/\.0$/, "") + "M";
   return n >= 1000 ? Math.round(n / 1000) + "k" : String(Math.round(n));
 };
-function elapsedText(ms) {
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return s + "s";
-  if (s < 3600) return Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
-  return Math.floor(s / 3600) + "h" + String(Math.floor((s % 3600) / 60)).padStart(2, "0") + "m";
-}
+// elapsed time in whole minutes (a multiple of 5 here)
+const elapsedText = (min) => (min < 60 ? min + "m" : Math.floor(min / 60) + "h" + String(min % 60).padStart(2, "0") + "m");
 
-// the one line for what is known ("" when nothing is): ctx used, of the window when known, the cached share when known; spend; elapsed time
+// The one line for what is known ("" when nothing is). Every figure is rounded DOWN to its step, and left out when that gives zero, so the text only
+// changes when a step is crossed (the line sits in the system prompt, which the provider's prompt cache matches from its start):
+// context 10,000 tokens (the window and the cached share belong to it), cached share 10%, spend $0.25, elapsed 5 minutes.
 function meterText(f) {
   const bits = [];
-  if (known(f.ctx)) bits.push("ctx " + tokensText(f.ctx) + (known(f.window) ? "/" + tokensText(f.window) : "") + (known(f.cachePct) ? ` (${f.cachePct}% cached)` : ""));
-  if (known(f.cost)) bits.push("spent $" + f.cost.toFixed(2));
-  if (known(f.elapsedMs)) bits.push("elapsed " + elapsedText(f.elapsedMs));
+  const ctx = known(f.ctx) ? Math.floor(f.ctx / 10000) * 10000 : 0;
+  if (ctx > 0) bits.push("ctx " + tokensText(ctx) + (known(f.window) ? "/" + tokensText(f.window) : "") + (known(f.cachePct) ? ` (${Math.floor(f.cachePct / 10) * 10}% cached)` : ""));
+  const cost = known(f.cost) ? Math.floor(f.cost * 4) / 4 : 0;
+  if (cost > 0) bits.push("spent $" + cost.toFixed(2));
+  const minutes = known(f.elapsedMs) ? Math.floor(f.elapsedMs / 300000) * 5 : 0;
+  if (minutes > 0) bits.push("elapsed " + elapsedText(minutes));
   return bits.length ? (METER_PREFIX + bits.join(" · ")).slice(0, METER_MAX) : "";
 }
 
@@ -398,7 +401,12 @@ module.exports = {
     const off = () => String(process.env.AGENTGRAPH_MODE_PLUGIN || "").toLowerCase() === "off";
     // the meter: its sources, in the order they win a figure: the event's own fields, options.meter (a callback, a stats file, or {file, window}), the tracked step figures
     const meterOpt = isObj(ctx) && isObj(options) ? options.meter : undefined;
-    const meterOn = () => meterOpt !== false && String(process.env.AGENTGRAPH_MODE_METER || "").toLowerCase() !== "off";
+    // opt-in: AGENTGRAPH_MODE_METER=on (or 1, true), or a truthy options.meter (true, a function, an absolute path, an object); "off" and options.meter = false always win
+    const meterOn = () => {
+      const env = String(process.env.AGENTGRAPH_MODE_METER || "").toLowerCase();
+      if (meterOpt === false || env === "off") return false;
+      return !!meterOpt || env === "on" || env === "1" || env === "true";
+    };
     const statsFile = typeof meterOpt === "string" && path.isAbsolute(meterOpt) ? meterOpt : isObj(meterOpt) && typeof meterOpt.file === "string" && path.isAbsolute(meterOpt.file) ? meterOpt.file : null;
     const readStats = statsFile ? makeStatsReader(statsFile) : () => null;
     const tracker = makeTracker();

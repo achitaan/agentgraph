@@ -38,18 +38,25 @@ folder, else `agentgraph-personal/` in the config folder) when it has a `structu
 (the checkout the install puts there). The config folder is the mode file's. A lead also needs the permission to start its members:
 `agentgraph team add|members|remove` and the page do that in the preset file (`agentgraph team sync-permissions` on its own).
 
-**Meter line.** The same hook adds ONE more read-only line at the very end of `event.system` when it has real figures to show, for every agent:
-`Meter: ctx 42k/200k (84% cached) · spent $0.38 · elapsed 2m10s` (at most 100 characters). It states where the session stands and nothing else:
-no rule, no advice. Every part is left out when it is not known (never a made-up zero) and with no figures at all no line is added. The figures
-come from, in this order for each one: the hook's event (`tokens` or `usage` as `{input, cache: {read, write}}` or a number, `context` as a
-number or `{tokens, limit}`, `window`, `cost` as a number or `{total}`, `elapsedMs`, `startedAt` as epoch ms or a date, or the same inside `event.session`); `ctx.options.meter` (a function
-that gets the event and returns such an object, an absolute path of a JSON stats file with the same names, read again only when it changes and looked
-at once per 2 seconds, or `{file, window}`); and the step events (`session.step.started` / `session.step.ended`: tokens, `cost`) of the sessions the
-host's event stream reports, kept in memory for the last 200 sessions, matched by `event.sessionID`; there `elapsed` counts from the first step this
-plugin saw of the session, and `spent` is the sum of the costs the steps reported. Context is plain input + cache read + cache write, the cached share is cache read of that. The line
-is rebuilt each turn, updated in place if one is already there, and a failing source leaves the prompt as it was. Off: `ctx.options.meter: false` or
-`AGENTGRAPH_MODE_METER=off` (`AGENTGRAPH_MODE_PLUGIN=off` removes it with the rest). The telemetry names the host really passes on the `context` hook are
-not confirmed by a live run (only `system` and `agent` are), so the meter shows what it is given and nothing otherwise.
+**Meter line (opt-in, off by default).** The same hook can add ONE more read-only line at the very end of `event.system`, for every agent:
+`Meter: ctx 40k/200k (80% cached) · spent $0.25 · elapsed 5m` (at most 100 characters). It states where the session stands and nothing else: no rule, no advice.
+
+*Why it is off by default and rounded.* The system prompt is the start of what a provider's prompt cache matches. A line that changed on every call
+(a clock, a token count) would make every message after it miss the cache, and the whole context would be paid at the cache-write price on every call.
+So the meter is **opt-in** (`AGENTGRAPH_MODE_METER=on`, `1` or `true`, or a truthy `ctx.options.meter`; `options.meter: false` and `AGENTGRAPH_MODE_METER=off`
+always win), and every figure is rounded **down** to a coarse step, so the line is byte for byte the same on every turn until a step is crossed: context
+10,000 tokens (`40k`; the window and the cached share belong to it), cached share 10%, spend $0.25, elapsed 5 minutes (`5m`, `10m`, `1h05m`). A figure that is
+under its first step (context under 10k, spend under $0.25, elapsed under 5 minutes) or not known is left out, never made up as a zero; with nothing to show no line is
+added. Not confirmed by a live cache-read ratio yet: measure it before turning it on in a real run.
+
+*Sources*, in this order for each figure: the hook's event (`tokens` or `usage` as `{input, cache: {read, write}}` or a number, `context` as a
+number or `{tokens, limit}`, `window`, `cost` as a number or `{total}`, `elapsedMs`, `startedAt` as epoch ms or a date, or the same inside `event.session`);
+`ctx.options.meter` (a function that gets the event and returns such an object, an absolute path of a JSON stats file with the same names, read again only when
+it changes and looked at once per 2 seconds, or `{file, window}`); and the step events (`session.step.started` / `session.step.ended`: tokens, `cost`) of the sessions the
+host's event stream reports, kept in memory for the last 200 sessions, matched by `event.sessionID` (listened to only when the meter was on at start; `elapsed` counts
+from the first step this plugin saw of the session, and `spent` is the sum of the costs the steps reported). Context is plain input + cache read + cache write, the cached share is cache read of that.
+An earlier line in the same list is updated in place, never added twice, and a failing source leaves the prompt as it was. `AGENTGRAPH_MODE_PLUGIN=off` removes it with the rest.
+The telemetry names the host really passes on the `context` hook are not confirmed by a live run (only `system` and `agent` are).
 
 **Applies at once.** The file is checked with one `stat` per turn (modification time and size) and read again only when that changes, so a
 switch made in the page applies on the very next turn, with no restart of OpenCode.

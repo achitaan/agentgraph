@@ -18,6 +18,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const cp = require("node:child_process");
+const crypto = require("node:crypto");
 
 const DEFAULTS = {
   enabled: true,
@@ -49,7 +50,7 @@ const DEFAULTS = {
 };
 // keys that are numbers, with their allowed range; thresholds must be at least 20,000
 const RANGES = {
-  boundary_min: [0, 5e6], ask_at: [20000, 5e6], hard_at: [20000, 5e6], cache_seconds: [0, 86400], pause_min: [0, 5e6], notes_gap: [1000, 1e6],
+  ask_at: [20000, 5e6], hard_at: [20000, 5e6], cache_seconds: [0, 86400], pause_min: [0, 5e6], notes_gap: [1000, 1e6],
   reask_steps: [1, 50], reask_growth: [1000, 1e6], max_asks: [1, 20], chat_message_chars: [200, 100000], chat_user_chars: [1000, 500000], build_timeout_ms: [1000, 120000], hook_growth: [1000, 1e6], compaction_patience_ms: [100, 3600000],
 };
 const BOOLS = new Set(["enabled", "workers_only", "skip_leads"]);
@@ -91,7 +92,9 @@ function validated(raw, label, problems) {
   const out = {};
   if (!isObj(raw)) { problems.push(`${label}: not an object`); return out; }
   for (const [k, v] of Object.entries(raw)) {
-    if (k in RANGES) {
+    if (k === "boundary_min") {
+      if (isNum(v) && (v === 0 || (v >= 20000 && v <= 5e6))) out[k] = v; else problems.push(`${label}.${k}: must be 0 (off) or a number from 20000 to 5000000`);
+    } else if (k in RANGES) {
       const [lo, hi] = RANGES[k];
       if (isNum(v) && v >= lo && v <= hi) out[k] = v; else problems.push(`${label}.${k}: must be a number from ${lo} to ${hi}`);
     } else if (BOOLS.has(k)) {
@@ -221,6 +224,7 @@ module.exports = {
         s.notesMtime = num(v.notesMtime); s.notesCtx = v.notesCtx == null ? null : num(v.notesCtx);
         s.asked = isObj(v.asked) ? { at: num(v.asked.at), ctx: num(v.asked.ctx), step: num(v.asked.step) } : null;
         s.firstAskAt = num(v.firstAskAt); s.askCount = num(v.askCount);
+        s.rolledMark = typeof v.rolledMark === "string" ? v.rolledMark.slice(0, 64) : null;
         s.failures = num(v.failures); s.waitSteps = num(v.waitSteps); s.givenUp = v.givenUp === true;
       } catch { /* none yet */ }
     };
@@ -230,7 +234,7 @@ module.exports = {
       try {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(tmp, JSON.stringify({ lastEnd: s.lastEnd, lastCtx: s.lastCtx, lastRollover: s.lastRollover, steps: s.steps, notesMtime: s.notesMtime,
-          notesCtx: s.notesCtx, asked: s.asked, firstAskAt: s.firstAskAt, askCount: s.askCount, failures: s.failures, waitSteps: s.waitSteps, givenUp: s.givenUp }));
+          notesCtx: s.notesCtx, asked: s.asked, firstAskAt: s.firstAskAt, askCount: s.askCount, failures: s.failures, waitSteps: s.waitSteps, givenUp: s.givenUp, rolledMark: s.rolledMark }));
         fs.renameSync(tmp, file);     // a reader never sees half a file
         s.stamp = stamp(s.sid);
       } catch { try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ } }
@@ -252,7 +256,7 @@ module.exports = {
       if (!s) {
         s = { sid, info: null, infoFailAt: 0, scoped: false, agent: null, model: null, family: "other", lastCtx: 0, lastEnd: 0, touched: Date.now(), steps: 0,
           asked: null, firstAskAt: 0, askCount: 0, rolling: null, supplied: null, ownRoll: null, lastStart: 0, lastSummary: null, noTask: false, stamp: "", fellBack: false, lastRollover: 0, notesMtime: 0, notesCtx: null,
-          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, v: false } };
+          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, mark: null, substantive: false }, rolledMark: null };
         sessions.set(sid, s);
       }
       s.touched = Date.now();
@@ -306,14 +310,26 @@ module.exports = {
         return Math.floor(st.mtimeMs);
       } catch { return 0; }
     };
-    // whether the notes file (as of its modification time `m`) carries the subtask-boundary marker; read once per version of the file, never throws
-    const hasBoundary = (s, m) => {
-      if (s.boundary.m === m) return s.boundary.v;
-      let v = false;
-      try { v = BOUNDARY_LINE.test(fs.readFileSync(notesFile(s), "utf8").slice(0, 262144)); } catch { /* unreadable: no marker */ }
-      s.boundary = { m, v };
-      return v;
+    // What the notes file (as of its modification time `m`) says about a subtask boundary, read once per version of the file, never throws:
+    // {mark, substantive}. `mark` identifies the LAST marker line by a hash of everything up to and including it (null: no marker), so notes that only get more text appended
+    // after a marker that has already rolled the lane keep the same mark and never roll it again, while a new marker (or rewritten notes before it) is a different one.
+    // `substantive`: something besides marker lines is left (a note that is only the marker would make `handoff build` exit 3).
+    const boundaryOf = (s, m) => {
+      if (s.boundary.m === m) return s.boundary;
+      let mark = null, substantive = false;
+      try {
+        const text = fs.readFileSync(notesFile(s), "utf8").slice(0, 262144);
+        const lines = text.split("\n");
+        let last = -1;
+        lines.forEach((line, i) => { if (BOUNDARY_LINE.test(line)) last = i; });
+        if (last >= 0) mark = crypto.createHash("sha1").update(lines.slice(0, last + 1).join("\n")).digest("hex");
+        substantive = lines.some((line) => line.trim() && !BOUNDARY_LINE.test(line));
+      } catch { /* unreadable: no marker */ }
+      s.boundary = { m, mark, substantive };
+      return s.boundary;
     };
+    // a marker that has not rolled the lane yet, in notes that hold more than the marker
+    const boundaryReady = (s) => { const b = boundaryOf(s, s.notesMtime); return !!b.mark && b.substantive && b.mark !== s.rolledMark; };
     const thinNotes = (s) => {
       if (!isChat(s) || !s.asked) return false;
       try { const st = fs.statSync(notesFile(s)); return st.size > 0 && Math.floor(st.mtimeMs) > s.asked.at && notesThin(fs.readFileSync(notesFile(s), "utf8")); } catch { return false; }
@@ -406,8 +422,8 @@ module.exports = {
       saveState(s);
     };
 
-    const requestCompaction = (s, reason) => {
-      s.rolling = { at: Date.now(), reason, ctx: s.lastCtx, hookUsed: false };
+    const requestCompaction = (s, reason, marker = null) => {
+      s.rolling = { at: Date.now(), reason, ctx: s.lastCtx, hookUsed: false, marker };
       let p;
       try { p = ctx.session.compact({ sessionID: s.sid }); } catch (e) { p = Promise.reject(e); }
       // `compact` returns when the compaction is queued, not when it ends (a probe measured 2 ms); never hold the session's queue on it
@@ -549,7 +565,7 @@ module.exports = {
       if (isCovered && ctxNow >= num(lim.ask_at)) { requestCompaction(s, "context " + ctxNow); return; }
       // a subtask boundary: fresh notes that cover the context and say the lane has just finished a subtask roll it over now, below ask_at, once the context is
       // worth replacing (boundary_min); the lane's own notes are the summary, built by `handoff build` as for any other roll. Lanes only: a chat's notes are not marked this way.
-      if (isCovered && !isChat(s) && num(lim.boundary_min) > 0 && ctxNow >= num(lim.boundary_min) && ctxNow < num(lim.ask_at) && hasBoundary(s, s.notesMtime)) { requestCompaction(s, "boundary " + ctxNow); return; }
+      if (isCovered && !isChat(s) && num(lim.boundary_min) > 0 && ctxNow >= num(lim.boundary_min) && ctxNow < num(lim.ask_at) && boundaryReady(s)) { requestCompaction(s, "boundary " + ctxNow, s.boundary.mark); return; }
       if (ctxNow >= num(lim.hard_at) && !isCovered && !s.fellBack) { s.fellBack = true; log(s, "fell_back", { reason: notWhy(s, lim) + " at hard_at; OpenCode's own compaction will run, with a model summary" }); }
       // a chat is asked at the end of its answer too: the ask is delivered to the running turn or waits for the next one, and says what to do in both cases
       if (ctxNow >= num(lim.ask_at) && !isCovered) await maybeAsk(s, lim, d.finish === "tool-calls" || isChat(s));
@@ -580,6 +596,7 @@ module.exports = {
       const queued = roll && roll === s.rolling && !roll.own && !roll.seen && s.notesMtime && d.reason === "auto" ? { at: Date.now(), newer: newerThan(s), notes: s.notesMtime, step: s.steps, out: 0 } : null;
       log(s, ours ? "rolled" : "compacted", { cost: num(d.cost), tokens: isObj(d.tokens) ? contextOf(d.tokens) : 0, reason: roll ? roll.reason : (d.reason || "opencode") });
       resetCycle(s);
+      if (roll && roll.marker) s.rolledMark = roll.marker;   // this marker has done its job: appended notes below it never roll the lane again
       s.queued = queued;
       saveState(s);
     };

@@ -36,7 +36,7 @@ file is reloaded when another process changed it.
 
 **Subtask boundary:** a lane whose fresh notes carry a line `Boundary: subtask complete` (or `<!-- rollover:boundary -->`) and cover the context is rolled over at that
 step end when the context is at or above `boundary_min` (default 35,000, below `ask_at`; `0` turns it off), with no ask, so the lane does not carry a finished subtask into the next one.
-Notes without the marker follow `ask_at` as above; `handoff build` leaves the marker line out of the summary. See `docs/ROLLOVER.md`, "Subtask boundary".
+Notes that are only the marker roll nothing, and a marker that already rolled the lane never does again (its hash is kept in the state file; the notes are never edited). `boundary_min` is `0` or at least 20,000. Notes without the marker follow `ask_at` as above; `handoff build` leaves the marker line out of the summary. See `docs/ROLLOVER.md`, "Subtask boundary".
 
 **Turn off:** `"enabled": false`, or `AGENTGRAPH_ROLLOVER=off`, or remove the folder.
 
