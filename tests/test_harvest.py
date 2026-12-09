@@ -16,7 +16,7 @@ from agentgraph import harvest
 NOW = 1_800_000_000.0  # fixed clock (seconds)
 DAY = 86400
 SECRET_TITLE = "Secret title about payroll"
-SECRET_DIR = "/home/someone/secret-project"
+SECRET_DIR = "/srv/example-user/secret-project"
 SECRET_TEXT = "the secret message text"
 
 SCHEMA = """
@@ -236,7 +236,7 @@ class ExtractionTests(Base):
         self.run_harvest()
         for name in (harvest.SESSIONS_FILE, harvest.HEARTBEAT_FILE):
             text = (self.home / name).read_text()
-            for secret in (SECRET_TITLE, SECRET_DIR, SECRET_TEXT, "secret", "payroll", "someone", "/home"):
+            for secret in (SECRET_TITLE, SECRET_DIR, SECRET_TEXT, "secret", "payroll", "example-user", "/srv"):
                 self.assertNotIn(secret, text, name)
 
 
