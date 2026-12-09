@@ -17,6 +17,8 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "harvest-test-"));
 const plugin = require("./index.js");
 let n = 0;
 const sleep = (t) => new Promise((r) => setTimeout(r, t));
+// wait until `cond()` is true, for at most `max` ms (a slow CI machine gets the time; a fast one does not wait): for checks that something DOES happen
+const until = async (cond, max = 1500) => { const end = Date.now() + max; while (!cond() && Date.now() < end) await sleep(5); };
 
 // the POSIX tests pin `platform: "linux"` (the plugin takes options.platform), so they mean the same on a real Windows machine;
 // the Windows launch has its own tests below, which pin `platform: "win32"` and run on every system
@@ -431,15 +433,15 @@ function ok(name) { n++; console.log("ok " + name); }
     const d = await plugin.setup(h.ctx);
     await sleep(40);
     assert.strictEqual(h.calls.length, 0);
-    await sleep(60);
+    await until(() => h.calls.length >= 1);
     assert.strictEqual(h.calls.length, 1, "first keepalive run");
     h.children[0].emit("exit", 0);
-    await sleep(80);
+    await until(() => h.calls.length >= 2);
     assert.strictEqual(h.calls.length, 2, "second keepalive run");
     d();
     const h2 = harness({ keepaliveMs: 40, debounceMs: 5, minIntervalMs: 5 }, { subscribeThrows: true });
     const d2 = await plugin.setup(h2.ctx);
-    await sleep(70);
+    await until(() => h2.calls.length >= 1);
     assert.ok(h2.calls.length >= 1, "keepalive works with a broken event bus");
     d2();
     ok("the keepalive keeps harvesting when the event bus is missing or broken");
