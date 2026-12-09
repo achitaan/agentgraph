@@ -1,7 +1,7 @@
 """Where a task graph stands now: what is ready, what is really running, what needs a look.
 
 Read-only. It reads the graph file and the OpenCode database and writes nothing, so an orchestrator can
-resume after a restart from it instead of from memory: `agentgraph status --task T [--dir D] [--json]`.
+resume after a restart from it instead of from memory: `agentgraph status --task T [--dir D] [--json] [--graph]`.
 Liveness (live, quiet, orphan, unreported) is derived from the database, never stored in the graph."""
 from __future__ import annotations
 
@@ -9,15 +9,16 @@ import argparse
 import contextlib
 import io
 import json
+import shutil
 import sys
 import time
 from collections import Counter
 from pathlib import Path
 
 from . import check, contract
-from .contract import Node, TaskGraph
+from .contract import Node, Snapshot, TaskGraph
 from .helpcli import DIM, HOT, OK, WARM, bar, paint, use_color, use_unicode
-from .sources import DB_PATH, _read_checked, find_graph_dir, graph_files, graph_from_raw
+from .sources import DB_PATH, _read_checked, _select, find_graph_dir, graph_files, graph_from_raw
 
 STALL_ATTEMPTS = 3
 _RETRY_EVENTS = ("attempt", "retried")
@@ -164,12 +165,47 @@ def render(doc: dict, *, unicode: bool = False, color: bool = False) -> str:
     return "\n".join(lines)
 
 
+GRAPH_WIDTH = 100  # the widest compact graph `--graph` prints
+
+
+def graph_snapshot(graph: TaskGraph, known, now: float | None = None) -> Snapshot:
+    """A snapshot of one graph for `view.compact_graph`: its owner session (`graph.session`) as the root with every
+    session below it, and each node's own session, from `known` (every session by id; None or {} gives none)."""
+    known = known or {}
+    root = known.get(graph.session) if graph.session else None
+    sessions: list = []
+    if root is not None:
+        _, sessions, _ = _select(list(known.values()), root.id, None)
+    seen = {item.id for item in sessions} | ({root.id} if root is not None else set())
+    for node in graph.nodes:
+        item = known.get(node.session) if node.session else None
+        if item is not None and item.id not in seen:
+            seen.add(item.id)
+            sessions.append(item)
+    return Snapshot(now=time.time() if now is None else now, root=root, sessions=sessions, graphs=[graph],
+                    known=known or None)
+
+
+def graph_block(graph: TaskGraph, known, *, now: float | None = None, width: int | None = None,
+                unicode: bool | None = None) -> str:
+    """The compact live graph of one graph as plain text (`--graph` of `status` and `check`): at most `width`
+    columns (default: the terminal, at most GRAPH_WIDTH), ASCII unless the output takes Unicode."""
+    from .view import compact_graph  # the renderer is only needed here
+    if width is None:
+        width = min(GRAPH_WIDTH, shutil.get_terminal_size((80, 24)).columns)
+    return compact_graph(graph_snapshot(graph, known, now), width=max(40, width),
+                         unicode=use_unicode() if unicode is None else unicode)
+
+
 def main(argv: list[str] | None = None, now: float | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agentgraph status", description=__doc__.splitlines()[0])
     parser.add_argument("--task", metavar="NAME", required=True, help="the declared task name")
     parser.add_argument("--dir", type=Path, help="directory of graph JSON files (default: nearest .opencode/graph)")
     parser.add_argument("--db", type=Path, help="OpenCode database (default: the user's)")
     parser.add_argument("--json", action="store_true", help="print the status document as JSON")
+    parser.add_argument("--graph", action="store_true",
+                        help="add the compact live graph (hub, running agents, task flow) below the text "
+                             "(the JSON document stays as it is)")
     args = parser.parse_args(argv)
     graph_dir = args.dir if args.dir is not None else find_graph_dir(Path.cwd())
     if graph_dir is None:
@@ -182,7 +218,12 @@ def main(argv: list[str] | None = None, now: float | None = None) -> int:
     sessions, _ = _read_checked(args.db or DB_PATH)
     known = {item.id: item for item in sessions} if sessions is not None else None
     doc = build_status(graph, known, now=now, check_result=check_summary(args.task, graph_dir))
-    print(json.dumps(doc, indent=2) if args.json else render(doc, unicode=use_unicode(), color=use_color()))
+    if args.json:
+        print(json.dumps(doc, indent=2))
+        return 0
+    print(render(doc, unicode=use_unicode(), color=use_color()))
+    if args.graph:
+        print("\n" + graph_block(graph, known, now=now))
     return 0
 
 

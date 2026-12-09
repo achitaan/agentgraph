@@ -2,7 +2,9 @@
 
 Live mode uses the alternate screen and a hidden cursor, redraws about eight
 times a second, and re-reads the data every --interval seconds. Keys (see
-viewstate.KEY_HELP) focus and scroll a panel; q, Q or Ctrl-C quits.
+viewstate.KEY_HELP) focus and scroll a panel; q, Q or Ctrl-C quits. On the 7 Graph tab
+`s` asks the side chat about the selected agent or step on a background thread (never in --demo); the drawer
+shows "asking sidechat…" and then the answer.
 
 The terminal is restored on every exit path: q, Ctrl-C, SIGTERM, SIGHUP and
 SIGQUIT all unwind and exit with code 0; a terminal that stops accepting
@@ -40,12 +42,13 @@ import select
 import shutil
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
 from . import winconsole
 from .demo import demo_snapshot
-from .view import STALE_AFTER, color_depth, render, render_html
+from .view import STALE_AFTER, color_depth, render, render_html, selection_brief
 from .viewstate import FOOTER_HINT, KEY_HELP, PANELS, ViewState, clamp, decode_keys, handle_key
 
 try:  # terminal control is POSIX; the view still works without it
@@ -310,6 +313,7 @@ class _Telemetry:
         self.activity_interval = max(0.0, float(activity_interval))
         self.activity_at = None    # monotonic time of the last activity read
         self.activity_reads = 0
+        self.sidechat = None       # the live loop's _SideChat: the `s` key's latest question and answer
 
     def home(self):
         if not self._home_known:
@@ -476,6 +480,106 @@ class _Telemetry:
                 "read_error": self.error or None, "loop": self.loop,
                 "harvest": _harvest_view(self.rollup, self.beat),
                 "activity": self.activity, "actions": self.actions, "diff": self.diff}
+
+
+SIDE_REPLY_CHARS = 2000   # the most of a side chat reply the drawer keeps
+SIDE_REPLY_LINES = 40     # and the most lines of it
+DEMO_SIDE_HINT = ("the side chat is not asked in --demo (no model runs here); run agentgraph on live data and "
+                  "press s on an agent or step of the 7 Graph tab")
+
+
+def _ask_sidechat(question: str, main: str) -> str:
+    """The real side chat (agentgraph.sidechat.ask) about the main session `main`, from the current folder."""
+    from . import sidechat
+    result = sidechat.ask(question, main=main, project=Path.cwd())
+    return result.get("answer", "") if isinstance(result, dict) else str(result)
+
+
+def _side_text(text) -> str:
+    """A reply made safe for the drawer: each line printable ASCII only (`_plain_text`), paths shortened to …,
+    obvious secrets masked, at most SIDE_REPLY_LINES lines and SIDE_REPLY_CHARS characters."""
+    try:
+        from .chatfeed import mask_secrets
+        text = mask_secrets(str(text))
+    except Exception:  # noqa: BLE001 - masking is a second line of defence only
+        text = str(text)
+    lines = [_plain_text(_PATHS.sub("…", line), SIDE_REPLY_CHARS) for line in text.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines[:SIDE_REPLY_LINES])[:SIDE_REPLY_CHARS]
+
+
+class _SideChat:
+    """The Graph tab's `s` key: one side chat question at a time, asked on a daemon thread so the frame loop never
+    waits for it. `view()` is what the inspect drawer shows: {target, status: "asking" | "ready" | "error" |
+    "demo", text, updated}. A key pressed while a question is out is ignored. `ask(question, main) -> text` is the
+    side chat (tests pass a fake); `clock` stamps `updated`."""
+
+    def __init__(self, ask=None, clock=None):
+        self._ask = ask or _ask_sidechat
+        self._clock = clock or time.time
+        self.state = None
+        self.thread = None
+        self.asked = 0
+
+    def busy(self) -> bool:
+        return isinstance(self.state, dict) and self.state.get("status") == "asking"
+
+    def view(self):
+        return dict(self.state) if isinstance(self.state, dict) else None
+
+    def _set(self, target, status, text) -> None:
+        self.state = {"target": target, "status": status, "text": text, "updated": self._clock()}
+
+    def request(self, target: str, question: str, main, demo: bool = False) -> bool:
+        """Start a question about `target`; False when one is still out. In the demo, or without a main session,
+        it only says why, and nothing is asked."""
+        if self.busy():
+            return False
+        if demo:
+            self._set(target, "demo", DEMO_SIDE_HINT)
+            return True
+        if not main:
+            self._set(target, "error", "no main session is being watched, so there is nothing to ask the side chat about")
+            return True
+        self._set(target, "asking", "")
+        self.asked += 1
+        self.thread = threading.Thread(target=self._run, args=(target, question, main), daemon=True,
+                                       name="agentgraph-sidechat")
+        self.thread.start()
+        return True
+
+    def _run(self, target, question, main) -> None:
+        try:
+            reply = _side_text(self._ask(question, main))
+            self._set(target, "ready", reply or "(the side chat gave no answer)")
+        except Exception as exc:  # noqa: BLE001 - said in the drawer, never raised into the frame loop
+            self._set(target, "error", _plain_text("side chat: " + _PATHS.sub("…", str(exc)), 300))
+
+
+def _with_sidechat(envelope, side):
+    """The frame's envelope with the side chat's state added, only once something was asked."""
+    shown = side.view() if side is not None else None
+    if shown is None:
+        return envelope
+    return {**(envelope or {}), "sidechat": shown}
+
+
+def _ask_about(side, frame_view, state, envelope, demo: bool) -> bool:
+    """The `s` key on the 7 Graph tab: ask the side chat about the selected agent or step (view.selection_brief),
+    and open the drawer that shows the answer. False when nothing was started (another tab, or nothing selected)."""
+    if state.focus != "graph" or state.help or side is None:
+        return False
+    try:
+        picked = selection_brief(frame_view, state, envelope if isinstance(envelope, dict) else None)
+    except Exception:  # noqa: BLE001 - a selection that cannot be read asks nothing
+        picked = None
+    if picked is None:
+        return False
+    target, question = picked
+    root = getattr(frame_view, "root", None)
+    side.request(target, _PATHS.sub("…", question), getattr(root, "id", None), demo=demo)
+    return True
 
 
 def _plain_text(text, width: int) -> str:
@@ -952,6 +1056,22 @@ def _apply_keys(state: ViewState, keys, page: int):
     return state, False
 
 
+def _live_keys(state: ViewState, keys, page: int, ask):
+    """_apply_keys, plus the live loop's own key: `s` on the 7 Graph tab calls `ask(state)` (the side chat about the
+    selected item) and opens the drawer when it started. Returns (state, quit, asked)."""
+    asked = False
+    for key in keys:
+        if key in QUIT_KEYS:
+            return state, True, asked
+        if key == "s" and state.focus == "graph" and not state.help:
+            if ask(state):
+                asked = True
+                state = dataclasses.replace(state, inspect=True)
+            continue
+        state = handle_key(state, key, page=page)
+    return state, False, asked
+
+
 def _loop(args, term) -> int:
     interval = max(0.1, args.interval)
     color = _wants_color(args)
@@ -960,6 +1080,9 @@ def _loop(args, term) -> int:
     telemetry = None if args.demo else _Telemetry(graph_dir=args.graph_dir,
                                                   activity_interval=max(interval, ACTIVITY_SECONDS))
     state = _initial_state(args)
+    side = _SideChat(getattr(args, "sidechat", None))
+    if telemetry is not None:
+        telemetry.sidechat = side  # the side chat's latest answer travels with the live telemetry
     snap, source, note = None, "demo", ""
     last_good = None
     next_read = 0.0
@@ -981,6 +1104,7 @@ def _loop(args, term) -> int:
         if note:
             view = dataclasses.replace(view, warnings=list(view.warnings) + [note])
         envelope = telemetry.envelope() if telemetry is not None and source == "live" else None
+        envelope = _with_sidechat(envelope, side)
         frame, rows = _safe_frame(view, dims[0], dims[1], source, FOOTER_HINT, state, color,
                                   envelope, ascii, depth)
         full = (term.take_repaint() or shown_rows is None or dims != shown_size
@@ -1006,10 +1130,11 @@ def _loop(args, term) -> int:
             keys = term.read_keys(deadline)
             if keys is None:
                 break
-            new, quit_ = _apply_keys(state, keys, page)
+            new, quit_, asked = _live_keys(state, keys, page,
+                                           lambda at: _ask_about(side, view, at, envelope, source == "demo"))
             if quit_:
                 return 0
-            if new != state:
+            if new != state or asked:
                 state = new
                 break
 

@@ -114,6 +114,48 @@ class ServerTests(unittest.TestCase):
         self.assertIsNone(json.loads(body)["graph"])
         self.live.assert_not_called()
 
+    def test_ascii_graph_demo(self):
+        status, headers, body = self.request("GET", "/api/ascii?demo=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        text = body.decode("utf-8")
+        lines = text.rstrip("\n").splitlines()
+        self.assertTrue(lines[0].startswith("add-rate-limit · running · steps 4/11"), lines[0])
+        self.assertTrue(any(line.startswith("Flow  [✓ n1, n2]") for line in lines), text)
+        self.assertTrue(all(len(line) <= 80 for line in lines))
+        self.assertNotIn("\x1b", text)
+        status, _, body = self.request("GET", "/api/ascii?demo=1&width=40&ascii=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(body.isascii())
+        self.assertTrue(all(len(line) <= 40 for line in body.decode().splitlines()))
+        self.assertEqual(self.request("GET", "/api/ascii?demo=1&task=add-rate-limit")[0], 200)
+        self.assertEqual(self.request("GET", "/api/ascii?demo=1&task=nope")[0], 404)
+        for bad in ("width=10", "width=x", "width=80&width=90", "ascii=2", "task=a&task=b"):
+            with self.subTest(bad=bad):
+                status, headers, _ = self.request("GET", f"/api/ascii?demo=1&{bad}")
+                self.assertEqual((status, headers.get_content_type()), (400, "text/plain"))
+        status, headers, body = self.request("HEAD", "/api/ascii?demo=1")
+        self.assertEqual((status, body), (200, b""))
+        self.assertGreater(int(headers["Content-Length"]), 0)
+        self.assertEqual(self.request("POST", "/api/ascii?demo=1")[0], 405)
+        self.live.assert_not_called()
+
+    def test_ascii_graph_live(self):
+        snapshot = demo_snapshot(900)
+        self.live.side_effect = None
+        self.live.return_value = snapshot
+        activity = {"ses_g": {"kind": "tool", "tool": "shell", "target": "npm test", "zone": "terminal",
+                              "status": "running"}}
+        with patch.object(server, "live_activity", return_value=activity) as read:
+            status, _, body = self.request("GET", "/api/ascii?width=100")
+        self.assertEqual(status, 200)
+        self.assertIn("● shell npm test", body.decode("utf-8"))
+        self.assertIs(read.call_args.args[0], snapshot)
+        with patch.object(server, "live_activity", side_effect=OSError("locked")):
+            status, headers, body = self.request("GET", "/api/ascii")
+        self.assertEqual((status, headers.get_content_type()), (500, "text/plain"))
+        self.assertEqual(body, b"the live graph could not be drawn\n")
+
     def test_live_snapshot_shows_the_requested_sessions_graph(self):
         from dataclasses import replace
 

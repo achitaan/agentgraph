@@ -797,6 +797,102 @@ class LiveLoop(unittest.TestCase):
         self.assertEqual(cli._apply_keys(ViewState(focus="graph", scroll=2, inspect=True), ["esc", "backspace"], page=10),
                          (ViewState(), False))
 
+    def test_f_and_z_reach_the_view_on_the_graph_tab(self):
+        def on_frame(n, state, send):
+            if state == ViewState(focus="graph"):
+                send(b"f")
+            elif state == ViewState(focus="graph", active_only=True):
+                send(b"z")
+            elif state.graph_mode == "dag":
+                send(b"q")
+            return ["x"] * 30
+
+        calls, _ = self.run_loop(on_frame, first_keys=b"7")
+        states = [call["state"] for call in calls]
+        self.assertIn(ViewState(focus="graph", active_only=True), states)
+        self.assertEqual(states[-1], ViewState(focus="graph", active_only=True, graph_mode="dag"))
+
+    def test_s_in_the_demo_opens_the_drawer_with_a_hint_and_asks_nothing(self):
+        asked = []
+
+        def on_frame(n, state, send):
+            if state == ViewState(focus="graph", scroll=1):
+                send(b"s")
+            elif state.inspect:
+                send(b"q")
+            return ["x"] * 30
+
+        with mock.patch.object(cli, "_ask_sidechat", lambda q, m: asked.append(q) or "never"):
+            calls, _ = self.run_loop(on_frame, first_keys=b"7j")
+        self.assertEqual(asked, [])
+        last = calls[-1]
+        self.assertEqual(last["state"], ViewState(focus="graph", scroll=1, inspect=True))
+        side = last["extras"]["telemetry"]["sidechat"]
+        self.assertEqual((side["target"], side["status"]), ("agent explorer", "demo"))
+        self.assertIn("--demo", side["text"])
+        self.assertNotIn("telemetry", calls[0]["extras"])  # nothing asked yet: the demo still has no envelope
+
+    def test_s_asks_in_the_background_and_the_reply_reaches_the_drawer(self):
+        release, questions, shown = threading.Event(), [], []
+        fake_key = "AKIA" + "Q7" * 8  # a synthetic AWS-style key, built here so no key-shaped literal is in the file
+
+        def fake_ask(question, main):
+            questions.append((question, main))
+            release.wait(5)
+            return f"n6 is stuck on the same test.\nSee /srv/build/project/src/x.py, key {fake_key}"
+
+        class FakeTelemetry:
+            def __init__(self, **options):
+                self.sidechat = None
+
+            def after_read(self, snap, ok, note=""):
+                pass
+
+            def envelope(self):
+                return {"stale_seconds": 1.0}
+
+        real_with = cli._with_sidechat
+
+        def recording(envelope, side):
+            out = real_with(envelope, side)
+            shown.append(((out or {}).get("sidechat") or {}).get("status"))
+            return out
+
+        def on_frame(n, state, send):
+            status = shown[-1]
+            if n == 1:
+                send(b"s")  # the hub is selected: ask about it
+            elif status == "asking":
+                if shown.count("asking") == 2:
+                    send(b"s")  # a question is out: ignored
+                if shown.count("asking") >= 3:
+                    release.set()
+            elif status == "ready":
+                send(b"q")
+            return ["x"] * 30
+
+        with mock.patch.object(cli, "_ask_sidechat", fake_ask), \
+                mock.patch.object(cli, "_load", lambda args, previous: (demo_snapshot(float(AT)), "live", "")), \
+                mock.patch.object(cli, "_Telemetry", FakeTelemetry), mock.patch.object(cli, "_with_sidechat", recording):
+            calls, _ = self.run_loop(on_frame, demo=False, argv=["--focus", "graph"])
+        self.assertEqual(len(questions), 1, "a second s while a question is out asks nothing")
+        question, main = questions[0]
+        self.assertEqual(main, "ses_root")
+        self.assertIn("agent orchestrator", question)
+        self.assertIn("Live graph (compact):", question)
+        self.assertEqual(shown[0], None)
+        self.assertIn("asking", shown)  # the frames went on while the question was out
+        final = calls[-1]["extras"]["telemetry"]
+        self.assertEqual(final["stale_seconds"], 1.0)  # the live envelope, with the side chat added
+        side = final["sidechat"]
+        self.assertEqual((side["target"], side["status"]), ("agent orchestrator", "ready"))
+        self.assertIn("n6 is stuck on the same test.", side["text"])
+        self.assertNotIn("/srv/build", side["text"])
+        self.assertNotIn(fake_key, side["text"])
+        self.assertNotIn("Q7Q7", side["text"])
+        self.assertIn("key [masked]", side["text"])  # mask_secrets replaced the key, it did not just drop the line
+        self.assertTrue(calls[-1]["state"].inspect)
+
 
 @posix_only
 class TerminalCleanup(unittest.TestCase):
@@ -1182,6 +1278,78 @@ class Colour(unittest.TestCase):
         self.assertFalse(cli._arguments([]).ascii)
         self.assertEqual(cli._render_extras(None, False), {})
         self.assertEqual(cli._render_extras({"a": 1}, True), {"telemetry": {"a": 1}, "ascii": True})
+
+
+class SideChat(unittest.TestCase):
+    def wait(self, side):
+        side.thread.join(5)
+        self.assertFalse(side.thread.is_alive())
+
+    def test_one_question_at_a_time_then_the_answer(self):
+        gate, asked = threading.Event(), []
+
+        def ask(question, main):
+            asked.append((question, main))
+            gate.wait(5)
+            return "line one\n\nline two  \x1b[31mred\x1b[0m\n" + "x" * 5000
+
+        side = cli._SideChat(ask, clock=lambda: 42.0)
+        self.assertIsNone(side.view())
+        self.assertTrue(side.request("step n6", "q?", "ses_root"))
+        self.assertEqual(side.view(), {"target": "step n6", "status": "asking", "text": "", "updated": 42.0})
+        self.assertFalse(side.request("step n7", "again?", "ses_root"))  # in flight: refused, not queued
+        gate.set()
+        self.wait(side)
+        view = side.view()
+        self.assertEqual((view["target"], view["status"]), ("step n6", "ready"))
+        self.assertTrue(view["text"].startswith("line one\n\nline two ?[31mred?[0m"), view["text"][:60])
+        self.assertLessEqual(len(view["text"]), cli.SIDE_REPLY_CHARS)
+        self.assertEqual(asked, [("q?", "ses_root")])
+        self.assertTrue(side.request("step n7", "again?", "ses_root"))  # done: the next question may go
+        self.wait(side)
+
+    def test_errors_demo_and_no_main_session(self):
+        def broken(question, main):
+            raise RuntimeError("refused: /srv/build/secret/project is locked")
+
+        side = cli._SideChat(broken)
+        side.request("agent oracle", "q", "ses_root")
+        self.wait(side)
+        view = side.view()
+        self.assertEqual(view["status"], "error")
+        self.assertIn("refused", view["text"])
+        self.assertNotIn("/srv/build", view["text"])
+        never = cli._SideChat(lambda q, m: self.fail("asked"))
+        self.assertTrue(never.request("agent oracle", "q", "ses_root", demo=True))
+        self.assertEqual(never.view()["status"], "demo")
+        self.assertIsNone(never.thread)
+        never.request("agent oracle", "q", None)
+        self.assertEqual(never.view()["status"], "error")
+        self.assertIn("no main session", never.view()["text"])
+
+    def test_s_is_only_a_graph_tab_key(self):
+        asked = []
+        ask = lambda state: asked.append(state) or True  # noqa: E731
+        state, quit_, started = cli._live_keys(ViewState(focus="graph", scroll=2), ["s"], 10, ask)
+        self.assertEqual((state, quit_, started), (ViewState(focus="graph", scroll=2, inspect=True), False, True))
+        for start in (ViewState(), ViewState(focus="tasks"), ViewState(focus="graph", help=True)):
+            self.assertEqual(cli._live_keys(start, ["s"], 10, ask), (start, False, False))
+        self.assertEqual(len(asked), 1)
+        nothing = cli._live_keys(ViewState(focus="graph"), ["s"], 10, lambda state: False)
+        self.assertEqual(nothing, (ViewState(focus="graph"), False, False))  # nothing selected: the drawer stays shut
+        self.assertEqual(cli._live_keys(ViewState(focus="graph"), ["f", "z", "q", "j"], 10, ask),
+                         (ViewState(focus="graph", active_only=True, graph_mode="dag"), True, False))
+
+    def test_ask_about_uses_the_selection_and_the_root_session(self):
+        side = cli._SideChat(lambda q, m: "fine")
+        snap = demo_snapshot(float(AT))
+        self.assertFalse(cli._ask_about(side, snap, ViewState(focus="tasks"), None, False))
+        self.assertTrue(cli._ask_about(side, snap, ViewState(focus="graph", scroll=10), None, False))
+        side.thread.join(5)
+        self.assertEqual(side.view()["target"], "agent impl-claude")
+        self.assertEqual(side.view()["text"], "fine")
+        empty = dataclasses.replace(snap, roster=[], root=None, sessions=[], graphs=[])
+        self.assertFalse(cli._ask_about(cli._SideChat(), empty, ViewState(focus="graph"), None, False))
 
 
 class Telemetry(unittest.TestCase):

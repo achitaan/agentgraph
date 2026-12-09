@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import signal
@@ -21,11 +22,13 @@ from .demo import demo_activity, demo_flows, demo_loop_reads, demo_loops, demo_f
 from .snapshot_json import (ledger_home, learning_document, live_activity, live_loop_reads, load_structure,
                             skills_document, snapshot_document)
 from .sources import DB_PATH, ORCHESTRATION_GRAPH_DIR, build_snapshot, find_graph_dir
+from .view import compact_graph
 
 _HOST = "127.0.0.1"
 _FLOW_PATH = "/api/structure/flow"
 _SKILLS_PATH = "/api/skills"
 _SKILLS_BODY_LIMIT = 4096
+_ASCII_PATH = "/api/ascii"  # GET only: the compact live graph as plain text (view.compact_graph)
 _CHAT_PATH = "/api/chat"  # GET only: one session's recent chat (agentgraph.chatfeed), a session of the shown tree only
 _ROSTER_PATH = "/api/roster"
 _ROSTER_BODY_LIMIT = 131072  # a prompt of 8000 characters, each up to 12 bytes as escaped JSON, and the rest
@@ -902,6 +905,40 @@ def make_server(
             else:
                 self._reply(200, "application/json", body)
 
+        def _ascii(self, query: str):
+            """GET /api/ascii[?width=N][&demo=1][&task=NAME][&ascii=1]: the compact live graph (view.compact_graph) as
+            plain text, at most `width` columns (20 to 240, default 80), ASCII only with ascii=1. A task the snapshot
+            does not show is 404; a malformed parameter is 400."""
+            params = parse_qs(query, keep_blank_values=True)
+            widths, tasks, asciis = params.get("width", []), params.get("task", []), params.get("ascii", [])
+            if len(widths) > 1 or (widths and not (widths[0].isdigit() and 20 <= int(widths[0]) <= 240)):
+                self._reply(400, "text/plain; charset=utf-8", b"width takes a whole number from 20 to 240\n")
+                return
+            if len(tasks) > 1 or len(asciis) > 1 or (asciis and asciis[0] not in ("0", "1")):
+                self._reply(400, "text/plain; charset=utf-8", b"give at most one task, and ascii=1 or ascii=0\n")
+                return
+            width = int(widths[0]) if widths else 80
+            use_demo = demo or params.get("demo", [None])[0] == "1"
+            try:
+                if use_demo:
+                    now = time.time()
+                    snapshot, activity = demo_snapshot(now), demo_activity(now)
+                else:
+                    snapshot = self._live_snapshot()
+                    activity = live_activity(snapshot, sessions_db)
+                if tasks:
+                    picked = [graph for graph in snapshot.graphs if graph is not None and graph.task == tasks[0]]
+                    if not picked:
+                        self._reply(404, "text/plain; charset=utf-8", b"no graph with that task is shown\n")
+                        return
+                    snapshot = dataclasses.replace(snapshot, graphs=picked)
+                text = compact_graph(snapshot, width=width, unicode=not (asciis and asciis[0] == "1"),
+                                     telemetry={"activity": activity if isinstance(activity, dict) else {}})
+            except Exception:  # noqa: BLE001 - a broken read is one line, never a traceback
+                self._reply(500, "text/plain; charset=utf-8", b"the live graph could not be drawn\n")
+                return
+            self._reply(200, "text/plain; charset=utf-8", (text + "\n").encode("utf-8"))
+
         def _chat(self, query: str):
             """GET /api/chat?session=ID[&limit=N][&first=1][&demo=1]: the chat of one session of the tree the snapshot
             shows (its root and the sessions listed under its agents); any other id is 404, without detail. `first=1`
@@ -962,6 +999,9 @@ def make_server(
                 return
             if path == _CHAT_PATH:
                 self._chat(query)
+                return
+            if path == _ASCII_PATH:
+                self._ascii(query)
                 return
             if path == _IMPROVE_PATH:
                 self._improve_get(query)

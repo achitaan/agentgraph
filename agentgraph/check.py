@@ -1,4 +1,4 @@
-"""Validate task-graph files: `agentgraph check [--dir PATH] [--task NAME]`.
+"""Validate task-graph files: `agentgraph check [--dir PATH] [--task NAME] [--graph]`.
 
 Exits 1 for invalid graphs, 2 if a file cannot be read or a requested
 directory or task cannot be found, and 0 otherwise.
@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 from collections.abc import Iterator
@@ -793,8 +794,28 @@ def file_problems(path: Path) -> list[str] | None:
     return all_problems(path)
 
 
+_KNOWN: dict = {}  # db path -> every session by id (None: unreadable), read once per `check --graph` run
+
+
+def _graph_block(graph: TaskGraph, db_path: Path | None) -> str:
+    """`--graph`: the compact live graph of one checked graph (status.graph_block), indented under its line, with
+    the liveness of its sessions when the database can be read. Never fails the check: a drawing error is one line."""
+    from . import sources, status  # status imports this module: only here, when asked
+    try:
+        path = db_path if db_path is not None else sources.DB_PATH
+        if path not in _KNOWN:
+            sessions, _ = sources._read_checked(path)
+            _KNOWN[path] = {item.id: item for item in sessions} if sessions is not None else None
+        width = min(status.GRAPH_WIDTH, shutil.get_terminal_size((80, 24)).columns) - 12
+        block = status.graph_block(graph, _KNOWN[path], width=max(40, width))
+    except Exception as exc:  # noqa: BLE001 - the check's verdict and exit code never depend on the drawing
+        return f"            (live graph not drawn: {exc})"
+    return "\n".join(("            " + line).rstrip() for line in block.splitlines())
+
+
 def main(argv: list[str] | None = None) -> int:
     osfs.utf8_stdout()
+    _KNOWN.clear()
     parser = argparse.ArgumentParser(prog="agentgraph check", description=__doc__.splitlines()[0])
     parser.add_argument("--dir", type=Path, help="directory of graph JSON files (default: nearest .opencode/graph)")
     parser.add_argument("--task", metavar="NAME", help="check only the graph with this declared task name")
@@ -805,6 +826,10 @@ def main(argv: list[str] | None = None) -> int:
                              "default: $AGENTGRAPH_HOME, else the active preset's memory folder)")
     parser.add_argument("--no-history", action="store_true",
                         help="skip the rules that compare a graph with its last passing state (and do not save one)")
+    parser.add_argument("--graph", action="store_true",
+                        help="print each graph's compact live graph (hub, running agents, task flow) after its "
+                             "OK or PROBLEMS line; the exit code is the same")
+    parser.add_argument("--db", type=Path, help="OpenCode database the --graph liveness is read from (default: the user's)")
     args = parser.parse_args(argv)
     edits = outputs.edit_home(args.home)
     # A missing default folder means no drawn flows; a folder named on the command line must exist,
@@ -888,6 +913,8 @@ def main(argv: list[str] | None = None) -> int:
             state = "PROBLEMS" if issues else "OK"
             _print(f"{state:<10}  {name}: {passed}/{len(graph.nodes)} nodes passed, "
                    f"{delivered}/{total} objectives delivered, revision {graph.revision}")
+            if args.graph:
+                _print(_graph_block(graph, args.db))
         for issue in issues:
             _print(f"            - {issue}")
         if graph is not None:

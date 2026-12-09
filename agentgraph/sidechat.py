@@ -13,7 +13,8 @@ shell, no web, no sub-agent. It talks only to the user. This module is the only 
 
 **How it gets its information: not through tools.** Each question is sent with a brief this module builds, capped
 at `BRIEF_LIMIT` (24,000) characters of plain text: the task graph in short (objectives; each node's id, type, agent,
-status, goal and evidence, capped), the list of the task's artifact files, the capped head of an artifact the
+status, goal and evidence, capped, then the compact live graph of `view.compact_graph` in ASCII: the hub, the
+running agents and the task flow with its bottlenecks, at most ten lines), the list of the task's artifact files, the capped head of an artifact the
 question names (a node id, a file name or path; only files under the task's `.opencode/artifacts/<task>/`, reached
 without following a link, text only), and the recent main chat (`chatfeed.digest`: reasoning, messages and tool NAMES,
 never a tool's input or output). Everything passes `chatfeed.clean` (control characters out, obvious secrets
@@ -62,6 +63,7 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import closing, contextmanager
+import dataclasses
 from datetime import date
 import hashlib
 import json
@@ -96,6 +98,8 @@ BRIEF_LIMIT = 24000
 ANSWER_LIMIT = 6000
 TIMEOUT = 120.0  # for the whole question, fallback included: under the hosts' own 150 s kill, so this module stops its children first
 GRAPH_CAP = 6500
+LIVE_LINES = 10  # lines of the compact live graph in the graph section
+LIVE_WIDTH = 100
 LIST_CAP = 2500
 HEAD_EACH = 3000
 HEADS = 2
@@ -304,8 +308,8 @@ def _node_lines(graph, goal_cap: int, evidence_cap: int) -> list[str]:
     return lines
 
 
-def graph_text(graph) -> str:
-    """The task graph in short, at most `GRAPH_CAP` characters: caps on each text shrink until it fits."""
+def graph_text(graph, cap: int = GRAPH_CAP) -> str:
+    """The task graph in short, at most `cap` (GRAPH_CAP) characters: caps on each text shrink until it fits."""
     if graph is None:
         return "No task graph was found for this session."
     head = [f"task {_cut(graph.task, 80)} | status {_cut(graph.status, 20)} | revision {graph.revision} | "
@@ -315,16 +319,40 @@ def graph_text(graph) -> str:
     for goal_cap, evidence_cap in ((160, 200), (100, 100), (60, 60), (0, 0)):
         nodes = _node_lines(graph, goal_cap, evidence_cap)
         text = "\n".join([*head, "objectives:", *objectives, "nodes (id [type] agent status):", *nodes])
-        if len(text) <= GRAPH_CAP:
+        if len(text) <= cap:
             return text
     kept, used = [], len("\n".join([*head, "objectives:", *objectives, "nodes (id [type] agent status):"])) + 80
     for line in nodes:  # still too long: the first nodes, then a count
-        if used + len(line) + 1 > GRAPH_CAP:
+        if used + len(line) + 1 > cap:
             break
         kept.append(line)
         used += len(line) + 1
     more = f"(+{len(nodes) - len(kept)} more nodes not shown)"
-    return "\n".join([*head, "objectives:", *objectives, "nodes (id [type] agent status):", *kept, more])[:GRAPH_CAP]
+    return "\n".join([*head, "objectives:", *objectives, "nodes (id [type] agent status):", *kept, more])[:cap]
+
+
+def live_graph(snapshot, graph) -> str:
+    """The compact live graph of `graph` (`view.compact_graph`, ASCII, at most LIVE_LINES lines of LIVE_WIDTH
+    columns, cleaned): the hub, the running agents with their live activity and loops, and the task flow with its
+    stalled and blocking steps, in about 150 tokens. Empty without a graph, or when it cannot be drawn."""
+    if graph is None:
+        return ""
+    try:
+        from .view import compact_graph  # the renderer is only needed here
+        text = compact_graph(dataclasses.replace(snapshot, graphs=[graph]), width=LIVE_WIDTH, unicode=False)
+    except Exception:  # noqa: BLE001 - the brief goes out without it
+        return ""
+    return "\n".join(chatfeed.clean(line).rstrip() for line in text.splitlines()[:LIVE_LINES])
+
+
+def graph_section(snapshot, graph) -> str:
+    """The brief's graph section, at most GRAPH_CAP characters: the task graph in short (`graph_text`), then the
+    compact live graph when there is one."""
+    live = live_graph(snapshot, graph)
+    if not live:
+        return graph_text(graph)
+    tail = "live graph (compact, newest):\n" + live
+    return graph_text(graph, GRAPH_CAP - len(tail) - 2) + "\n\n" + tail
 
 
 def _walk(project: Path, task: str) -> list[tuple[str, int]]:
@@ -506,7 +534,7 @@ def build_brief(question: str, snapshot, project, main: str, *, db_path, previou
     brief.task = graph.task if graph is not None else None
     files = _walk(project_root, graph.task) if graph is not None else []
     brief.named = named_files(question, graph, files)
-    sections = {"graph": graph_text(graph), "artifacts": artifact_list(files) if graph is not None else ""}
+    sections = {"graph": graph_section(snapshot, graph), "artifacts": artifact_list(files) if graph is not None else ""}
     heads, budget = [], HEADS * HEAD_EACH
     for path in brief.named:
         text = read_head(project_root, graph.task, path, min(HEAD_EACH, budget))
