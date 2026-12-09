@@ -10,18 +10,19 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 # "all" is the dashboard (the Overview tab). Any other value gives that one panel the whole
-# screen, so everything it holds can be read by scrolling. "events" is drawn as the Stream tab.
-PANELS = ("all", "agents", "tasks", "loops", "events", "issues", "usage")
+# screen, so everything it holds can be read by scrolling. "events" is drawn as the Stream tab,
+# "graph" as the full-screen live graph (the delegation tree and the task dependency DAG).
+PANELS = ("all", "agents", "tasks", "loops", "events", "issues", "usage", "graph")
 # Tabs whose rows are items: there `scroll` is the selected row, and enter inspects it.
-LIST_PANELS = ("agents", "tasks", "loops")
+LIST_PANELS = ("agents", "tasks", "loops", "graph")
 INSPECT_PANELS = ("all",) + LIST_PANELS
 PAGE = 10  # lines moved by a page key when the caller gives no page size
 
 # The whole keymap: the ? help overlay and the command line epilog.
-KEY_HELP = ("1 agents  2 tasks  3 loops  4 events (stream)  5 issues  6 usage  0 dashboard  "
-            "u usage  ! blocker  enter inspect  esc back  j/k move  ? help  q quit")
+KEY_HELP = ("1 agents  2 tasks  3 loops  4 events (stream)  5 issues  6 usage  7 graph  0 dashboard  "
+            "u usage  v graph  ! blocker  enter inspect  esc back  j/k move  ? help  q quit")
 # The footer hint: short enough (<= 50 columns) that "q quit" survives an 80-column footer.
-FOOTER_HINT = "1-6 tabs  u usage  ! jump  ↵ open  ? help  q quit"
+FOOTER_HINT = "1-7 tabs  v graph  ! jump  ↵ open  ? help  q quit"
 _SCROLL_KEYS = ("j", "down", "k", "up", " ", "pgdn", "b", "pgup", "g", "home", "G", "end")
 
 
@@ -60,10 +61,12 @@ def handle_key(state: ViewState, key: str, page: int = PAGE) -> ViewState:
         return replace(state, inspect=False)
     if key in ("0", "a", "esc", "backspace"):
         return replace(state, focus="all", scroll=0, help=False, jump=0, inspect=False)
-    if key in ("1", "2", "3", "4", "5", "6"):
+    if key in ("1", "2", "3", "4", "5", "6", "7"):
         return replace(state, focus=PANELS[int(key)], scroll=0, jump=0, inspect=False)
     if key == "u":
         return replace(state, focus="usage", scroll=0, jump=0, inspect=False)
+    if key == "v":  # the live graph ("g" stays the vim jump to the top)
+        return replace(state, focus="graph", scroll=0, jump=0, inspect=False)
     if key == "!":  # jump_to_blocker: the tasks panel, at the next trouble node
         nxt = state.jump + 1 if state.focus == "tasks" and state.jump else 1
         return replace(state, focus="tasks", scroll=0, help=False, jump=nxt)

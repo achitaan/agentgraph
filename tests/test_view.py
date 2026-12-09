@@ -44,8 +44,9 @@ def line_with(text, needle):
 
 
 def row_of(text, node):
-    """The table row of a step: its id stands in its own column, a space or more on each side."""
-    pattern = re.compile(r"\s" + re.escape(node) + r"\s")
+    """The table row of a step: its id stands in its own column, two spaces or more on each side (the Live
+    Graph's flow pills, `[✗ bad !2]`, name steps too, but never in a column)."""
+    pattern = re.compile(r"\S {2,}" + re.escape(node) + r"(?: {2,}|$)")
     return next(line for line in text.splitlines() if line.startswith("│") and pattern.search(line))
 
 
@@ -128,6 +129,49 @@ def design_snapshot():
     graph = TaskGraph(path="g.json", task="design-pass", goal="g", status="running", created=NOW - 900,
                       updated=NOW - 10, nodes=nodes)
     return Snapshot(now=NOW, roster=roster, root=None, sessions=[], graphs=[graph])
+
+
+def nested_snapshot():
+    """A hub running a council (three seats, two busy) and an implementer whose own busy session started a
+    verifier; the verifier's gate sends its findings back to the implementer's step (feedback_to)."""
+    def sess(sid, agent, model, busy, parent, title="t"):
+        return Session(id=sid, parent_id=parent, agent=agent, title=title, model=model, effort="high", busy=busy,
+                       created=NOW - 500, updated=NOW - 5)
+
+    root = sess("s-root", "orchestrator", "Claude Fable 5.2", True, None, "Ship the parser")
+    sessions = [sess("s-council", "council", "Claude Sonnet 5.5", True, "s-root"),
+                sess("s-seat1", "councillor-fable", "Claude Fable 5.2", True, "s-council"),
+                sess("s-seat2", "councillor-astra", "GPT-6.2 Astra", True, "s-council"),
+                sess("s-seat3", "councillor-carbon", "Gemini 4 Carbon", False, "s-council"),
+                sess("s-impl", "impl-claude", "Claude Opus 5.5", True, "s-root", "Build the parser"),
+                sess("s-ver", "verifier", "GPT-6.2 Astra", True, "s-impl", "verify: Build the parser")]
+    roster = [Agent(name=n, model=m, effort="high", group=g) for n, m, g in (
+        ("orchestrator", "Claude Fable 5.2", "hub"), ("explorer", "Claude Haiku 5.5", "understand"),
+        ("oracle", "GPT-6.2 Astra", "decide"), ("council", "Claude Sonnet 5.5", "council"),
+        ("councillor-fable", "Claude Fable 5.2", "council"), ("councillor-astra", "GPT-6.2 Astra", "council"),
+        ("councillor-carbon", "Gemini 4 Carbon", "council"), ("impl-openai", "GPT-6.2 Sol", "build"),
+        ("impl-claude", "Claude Opus 5.5", "build"), ("impl-hard", "Claude Fable 5.2", "build"),
+        ("verifier", "GPT-6.2 Astra", "verify"))]
+    nodes = [Node(id="w1", type="implement", agent="impl-claude", goal="Build the parser", status="running",
+                  attempts=2, session="s-impl", tiers=["impl-openai", "impl-claude"]),
+             Node(id="c1", type="gate", agent="verifier", goal="Check the parser", status="pending",
+                  depends_on=["w1"], feedback_to=["w1"]),
+             Node(id="d1", type="implement", agent="impl-openai", goal="Document the parser", status="pending",
+                  depends_on=["c1"])]
+    graph = TaskGraph(path="g.json", task="parser", goal="g", status="running", created=NOW - 900, updated=NOW - 10,
+                      nodes=nodes)
+    known = {s.id: s for s in [root] + sessions}
+    return Snapshot(now=NOW, roster=roster, root=root, sessions=sessions, graphs=[graph], known=known)
+
+
+# What the busy demo sessions do now, as the CLI's telemetry `activity` carries it (chatfeed.busy_activities).
+ACTIVITY = {"ses_g": {"kind": "tool", "tool": "shell", "target": "python3 -m unittest tests.test_middleware",
+                      "zone": "terminal", "status": "running"},
+            "ses_h": {"kind": "tool", "tool": "edit", "target": "web/errors/429.html", "zone": "files",
+                      "status": "running"},
+            "ses_j": {"kind": "reasoning", "tool": None, "text": "Where is the page served?"},
+            "s-impl": {"kind": "tool", "tool": "read", "target": "src/parser/grammar.py", "zone": "files",
+                       "status": "running"}}
 
 
 class Liveness(unittest.TestCase):
@@ -331,12 +375,13 @@ class Chrome(unittest.TestCase):
                 with self.subTest(width=width, focus=focus):
                     top = self.render(width, ViewState(focus=focus))[0]
                     self.assertLessEqual(len(top), width)
-                    for key in "0123456":
+                    for key in "01234567":
                         self.assertIn(key, top)
                     self.assertIn(view.TAB_TITLE[focus], top)  # the active tab is always named in full
         wide = self.render(140)[0]
         self.assertIn("AGENTGRAPH", wide)
-        for label in ("0 Overview", "1 Agents", "2 Tasks", "3 Loops", "4 Stream", "5 Issues", "6 Usage", "● LIVE"):
+        for label in ("0 Overview", "1 Agents", "2 Tasks", "3 Loops", "4 Stream", "5 Issues", "6 Usage", "7 Graph",
+                      "● LIVE"):
             self.assertIn(label, wide)
 
     def test_kpi_strip_is_whole_chips_only(self):
@@ -400,18 +445,196 @@ class Chrome(unittest.TestCase):
             return original(segs, width)
 
         snaps = {"demo": demo_with_revision(), "trouble": trouble_snapshot(), "design": design_snapshot(),
-                 "empty": Snapshot(now=NOW, root=None, sessions=[], graphs=[])}
+                 "nested": nested_snapshot(), "empty": Snapshot(now=NOW, root=None, sessions=[], graphs=[])}
         states = ([ViewState(focus=p) for p in PANELS] + [ViewState(help=True), ViewState(focus="tasks", jump=2)]
-                  + [ViewState(focus=p, scroll=s, inspect=True) for p in ("all", "agents", "tasks", "loops") for s in (0, 3)])
+                  + [ViewState(focus=p, scroll=s, inspect=True) for p in ("all", "agents", "tasks", "loops", "graph")
+                     for s in (0, 3)] + [ViewState(focus="graph", scroll=s) for s in (5, 20)])
         with mock.patch.object(view, "_clip_segments", spy):
             for width in WIDTHS:
                 for height in (10, 24, 36):
                     for name, snap in snaps.items():
                         for state in states:
-                            for telemetry in (None, {**RICH, "diff": lambda *a: DIFF}):
+                            for telemetry in (None, {**RICH, "diff": lambda *a: DIFF, "activity": ACTIVITY}):
                                 view.render(snap, width, height, source="live", hint=FOOTER_HINT, state=state,
                                             telemetry=telemetry)
         self.assertEqual(cut[:3], [])
+
+
+def ascii_text(canvas):
+    return "\n".join(re.sub(r"\x1b\[[0-9;]*m", "", row) for row in canvas.rows_ansi(color=False))
+
+
+class LiveGraph(unittest.TestCase):
+    def overview(self, snap=None, width=110, height=36, telemetry=None, now=None, ascii=False):
+        snap = snap or demo_snapshot(AT)
+        if now is not None:
+            snap.now = now
+        canvas = view.render(snap, width, height, source="live", hint=FOOTER_HINT, state=ViewState(),
+                             telemetry=telemetry, ascii=ascii)
+        return ascii_text(canvas) if ascii else text_of(canvas)
+
+    def test_overview_opens_on_the_live_graph_hero(self):
+        text = self.overview(telemetry={"activity": ACTIVITY})
+        lines = text.splitlines()
+        self.assertTrue(lines[2].startswith("╭─ Live Graph "), lines[2])
+        self.assertIn("6 running · v full graph", lines[2])
+        self.assertIn("┏━ ✳ orchestrator", lines[3])  # the hub card
+        bus = line_with(text, "Fable 5.2F · hi")
+        self.assertRegex(bus, r"┃[━●]{5}┬[─●]{2}▸ ✳ explorer")  # the bus runs from the card into the trunk
+        claude = line_with(text, "impl-claude  ")
+        self.assertRegex(claude, r"├[─●]{2}▸ ✳ impl-claude\s+Opus 5\.5F · xhi\s+● shell python3 -m unitt")
+        self.assertIn("r5 ↺ STALLED", claude)  # the work/check loop of its stalled step
+        self.assertRegex(line_with(text, "⬡ designer"), r"● edit 429\.html\s+r1 ⇄ reviewer")
+        self.assertIn("● thinking", line_with(text, "✳ explorer"))
+        self.assertRegex(line_with(text, "╰"), r"╰[─●]{2}▸ ⬡ verifier")
+        self.assertIn("Idle (9): researcher · oracle", text)
+        flow = line_with(text, "Flow  ")
+        self.assertIn("Flow  [✓ n1, n2] ──▶ [✓ n3] ", flow)
+        self.assertRegex(flow, r"\[✓ n3\] [─●]{3}▶ \[✓ n4\] \[◎ n5\] \[[▶▷] n6 STALLED\] \[[▶▷] n7\]")
+        self.assertIn("[✗ n9 !2]", text)
+        # the bottom band: Tasks and the Live Stream with a one-column gutter, borders never touching
+        bottom = line_with(text, "╭─ Tasks")
+        self.assertIn("╮ ╭─ Live Stream", bottom)
+        self.assertIn("╯ ╰", lines[-2])
+        for line in lines[lines.index(bottom) + 1:-2]:
+            self.assertIn("│ │", line)
+            self.assertNotIn("││", line)
+
+    def test_packets_move_along_busy_edges_and_idle_edges_stay_still(self):
+        frames = [self.overview(now=AT + tick / view.PACKET_SPEED) for tick in range(5)]
+        buses = {line_with(f, "Fable 5.2F · hi") for f in frames}
+        self.assertEqual(len(buses), 5, "the packet takes a new cell on every tick")
+        design = {line_with(self.overview(design_snapshot(), now=NOW + t), "⬡ impl-openai") for t in (0, 0.3, 0.6)}
+        self.assertEqual(len(design), 1, "nothing works, nothing moves")
+
+    def test_child_sessions_nest_under_their_parent_and_seats_cluster(self):
+        text = self.overview(nested_snapshot(), telemetry={"activity": ACTIVITY})
+        council = line_with(text, "✳ council ")
+        self.assertRegex(council, r"[┬├][─●]{2}▸ ✳ council\s+Sonnet 5\.5 · hi\s+● 2/3 seats\s+\[✳ ⬡ ✦\]")
+        claude = line_with(text, "✳ impl-claude")
+        self.assertIn("● read grammar.py", claude)
+        self.assertIn("r2 ⇄ verifier", claude)  # the gate c1 sends its findings back to w1
+        lines = text.splitlines()
+        kid = lines[lines.index(claude) + 1]
+        self.assertRegex(kid, r"    ╰[─●]▸ ⬡ verifier\s+Astra 6\.2 · hi\s+● verify: Build the par")
+        self.assertLess(kid.index("╰"), kid.index("verifier"))
+        self.assertGreater(kid.index("╰"), claude.index("▸"), "the child hangs one level below its parent")
+        for seat in ("councillor-fable", "councillor-astra"):
+            self.assertNotIn(f"▸ ✳ {seat}", text)  # busy seats are drawn in the cluster, not as branches
+        graph = text_of(view.render(nested_snapshot(), 140, 40, state=ViewState(focus="graph")))
+        self.assertRegex(row_of(graph, "c1"), r"c1\s+PENDING\s+verifier\s+← w1\s+↺ → w1")
+        self.assertRegex(graph, r"Escalation  impl-openai ⇢ impl-claude ⇢ impl-hard ⇢ oracle")
+
+    def test_all_idle_still_draws_a_connected_graph(self):
+        for width in (56, 80, 110):
+            with self.subTest(width=width):
+                text = self.overview(design_snapshot(), width=width, height=24)
+                self.assertIn("all idle · v full graph", text)
+                self.assertRegex(line_with(text, "⬡ impl-openai"), r"[├╰┬─]──▸ ⬡ impl-openai\s+Sol 6\.2F · xhi\s+○ idle")
+                self.assertRegex(line_with(text, "✳ designer"), r"──▸ ✳ designer\s+Sonnet 5\.5 · hi\s+○ idle")
+        empty = self.overview(Snapshot(now=NOW, root=None, sessions=[], graphs=[]))
+        self.assertIn("○ no root session", empty)
+        self.assertIn("no agents seen yet", empty)
+        self.assertIn("No active task graph", empty)
+
+    def test_narrow_and_short_terminals_get_a_compact_graph_above_the_tasks(self):
+        for width, height in ((40, 24), (56, 30), (110, 20), (71, 30)):
+            with self.subTest(width=width, height=height):
+                text = self.overview(width=width, height=height)
+                lines = text.splitlines()
+                self.assertTrue(lines[2].startswith("╭─ Live Graph"), lines[2])
+                self.assertRegex(lines[3], r"│ ✳ orchestrator")  # the hub on one row, the trunk below it
+                self.assertRegex(lines[4], r"│ ├[─●]{2}▸ ")
+                self.assertNotIn("┏", text)
+                tasks = line_with(text, "╭─ Tasks")
+                self.assertLess(lines.index(lines[2]), lines.index(tasks))
+
+    def test_graph_tab_draws_the_tree_the_ladder_and_the_dag(self):
+        text = text_of(view.render(demo_snapshot(AT), 140, 60, source="live", hint=FOOTER_HINT,
+                                   state=ViewState(focus="graph"), telemetry={"activity": ACTIVITY}))
+        lines = text.splitlines()
+        self.assertIn(" 7 Graph ", lines[0])
+        self.assertTrue(lines[2].startswith("╭─ 7 Graph "), lines[2])
+        self.assertIn("Live agents · delegation tree", text)
+        self.assertIn("┏━ ✳ orchestrator", text)
+        self.assertTrue(line_with(text, "┏━ ✳ orchestrator").startswith("│┃"), "the hub is selected first")
+        self.assertRegex(line_with(text, "✳ impl-claude"), r"● shell python3 -m unittest.*n6 r5 ↺ STALLED")
+        self.assertRegex(line_with(text, "⬡ researcher"), r"──▸ ⬡ researcher\s+Astra 6\.2F · hi\s+○ idle\s+understand")
+        self.assertRegex(text, r"Escalation  impl-openai ⇢ impl-claude ⇢ impl-hard ⇢ oracle")
+        self.assertIn("Task dependency DAG", text)
+        self.assertRegex(line_with(text, "W01"), r"W01─┬─ ✓  n1\s+PASSED\s+explorer")
+        self.assertRegex(row_of(text, "n2"), r"╰─ ✓  n2\s+PASSED")
+        self.assertRegex(line_with(text, "W02"), r"W02─── ✓  n3\s+PASSED\s+oracle\s+← n1, n2\s+↺ → n1")
+        self.assertRegex(row_of(text, "n6"), r"[▶▷]  n6\s+RUNNING\s+impl-claude\s+← n3\s+STALLED\s+blocks 3")
+        self.assertRegex(line_with(text, "W05"), r"✗  n9\s+FAILED\s+reviewer\s+← n8\s+↺ → n4, n5, n6, n7\s+blocks 2")
+        self.assertIn("  ▼", text)  # one wave flows into the next
+
+    def items(self, snap=None):
+        return view._graph_layout(view._context(snap or demo_with_revision(), "", "", ViewState(focus="graph")), 80)[2]
+
+    def test_graph_tab_selects_and_inspects_agents_and_steps(self):
+        items = self.items()
+        self.assertEqual([kind for kind, _ in items].count("task"), 11)
+        self.assertEqual(items[0][0], "agent")
+        self.assertEqual(items[0][1].name, "orchestrator")
+        claude = next(i for i, (k, a) in enumerate(items) if k == "agent" and a.name == "impl-claude")
+        n4 = next(i for i, (k, n) in enumerate(items) if k == "task" and n.id == "n4")
+        for width in (140, 80):
+            with self.subTest(width=width):
+                canvas = view.render(demo_with_revision(), width, 44, source="live", hint=FOOTER_HINT,
+                                     state=ViewState(focus="graph", scroll=claude, inspect=True),
+                                     telemetry=RICH)
+                text = text_of(canvas)
+                self.assertIn("Inspect impl-claude", text)
+                self.assertIn("Recent actions", text)
+                self.assertRegex(text, r"✎ edit\s+src/middleware/headers\.ts")
+                self.assertEqual((canvas.scroll, canvas.last_line), (claude, len(items) - 1))
+                text = text_of(view.render(demo_with_revision(), width, 44, source="live", hint=FOOTER_HINT,
+                                           state=ViewState(focus="graph", scroll=n4, inspect=True),
+                                           telemetry={"diff": lambda *a: DIFF}))
+                self.assertIn("Inspect n4", text)
+                self.assertIn("18 passed in 1.2s", text)
+                self.assertIn("Diff r1→r2 limiter", text)
+                if width >= 100:
+                    self.assertIn("╭─ 7 Graph", text)  # the graph stays beside the drawer
+                else:
+                    self.assertNotIn("╭─ 7 Graph", text)  # the drawer takes a narrow screen
+        # the selection bar follows j/k, and the window follows the selection
+        for scroll in (0, claude, n4, len(items) - 1, 99):
+            canvas = view.render(demo_snapshot(AT), 110, 24, state=ViewState(focus="graph", scroll=scroll))
+            text = text_of(canvas)
+            selected = [line for line in text.splitlines() if line.startswith("│┃")]
+            self.assertEqual(len(selected), 1, text)
+            self.assertEqual(canvas.scroll, min(scroll, len(items) - 1))
+            kind, item = items[canvas.scroll]
+            self.assertIn(item.name if kind == "agent" else f" {item.id} ", selected[0])
+
+    def test_ascii_is_pure_ascii_for_the_overview_and_the_graph(self):
+        snaps = {"demo": demo_with_revision(), "nested": nested_snapshot(), "trouble": trouble_snapshot(),
+                 "design": design_snapshot(), "empty": Snapshot(now=NOW, root=None, sessions=[], graphs=[])}
+        for width in (40, 56, 80, 110, 140):
+            for height in (24, 36):
+                for name, snap in snaps.items():
+                    for state in (ViewState(), ViewState(focus="graph"), ViewState(focus="graph", scroll=4, inspect=True),
+                                  ViewState(inspect=True)):
+                        with self.subTest(width=width, height=height, snap=name, state=state):
+                            canvas = view.render(snap, width, height, source="live", hint=FOOTER_HINT, state=state,
+                                                 telemetry={**RICH, "activity": ACTIVITY}, ascii=True)
+                            for rows in (canvas.rows_ansi(color=False), canvas.rows_ansi()):
+                                text = "\n".join(re.sub(r"\x1b\[[0-9;]*m", "", row) for row in rows)
+                                self.assertTrue(all(ch < "\x7f" for ch in text), [ch for ch in text if ch >= "\x7f"][:5])
+        hero = self.overview(width=110, height=36, ascii=True)
+        self.assertRegex(hero, r"\|[=*]{5}\+[-*]{2}> \* explorer")
+        self.assertIn("Flow  [v n1, n2] --> [v n3]", hero)
+
+    def test_every_live_graph_colour_is_warm(self):
+        for state in (ViewState(), ViewState(focus="graph", scroll=3)):
+            canvas = view.render(nested_snapshot(), 140, 40, state=state, telemetry={"activity": ACTIVITY})
+            for row in canvas.rows:
+                for cell in row:
+                    for colour in (cell.fg, cell.bg):
+                        self.assertGreaterEqual(colour[0], colour[1], colour)
+                        self.assertGreaterEqual(colour[0], colour[2], colour)
 
 
 class Usage(unittest.TestCase):
@@ -669,7 +892,7 @@ class Trouble(unittest.TestCase):
 
             def row(node):
                 line = row_of(text, node)
-                return line.split("╮")[0].split("││")[0]  # the tasks card only, not a card beside it
+                return re.split(r"│ ?│", line.split("╮")[0])[0]  # the tasks card only, not a card beside it
             with self.subTest(width=width, focus=focus):
                 self.assertIn("blocks 2", row("bad"))
                 self.assertIn("lag 10m", row("wait"))
@@ -774,14 +997,15 @@ class Roster(unittest.TestCase):
 
 class Widths(unittest.TestCase):
     def test_no_crash_or_overflow_at_any_width(self):
-        snaps = {"demo": demo_with_revision(), "trouble": trouble_snapshot(),
+        snaps = {"demo": demo_with_revision(), "trouble": trouble_snapshot(), "nested": nested_snapshot(),
                  "empty": Snapshot(now=NOW, root=None, sessions=[], graphs=[])}
         for width in WIDTHS:
             for height in (10, 14, 24, 40):
                 for name, snap in snaps.items():
                     for state in ([ViewState(focus=p) for p in PANELS]
                                   + [ViewState(help=True), ViewState(focus="tasks", jump=2)]
-                                  + [ViewState(focus=p, scroll=2, inspect=True) for p in ("all", "agents", "tasks", "loops")]):
+                                  + [ViewState(focus=p, scroll=2, inspect=True)
+                                     for p in ("all", "agents", "tasks", "loops", "graph")]):
                         for telemetry in (None, TELEMETRY, RICH):
                             with self.subTest(width=width, height=height, snap=name, state=state,
                                               telemetry=telemetry is not None):

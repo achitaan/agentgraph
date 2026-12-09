@@ -5,9 +5,10 @@ from agentgraph.viewstate import (FOOTER_HINT, KEY_HELP, LIST_PANELS, PANELS, Vi
 
 # The documented keys (KEY_HELP), written out literally so that reordering
 # PANELS or the key handling cannot pass unnoticed.
-NUMBER_KEYS = {"1": "agents", "2": "tasks", "3": "loops", "4": "events", "5": "issues", "6": "usage", "0": "all"}
-TAB_ORDER = ["agents", "tasks", "loops", "events", "issues", "usage", "all"]
-SHIFT_TAB_ORDER = ["usage", "issues", "events", "loops", "tasks", "agents", "all"]
+NUMBER_KEYS = {"1": "agents", "2": "tasks", "3": "loops", "4": "events", "5": "issues", "6": "usage", "7": "graph",
+               "0": "all"}
+TAB_ORDER = ["agents", "tasks", "loops", "events", "issues", "usage", "graph", "all"]
+SHIFT_TAB_ORDER = ["graph", "usage", "issues", "events", "loops", "tasks", "agents", "all"]
 
 
 class HandleKey(unittest.TestCase):
@@ -45,7 +46,8 @@ class HandleKey(unittest.TestCase):
         self.assertEqual(clamp(ViewState(focus="nope", scroll=-3), 5), ViewState())
 
     def test_panels_are_the_documented_ones(self):
-        self.assertEqual(PANELS, ("all", "agents", "tasks", "loops", "events", "issues", "usage"))
+        self.assertEqual(PANELS, ("all", "agents", "tasks", "loops", "events", "issues", "usage", "graph"))
+        self.assertEqual(PANELS.index("graph"), 7)  # 0..6 keep their keys
 
     def test_u_opens_usage_like_6(self):
         for start in (ViewState(), ViewState(focus="loops", scroll=5), ViewState(focus="tasks", jump=2)):
@@ -79,7 +81,7 @@ class HandleKey(unittest.TestCase):
 
     def test_footer_hint_fits_80_columns_with_the_new_keys(self):
         self.assertEqual(len(FOOTER_HINT), 49)
-        for key in ("1-6", "↵", "q quit"):
+        for key in ("1-7", "v graph", "! jump", "↵ open", "? help", "q quit"):
             self.assertIn(key, FOOTER_HINT)
         self.assertIn("enter inspect", KEY_HELP)
         self.assertIn("esc back", KEY_HELP)
@@ -87,7 +89,7 @@ class HandleKey(unittest.TestCase):
 
 class Inspect(unittest.TestCase):
     def test_enter_toggles_the_drawer_in_the_overview_and_the_list_tabs(self):
-        self.assertEqual(LIST_PANELS, ("agents", "tasks", "loops"))
+        self.assertEqual(LIST_PANELS, ("agents", "tasks", "loops", "graph"))
         for focus in ("all",) + LIST_PANELS:
             with self.subTest(focus=focus):
                 opened = handle_key(ViewState(focus=focus, scroll=3), "enter")
@@ -123,6 +125,39 @@ class Inspect(unittest.TestCase):
     def test_bang_keeps_an_open_drawer_on_the_trouble_step(self):
         self.assertEqual(handle_key(ViewState(focus="tasks", inspect=True), "!"),
                          ViewState(focus="tasks", jump=1, inspect=True))
+
+
+class GraphTab(unittest.TestCase):
+    def test_7_and_v_open_the_graph_from_anywhere(self):
+        for start in (ViewState(), ViewState(focus="loops", scroll=5), ViewState(focus="tasks", jump=2),
+                      ViewState(focus="agents", scroll=3, inspect=True)):
+            for key in ("7", "v"):
+                with self.subTest(start=start, key=key):
+                    self.assertEqual(handle_key(start, key), ViewState(focus="graph"))
+        self.assertIn("7 graph", KEY_HELP)
+        self.assertIn("v graph", KEY_HELP)
+
+    def test_g_still_scrolls_to_the_top_and_never_opens_the_graph(self):
+        for focus in ("all", "tasks", "graph"):
+            with self.subTest(focus=focus):
+                self.assertEqual(handle_key(ViewState(focus=focus, scroll=9), "g"), ViewState(focus=focus))
+        self.assertEqual(handle_key(ViewState(focus="graph"), "G").scroll, 10**9)
+
+    def test_select_inspect_and_close_inside_the_graph(self):
+        state = handle_key(ViewState(), "v")
+        state = handle_key(handle_key(handle_key(state, "j"), "j"), "down")
+        self.assertEqual(state, ViewState(focus="graph", scroll=3))
+        state = handle_key(state, "k")
+        self.assertEqual(state, ViewState(focus="graph", scroll=2))
+        opened = handle_key(state, "enter")
+        self.assertEqual(opened, ViewState(focus="graph", scroll=2, inspect=True))
+        self.assertEqual(handle_key(opened, "j"), ViewState(focus="graph", scroll=3, inspect=True))  # moves with it open
+        for key in ("esc", "backspace", "enter"):
+            with self.subTest(key=key):
+                closed = handle_key(opened, key)
+                self.assertEqual(closed, ViewState(focus="graph", scroll=2))  # only the drawer closes
+        self.assertEqual(handle_key(ViewState(focus="graph", scroll=2), "esc"), ViewState())  # then back home
+        self.assertEqual(handle_key(ViewState(focus="graph", scroll=2), "backspace"), ViewState())
 
 
 class DecodeKeys(unittest.TestCase):
