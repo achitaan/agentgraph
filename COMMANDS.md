@@ -14,7 +14,10 @@ Global command files live in `~/.config/opencode/commands/`; the toolkit's copie
 | *(no command file)* | Make a scratch HOME of plain OpenCode: provider entries and the pinned model only, no agents, prompts, plugins, skills, instructions, MCP servers or commands. | `agentgraph bench plain-config --to DIR [--pin-model M]` |
 | *(no command file)* | Run a suite of fixed tasks on two or more setups, interleaved, with one total budget; rows go to the bench results. | `agentgraph bench suite NAME --setup LABEL=DIR --setup LABEL=DIR [--reps N] [--budget DOLLARS] [--interrupt-after S]` |
 | *(no command file)* | Compare two sets of bench rows: per-measure verdicts (better, worse, same or too few runs to say), and an optional HTML card. | `agentgraph bench card LABEL_A LABEL_B [--suite NAME] [--html FILE]` |
+| *(no command file)* | Print a grouped, 80-column guide to every command (Live Views, Task Graphs, Self-Learning & Telemetry, Config & Tools); a topic prints one group with examples and an unknown topic exits 2. Reads no database or config. | `agentgraph help [views\|graphs\|learning\|config]` |
 | `/graph-check [task]` | Validate this project's graphs and report unfinished work. | `agentgraph check [--task NAME]` |
+
+Human-readable `agentgraph status --task T` and `agentgraph harvest --status` draw progress and trigger meters: block characters on a UTF-8 terminal, `#`/`.` elsewhere; colour only on a terminal and never when `NO_COLOR` is set. Their `--json` output is unchanged.
 
 `H` is the active preset's ledger home; `F` is a temporary file. For `/learn`, `--feedback-ids` exposes the IDs used in the `{ "id": "reason" }` marking file. Marks are append-only in `H/feedback-handled.jsonl`; they do not rewrite notes, advance the watermark, or erase history. Recording an approved batch edit keeps the existing watermark, so notes not settled by that run remain pending.
 
