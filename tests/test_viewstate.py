@@ -1,7 +1,7 @@
 import unittest
 
-from agentgraph.viewstate import (FOOTER_HINT, KEY_HELP, PANELS, ViewState, clamp, decode_keys, handle_key,
-                                  jump_to_blocker)
+from agentgraph.viewstate import (FOOTER_HINT, KEY_HELP, LIST_PANELS, PANELS, ViewState, clamp, decode_keys,
+                                  handle_key, jump_to_blocker)
 
 # The documented keys (KEY_HELP), written out literally so that reordering
 # PANELS or the key handling cannot pass unnoticed.
@@ -77,6 +77,53 @@ class HandleKey(unittest.TestCase):
     def test_tab_from_an_unknown_focus_does_not_raise(self):
         self.assertEqual(handle_key(ViewState(focus="nope"), "tab").focus, "agents")
 
+    def test_footer_hint_fits_80_columns_with_the_new_keys(self):
+        self.assertEqual(len(FOOTER_HINT), 49)
+        for key in ("1-6", "↵", "q quit"):
+            self.assertIn(key, FOOTER_HINT)
+        self.assertIn("enter inspect", KEY_HELP)
+        self.assertIn("esc back", KEY_HELP)
+
+
+class Inspect(unittest.TestCase):
+    def test_enter_toggles_the_drawer_in_the_overview_and_the_list_tabs(self):
+        self.assertEqual(LIST_PANELS, ("agents", "tasks", "loops"))
+        for focus in ("all",) + LIST_PANELS:
+            with self.subTest(focus=focus):
+                opened = handle_key(ViewState(focus=focus, scroll=3), "enter")
+                self.assertEqual(opened, ViewState(focus=focus, scroll=3, inspect=True))  # the selection stays
+                self.assertEqual(handle_key(opened, "enter"), ViewState(focus=focus, scroll=3))
+
+    def test_enter_does_nothing_where_there_is_nothing_to_inspect(self):
+        for state in (ViewState(focus="events"), ViewState(focus="issues"), ViewState(focus="usage"),
+                      ViewState(help=True)):
+            with self.subTest(state=state):
+                self.assertEqual(handle_key(state, "enter"), state)
+
+    def test_esc_and_backspace_close_the_drawer_first_then_go_back(self):
+        for key in ("esc", "backspace"):
+            with self.subTest(key=key):
+                opened = ViewState(focus="tasks", scroll=4, inspect=True)
+                closed = handle_key(opened, key)
+                self.assertEqual(closed, ViewState(focus="tasks", scroll=4))  # only the drawer closes
+                self.assertEqual(handle_key(closed, key), ViewState())  # then back to the overview, as before
+
+    def test_moving_keeps_the_drawer_open_and_moves_the_selection(self):
+        state = ViewState(focus="agents", scroll=2, inspect=True)
+        self.assertEqual(handle_key(state, "j"), ViewState(focus="agents", scroll=3, inspect=True))
+        self.assertEqual(handle_key(state, "up"), ViewState(focus="agents", scroll=1, inspect=True))
+        self.assertEqual(handle_key(state, "G").inspect, True)
+
+    def test_changing_tabs_closes_the_drawer(self):
+        state = ViewState(focus="tasks", scroll=2, inspect=True)
+        for key, focus in (("1", "agents"), ("u", "usage"), ("tab", "loops"), ("shift-tab", "agents"), ("0", "all")):
+            with self.subTest(key=key):
+                self.assertEqual(handle_key(state, key), ViewState(focus=focus))
+
+    def test_bang_keeps_an_open_drawer_on_the_trouble_step(self):
+        self.assertEqual(handle_key(ViewState(focus="tasks", inspect=True), "!"),
+                         ViewState(focus="tasks", jump=1, inspect=True))
+
 
 class DecodeKeys(unittest.TestCase):
     def test_sequences_and_plain_keys(self):
@@ -85,8 +132,16 @@ class DecodeKeys(unittest.TestCase):
         self.assertEqual(decode_keys(b"\t\x1b[Z\x03"), ["tab", "shift-tab", "ctrl-c"])
 
     def test_unknown_sequences_and_control_bytes_are_dropped(self):
-        self.assertEqual(decode_keys(b"\x1b[1;5Cx\x00\x7f"), ["x"])
+        self.assertEqual(decode_keys(b"\x1b[1;5Cx\x00\x01"), ["x"])
         self.assertEqual(decode_keys(b""), [])
+
+    def test_enter_and_backspace(self):
+        self.assertEqual(decode_keys(b"\r"), ["enter"])
+        self.assertEqual(decode_keys(b"\n"), ["enter"])
+        self.assertEqual(decode_keys(b"\r\n"), ["enter"])  # CR LF is one press
+        self.assertEqual(decode_keys(b"\x1bOM"), ["enter"])  # keypad Enter
+        self.assertEqual(decode_keys(b"\x7f\x08"), ["backspace", "backspace"])
+        self.assertEqual(decode_keys(b"j\rk\x1b"), ["j", "enter", "k", "esc"])
 
 
 if __name__ == "__main__":

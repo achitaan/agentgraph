@@ -1,12 +1,15 @@
 import re
 import unittest
+from unittest import mock
 
 from agentgraph import view
-from agentgraph.contract import Agent, Node, Session, Snapshot, TaskGraph
+from agentgraph.contract import Agent, Artifact, Node, Session, Snapshot, TaskGraph
 from agentgraph.demo import demo_snapshot
 from agentgraph.viewstate import FOOTER_HINT, PANELS, ViewState
 
 NOW = 1_000_000.0
+AT = 1795000000.0
+WIDTHS = (40, 56, 79, 80, 110, 140)
 
 
 def session(sid, busy, idle_since=None):
@@ -27,65 +30,23 @@ def snapshot(*, liveness=True, nodes=None):
     return Snapshot(now=NOW, root=None, sessions=sessions if liveness else [], graphs=[graph], known=known)
 
 
-def frame(snap, now=NOW, width=160, focus="tasks"):
-    snap.now = now
-    canvas = view.render(snap, width, 40, state=ViewState(focus=focus))
+def text_of(canvas):
     return "\n".join("".join(cell.ch for cell in row).rstrip() for row in canvas.rows)
+
+
+def frame(snap, now=NOW, width=160, focus="tasks", height=40, **state):
+    snap.now = now
+    return text_of(view.render(snap, width, height, state=ViewState(focus=focus, **state)))
 
 
 def line_with(text, needle):
     return next(line for line in text.splitlines() if needle in line)
 
 
-class Liveness(unittest.TestCase):
-    def test_only_a_live_node_blinks(self):
-        snap = snapshot()
-        # the glyph of a live running node alternates; a quiet or orphan one never changes
-        glyphs = {"a-live": set(), "b-quiet": set(), "c-orphan": set()}
-        for tick in (0.0, 0.5, 1.0, 1.5):
-            text = frame(snap, now=NOW + tick)
-            for node in glyphs:
-                glyphs[node].add(line_with(text, node).split(node)[1].lstrip()[0])
-        self.assertEqual(glyphs["a-live"], {"▶", "▷"})
-        self.assertEqual(glyphs["b-quiet"], {"▷"})
-        self.assertEqual(glyphs["c-orphan"], {"▷"})
-
-    def test_quiet_and_orphan_and_unreported_say_what_they_are(self):
-        text = frame(snapshot())
-        self.assertIn("REPORTED RUNNING · IDLE 12M", line_with(text, "b-quiet"))
-        self.assertIn("REPORTED RUNNING · NO SESSION", line_with(text, "c-orphan"))
-        self.assertIn("WORKING · NOT MARKED RUNNING", line_with(text, "d-silent"))
-        live = line_with(text, "a-live")
-        self.assertIn("RUNNING", live)
-        self.assertNotIn("REPORTED", live)
-
-    def test_a_quiet_row_has_no_pulsing_background(self):
-        ctx = view._context(snapshot(), "", "", ViewState(focus="tasks"))
-        by_id = ctx.graph.by_id
-        self.assertIsNone(view._row_bg(by_id["b-quiet"], NOW))
-        self.assertIsNone(view._row_bg(by_id["c-orphan"], NOW))
-        self.assertIsNotNone(view._row_bg(by_id["a-live"], NOW))
-
-    def test_narrow_cards_use_short_words(self):
-        text = frame(snapshot(), width=60, focus="all")
-        self.assertIn("IDLE 12M", text)
-        self.assertIn("NO SESSION", text)
-
-    def test_without_the_field_a_running_node_is_drawn_as_it_always_was(self):
-        # no session list and no database: nothing is confirmed, so the node with a session id keeps its look
-        nodes = [Node(id="x-run", type="implement", agent="impl", goal="work", status="running", session="s1")]
-        snap = snapshot(liveness=False, nodes=nodes)
-        text = frame(snap)
-        row = line_with(text, "x-run")
-        self.assertIn("RUNNING", row)
-        for word in ("REPORTED", "IDLE", "NO SESSION", "NOT MARKED"):
-            self.assertNotIn(word, row)
-        ctx = view._context(snap, "", "", ViewState(focus="tasks"))
-        node = ctx.graph.by_id["x-run"]
-        self.assertIsNone(getattr(node, "liveness", None))
-        self.assertEqual({view._glyph(node, t / 2) for t in range(4)}, {"▶", "▷"})
-        self.assertIsNotNone(view._row_bg(node, NOW))
-
+def row_of(text, node):
+    """The table row of a step: its id stands in its own column, a space or more on each side."""
+    pattern = re.compile(r"\s" + re.escape(node) + r"\s")
+    return next(line for line in text.splitlines() if line.startswith("│") and pattern.search(line))
 
 
 TELEMETRY = {
@@ -98,10 +59,36 @@ TELEMETRY = {
                              "delegation": {"over_solo": 1, "unverified_impl": 2, "threshold": 3}},
                 "due_reasons": ["tool_errors"], "total_14d": 91, "today": 13},
 }
+DAYS = [f"2026-11-{d:02}" for d in range(26, 31)] + [f"2026-12-{d:02}" for d in range(1, 10)]
+RICH = {
+    **TELEMETRY,
+    "harvest": {**TELEMETRY["harvest"], "state": "alive", "age_seconds": 60, "hosts": {"opencode": 743, "claude": 3},
+                "daily": [{"day": day, "cost": [120, 80, 0, 210, 160, 95, 300, 412.3, 150, 90, 60, 250, 180, 70][i],
+                           "cache_share": None if i in (2, 9) else 0.6 + i / 50, "sessions": 20 + i * 4}
+                          for i, day in enumerate(DAYS)],
+                "total_14d": 746, "today": 75,
+                "agents": {"impl-claude": {"sessions": 120, "total_cost": 900.5, "avg_cache_share": 0.91},
+                           "orchestrator": {"sessions": 300, "total_cost": 1200.2, "avg_cache_share": 0.95},
+                           "explorer": {"sessions": 200, "total_cost": 80.1, "avg_cache_share": None}}},
+    "actions": [{"time": AT - 40, "session": "ses_g", "agent": "impl-claude", "tool": "read", "zone": "files",
+                 "target": "src/middleware/limit.ts", "status": "completed", "seconds": 0.1},
+                {"time": AT - 25, "session": "ses_g", "agent": "impl-claude", "tool": "bash", "zone": "terminal",
+                 "target": "npm test -- middleware", "status": "error", "seconds": 4.2},
+                {"time": AT - 5, "session": "ses_g", "agent": "impl-claude", "tool": "edit", "zone": "files",
+                 "target": "src/middleware/headers.ts", "status": "running"}],
+}
+DIFF = {"has_diff": True, "previous_revision": 1, "added": 2, "removed": 1, "truncated": False,
+        "lines": [{"kind": "hunk", "text": "@@ -1,2 +1,3 @@"}, {"kind": "ctx", "text": "# Limiter"},
+                  {"kind": "del", "text": "bucket size 10"}, {"kind": "add", "text": "bucket size 20"},
+                  {"kind": "add", "text": "refill one token a second"}]}
 
 
-def text_of(canvas):
-    return "\n".join("".join(cell.ch for cell in row).rstrip() for row in canvas.rows)
+def demo_with_revision():
+    """The demo, with n4's output at revision 2 (so it has an r1 -> r2 diff)."""
+    snap = demo_snapshot(AT)
+    n4 = next(n for n in snap.graphs[0].nodes if n.id == "n4")
+    n4.artifacts = [Artifact("limiter", ".opencode/artifacts/add-rate-limit/n4/r2/limiter.md", 2)]
+    return snap
 
 
 def trouble_snapshot():
@@ -128,6 +115,78 @@ def trouble_snapshot():
     return Snapshot(now=NOW, root=None, sessions=sessions, graphs=[graph], known={s.id: s for s in sessions})
 
 
+def design_snapshot():
+    """A designer step whose id sits right next to its glyph, and agents whose models end next to their state."""
+    roster = [Agent(name="orchestrator", model="Claude Opus 5.5", effort="high", group="hub"),
+              Agent(name="designer", model="Claude Sonnet 5.5", effort="high", group="build"),
+              Agent(name="impl-openai", model="GPT-6.2 Sol Fast", effort="xhigh", group="build"),
+              Agent(name="oracle-lite", model="Gemini 4 Neon", effort="high", group="decide")]
+    nodes = [Node(id="n_des", type="design", agent="designer", goal="Implement and polish the design system tokens",
+                  status="passed", attempts=3),
+             Node(id="g_cov", type="check", agent="impl-openai", goal="Coverage gate over the whole suite",
+                  status="pending", depends_on=["n_des"])]
+    graph = TaskGraph(path="g.json", task="design-pass", goal="g", status="running", created=NOW - 900,
+                      updated=NOW - 10, nodes=nodes)
+    return Snapshot(now=NOW, roster=roster, root=None, sessions=[], graphs=[graph])
+
+
+class Liveness(unittest.TestCase):
+    def test_only_a_live_node_blinks(self):
+        snap = snapshot()
+        # the glyph of a live running node alternates; a quiet or orphan one never changes
+        glyphs = {"a-live": set(), "b-quiet": set(), "c-orphan": set()}
+        for tick in (0.0, 0.5, 1.0, 1.5):
+            text = frame(snap, now=NOW + tick)
+            for node in glyphs:
+                glyphs[node].add(row_of(text, node).split(node)[0].rstrip()[-1])  # the glyph column precedes the id
+        self.assertEqual(glyphs["a-live"], {"▶", "▷"})
+        self.assertEqual(glyphs["b-quiet"], {"▷"})
+        self.assertEqual(glyphs["c-orphan"], {"▷"})
+
+    def test_quiet_and_orphan_and_unreported_say_what_they_are(self):
+        text = frame(snapshot())
+        quiet = row_of(text, "b-quiet")
+        self.assertIn("IDLE 12M", quiet)
+        self.assertIn("QUIET", quiet)
+        self.assertIn("NO SESSION", row_of(text, "c-orphan"))
+        self.assertIn("NOT MARKED", row_of(text, "d-silent"))
+        live = row_of(text, "a-live")
+        self.assertIn("RUNNING", live)
+        self.assertNotIn("IDLE", live)
+        self.assertNotIn("QUIET", live)
+        # the drawer says it in full
+        drawer = frame(snapshot(), scroll=1, inspect=True)
+        self.assertIn("REPORTED RUNNING · IDLE 12M", drawer)
+        self.assertIn("quiet · idle 12m", drawer)
+
+    def test_a_quiet_row_has_no_pulsing_background(self):
+        ctx = view._context(snapshot(), "", "", ViewState(focus="tasks"))
+        by_id = ctx.graph.by_id
+        self.assertIsNone(view._row_bg(by_id["b-quiet"], NOW))
+        self.assertIsNone(view._row_bg(by_id["c-orphan"], NOW))
+        self.assertIsNotNone(view._row_bg(by_id["a-live"], NOW))
+
+    def test_narrow_cards_use_short_words(self):
+        text = frame(snapshot(), width=60, focus="all")
+        self.assertIn("IDLE 12M", text)
+        self.assertIn("NO SESSION", text)
+
+    def test_without_the_field_a_running_node_is_drawn_as_it_always_was(self):
+        # no session list and no database: nothing is confirmed, so the node with a session id keeps its look
+        nodes = [Node(id="x-run", type="implement", agent="impl", goal="work", status="running", session="s1")]
+        snap = snapshot(liveness=False, nodes=nodes)
+        text = frame(snap)
+        row = row_of(text, "x-run")
+        self.assertIn("RUNNING", row)
+        for word in ("REPORTED", "IDLE", "NO SESSION", "NOT MARKED", "QUIET"):
+            self.assertNotIn(word, row)
+        ctx = view._context(snap, "", "", ViewState(focus="tasks"))
+        node = ctx.graph.by_id["x-run"]
+        self.assertIsNone(getattr(node, "liveness", None))
+        self.assertEqual({view._glyph(node, t / 2) for t in range(4)}, {"▶", "▷"})
+        self.assertIsNotNone(view._row_bg(node, NOW))
+
+
 class Palette(unittest.TestCase):
     def colours(self):
         named = [value for name, value in vars(view).items()
@@ -149,6 +208,15 @@ class Palette(unittest.TestCase):
         for old in ("TEAL", "GREEN", "LIME", "BLUE", "PURPLE", "PINK", "CANON"):
             self.assertFalse(hasattr(view, old), old)
 
+    def test_every_drawn_colour_is_warm(self):
+        canvas = view.render(demo_with_revision(), 140, 40, source="live", hint=FOOTER_HINT,
+                             state=ViewState(focus="tasks", scroll=3, inspect=True), telemetry={**RICH, "diff": lambda *a: DIFF})
+        for row in canvas.rows:
+            for cell in row:
+                for colour in (cell.fg, cell.bg):
+                    self.assertGreaterEqual(colour[0], colour[1], colour)
+                    self.assertGreaterEqual(colour[0], colour[2], colour)
+
     def test_256_and_16_colour_fallbacks(self):
         canvas = view.render(demo_snapshot(1795000000.0), 80, 24, state=ViewState())
         true = "".join(canvas.rows_ansi())
@@ -164,7 +232,19 @@ class Palette(unittest.TestCase):
         self.assertEqual([view._ansi16(h) for h in view.HUES], [15, 7, 3, 11, 1])
         plain = canvas.rows_ansi(color=False)
         self.assertFalse(any("\x1b" in row for row in plain))
-        self.assertTrue(all(ch < "\x7f" for row in plain for ch in row))
+
+    def test_plain_output_keeps_unicode_and_only_ascii_mode_maps_it(self):
+        snap = demo_snapshot(AT)
+        plain = "\n".join(view.render(snap, 110, 36, state=ViewState()).rows_ansi(color=False))
+        for glyph in ("╭", "─", "╮", "│", "╰", "╯", "✓", "…", "◆"):
+            self.assertIn(glyph, plain)
+        self.assertNotIn("~", plain)  # a cut is an ellipsis, never a tilde
+        ascii_canvas = view.render(snap, 110, 36, state=ViewState(), ascii=True)
+        for rows in (ascii_canvas.rows_ansi(color=False), ascii_canvas.rows_ansi()):
+            text = "\n".join(re.sub(r"\x1b\[[0-9;]*m", "", row) for row in rows)
+            self.assertTrue(all(ch < "\x7f" for ch in text), "ASCII mode leaves only ASCII")
+            self.assertIn("+", text)
+        self.assertEqual(len(ascii_canvas.rows_ansi(color=False)), 36)
 
     def test_color_depth_from_the_environment(self):
         self.assertEqual(view.color_depth({"COLORTERM": "truecolor"}), "truecolor")
@@ -184,114 +264,372 @@ class Sparkline(unittest.TestCase):
         self.assertTrue(set(view.sparkline(range(14), ascii=True)) <= set(view.ASCII_RAMP))
 
 
+class Models(unittest.TestCase):
+    def test_short_model_labels(self):
+        for model, effort, expected in (
+                ("Claude Sonnet 5.5", "high", "Sonnet 5.5 · hi"),
+                ("GPT-6.2 Sol Fast", "xhigh", "Sol 6.2F · xhi"),
+                ("Gemini 4 Neon", "high", "Neon 4 · hi"),
+                ("Claude Opus 5.5", "", "Opus 5.5"),
+                ("Claude Opus 5.5 Fast", "max", "Opus 5.5F · max"),
+                ("GPT-6.2 Astra Ultrafast", "medium", "Astra 6.2UF · med"),
+                ("Some Local Model", "low", "Some Local Model · lo"),
+                ("", "high", "hi")):
+            with self.subTest(model=model):
+                self.assertEqual(view.short_model(model, effort), expected)
+
+    def test_provider_glyphs(self):
+        self.assertEqual(view.provider_glyph("Claude Haiku 5.5")[0], "✳")
+        self.assertEqual(view.provider_glyph("anthropic/claude-opus-5-5")[0], "✳")
+        for model in ("GPT-6.2 Sol Fast", "GPT-6 Luna", "openai/gpt-6.2"):
+            self.assertEqual(view.provider_glyph(model)[0], "⬡", model)
+        for model in ("Gemini 4 Neon", "Gemini 3.5 Flash Lite", "google/gemini-4"):
+            self.assertEqual(view.provider_glyph(model)[0], "✦", model)
+        self.assertEqual(view.provider_glyph("llama local")[0], "○")
+        self.assertEqual(view.provider_glyph("")[0], "○")
+
+
+class Collisions(unittest.TestCase):
+    def test_step_id_never_touches_its_glyph_or_status(self):
+        for width in WIDTHS:
+            for focus in ("all", "tasks"):
+                with self.subTest(width=width, focus=focus):
+                    text = frame(design_snapshot(), width=width, focus=focus, height=24)
+                    row = row_of(text, "n_des")
+                    self.assertRegex(row, r"✓ {2,}n_des {2,}PASSED")
+                    self.assertNotIn("n_desv", row)
+                    self.assertRegex(row_of(text, "g_cov"), r"○ {2,}g_cov {2,}PENDING")
+
+    def test_model_never_touches_the_state(self):
+        for width in WIDTHS:
+            for focus in ("all", "agents"):
+                with self.subTest(width=width, focus=focus):
+                    text = frame(design_snapshot(), width=width, focus=focus, height=24)
+                    lines = [line for line in text.splitlines() if "designer" in line and "○" in line]
+                    if width >= 56:
+                        self.assertTrue(any(re.search(r"Sonnet 5\.5 · hi {2,}○ idle", line) for line in lines), text)
+                    for line in text.splitlines():
+                        self.assertNotRegex(line, r"(hi|xhi|med|max)[○●◌]")
+                        self.assertNotIn("higho", line)
+                        self.assertNotIn("~o", line)
+
+    def test_agents_tab_columns(self):
+        text = frame(design_snapshot(), width=140, focus="agents", height=24)
+        self.assertRegex(text, r"⬡ impl-openai\s+build\s+Sol 6\.2F · xhi\s+○ idle")
+        self.assertRegex(text, r"✦ oracle-lite\s+decide\s+Neon 4 · hi\s+○ idle")
+        self.assertRegex(text, r"✳ orchestrator\s+hub\s+Opus 5\.5 · hi\s+○ idle")
+
+
+class Chrome(unittest.TestCase):
+    def render(self, width, state=ViewState(), telemetry=TELEMETRY, snap=None, height=30):
+        return view.render(snap or demo_snapshot(AT), width, height, source="live", hint=FOOTER_HINT,
+                           state=state, telemetry=telemetry).rows_ansi(color=False)
+
+    def test_tab_strip_names_every_tab_or_its_key(self):
+        for width in WIDTHS:
+            for focus in PANELS:
+                with self.subTest(width=width, focus=focus):
+                    top = self.render(width, ViewState(focus=focus))[0]
+                    self.assertLessEqual(len(top), width)
+                    for key in "0123456":
+                        self.assertIn(key, top)
+                    self.assertIn(view.TAB_TITLE[focus], top)  # the active tab is always named in full
+        wide = self.render(140)[0]
+        self.assertIn("AGENTGRAPH", wide)
+        for label in ("0 Overview", "1 Agents", "2 Tasks", "3 Loops", "4 Stream", "5 Issues", "6 Usage", "● LIVE"):
+            self.assertIn(label, wide)
+
+    def test_kpi_strip_is_whole_chips_only(self):
+        snap = demo_snapshot(AT)
+        expected = view._kpi_chips(view._context(snap, "live", FOOTER_HINT, ViewState(), TELEMETRY), 140)
+        whole = {"".join(view._seg(seg)[0] for seg in chip[2]).strip() for chip in expected}
+        self.assertTrue(whole)
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                strip = self.render(width, snap=demo_snapshot(AT))[1]
+                self.assertLessEqual(len(strip), width)
+                pieces = [piece.strip() for piece in strip.strip().split(" · ")]
+                for piece in pieces:
+                    self.assertIn(piece, whole, f"cut chip {piece!r} in {strip!r}")
+                self.assertTrue(strip.strip().startswith("add-rate-limit"))
+        self.assertIn("blocked 3", self.render(56)[1])  # trouble survives a narrow strip
+        self.assertIn("loop active", self.render(56)[1])
+
+    def test_kpi_fields(self):
+        strip = self.render(140)[1]
+        for part in ("add-rate-limit · running", "steps 4/11", "obj 0/4", "13m 00s", "$7.36", "14.6k↑ 82.2k↓",
+                     "loop active", "blocked 3", "harvest stale"):
+            self.assertIn(part, strip)
+        self.assertIn("data stale", self.render(140, telemetry={"stale_seconds": 20.0})[1])
+        self.assertIn("data stale", self.render(140, telemetry={"stale_seconds": 1.0, "read_error": "db locked"})[1])
+        self.assertIn("harvest —", self.render(140, telemetry=None)[1])
+        empty = self.render(140, telemetry=None, snap=Snapshot(now=NOW, root=None, sessions=[], graphs=[]))[1]
+        self.assertIn("no active graph", empty)
+        self.assertIn("blocked —", empty)
+        self.assertIn("loop —", empty)
+
+    def test_chrome_is_two_rows(self):
+        rows = self.render(110, height=36)
+        self.assertIn("AGENTGRAPH", rows[0])
+        self.assertIn("steps 4/11", rows[1])
+        self.assertTrue(rows[2].startswith("╭"))
+
+    def test_footer_keeps_q_quit_and_never_cuts_a_word(self):
+        for width in WIDTHS:
+            for state in (ViewState(), ViewState(focus="usage"), ViewState(focus="tasks", jump=1),
+                          ViewState(focus="agents", inspect=True)):
+                with self.subTest(width=width, state=state):
+                    last = self.render(width, state)[-1]
+                    self.assertTrue(last.endswith("q quit"), last)
+                    self.assertLessEqual(len(last), width)
+                    self.assertNotIn("…", last)
+                    hint = last[last.rfind("   ") + 3:].strip() if "   " in last else last.strip()
+                    self.assertTrue(FOOTER_HINT.endswith(hint), hint)
+        self.assertIn(FOOTER_HINT, self.render(80)[-1])
+        self.assertLessEqual(len(FOOTER_HINT), 50)
+
+    def test_no_row_is_ever_cut_at_draw_time(self):
+        """Every row is built to fit its column: drawing never has to cut text that is not blank."""
+        original = view._clip_segments
+        cut = []
+
+        def spy(segs, width):
+            text = "".join(view._s(seg[0]) for seg in segs)
+            if len(text) > width and text[width:].strip():
+                cut.append((width, text))
+            return original(segs, width)
+
+        snaps = {"demo": demo_with_revision(), "trouble": trouble_snapshot(), "design": design_snapshot(),
+                 "empty": Snapshot(now=NOW, root=None, sessions=[], graphs=[])}
+        states = ([ViewState(focus=p) for p in PANELS] + [ViewState(help=True), ViewState(focus="tasks", jump=2)]
+                  + [ViewState(focus=p, scroll=s, inspect=True) for p in ("all", "agents", "tasks", "loops") for s in (0, 3)])
+        with mock.patch.object(view, "_clip_segments", spy):
+            for width in WIDTHS:
+                for height in (10, 24, 36):
+                    for name, snap in snaps.items():
+                        for state in states:
+                            for telemetry in (None, {**RICH, "diff": lambda *a: DIFF}):
+                                view.render(snap, width, height, source="live", hint=FOOTER_HINT, state=state,
+                                            telemetry=telemetry)
+        self.assertEqual(cut[:3], [])
+
+
 class Usage(unittest.TestCase):
-    def usage(self, telemetry, width=100, height=30, ascii=False):
-        canvas = view.render(demo_snapshot(1795000000.0), width, height, source="live", hint=FOOTER_HINT,
+    def usage(self, telemetry, width=110, height=40, ascii=False):
+        canvas = view.render(demo_snapshot(AT), width, height, source="live", hint=FOOTER_HINT,
                              state=ViewState(focus="usage"), telemetry=telemetry, ascii=ascii)
-        return text_of(canvas)
+        return text_of(canvas) if not ascii else "\n".join(canvas.rows_ansi(color=False))
 
-    def test_usage_panel_with_telemetry(self):
-        text = self.usage(TELEMETRY)
-        self.assertIn("USAGE", text)
-        self.assertIn("stale · 1d ago · plugin", line_with(text, "harvest  "))
-        self.assertIn("OpenCode 12 · Claude 4", text)
-        spend = line_with(text, "spend")
-        self.assertIn("▁▂▂▃▃▄▄▅▅▆▆▇▇█", spend)
-        self.assertIn("$45.50 in 14d", spend)
-        self.assertIn("—", line_with(text, "cache %"))  # a missing day is a gap, never zero
-        self.assertIn("91 in 14d · 13 today", line_with(text, "sessions"))
-        self.assertIn("3/3", line_with(text, "tool_errors"))
-        self.assertIn("2/5", line_with(text, "cache   "))
-        self.assertIn("0/3", line_with(text, "cost "))
-        self.assertIn("2/3", line_with(text, "delegation"))
-        self.assertIn("tool_errors", line_with(text, "due"))
+    def test_summary_hosts_and_totals(self):
+        text = self.usage(RICH)
+        self.assertIn("6 Usage", text)
+        self.assertIn("Harvest  alive · 1m ago · plugin", text)
+        hosts = line_with(text, "Hosts")
+        self.assertRegex(hosts, r"OpenCode 743 ━+ 99% · Claude 3")
+        self.assertIn("$2,177.30 · 746 sessions · 75 today · latest cache 86%", text)
 
-    def test_usage_panel_without_telemetry_shows_dashes(self):
+    def test_wide_scaled_14_day_charts(self):
+        text = self.usage(RICH, width=140)
+        lines = text.splitlines()
+        title = line_with(text, "14d Spend")
+        self.assertIn("Nov 26 → Dec 09", title)
+        self.assertIn("14d Cache %", title)  # two charts side by side on a wide terminal
+        start = lines.index(title)
+        chart = lines[start + 1: start + 7]
+        self.assertTrue(any("$412" in line for line in chart[:1]), chart)  # the peak on the right of the top row
+        self.assertTrue(any("$0" in line for line in chart), chart)  # the floor
+        blocks = set("▁▂▃▄▅▆▇█")
+        spend_cols = max(sum(ch in blocks for ch in line[: len(line) // 2]) for line in chart)
+        self.assertGreater(spend_cols, 28, "each day spans more than one column")
+        self.assertTrue(any("Nov 26" in line and "Dec 09" in line for line in lines[start: start + 9]))
+        cache_bottom = next(line for line in chart if "0%" in line)
+        self.assertIn("——", cache_bottom)  # an empty day is a real gap, never a zero bar
+        self.assertIn("14d Sessions", text)
+        self.assertIn("746 in 14d · 75 today", text)
+
+    def test_by_agent_spend_and_triggers(self):
+        text = self.usage(RICH, width=140)
+        self.assertIn("By-Agent Spend", text)
+        order = [line_with(text, name) for name in ("orchestrator  ━", "impl-claude   ━", "explorer      ━")]
+        self.assertRegex(order[0], r"━+\s+\$1,200\.20\s+300 sess\s+cache 95%")
+        self.assertRegex(order[2], r"\$80\.10\s+200 sess\s+cache —")
+        self.assertGreater(order[0].count("━"), order[2].count("━"))
+        self.assertIn("Self-Learning Triggers", text)
+        self.assertRegex(line_with(text, "tool_errors █"), r"█+ 3/3  due")
+        self.assertRegex(line_with(text, "cache       "), r"█+░+ 2/5")
+        self.assertIn("0/3", line_with(text, "cost        "))
+        self.assertIn("2/3", line_with(text, "delegation  "))
+        self.assertIn("tool_errors", line_with(text, "due    "))
+
+    def test_without_telemetry_everything_is_a_dash(self):
         for telemetry in (None, {}, {"harvest": None}, {"harvest": "junk", "stale_seconds": "x"}):
             with self.subTest(telemetry=telemetry):
                 text = self.usage(telemetry)
-                self.assertIn("harvest   —", text)
+                self.assertIn("Harvest  —", text)
                 self.assertIn("OpenCode — · Claude —", text)
                 self.assertIn("— in 14d · — today", text)
                 self.assertIn("—/3", line_with(text, "tool_errors"))
+                self.assertIn("no data", line_with(text, "—  no data"))
                 self.assertNotIn("OpenCode 0", text)
-                self.assertNotIn("idle", line_with(text, "harvest  "))
-                self.assertNotIn("due ", text)
+                self.assertIn("live sessions", line_with(text, "By-Agent Spend"))  # falls back to the live sessions
+                self.assertIn("due         nothing", text)
 
-    def test_ascii_ramp_for_a_terminal_without_utf8(self):
-        text = self.usage(TELEMETRY, ascii=True)
-        for label in ("spend", "sessions", "cache %"):
-            line = line_with(text, label)
-            cells = line.split(label, 1)[1].strip().split(" ")[0]
-            self.assertEqual(len(cells), 14, line)
-            self.assertTrue(set(cells) <= set(view.ASCII_RAMP + "-"), line)
-        self.assertNotIn("▁", text)
+    def test_ascii_mode_and_narrow_single_column(self):
+        text = self.usage(RICH, width=80, ascii=True)
+        self.assertTrue(all(ch < "\x7f" for ch in text))
+        self.assertIn("14d Spend", text)
+        self.assertNotIn("14d Cache %  ", line_with(text, "14d Spend"))  # one chart per row at 80 columns
+        narrow = self.usage(RICH, width=56)
+        self.assertIn("14d Cache %", narrow)
 
-    def test_harvest_error_and_hosts_only_in_the_usage_panel(self):
+    def test_harvest_error_and_hosts_only_in_the_usage_tab(self):
         telemetry = {**TELEMETRY, "harvest": {**TELEMETRY["harvest"], "state": "error", "last_error": "db locked"}}
         text = self.usage(telemetry)
-        self.assertIn("error", line_with(text, "harvest  "))
+        self.assertIn("error", line_with(text, "Harvest"))
         self.assertIn("db locked", text)
-        dash = text_of(view.render(demo_snapshot(1795000000.0), 140, 40, source="live", hint=FOOTER_HINT,
+        dash = text_of(view.render(demo_snapshot(AT), 140, 40, source="live", hint=FOOTER_HINT,
                                    state=ViewState(), telemetry=telemetry))
-        self.assertNotIn("OpenCode", dash)  # hosts and sparklines stay inside the usage panel
-        self.assertNotIn("▁▂", dash)
+        self.assertNotIn("OpenCode", dash)  # hosts and charts stay inside the usage tab
         self.assertIn("harvest err", dash)
 
 
-class StatusStrip(unittest.TestCase):
-    def strip(self, telemetry, width=140, snap=None):
-        canvas = view.render(snap or demo_snapshot(1795000000.0), width, 40, source="live", hint=FOOTER_HINT,
-                             state=ViewState(), telemetry=telemetry)
-        return line_with(text_of(canvas), "blocked ")
+class Inspect(unittest.TestCase):
+    def drawer(self, state, telemetry=None, width=140, height=44, snap=None):
+        return text_of(view.render(snap or demo_with_revision(), width, height, source="live", hint=FOOTER_HINT,
+                                   state=state, telemetry=telemetry))
 
-    def test_strip_fields(self):
-        line = self.strip(TELEMETRY)
-        for part in ("blocked 3", "loop active", "lag —", "data 3s", "harvest stale"):
-            self.assertIn(part, line)
-        self.assertIn("data stale", self.strip({"stale_seconds": 20.0}))
-        self.assertIn("data stale", self.strip({"stale_seconds": 1.0, "read_error": "db locked"}))
-        absent = self.strip(None)
-        self.assertIn("data —", absent)
-        self.assertIn("harvest —", absent)
+    def test_agent_drawer_shows_recent_actions(self):
+        roster = [a.name for a in view._roster_list(view._context(demo_snapshot(AT), "", "", ViewState()))]
+        index = roster.index("impl-claude")
+        for width in (140, 80):
+            with self.subTest(width=width):
+                text = self.drawer(ViewState(focus="agents", scroll=index, inspect=True), RICH, width=width)
+                self.assertIn("Inspect impl-claude", text)
+                self.assertIn("Claude Opus 5.5 Fast", text)
+                self.assertIn("xhigh", text)
+                self.assertIn("● working", text)
+                self.assertIn("$1.57", text)
+                self.assertIn("Recent actions", text)
+                self.assertRegex(text, r"✎ edit\s+src/middleware/headers\.ts\s+5s\s+running")
+                self.assertRegex(text, r"❯ bash\s+npm test -- middleware\s+25s\s+✗ error")
+                edit = text.index("src/middleware/headers.ts")
+                self.assertLess(edit, text.index("npm test -- middleware"), "newest first")
+        wide = self.drawer(ViewState(focus="agents", scroll=index, inspect=True), RICH)
+        self.assertIn("╭─ 1 Agents", wide)  # the list stays beside the drawer on a wide terminal
+        narrow = self.drawer(ViewState(focus="agents", scroll=index, inspect=True), RICH, width=80)
+        self.assertNotIn("╭─ 1 Agents", narrow)  # and the drawer takes the screen on a narrow one
 
-    def test_strip_takes_the_divider_row_and_adds_no_row(self):
-        snap = demo_snapshot(1795000000.0)
-        rows = view.render(snap, 140, 40, state=ViewState()).rows_ansi(color=False)
-        self.assertEqual(len(rows), 40)
-        self.assertIn("blocked", rows[4])
-        self.assertNotIn("─" * 20, text_of(view.render(snap, 140, 40, state=ViewState())).splitlines()[4])
+    def test_agent_drawer_without_actions_says_so(self):
+        text = self.drawer(ViewState(focus="agents", scroll=0, inspect=True))
+        self.assertIn("no recent actions", text)
 
-    def test_narrow_strip_keeps_the_most_important_items(self):
-        line = self.strip(TELEMETRY, width=56)
-        self.assertIn("blocked 3", line)
-        self.assertIn("loop active", line)
-        self.assertLessEqual(len(line), 56)
+    def test_task_drawer_shows_evidence_and_the_artifact_diff(self):
+        calls = []
 
-    def test_no_graph_means_dashes_not_zero_or_idle(self):
-        snap = Snapshot(now=NOW, root=None, sessions=[], graphs=[])
-        line = self.strip(None, snap=snap)
-        self.assertIn("blocked —", line)
-        self.assertIn("loop —", line)
+        def diff(task, node, artifact, revision):
+            calls.append((task, node, artifact, revision))
+            return DIFF
+
+        text = self.drawer(ViewState(focus="tasks", scroll=3, inspect=True), {**RICH, "diff": diff})
+        self.assertIn("Inspect n4", text)
+        self.assertIn("Evidence", text)
+        self.assertIn("18 passed in 1.2s", text)
+        self.assertIn("0 of 18 passing", text)  # the baseline
+        self.assertIn("Diff r1→r2 limiter", text)
+        self.assertRegex(text, r"\+2\s+−1")
+        self.assertIn("- bucket size 10", text)
+        self.assertIn("+ bucket size 20", text)
+        self.assertIn("+ refill one token a second", text)
+        self.assertIn("Scope", text)
+        self.assertEqual(calls[0], ("add-rate-limit", "n4", "limiter", 2))
+        self.assertTrue(all(call == calls[0] for call in calls))
+
+    def test_task_drawer_without_a_reader_or_an_earlier_revision(self):
+        text = self.drawer(ViewState(focus="tasks", scroll=3, inspect=True))
+        self.assertIn("Diff r1→r2 limiter", text)
+        self.assertIn("diff not available here", text)
+        text = self.drawer(ViewState(focus="tasks", scroll=0, inspect=True), snap=demo_snapshot(AT))
+        self.assertNotIn("Diff r", text)  # revision 1: nothing to compare
+        self.assertIn("r1 route-map", text)
+        refused = self.drawer(ViewState(focus="tasks", scroll=3, inspect=True),
+                              {"diff": lambda *a: {"has_diff": False, "error": "diff not available: missing"}})
+        self.assertIn("diff not available: missing", refused)
+        broken = self.drawer(ViewState(focus="tasks", scroll=3, inspect=True), {"diff": lambda *a: 1 / 0})
+        self.assertIn("diff not available here", broken)
+
+    def test_task_drawer_says_liveness_blocks_and_badges(self):
+        snap = trouble_snapshot()
+        items = [n.id for n in view._task_items(view._context(snap, "", "", ViewState()))]
+        text = self.drawer(ViewState(focus="tasks", scroll=items.index("bad"), inspect=True), snap=snap)
+        self.assertIn("Inspect bad", text)
+        self.assertIn("blocks    2 pending steps", text)
+        icy = self.drawer(ViewState(focus="tasks", scroll=items.index("icy"), inspect=True), snap=snap)
+        self.assertIn("stuck mid-stream · idle 6m", icy)
+        self.assertIn("STUCK", icy)
+
+    def test_overview_inspects_the_trouble_step_and_loops_inspect_their_row(self):
+        text = self.drawer(ViewState(inspect=True), RICH)
+        self.assertIn("Inspect n6", text)  # the demo's first trouble step (stalled)
+        self.assertIn("STALLED", text)
+        loops = self.drawer(ViewState(focus="loops", scroll=1, inspect=True), RICH)
+        self.assertIn("Inspect n9", loops)
+        self.assertIn("REFUTED", loops)
+        empty = self.drawer(ViewState(inspect=True), snap=Snapshot(now=NOW, root=None, sessions=[], graphs=[]))
+        self.assertIn("nothing to inspect here", empty)
+        hub_only = Snapshot(now=NOW, roster=[Agent(name="orchestrator", model="Claude Opus 5.5", effort="high", group="hub")],
+                            root=None, sessions=[], graphs=[])
+        self.assertIn("Inspect orchestrator", self.drawer(ViewState(inspect=True), snap=hub_only))
+
+    def test_closed_drawer_is_gone(self):
+        self.assertNotIn("Inspect", self.drawer(ViewState(focus="tasks", scroll=3)))
+
+
+class Stream(unittest.TestCase):
+    def test_stream_combines_actions_and_graph_events_newest_first(self):
+        text = text_of(view.render(demo_snapshot(AT), 120, 44, source="live", hint=FOOTER_HINT,
+                                   state=ViewState(focus="events"), telemetry=RICH))
+        self.assertIn("4 Stream", text)
+        edit = line_with(text, "src/middleware/headers.ts")
+        self.assertRegex(edit, r"\d\d:\d\d:\d\d  ✎ impl-claude\s+edit\s+src/middleware/headers\.ts")
+        self.assertIn("✗ error", line_with(text, "npm test -- middleware"))
+        self.assertIn("declared", text)
+        lines = text.splitlines()
+        self.assertLess(lines.index(edit), lines.index(line_with(text, "escalated")), "actions are newer than the events")
+        self.assertLess(lines.index(line_with(text, "escalated")), lines.index(line_with(text, "declared")))
+
+    def test_overview_live_stream_card_has_the_newest_items(self):
+        text = text_of(view.render(demo_snapshot(AT), 110, 36, source="live", hint=FOOTER_HINT,
+                                   state=ViewState(), telemetry=RICH))
+        self.assertIn("Live Stream", text)
+        card = [line.split("││")[0] for line in text.splitlines()]
+        start = next(i for i, line in enumerate(card) if "Live Stream" in line)
+        self.assertRegex(card[start + 1], r"✎ impl-claude\s+edit\s+src/middleware")  # the newest item first
+        self.assertTrue(any("escalated" in line for line in card[start:]))
+
+    def test_stream_scrolls_by_lines(self):
+        top = text_of(view.render(demo_snapshot(AT), 100, 16, state=ViewState(focus="events")))
+        moved = text_of(view.render(demo_snapshot(AT), 100, 16, state=ViewState(focus="events", scroll=5)))
+        self.assertIn("lines 1–11 of 20", top)
+        self.assertIn("lines 6–16 of 20", moved)
+        self.assertEqual(top.splitlines()[8], moved.splitlines()[3])
 
 
 class Trouble(unittest.TestCase):
-    def test_blocks_lag_quiet_and_stuck_tags(self):
-        for width, focus in ((160, "all"), (100, "all"), (120, "tasks")):
-            text = text_of(view.render(trouble_snapshot(), width, 80 if focus == "tasks" else 40,
-                                       state=ViewState(focus=focus)))
+    def test_blocks_lag_quiet_and_stuck_badges(self):
+        for width, focus in ((160, "all"), (110, "all"), (120, "tasks")):
+            text = text_of(view.render(trouble_snapshot(), width, 40, state=ViewState(focus=focus)))
 
-            def row(node):  # the task row of a node: after its spine (dashboard) or wave (tasks focus)
-                pattern = re.compile(r"(?:[┌├└] |W\d\d  )" + re.escape(node) + r" ")
-                line = next(line for line in text.splitlines() if pattern.search(line))
-                return line[pattern.search(line).start():].split("│")[0]
+            def row(node):
+                line = row_of(text, node)
+                return line.split("╮")[0].split("││")[0]  # the tasks card only, not a card beside it
             with self.subTest(width=width, focus=focus):
                 self.assertIn("blocks 2", row("bad"))
                 self.assertIn("lag 10m", row("wait"))
-                self.assertIn("quiet", row("hush"))
-                self.assertIn("stuck", row("icy"))
+                self.assertIn("QUIET", row("hush"))
+                self.assertIn("STUCK", row("icy"))
+                self.assertIn("STALLED", row("loop"))
                 for clean in ("ok", "end", "aft"):
-                    for tag in ("blocks", "lag ", "stuck", "quiet"):
+                    for tag in ("blocks", "lag ", "STUCK", "QUIET", "STALLED"):
                         self.assertNotIn(tag, row(clean))
 
     def test_a_stuck_session_is_drawn_as_quiet(self):
@@ -306,23 +644,54 @@ class Trouble(unittest.TestCase):
         ctx = view._context(snap, "", "", ViewState(focus="tasks"))
         order = [n.id for n in ctx.trouble]
         self.assertEqual(order, ["held", "bad", "loop", "hush", "icy"])
+        items = [n.id for n in view._task_items(ctx)]
         seen = []
         for jump in range(1, len(order) + 2):
             canvas = view.render(snap, 100, 24, state=ViewState(focus="tasks", jump=jump))
             text = text_of(canvas)
-            title = text.splitlines()[3]
+            title = line_with(text, "trouble ")
             seen.append(title.split("·")[1].strip())
             self.assertIn(f"trouble {(jump - 1) % len(order) + 1}/{len(order)}", title)
-            # the target row is on screen and marked
-            self.assertTrue(any(" ! " in line and seen[-1] in line for line in text.splitlines()[4:-4]), text)
+            # the target row is on screen, marked and selected
+            target = row_of(text, seen[-1])
+            self.assertIn(" ! ", target)
+            self.assertTrue(target.startswith("│┃"), target)
+            self.assertEqual(canvas.scroll, items.index(seen[-1]))
         self.assertEqual(seen, order + order[:1])
 
     def test_bang_without_trouble_says_so(self):
         nodes = [Node(id="ok", type="implement", agent="impl", goal="done", status="passed")]
-        text = frame(snapshot(nodes=nodes), focus="tasks")
         canvas = view.render(snapshot(nodes=nodes), 100, 24, state=ViewState(focus="tasks", jump=1))
-        self.assertIn("no blocked", text_of(canvas).splitlines()[3])
-        self.assertIn("ok", text)
+        self.assertIn("no blocked", text_of(canvas).splitlines()[2])
+        self.assertIn("ok", frame(snapshot(nodes=nodes), focus="tasks"))
+
+
+class Lists(unittest.TestCase):
+    def test_selection_bar_follows_scroll_and_the_window_follows_the_selection(self):
+        snap = demo_snapshot(AT)
+        for scroll in (0, 4, 10):
+            canvas = view.render(snap, 100, 14, state=ViewState(focus="tasks", scroll=scroll))
+            text = text_of(canvas)
+            selected = [line for line in text.splitlines() if line.startswith("│┃")]
+            self.assertEqual(len(selected), 1)
+            self.assertIn(f" n{scroll + 1} ", selected[0])
+            self.assertEqual((canvas.scroll, canvas.last_line), (scroll, 10))
+        clamped = view.render(snap, 100, 14, state=ViewState(focus="tasks", scroll=99))
+        self.assertEqual(clamped.scroll, 10)
+
+    def test_list_tabs_show_a_header_and_every_item(self):
+        for focus, count in (("agents", 15), ("tasks", 11), ("loops", 11)):
+            canvas = view.render(demo_snapshot(AT), 120, 40, state=ViewState(focus=focus))
+            self.assertEqual(canvas.last_line, count - 1)
+            self.assertIn(f"1/{count}", text_of(canvas))
+
+    def test_no_legend_bars_or_smashed_loop_summary_on_the_overview(self):
+        text = text_of(view.render(demo_snapshot(AT), 140, 40, state=ViewState()))
+        for gone in ("3 opens them", "loops 8 ·", "✓ passed  ◎ returned", "not in config"):
+            self.assertNotIn(gone, text)
+        help_text = text_of(view.render(demo_snapshot(AT), 140, 80, state=ViewState(help=True)))
+        for legend in ("not in config", "✓ passed", "STALLED", "Claude", "enter"):
+            self.assertIn(legend, help_text)
 
 
 class Roster(unittest.TestCase):
@@ -338,7 +707,7 @@ class Roster(unittest.TestCase):
         self.assertEqual([a.name for a in ctx.groups["decide"]], ["councillor-luna", "councillor-haiku", "councillor-flash"])
         self.assertEqual([a.name for a in ctx.groups["verify"]], ["verifier"])
         self.assertEqual([a.name for a in ctx.groups["build"]], ["modeler"])
-        text = text_of(view.render(snap, 100, 120, state=ViewState(focus="agents")))
+        text = text_of(view.render(snap, 100, 40, state=ViewState(focus="agents")))
         for name in ("verifier", "modeler", "councillor-haiku", "councillor-luna", "councillor-flash"):
             self.assertIn(name, text)
 
@@ -348,22 +717,24 @@ class Roster(unittest.TestCase):
         ctx = view._context(snapshot(liveness=False, nodes=nodes), "", "", ViewState())
         self.assertEqual([a.name for a in ctx.agents], ["explorer", "alpha", "Zed", "reviewer"])
 
-    def test_roster_legend_lives_in_help(self):
-        snap = demo_snapshot(1795000000.0)
-        self.assertNotIn("not in config", text_of(view.render(snap, 140, 40, state=ViewState())))
-        self.assertIn("not in config", text_of(view.render(snap, 140, 60, state=ViewState(help=True))))
+    def test_overview_lists_busy_agents_first(self):
+        text = text_of(view.render(demo_snapshot(AT), 80, 30, state=ViewState()))
+        lines = [line for line in text.splitlines() if "● busy" in line or "○ idle" in line]
+        states = ["busy" if "● busy" in line else "idle" for line in lines]
+        self.assertEqual(states, sorted(states))  # every busy row before the first idle one
 
 
 class Widths(unittest.TestCase):
     def test_no_crash_or_overflow_at_any_width(self):
-        snaps = {"demo": demo_snapshot(1795000000.0), "trouble": trouble_snapshot(),
+        snaps = {"demo": demo_with_revision(), "trouble": trouble_snapshot(),
                  "empty": Snapshot(now=NOW, root=None, sessions=[], graphs=[])}
-        for width in (40, 56, 79, 80, 140):
-            for height in (14, 24, 40):
+        for width in WIDTHS:
+            for height in (10, 14, 24, 40):
                 for name, snap in snaps.items():
-                    for state in [ViewState(focus=p) for p in PANELS] + [ViewState(help=True),
-                                                                         ViewState(focus="tasks", jump=2)]:
-                        for telemetry in (None, TELEMETRY):
+                    for state in ([ViewState(focus=p) for p in PANELS]
+                                  + [ViewState(help=True), ViewState(focus="tasks", jump=2)]
+                                  + [ViewState(focus=p, scroll=2, inspect=True) for p in ("all", "agents", "tasks", "loops")]):
+                        for telemetry in (None, TELEMETRY, RICH):
                             with self.subTest(width=width, height=height, snap=name, state=state,
                                               telemetry=telemetry is not None):
                                 canvas = view.render(snap, width, height, source="live", hint=FOOTER_HINT,
@@ -372,12 +743,11 @@ class Widths(unittest.TestCase):
                                 self.assertEqual(len(rows), height)
                                 self.assertTrue(all(len(row) <= width for row in rows))
 
-    def test_footer_keeps_q_quit_at_80_columns(self):
-        for state in (ViewState(), ViewState(focus="usage"), ViewState(focus="tasks", jump=1)):
-            rows = view.render(demo_snapshot(1795000000.0), 80, 24, source="live", hint=FOOTER_HINT,
-                               state=state).rows_ansi(color=False)
-            self.assertTrue(rows[-1].endswith("q quit"), rows[-1])
-        self.assertLessEqual(len(FOOTER_HINT), 50)
+    def test_too_small_says_so(self):
+        text = text_of(view.render(demo_snapshot(AT), 39, 20, state=ViewState()))
+        self.assertIn("needs at least 40 × 10", text)
+        text = text_of(view.render(demo_snapshot(AT), 80, 9, state=ViewState()))
+        self.assertIn("needs at least", text)
 
 
 if __name__ == "__main__":

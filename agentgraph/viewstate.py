@@ -9,25 +9,29 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-# "all" is the dashboard. Any other value gives that one panel the whole
-# screen, so everything it holds can be read by scrolling.
+# "all" is the dashboard (the Overview tab). Any other value gives that one panel the whole
+# screen, so everything it holds can be read by scrolling. "events" is drawn as the Stream tab.
 PANELS = ("all", "agents", "tasks", "loops", "events", "issues", "usage")
+# Tabs whose rows are items: there `scroll` is the selected row, and enter inspects it.
+LIST_PANELS = ("agents", "tasks", "loops")
+INSPECT_PANELS = ("all",) + LIST_PANELS
 PAGE = 10  # lines moved by a page key when the caller gives no page size
 
 # The whole keymap: the ? help overlay and the command line epilog.
-KEY_HELP = ("1 agents  2 tasks  3 loops  4 events  5 issues  6 usage  0 dashboard  "
-            "u usage  ! blocker  j/k scroll  ? help  q quit")
+KEY_HELP = ("1 agents  2 tasks  3 loops  4 events (stream)  5 issues  6 usage  0 dashboard  "
+            "u usage  ! blocker  enter inspect  esc back  j/k move  ? help  q quit")
 # The footer hint: short enough (<= 50 columns) that "q quit" survives an 80-column footer.
-FOOTER_HINT = "1-6 panels  u usage  ! blocker  ? help  q quit"
+FOOTER_HINT = "1-6 tabs  u usage  ! jump  ↵ open  ? help  q quit"
 _SCROLL_KEYS = ("j", "down", "k", "up", " ", "pgdn", "b", "pgup", "g", "home", "G", "end")
 
 
 @dataclass(frozen=True)
 class ViewState:
     focus: str = "all"  # one of PANELS
-    scroll: int = 0  # first visible line of the focused panel; the view clamps the top end
+    scroll: int = 0  # first visible line of the focused panel (list tabs: the selected row); the view clamps the top end
     help: bool = False  # show the key help
     jump: int = 0  # presses of ! in a row: the view shows the jump-th trouble node (cycling); 0 is none
+    inspect: bool = False  # the detail drawer for the selected agent, step or loop is open
 
 
 def handle_key(state: ViewState, key: str, page: int = PAGE) -> ViewState:
@@ -48,20 +52,26 @@ def handle_key(state: ViewState, key: str, page: int = PAGE) -> ViewState:
         return replace(state, scroll=0)
     if key in ("G", "end"):
         return replace(state, scroll=10**9)  # the view clamps to the last line
-    if key in ("0", "a", "esc"):
-        return replace(state, focus="all", scroll=0, help=False, jump=0)
+    if key == "enter":
+        if state.help or (state.focus if state.focus in PANELS else "all") not in INSPECT_PANELS:
+            return state
+        return replace(state, inspect=not state.inspect)
+    if key in ("esc", "backspace") and state.inspect:  # the first press closes only the drawer
+        return replace(state, inspect=False)
+    if key in ("0", "a", "esc", "backspace"):
+        return replace(state, focus="all", scroll=0, help=False, jump=0, inspect=False)
     if key in ("1", "2", "3", "4", "5", "6"):
-        return replace(state, focus=PANELS[int(key)], scroll=0, jump=0)
+        return replace(state, focus=PANELS[int(key)], scroll=0, jump=0, inspect=False)
     if key == "u":
-        return replace(state, focus="usage", scroll=0, jump=0)
+        return replace(state, focus="usage", scroll=0, jump=0, inspect=False)
     if key == "!":  # jump_to_blocker: the tasks panel, at the next trouble node
         nxt = state.jump + 1 if state.focus == "tasks" and state.jump else 1
         return replace(state, focus="tasks", scroll=0, help=False, jump=nxt)
     focus = state.focus if state.focus in PANELS else "all"
     if key == "tab":
-        return replace(state, focus=PANELS[(PANELS.index(focus) + 1) % len(PANELS)], scroll=0, jump=0)
+        return replace(state, focus=PANELS[(PANELS.index(focus) + 1) % len(PANELS)], scroll=0, jump=0, inspect=False)
     if key == "shift-tab":
-        return replace(state, focus=PANELS[(PANELS.index(focus) - 1) % len(PANELS)], scroll=0, jump=0)
+        return replace(state, focus=PANELS[(PANELS.index(focus) - 1) % len(PANELS)], scroll=0, jump=0, inspect=False)
     if key == "?":
         return replace(state, help=not state.help)
     return state
@@ -86,13 +96,14 @@ _SEQUENCES = {
     b"\x1b[5~": "pgup", b"\x1b[6~": "pgdn",
     b"\x1b[H": "home", b"\x1b[F": "end", b"\x1b[1~": "home", b"\x1b[4~": "end",
     b"\x1bOH": "home", b"\x1bOF": "end",
-    b"\x1b[Z": "shift-tab",
+    b"\x1b[Z": "shift-tab", b"\x1bOM": "enter",
 }
 
 
 def decode_keys(data: bytes) -> list[str]:
     """Split raw terminal input into key names. Known escape sequences become
     names ("up", "pgdn", ...), a lone ESC becomes "esc", tab becomes "tab",
+    Enter (CR, LF or CR LF) becomes "enter", DEL and Ctrl-H become "backspace",
     Ctrl-C becomes "ctrl-c", and other printable bytes become one-character
     strings. Unknown escape sequences and other control bytes are dropped."""
     keys: list[str] = []
@@ -118,6 +129,14 @@ def decode_keys(data: bytes) -> list[str]:
         i += 1
         if byte == 0x09:
             keys.append("tab")
+        elif byte == 0x0D:
+            keys.append("enter")
+            if i < len(data) and data[i] == 0x0A:  # CR LF is one Enter
+                i += 1
+        elif byte == 0x0A:
+            keys.append("enter")
+        elif byte in (0x7F, 0x08):
+            keys.append("backspace")
         elif byte == 0x03:
             keys.append("ctrl-c")
         elif 0x20 <= byte < 0x7F:
