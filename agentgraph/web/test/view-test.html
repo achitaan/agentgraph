@@ -13898,6 +13898,12 @@
         assert(!scrim.hidden, 'Cmd+K did not open it'); pkKey(input, 'Tab'); assert(document.activeElement === input, 'Tab left the palette');
         pkKey(input, 'Escape'); await sleep(20); assert(scrim.hidden && document.activeElement === back, 'Escape did not close and restore focus');
         assert(root.querySelector('.ag-detail')?.hidden !== false, 'Escape also closed the details');
+        // Ctrl or Cmd+K inside the open palette closes it (and the browser's own Ctrl/Cmd+K never runs), giving focus back.
+        for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+          pkKey(back, 'k', mod); await sleep(20); assert(!scrim.hidden, 'the palette did not reopen');
+          assert(pkKey(input, 'k', mod) === false, 'Ctrl/Cmd+K inside the palette kept its browser default'); await sleep(20);
+          assert(scrim.hidden && document.activeElement === back, 'Ctrl/Cmd+K inside the palette did not close it and restore focus');
+        }
         // A step and an agent jump.
         pkKey(back, 'k', { ctrlKey: true }); await sleep(20); await type('n3'); pkKey(input, 'Enter'); await settled();
         assert(root.querySelector('.ag-step[data-step="n3"][data-highlighted="true"]'), 'a step from the palette did not open');
@@ -13906,6 +13912,17 @@
       }, pkOptions({ actions: { side: async () => ({ ok: true, answer: 'ok' }), setup: async () => ({}), skillfile: async () => ({ text: 'x' }) } }));
     });
 
+    await test('pack v3 palette: mounted without autofocus (the Desktop panel), Ctrl or Cmd+K outside the view neither opens the palette nor takes the host\'s own shortcut', async () => {
+      await using(pkFixture(), async (root) => {
+        const outside = document.createElement('button'); document.body.append(outside);
+        try {
+          for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+            const free = pkKey(outside, 'k', mod); await sleep(30);
+            assert(free === true && root.querySelector('.ag-palette-scrim').hidden, 'a host Ctrl/Cmd+K outside the view was taken or opened the palette');
+          }
+        } finally { outside.remove(); }
+      }, pkOptions());
+    });
     await test('pack v3 palette: it fits at 300, 360, 440 and 1100 px, light and dark, inside the pane (its width at most the pane\'s less 24 px) and never clips', async () => {
       for (const scheme of ['light', 'dark']) for (const width of [300, 360, 440, 1100]) await using(pkFixture(), async (root, app) => {
         await resizeTo(root, width, 640); await settled();
