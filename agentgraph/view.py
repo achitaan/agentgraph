@@ -20,51 +20,51 @@ from .viewstate import KEY_HELP, PANELS, ViewState
 
 Color = tuple[int, int, int]
 
-# --- palette: a dark slate page, one live accent, one hue per concern ----------
-BG: Color = (6, 11, 17)
-PANEL: Color = (10, 19, 28)
-CARD: Color = (16, 31, 42)
-CARD_HOT: Color = (12, 66, 68)
-SPINE: Color = (58, 92, 110)
-RULE: Color = (36, 60, 75)
-INK: Color = (230, 238, 242)
-MUTED: Color = (128, 152, 164)
-FAINT: Color = (66, 92, 106)
-WHITE: Color = (255, 255, 255)
-TEAL: Color = (72, 230, 200)     # running and build work
-BLUE: Color = (118, 192, 255)    # understand, research, wave labels
-PURPLE: Color = (190, 160, 255)  # decide, decisions, events
-GREEN: Color = (130, 232, 160)   # verify, passed
-ORANGE: Color = (255, 184, 98)   # the orchestrator hub
-PINK: Color = (255, 122, 186)    # escalation edges, and nothing else
-RED: Color = (255, 110, 110)     # failed and stalled: alarms only
-AMBER: Color = (255, 214, 110)   # blocked, loop attention, data warnings
-LIME: Color = (200, 242, 120)    # returned: claimed, not yet checked
+# --- palette: the Desktop dark warm theme, five semantic hues and no green or teal -----
+BG: Color = (19, 17, 17)         # #131111
+PANEL: Color = (29, 25, 24)      # #1d1918
+CARD: Color = (38, 33, 31)
+CARD_HOT: Color = (58, 43, 34)
+RULE: Color = (68, 58, 53)       # #443a35
+SPINE: Color = (98, 84, 76)
+FAINT: Color = (128, 116, 110)   # a dim neutral for de-emphasised text, not a hue
+INK: Color = (232, 224, 218)     # #e8e0da primary text, passed
+MUTED: Color = (176, 163, 156)   # #b0a39c secondary, pending, returned
+WORK: Color = (212, 154, 74)     # #d49a4a warm amber: active, working, the hub
+WARN: Color = (205, 178, 124)    # #cdb27c warm sand: waiting, blocked, quiet, attention
+FAIL: Color = (224, 88, 82)      # #e05852 crimson: failed, stalled, error
+HUES = (INK, MUTED, WORK, WARN, FAIL)
+# On a 16-colour terminal each hue keeps its own slot: amber work is yellow, never the red of a failure.
+_ANSI16_FIXED = {INK: 15, MUTED: 7, FAINT: 8, WORK: 3, WARN: 11, FAIL: 1, BG: 0, PANEL: 0}
 
-GROUP_COLOR = {"hub": ORANGE, "understand": BLUE, "decide": PURPLE, "build": TEAL, "verify": GREEN}
+GROUP_COLOR = {"hub": WORK, "understand": MUTED, "decide": INK, "council": INK, "build": WORK, "verify": INK}
 LANE_GROUPS = ("understand", "decide", "build", "verify")
-CANON = ("orchestrator", "explorer", "researcher", "oracle", "oracle-lite", "council",
-         "councillor-fable", "councillor-astra", "councillor-carbon", "impl-openai", "impl-claude",
-         "impl-hard", "designer", "reviewer")
-STATUS_COLOR = {"pending": MUTED, "running": TEAL, "returned": LIME, "passed": GREEN,
-                "failed": RED, "blocked": AMBER}
+# The lane a group outside LANE_GROUPS is drawn in: council seats sit with the other deciders.
+LANE_OF = {"council": "decide", "hub": "decide"}
+STATUS_COLOR = {"pending": MUTED, "running": WORK, "returned": MUTED, "passed": INK,
+                "failed": FAIL, "blocked": WARN}
 STATUS_GLYPH = {"pending": "○", "returned": "◎", "passed": "✓", "failed": "✗", "blocked": "×"}
-VERDICT = {"confirmed": ("CONFIRMED", GREEN), "refuted": ("REFUTED", RED),
-           "unverifiable": ("UNVERIFIABLE", AMBER)}
-EVENT_COLOR = {"declared": MUTED, "dispatched": TEAL, "returned": LIME, "retried": AMBER,
-               "escalated": PINK, "stalled": RED, "blocked": AMBER, "unblocked": GREEN,
-               "joined": BLUE, "changed": PURPLE, "completed": GREEN, "attempt": AMBER,
-               "invalidated": RED, "amended": PURPLE, "discovered": BLUE}
+VERDICT = {"confirmed": ("CONFIRMED", INK), "refuted": ("REFUTED", FAIL),
+           "unverifiable": ("UNVERIFIABLE", WARN)}
+EVENT_COLOR = {"declared": MUTED, "dispatched": WORK, "returned": MUTED, "retried": WARN,
+               "escalated": WARN, "stalled": FAIL, "blocked": WARN, "unblocked": INK,
+               "joined": MUTED, "changed": MUTED, "completed": INK, "attempt": WARN,
+               "invalidated": FAIL, "amended": MUTED, "discovered": MUTED}
 SPINNER = "◐◓◑◒"  # busy agents; these glyphs measure the same width as the rest of the frame
 PACKET_SPEED = 7.0  # cells per second along a route
-LEGEND_TASKS = (("✓ passed  ", GREEN), ("◎ returned  ", LIME), ("▶ running  ", TEAL),
-                ("○ pending  ", MUTED), ("× blocked  ", AMBER), ("✗ failed  ", RED),
-                ("! stalled", RED))
-LEGEND_ROSTER = (("━━ ", ORANGE), ("handoff   ", MUTED), ("┈┈ ", PINK), ("escalation   ", MUTED),
-                 ("● ", WHITE), ("work moving   ", MUTED), ("◐ ", TEAL), ("busy   ", MUTED),
+LEGEND_TASKS = (("✓ passed  ", INK), ("◎ returned  ", MUTED), ("▶ running  ", WORK),
+                ("○ pending  ", MUTED), ("× blocked  ", WARN), ("✗ failed  ", FAIL),
+                ("! stalled", FAIL))
+LEGEND_ROSTER = (("━━ ", WORK), ("handoff   ", MUTED), ("┈┈ ", WARN), ("escalation   ", MUTED),
+                 ("● ", INK), ("work moving   ", MUTED), ("◐ ", WORK), ("busy   ", MUTED),
                  ("* ", MUTED), ("not in config", MUTED))
 FOCUS_TITLE = {"agents": "AGENTS", "tasks": "TASKS", "loops": "LOOPS", "events": "EVENTS",
-               "issues": "ISSUES"}
+               "issues": "ISSUES", "usage": "USAGE"}
+BLOCK_RAMP = "▁▂▃▄▅▆▇█"  # sparkline levels, lowest first
+ASCII_RAMP = ".:=+*#%@"  # the same eight levels for a terminal without UTF-8 (no "-": that is the gap)
+GAP = "—"                # a missing value: never drawn as zero
+STALE_AFTER = 15.0       # seconds without a successful data read before the data counts as stale
+LAG_AFTER = 60.0         # seconds a ready step may wait after its newest dependency finished
 
 # --- box-drawing edges: a cell's glyph is chosen from the arms that meet in it ------
 N, E, S, W = 1, 2, 4, 8
@@ -90,6 +90,7 @@ _ASCII = {
     "⇠": "<", "◇": "o", "◆": "*", "·": ".", "…": "~", "•": "*", "↳": ">",
     "◎": "O", "◓": "o", "◑": "o", "◒": "o", "◜": "(", "◝": ")", "◞": ")", "◟": "(",
     "—": "-", "–": "-", "½": "1",
+    "▁": ".", "▂": ":", "▃": "=", "▄": "+", "▅": "*", "▆": "#", "▇": "%",
 }
 
 
@@ -120,9 +121,83 @@ def _ascii(ch: str) -> str:
     return _ASCII.get(ch, "?")
 
 
-def _sgr(fg: Color, bg: Color, bold: bool) -> str:
-    return (f"\x1b[0;{'1;' if bold else ''}38;2;{fg[0]};{fg[1]};{fg[2]};"
+DEPTHS = ("truecolor", "256", "16")
+_ANSI16 = ((0, 0, 0), (205, 49, 49), (13, 188, 121), (229, 229, 16), (36, 114, 200), (188, 63, 188),
+           (17, 168, 205), (229, 229, 229), (102, 102, 102), (241, 76, 76), (35, 209, 139), (245, 245, 67),
+           (59, 142, 234), (214, 112, 214), (41, 184, 219), (255, 255, 255))  # the usual 16-colour terminal table
+_CUBE = (0, 95, 135, 175, 215, 255)
+
+
+def _near(value: int, steps) -> int:
+    return min(range(len(steps)), key=lambda i: abs(steps[i] - value))
+
+
+def _distance(a: Color, b: Color) -> int:
+    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
+
+
+def _xterm256(c: Color) -> int:
+    """The nearest xterm-256 index: the 6x6x6 cube or the grey ramp, whichever is closer."""
+    r, g, b = (_near(v, _CUBE) for v in c)
+    cube = (_CUBE[r], _CUBE[g], _CUBE[b])
+    grey_index = max(0, min(23, round((sum(c) / 3 - 8) / 10)))
+    grey = (8 + 10 * grey_index,) * 3
+    if _distance(c, grey) < _distance(c, cube):
+        return 232 + grey_index
+    return 16 + 36 * r + 6 * g + b
+
+
+_ANSI16_WARM = (0, 1, 3, 7, 8, 9, 11, 15)  # black, red, yellow, white and greys: never green, cyan, blue or magenta
+
+
+def _ansi16(c: Color) -> int:
+    fixed = _ANSI16_FIXED.get(tuple(c))
+    if fixed is not None:
+        return fixed
+    return min(_ANSI16_WARM, key=lambda i: _distance(c, _ANSI16[i]))
+
+
+def _sgr(fg: Color, bg: Color, bold: bool, depth: str = "truecolor") -> str:
+    weight = "1;" if bold else ""
+    if depth == "256":
+        return f"\x1b[0;{weight}38;5;{_xterm256(fg)};48;5;{_xterm256(bg)}m"
+    if depth == "16":
+        f, b = _ansi16(fg), _ansi16(bg)
+        fcode = 30 + f if f < 8 else 90 + f - 8
+        bcode = 40 + b if b < 8 else 100 + b - 8
+        return f"\x1b[0;{weight}{fcode};{bcode}m"
+    return (f"\x1b[0;{weight}38;2;{fg[0]};{fg[1]};{fg[2]};"
             f"48;2;{bg[0]};{bg[1]};{bg[2]}m")
+
+
+def color_depth(environ) -> str:
+    """Truecolor when COLORTERM says so, else 256 colours when TERM says so, else the 16 ANSI colours."""
+    colorterm = str(environ.get("COLORTERM", "")).lower()
+    if "truecolor" in colorterm or "24bit" in colorterm:
+        return "truecolor"
+    term = str(environ.get("TERM", "")).lower()
+    return "256" if "256" in term else "16"
+
+
+def sparkline(values, ascii: bool = False) -> str:
+    """One cell per value, scaled to the largest. A missing value (None, not a number) is a gap,
+    never a zero."""
+    ramp = ASCII_RAMP if ascii else BLOCK_RAMP
+    numbers = []
+    for value in _seq(values):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            numbers.append(None)
+        else:
+            numbers.append(max(0.0, float(value)))
+    present = [v for v in numbers if v is not None]
+    top = max(present) if present else 0.0
+    out = []
+    for v in numbers:
+        if v is None:
+            out.append("-" if ascii else GAP)
+        else:
+            out.append(ramp[round(v / top * (len(ramp) - 1)) if top > 0 else 0])
+    return "".join(out)
 
 
 def mix(a: Color, b: Color, t: float) -> Color:
@@ -271,7 +346,7 @@ def _bar(done, total, width: int):
     if total <= 0:
         return [("—", FAINT)]
     filled = round(width * min(done, total) / total)
-    return [("█" * filled, TEAL), ("░" * (width - filled), FAINT)]
+    return [("█" * filled, WORK), ("░" * (width - filled), FAINT)]
 
 
 # --- segments: (text, fg[, bold[, inverse]]) drawn left to right -----------------------
@@ -366,6 +441,7 @@ class Canvas:
         self.clip = (0, 0, self.width, self.height)
         self.last_line = 0
         self.page = 0
+        self.scroll = 0  # the scroll a focused panel was drawn at (the `!` jump moves it)
 
     # regions and raw cells -------------------------------------------------------
     def region(self, x: int, y: int, w: int, h: int) -> None:
@@ -501,10 +577,12 @@ class Canvas:
                 tx, ty = path[(head - trail) % n]
                 self.packet(tx, ty, mix(colour, BG, fade), glyph, False)
             hx, hy = path[head]
-            self.packet(hx, hy, mix(colour, WHITE, 0.45), "●", True)
+            self.packet(hx, hy, mix(colour, INK, 0.45), "●", True)
 
     # output ------------------------------------------------------------------------------
-    def rows_ansi(self, color: bool = True) -> list[str]:
+    def rows_ansi(self, color: bool = True, depth: str = "truecolor") -> list[str]:
+        """The rows as terminal text: coloured at `depth` (truecolor, 256 or 16), or plain ASCII."""
+        depth = depth if depth in DEPTHS else "truecolor"
         out = []
         for row in self.rows:
             parts, last = [], None
@@ -512,7 +590,7 @@ class Canvas:
                 if color:
                     key = (cell.fg, cell.bg, cell.bold)
                     if key != last:
-                        parts.append(_sgr(cell.fg, cell.bg, cell.bold))
+                        parts.append(_sgr(cell.fg, cell.bg, cell.bold, depth))
                         last = key
                     parts.append(cell.ch)
                 else:
@@ -584,6 +662,8 @@ class _N:
     # _context, never stored in the graph; None draws a running node as it always was.
     liveness: str | None = None
     idle: float | None = None   # seconds the session has been idle, when quiet and known
+    finished: float | None = None  # when the step finished, if recorded
+    stuck: bool = False         # its busy session is stuck mid-stream (sources.stuck_since): drawn as quiet
 
 
 @dataclass
@@ -677,7 +757,8 @@ def _node(raw, index: int) -> _N:
               changed=[_s(p) for p in _seq(getattr(raw, "changed_paths", None))],
               failure=_s(getattr(raw, "failure_kind", "")),
               stalled=bool(getattr(raw, "stalled", False)),
-              verdict=_s(getattr(raw, "verdict", "")))
+              verdict=_s(getattr(raw, "verdict", "")),
+              finished=_time_or_none(getattr(raw, "finished", None)))
 
 
 def _event(raw) -> _E:
@@ -834,12 +915,14 @@ def _derive_graph(graph) -> _G:
 
 # --- the roster: only what the configuration, the sessions or the graph names -----------
 
-_GROUP_RANK = {"understand": 0, "decide": 1, "build": 2, "verify": 3}
+_GROUP_RANK = {name: rank for rank, name in enumerate(GROUPS)}
 
 
-def _canon_key(agent: _A):
-    index = CANON.index(agent.name) if agent.name in CANON else len(CANON)
-    return (_GROUP_RANK.get(agent.group, 9), index, agent.name)
+def _roster_key(agent: _A, order: dict):
+    """Display order: the configured roster's own order, then group order, then the casefolded name.
+    No agent name is built in: verifier, modeler and any council seat sort by the same rule."""
+    return (order.get(agent.name, len(order)), _GROUP_RANK.get(agent.group, len(GROUPS)),
+            agent.name.casefold(), agent.name)
 
 
 def _roster(snap: Snapshot, graph, sessions: list, root):
@@ -849,6 +932,7 @@ def _roster(snap: Snapshot, graph, sessions: list, root):
     none."""
     agents: dict[str, _A] = {}
     config: dict[str, dict] = {}
+    order: dict[str, int] = {}  # configured roster order
 
     def get(name: str) -> _A:
         if name not in agents:
@@ -860,6 +944,7 @@ def _roster(snap: Snapshot, graph, sessions: list, root):
         if not name:
             continue
         a = get(name)
+        order.setdefault(name, len(order))
         a.configured = True
         a.sources.add("config")
         group = _flat(getattr(raw, "group", ""))
@@ -898,10 +983,10 @@ def _roster(snap: Snapshot, graph, sessions: list, root):
         if not config.get(owner.name, {}).get("effort") and s.effort:
             owner.effort = s.effort
     others = [a for a in agents.values() if a is not hub and a.sources]
+    others.sort(key=lambda a: _roster_key(a, order))  # sorted by the agent's own group, before lane folding
     for a in others:
         if a.group not in LANE_GROUPS:
-            a.group = "decide" if a.group == "hub" else "build"
-    others.sort(key=_canon_key)
+            a.group = LANE_OF.get(a.group, "build")
     groups = {g: [a for a in others if a.group == g] for g in LANE_GROUPS}
     return hub, groups, others
 
@@ -921,6 +1006,19 @@ class _Ctx:
     root: object             # _S or None: decided by snapshot.root alone
     running: int             # busy sessions, root included
     warnings: list
+    telemetry: dict = None   # the optional envelope from the CLI; None draws every telemetry field as a dash
+    ascii: bool = False      # sparklines use the ASCII ramp
+    blocks: dict = None      # node id -> pending steps it holds up, transitively
+    lag: dict = None         # node id -> seconds a ready pending step has waited
+    trouble: list = None     # nodes for `!`: blocked, then failed or stalled, then quiet, orphan or stuck
+    held: int | None = None  # unique steps that are blocked or held up; None without a graph
+    strip_shown: bool = False  # the header drew the status strip, so the checks need not
+
+    def __post_init__(self):
+        self.telemetry = self.telemetry if isinstance(self.telemetry, dict) else {}
+        self.blocks = {} if self.blocks is None else self.blocks
+        self.lag = {} if self.lag is None else self.lag
+        self.trouble = [] if self.trouble is None else self.trouble
 
 
 def _apply_liveness(graph, raw, snap: Snapshot, now: float) -> None:
@@ -929,29 +1027,97 @@ def _apply_liveness(graph, raw, snap: Snapshot, now: float) -> None:
     if graph is None:
         return
     for n in graph.nodes:
-        n.liveness, n.idle = None, None
+        n.liveness, n.idle, n.stuck = None, None, False
     try:
         known = getattr(snap, "known", None)
         if known is None:  # a snapshot made without the whole database: the sessions it lists
             listed = ([snap.root] if snap.root is not None else []) + [r for r in _seq(snap.sessions) if r is not None]
             known = {r.id: r for r in listed if isinstance(getattr(r, "id", None), str)} or None
-        found = graph_liveness(raw, known)
+        found = dict(graph_liveness(raw, known))
+        # A busy session stuck mid-stream (sources.stuck_since) is quiet since its last change, as on the Desktop.
+        for node in _seq(getattr(raw, "nodes", None)):
+            sid = getattr(node, "session", None)
+            session = known.get(sid) if known is not None and isinstance(sid, str) else None
+            since = getattr(session, "stuck_since", None) if session is not None and getattr(session, "busy", False) else None
+            node_id = getattr(node, "id", None)
+            state = found.get(node_id, (None, None))[0]
+            if (getattr(node, "status", None) == "running" and state == "live"
+                    and isinstance(since, (int, float)) and not isinstance(since, bool)):
+                found[node_id] = ("quiet", float(since), True)
     except Exception:  # loose or partial data: draw as before
         return
     by_id = {}
     for n in graph.nodes:
         by_id.setdefault(n.id, n)
-    for node_id, (state, since) in found.items():
+    for node_id, found_state in found.items():
+        state, since = found_state[0], found_state[1]
         n = by_id.get(_s(node_id))
         if n is None or state is None:
             continue
         n.liveness = state
+        n.stuck = len(found_state) > 2
         if state == "quiet":
             moment = _time_or_none(since)
             n.idle = max(0.0, now - moment) if moment is not None else None
 
 
-def _context(snap: Snapshot, source: str, hint: str, state: ViewState) -> _Ctx:
+def _troubled(n: _N) -> bool:
+    """A step that holds up the work after it: failed, blocked, stalled, quiet, orphan or stuck."""
+    return (n.status in ("failed", "blocked") or n.stalled or n.stuck
+            or (n.status == "running" and n.liveness in ("quiet", "orphan")))
+
+
+def _trouble_rank(n: _N):
+    if n.status == "blocked":
+        return 0
+    if n.status == "failed" or n.stalled:
+        return 1
+    if n.stuck or (n.status == "running" and n.liveness in ("quiet", "orphan")):
+        return 2
+    return None
+
+
+def _analyse(graph, now: float):
+    """(blocks, lag, trouble, held) for one frame: who holds up whom, which ready steps wait, and the `!` order."""
+    if graph is None:
+        return {}, {}, [], None
+    dependents: dict = {}
+    for n in graph.nodes:
+        for d in n.deps:
+            dependents.setdefault(d, []).append(n)
+    blocks, held = {}, {n.id for n in graph.nodes if n.status == "blocked"}
+    for n in graph.flat:
+        if not _troubled(n):
+            continue
+        seen, stack, pending = {id(n)}, list(dependents.get(n.id, [])), set()
+        while stack:
+            m = stack.pop()
+            if id(m) in seen:
+                continue
+            seen.add(id(m))
+            if m.status == "pending":
+                pending.add(m.id)
+            stack.extend(dependents.get(m.id, []))
+        if pending:
+            blocks[n.id] = len(pending)
+            held |= pending
+    lag = {}
+    for n in graph.flat:
+        if n.status != "pending" or not n.deps:
+            continue
+        deps = [graph.by_id.get(d) for d in n.deps]
+        if any(d is None or d.status != "passed" for d in deps):
+            continue
+        times = [d.finished for d in deps if d.finished is not None]
+        if times and now - max(times) > LAG_AFTER:
+            lag[n.id] = now - max(times)
+    ranked = [(rank, i, n) for i, n in enumerate(graph.flat) if (rank := _trouble_rank(n)) is not None]
+    trouble = [n for _, _, n in sorted(ranked, key=lambda item: (item[0], item[1]))]
+    return blocks, lag, trouble, len(held)
+
+
+def _context(snap: Snapshot, source: str, hint: str, state: ViewState, telemetry=None,
+             ascii: bool = False) -> _Ctx:
     root = _session(snap.root, root=True) if snap.root is not None else None
     children = []
     for raw in _seq(snap.sessions):
@@ -967,10 +1133,12 @@ def _context(snap: Snapshot, source: str, hint: str, state: ViewState) -> _Ctx:
     hub, groups, others = _roster(snap, graph, sessions, root)
     now = _clock(snap.now)
     _apply_liveness(graph, first, snap, now)
+    blocks, lag, trouble, held = _analyse(graph, now)
     return _Ctx(snap=snap, now=now, source=_s(source), hint=_s(hint), state=state,
                 graph=graph, hub=hub, groups=groups, agents=others, sessions=sessions,
                 root=root, running=sum(1 for s in sessions if s.busy),
-                warnings=[_flat(w) for w in _seq(snap.warnings) if _flat(w)])
+                warnings=[_flat(w) for w in _seq(snap.warnings) if _flat(w)],
+                telemetry=telemetry, ascii=bool(ascii), blocks=blocks, lag=lag, trouble=trouble, held=held)
 
 
 def _has_hub(ctx: _Ctx) -> bool:
@@ -991,7 +1159,7 @@ def _known_escalations(ctx: _Ctx):
 def _no_roster(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int) -> bool:
     if _agent_count(ctx):
         return False
-    c.box(x, y, w, h, "AGENT GRAPH", TEAL, PANEL, right="0 agents")
+    c.box(x, y, w, h, "AGENT GRAPH", WORK, PANEL, right="0 agents")
     c.region(x + 1, y + 1, w - 2, h - 2)
     c.put(x + 2, y + 1, "No roster available", MUTED, PANEL, True)
     if h > 4:
@@ -1061,20 +1229,20 @@ def _alarm(n: _N) -> bool:
 
 def _try_colour(n: _N) -> Color:
     if _alarm(n):
-        return RED
+        return FAIL
     if n.status == "blocked":
-        return AMBER
+        return WARN
     if n.attempts > 1 and n.status != "passed":
-        return AMBER
+        return WARN
     return MUTED
 
 
 def _value_colour(n: _N) -> Color:
     if _alarm(n):
-        return RED
+        return FAIL
     if _unconfirmed(n):
         return MUTED
-    return {"passed": GREEN, "returned": LIME, "blocked": AMBER, "running": INK}.get(n.status, MUTED)
+    return {"passed": INK, "returned": MUTED, "blocked": WARN, "running": INK}.get(n.status, MUTED)
 
 
 def _goal_colour(n: _N) -> Color:
@@ -1085,9 +1253,9 @@ def _goal_colour(n: _N) -> Color:
 
 def _row_bg(n: _N, now: float):
     if _alarm(n):
-        return mix(PANEL, RED, 0.16)
+        return mix(PANEL, FAIL, 0.16)
     if _moves(n):
-        return mix(PANEL, TEAL, 0.05 + 0.05 * _pulse(now))
+        return mix(PANEL, WORK, 0.05 + 0.05 * _pulse(now))
     return None
 
 
@@ -1101,19 +1269,19 @@ def _tier_segs(n: _N):
     segs = [(f"  {'tiers':<{_LABEL_W}}", FAINT)]
     for i, tier in enumerate(n.tiers):
         if i:
-            segs.append((" ⇢ ", PINK, True))
+            segs.append((" ⇢ ", WARN, True))
         segs.append((tier, INK))
     if len(n.tiers) > 1:
-        segs.append(("  escalated", PINK, True))
+        segs.append(("  escalated", WARN, True))
     return segs
 
 
 def _flags_segs(n: _N):
     segs = [(f"  {'flags':<{_LABEL_W}}", FAINT)]
     if n.stalled:
-        segs += [(" STALLED ", RED, True, True), ("  ", MUTED)]
+        segs += [(" STALLED ", FAIL, True, True), ("  ", MUTED)]
     if n.failure:
-        segs += [(f"{n.failure} failure  ", RED)]
+        segs += [(f"{n.failure} failure  ", FAIL)]
     if n.verdict:
         name, colour = _verdict(n)
         segs += [(f"verdict {name.lower()}", colour)]
@@ -1142,7 +1310,7 @@ def _loop_header(n: _N, now: float):
     segs = [("▍ ", colour, True), (f"{n.id}  ", INK, True),
             (f"{_glyph(n, now)} {_state_text(n)}", colour, True)]
     if n.stalled:
-        segs.append(("  STALLED ", RED, True, True))
+        segs.append(("  STALLED ", FAIL, True, True))
     segs.append((f"  {n.type} · {n.agent or '—'}", MUTED))
     if n.attempts:
         segs.append((f"  try {n.attempts}", _try_colour(n)))
@@ -1164,9 +1332,9 @@ def _loop_fields(n: _N, width: int, show_empty: bool):
     rows += _label_rows("latest", n.evidence or "waiting for evidence", _value_colour(n), width)
     if n.stalled or show_empty:
         rows += _label_rows("stalled", "yes: attempts repeat without new evidence" if n.stalled else "no",
-                            RED if n.stalled else MUTED, width)
+                            FAIL if n.stalled else MUTED, width)
     if n.failure or show_empty:
-        rows += _label_rows("failure", n.failure or "—", RED if n.failure else MUTED, width)
+        rows += _label_rows("failure", n.failure or "—", FAIL if n.failure else MUTED, width)
     if n.verdict or show_empty:
         name, colour = _verdict(n) if n.verdict else ("—", MUTED)
         rows += _label_rows("verdict", name, colour, width)
@@ -1273,7 +1441,7 @@ def _chip(c: Canvas, x: int, y: int, w: int, a: _A, ctx: _Ctx, colour: Color, ro
     p = _pulse(ctx.now)
     bg = mix(CARD, CARD_HOT, 0.4 + 0.6 * p) if a.busy else CARD
     c.fill(x, y, w, rows, bg, content=True)
-    bar = mix(TEAL, WHITE, 0.45 * p) if a.busy else mix(colour, CARD, 0.45)
+    bar = mix(WORK, INK, 0.45 * p) if a.busy else mix(colour, CARD, 0.45)
     for k in range(rows):
         c.put(x, y + k, "▌", bar, bg)
     state = _chip_state(a, ctx, w, rows)
@@ -1284,9 +1452,9 @@ def _chip(c: Canvas, x: int, y: int, w: int, a: _A, ctx: _Ctx, colour: Color, ro
     base = _short(f"{a.name}{pool}{unlisted}", room - len(mark))
     c.put(x + 2, y, base, INK, bg, True)
     if mark:
-        c.put(x + 2 + len(base), y, mark, PINK, bg, True)
+        c.put(x + 2 + len(base), y, mark, WARN, bg, True)
     name_end = x + 2 + len(base) + len(mark)
-    c.put(x + w - len(state) - 1, y, state, TEAL if a.busy else FAINT, bg, bool(a.busy))
+    c.put(x + w - len(state) - 1, y, state, WORK if a.busy else FAINT, bg, bool(a.busy))
     model = _s(a.model) or "model not reported"
     effort = _short(a.effort, max(0, w // 3)) if a.effort else ""
     if rows > 1:
@@ -1309,8 +1477,8 @@ def _hub_box(c: Canvas, x: int, y: int, w: int, ctx: _Ctx) -> None:
     hub = ctx.hub
     busy = hub.busy
     p = _pulse(ctx.now)
-    frame = mix(ORANGE, WHITE, 0.35 * p) if busy else mix(ORANGE, BG, 0.2)
-    bg = mix(PANEL, ORANGE, 0.08 + 0.07 * p) if busy else PANEL
+    frame = mix(WORK, INK, 0.35 * p) if busy else mix(WORK, BG, 0.2)
+    bg = mix(PANEL, WORK, 0.08 + 0.07 * p) if busy else PANEL
     c.fill(x + 1, y + 1, w - 2, 3, bg, content=True)
     for xx in range(x + 1, x + w - 1):
         c._set(xx, y, "━", frame, bg)
@@ -1324,7 +1492,7 @@ def _hub_box(c: Canvas, x: int, y: int, w: int, ctx: _Ctx) -> None:
     c._set(x + w - 1, y + 4, "┛", frame, bg)
     c._set(x + w - 1, y + 2, "┫", frame, bg)  # the bus leaves from this row
     title = ("ORCHESTRATOR" if hub.name == "orchestrator" else hub.name.upper()) if _has_hub(ctx) else "ROOT NOT SELECTED"
-    c.put(x + 2, y + 1, _short(f"◈ {title}", w - 4), ORANGE, bg, True)
+    c.put(x + 2, y + 1, _short(f"◈ {title}", w - 4), WORK, bg, True)
     if ctx.root is None:  # decided by snapshot.root, not by the model field
         c.put(x + 2, y + 2, "no root session", MUTED, bg)
     else:
@@ -1333,7 +1501,7 @@ def _hub_box(c: Canvas, x: int, y: int, w: int, ctx: _Ctx) -> None:
     effort = f"{hub.effort} · " if hub.effort else ""
     spin = SPINNER[int(ctx.now * 10) % len(SPINNER)]
     state = f"{spin} {busy} working" if busy else "○ idle"
-    c.put(x + 2, y + 3, _short(effort + state, w - 4), TEAL if busy else FAINT, bg, bool(busy))
+    c.put(x + 2, y + 3, _short(effort + state, w - 4), WORK if busy else FAINT, bg, bool(busy))
 
 
 def _member_path(bus_from: int, stem: int, col: int, by: int, top: int):
@@ -1350,7 +1518,7 @@ def _roster_graph(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int) -> Non
     show is animated."""
     if _no_roster(c, ctx, x0, y0, w, h):
         return
-    c.box(x0, y0, w, h, "AGENT GRAPH  ·  live roster", TEAL, PANEL,
+    c.box(x0, y0, w, h, "AGENT GRAPH  ·  live roster", WORK, PANEL,
           right=f"{_agent_count(ctx)} agents · {ctx.running} sessions running")
     c.region(x0 + 1, y0 + 1, w - 2, h - 2)
     ix, iy = x0 + 2, y0 + 1
@@ -1367,8 +1535,8 @@ def _roster_graph(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int) -> Non
     _hub_box(c, ix, iy, hub_w, ctx)
     bus_from = ix + hub_w
     for xx in range(bus_from, stems[-1]):
-        c.edge(xx, by, E | W, ORANGE, "bus")
-    c.edge(stems[-1], by, W, ORANGE, "bus")
+        c.edge(xx, by, E | W, WORK, "bus")
+    c.edge(stems[-1], by, W, WORK, "bus")
     cards: dict[str, tuple[int, int]] = {}
     shown_by_group: dict[str, list] = {}
     for j, grp in enumerate(LANE_GROUPS):
@@ -1421,18 +1589,17 @@ def _roster_graph(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int) -> Non
         routes.append((("impl-hard", "oracle"),
                        [(cols[2] - 1, hard + 1), (vd, hard + 1), (vd, oracle + 1), (wa, oracle + 1)]))
     for _pair, points in routes:
-        c.route(points, PINK, "esc")
+        c.route(points, WARN, "esc")
     for _pair, points in routes:
-        c.arrows[points[-1]] = ("◂", PINK)
+        c.arrows[points[-1]] = ("◂", WARN)
     c.flush_edges()
 
     key_y = iy + 6
     escalation = _known_escalations(ctx)
     if escalation:
-        c.put(ix + 1, key_y, "ESCALATION", PINK, PANEL, True)
+        c.put(ix + 1, key_y, "ESCALATION", WARN, PANEL, True)
     for k, (src, dst) in enumerate(escalation):
-        _draw_segments(c, ix + 1, key_y + 1 + k, [(src, INK), (" → ", PINK, True), (dst, INK)], PANEL)
-    c.border_text(x0 + 2, y0 + h - 1, _clip_segments(LEGEND_ROSTER, w - 6), PANEL)
+        _draw_segments(c, ix + 1, key_y + 1 + k, [(src, INK), (" → ", WARN, True), (dst, INK)], PANEL)
 
     # Motion: packets travel from the hub to every busy card. A route is animated only
     # when some node's tiers show that handoff in this graph.
@@ -1448,7 +1615,7 @@ def _roster_graph(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int) -> Non
     busy_agents = {a.name for a in [ctx.hub, *ctx.agents] if a.busy}
     for pair, points in routes:
         if pair in handoffs and busy_agents.intersection(pair):
-            c.packets_along(polyline(points)[:-1], t, PINK, 1)
+            c.packets_along(polyline(points)[:-1], t, WARN, 1)
 
 
 def _lane_plan(ctx: _Ctx, area: int, style: str):
@@ -1497,7 +1664,7 @@ def _arrow_text(c: Canvas, x: int, y: int, text: str) -> None:
     cursor = x
     for i, part in enumerate(text.split("→")):
         if i:
-            c.put(cursor, y, "→", PINK, PANEL, True)
+            c.put(cursor, y, "→", WARN, PANEL, True)
             cursor += 1
         c.put(cursor, y, part, INK, PANEL)
         cursor += len(part)
@@ -1507,7 +1674,7 @@ def _roster_lanes(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int, style:
     """Hub line, then one lane per group with its agents as cards, joined by a spine."""
     if _no_roster(c, ctx, x0, y0, w, h):
         return
-    c.box(x0, y0, w, h, "AGENT GRAPH  ·  live roster", TEAL, PANEL,
+    c.box(x0, y0, w, h, "AGENT GRAPH  ·  live roster", WORK, PANEL,
           right=f"{_agent_count(ctx)} agents · {ctx.running} sessions running")
     c.region(x0 + 1, y0 + 1, w - 2, h - 2)
     ix, iy = x0 + 2, y0 + 1
@@ -1519,7 +1686,7 @@ def _roster_lanes(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int, style:
     state = f"{spin} {hub.busy} working" if hub.busy else "○ idle"
     title = ("ORCHESTRATOR" if hub.name == "orchestrator" else hub.name.upper()) if _has_hub(ctx) else "ROOT NOT SELECTED"
     title = _short(title, max(0, right - ix - len(state) - 7))
-    c.put(ix + 3, iy, f"◈ {title}", ORANGE, PANEL, True)
+    c.put(ix + 3, iy, f"◈ {title}", WORK, PANEL, True)
     if ctx.root is None:
         model, model_colour = "no root session", MUTED
     else:
@@ -1527,10 +1694,10 @@ def _roster_lanes(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int, style:
         model_colour = INK if hub.model else MUTED
     model_x = ix + 3 + len(f"◈ {title}") + 2
     c.put(model_x, iy, _short(model, right - len(state) - model_x - 1), model_colour, PANEL)
-    c.put(right - len(state) + 1, iy, state, TEAL if hub.busy else FAINT, PANEL, bool(hub.busy))
+    c.put(right - len(state) + 1, iy, state, WORK if hub.busy else FAINT, PANEL, bool(hub.busy))
 
     spine = ix + 1
-    c.edge(spine, iy, S, ORANGE, "bus")
+    c.edge(spine, iy, S, WORK, "bus")
     row = iy + 1
     heads = []
     for grp, members, lines, per_row, chip_w, rows in _lane_plan(ctx, area, style):
@@ -1547,7 +1714,7 @@ def _roster_lanes(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int, style:
         row += lines
     last = heads[-1][0]
     for yy in range(iy + 1, last):
-        c.edge(spine, yy, N | S, ORANGE, "bus")
+        c.edge(spine, yy, N | S, WORK, "bus")
     for r, colour in heads:
         c.edge(spine, r, N | E | (S if r != last else 0), colour, "bus")
         c.edge(spine + 1, r, E | W, colour, "stem")
@@ -1556,10 +1723,9 @@ def _roster_lanes(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int, style:
 
     if style != "text" and _known_escalations(ctx):
         esc_y = row + 1
-        c.put(ix + 3, esc_y, "ESCALATION", PINK, PANEL, True)
+        c.put(ix + 3, esc_y, "ESCALATION", WARN, PANEL, True)
         for n, line in enumerate(_escalation_lines(ctx, area)):
             _arrow_text(c, chip_x, esc_y + n, line)
-    c.border_text(x0 + 2, y0 + h - 1, _clip_segments(LEGEND_ROSTER, w - 6), PANEL)
 
 
 def _roster_summary(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int) -> None:
@@ -1567,7 +1733,7 @@ def _roster_summary(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int) -> N
     fit is counted, never silently dropped."""
     if _no_roster(c, ctx, x0, y0, w, h):
         return
-    c.box(x0, y0, w, h, "AGENT GRAPH  ·  live roster", TEAL, PANEL,
+    c.box(x0, y0, w, h, "AGENT GRAPH  ·  live roster", WORK, PANEL,
           right=f"{_agent_count(ctx)} agents · {ctx.running} sessions running")
     c.region(x0 + 1, y0 + 1, w - 2, h - 2)
     inner = w - 4
@@ -1575,8 +1741,8 @@ def _roster_summary(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int) -> N
     state = f"{hub.busy} working" if hub.busy else "idle"
     model = "no root session" if ctx.root is None else (hub.model or "model not reported")
     title = ctx.hub.name.upper() if _has_hub(ctx) else "ROOT NOT SELECTED"
-    lines = [[(_short(f"◈ {title}  ", inner // 2), ORANGE, True), (_short(model, inner - 24), MUTED),
-              (f"  ·  {state}", TEAL if hub.busy else FAINT)]]
+    lines = [[(_short(f"◈ {title}  ", inner // 2), WORK, True), (_short(model, inner - 24), MUTED),
+              (f"  ·  {state}", WORK if hub.busy else FAINT)]]
     for grp in LANE_GROUPS:
         members = ctx.groups[grp]
         if not members:
@@ -1590,7 +1756,7 @@ def _roster_summary(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int) -> N
             if used + len(piece) > inner - 8:
                 segs.append((f" +{len(members) - i} more", MUTED))
                 break
-            segs.append((piece, TEAL if a.busy else INK, bool(a.busy)))
+            segs.append((piece, WORK if a.busy else INK, bool(a.busy)))
             used += len(piece)
         lines.append(segs)
     budget = h - 2
@@ -1600,7 +1766,6 @@ def _roster_summary(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int) -> N
         lines = lines[: max(0, budget - 1)] + [[(more, MUTED)]]
     for i, segs in enumerate(lines[:budget]):
         _write_segments(c, x0 + 2, y0 + 1 + i, segs, inner)
-    c.border_text(x0 + 2, y0 + h - 1, _clip_segments(LEGEND_ROSTER, w - 6), PANEL)
 
 
 # --- the task graph -------------------------------------------------------------------
@@ -1615,11 +1780,11 @@ def _task_head(ctx: _Ctx, n: _N, width: int, goal: bool):
     word = _state_text(n, short=narrow)
     if word != _label(n):  # an unconfirmed state keeps its whole sentence; only this card's columns shift
         status_w = max(status_w, len(word))
-    segs = [(_fit(n.id, id_w), RED if _alarm(n) else INK, True),
+    segs = [(_fit(n.id, id_w), FAIL if _alarm(n) else INK, True),
             (f"{_glyph(n, ctx.now)} ", colour, True),
             (_fit(word, status_w), colour, True)]
     if n.stalled:
-        segs += [(" STALLED ", RED, True, True), (" ", MUTED)]
+        segs += [(" STALLED ", FAIL, True, True), (" ", MUTED)]
     segs += [(" " + _fit(n.type, type_w) + " ", MUTED),
              (_fit(n.agent or "—", agent_w) + " ", INK)]
     if n.attempts:
@@ -1628,7 +1793,8 @@ def _task_head(ctx: _Ctx, n: _N, width: int, goal: bool):
         name, vcolour = _verdict(n)
         segs.append((f"◆ {name} ", vcolour))
     elif n.type == "human" and n.status != "passed":
-        segs.append(("◇ needs you ", PURPLE))
+        segs.append(("◇ needs you ", WARN))
+    segs += _node_tags(ctx, n)
     room = width - sum(len(seg[0]) for seg in segs)
     if goal:  # the one-line card: dependencies, then as much of the goal as fits
         if n.deps and room > 22:
@@ -1651,10 +1817,10 @@ def _loop_task_rows(n: _N, width: int):
     if n.tiers:
         for i, tier in enumerate(n.tiers):
             if i:
-                first.append((" ⇢ ", PINK, True))
+                first.append((" ⇢ ", WARN, True))
             first.append((tier, INK))
         if len(n.tiers) > 1:
-            first.append(("  escalated", PINK, True))
+            first.append(("  escalated", WARN, True))
         first.append(("  ", MUTED))
     if n.done_when:
         first += [("done ", FAINT), (n.done_when, MUTED)]
@@ -1666,9 +1832,9 @@ def _loop_task_rows(n: _N, width: int):
     if n.stalled or n.failure or n.verdict or n.outputs or n.changed:
         third = [("↳ ", MUTED, True)]
         if n.stalled:
-            third += [(" STALLED ", RED, True, True), ("  ", MUTED)]
+            third += [(" STALLED ", FAIL, True, True), ("  ", MUTED)]
         if n.failure:
-            third.append((f"{n.failure} failure  ", RED))
+            third.append((f"{n.failure} failure  ", FAIL))
         if n.verdict:
             name, vcolour = _verdict(n)
             third.append((f"verdict {name.lower()}  ", vcolour))
@@ -1716,7 +1882,7 @@ def _loops_summary(g: _G, width: int):
         segs.append((f"{n.id} ", INK, True))
         segs.append((_state_text(n), _status_colour(n)))
         if n.stalled:
-            segs.append((" STALLED", RED, True))
+            segs.append((" STALLED", FAIL, True))
         if n.attempts:
             segs.append((f" try {n.attempts}", _try_colour(n)))
     return _clip_segments(segs, width)
@@ -1765,7 +1931,7 @@ def _focus_block(chosen) -> int:
 
 def _panel_tasks(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int, stacked: bool) -> None:
     g = ctx.graph
-    c.box(x, y, w, h, "TASK GRAPH  ·  dependency waves", BLUE, PANEL, right=(g.task if g else ""))
+    c.box(x, y, w, h, "TASK GRAPH  ·  dependency waves", MUTED, PANEL, right=(g.task if g else ""))
     c.border_text(x + 2, y + h - 1, _clip_segments(LEGEND_TASKS, w - 6), PANEL)
     c.region(x + 1, y + 1, w - 2, h - 2)
     cx, cw = x + 2, w - 4
@@ -1807,7 +1973,7 @@ def _panel_tasks(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int, stacked: 
             if spine.strip():
                 c.put(cx + 4, yy, spine, SPINE, bg)
             if wave:
-                c.put(cx, yy, wave, BLUE, bg, True)
+                c.put(cx, yy, wave, MUTED, bg, True)
             _draw_segments(c, cx + 6, yy, segs, bg)
             yy += 1
     if end < len(chosen):
@@ -1822,7 +1988,7 @@ def _panel_tasks(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int, stacked: 
 def _panel_loops(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int) -> None:
     g = ctx.graph
     loops = g.loops if g is not None else []
-    c.box(x, y, w, h, "LOOPS  ·  tries, tiers and evidence", AMBER, PANEL,
+    c.box(x, y, w, h, "LOOPS  ·  tries, tiers and evidence", WARN, PANEL,
           right=(f"{len(loops)} in the loop" if loops else ""))
     c.region(x + 1, y + 1, w - 2, h - 2)
     cx, inner = x + 2, w - 4
@@ -1856,9 +2022,9 @@ def _event_colour(e: _E) -> Color:
     if e.event == "evaluated":
         note = e.note.lower()
         if note.startswith("passed"):
-            return GREEN
+            return INK
         if "fail" in note:
-            return RED
+            return FAIL
         return INK
     return EVENT_COLOR.get(e.event, MUTED)
 
@@ -1867,7 +2033,7 @@ def _panel_events(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int) -> None:
     events = ctx.graph.events if ctx.graph is not None else []
     hidden = max(0, len(events) - max(0, h - 2))
     detail = f"+{hidden} more · 4 all" if hidden else (f"{len(events)} events" if events else "")
-    c.box(x, y, w, h, "EVENT TAIL", PURPLE, PANEL, right=detail)
+    c.box(x, y, w, h, "EVENT TAIL", MUTED, PANEL, right=detail)
     c.region(x + 1, y + 1, w - 2, h - 2)
     if not events:
         _empty_state(c, x + 2, y + 1, w - 4, "No graph events yet")
@@ -1882,6 +2048,118 @@ def _panel_events(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int) -> None:
         c.put(x + 11, yy, _fit(e.event, 10), _event_colour(e), PANEL, e.event in ("escalated", "stalled"))
         c.put(x + 22, yy, _fit(e.node or "graph", 5), INK, PANEL)
         c.put(x + 28, yy, _short(e.note, note_w), MUTED, PANEL)
+
+
+# --- telemetry: the optional envelope, read defensively; a missing field is a dash -------
+
+
+def _get(data, *keys):
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def _number_or_none(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _ago(seconds) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def _lag_text(seconds) -> str:
+    seconds = max(0, int(seconds))
+    return f"{seconds // 60}m" if seconds < 3600 else f"{seconds // 3600}h"
+
+
+def _loop_state(ctx: _Ctx):
+    """active, stalled or idle: the CLI's loop health when it sent one, else read from the graph; None if neither."""
+    state = _get(ctx.telemetry, "loop", "state")
+    if state in ("active", "stalled", "idle"):
+        return state
+    g = ctx.graph
+    if g is None:
+        return None
+    if g.status == "passed":
+        return "idle"
+    if any((n.stalled and n.status != "passed") or _unconfirmed(n) for n in g.nodes):
+        return "stalled"
+    if any(_moves(n) for n in g.nodes):
+        return "active"
+    return "idle"
+
+
+def _data_state(ctx: _Ctx):
+    """(text, stale): the age of the newest successful data read, or stale; ("—", False) when unknown."""
+    tel = ctx.telemetry
+    age = _number_or_none(tel.get("stale_seconds"))
+    if tel.get("read_error") or tel.get("stale") is True or (age is not None and age > STALE_AFTER):
+        return "stale", True
+    if age is None:
+        return GAP, False
+    return _ago(age), False
+
+
+def _harvest_state(ctx: _Ctx):
+    state = _get(ctx.telemetry, "harvest", "state")
+    return state if state in ("alive", "stale", "error") else None
+
+
+def _strip_segs(ctx: _Ctx, width: int):
+    """The status strip: blocked, loop, lag, data and harvest. Lower-priority items drop out first
+    when the row is narrow; each item keeps its place in reading order."""
+    held = ctx.held
+    loop = _loop_state(ctx)
+    lag = max(ctx.lag.values()) if ctx.lag else None
+    data, stale = _data_state(ctx)
+    harvest = _harvest_state(ctx)
+    items = [  # (priority, segments); 0 is kept longest
+        (0, [("blocked ", FAINT), (GAP if held is None else str(held), WARN if held else MUTED, bool(held))]),
+        (1, [("loop ", FAINT), (loop or GAP, {"stalled": FAIL, "active": WORK}.get(loop, MUTED), loop == "stalled")]),
+        (4, [("lag ", FAINT), (_lag_text(lag) if lag is not None else GAP, WARN if lag is not None else MUTED)]),
+        (2, [("data ", FAINT), (data, WARN if stale else MUTED, stale)]),
+        (3, [("harvest ", FAINT), ({"error": "err"}.get(harvest, harvest) or GAP,
+                                   {"error": FAIL, "stale": WARN}.get(harvest, MUTED))]),
+    ]
+
+    def size(chosen) -> int:
+        return sum(len(_seg(seg)[0]) for _, segs in chosen for seg in segs) + 3 * max(0, len(chosen) - 1)
+
+    chosen = list(items)
+    while len(chosen) > 1 and size(chosen) > width:
+        chosen.remove(max(chosen, key=lambda item: item[0]))
+    out = []
+    for i, (_, segs) in enumerate(chosen):
+        if i:
+            out.append((" · ", FAINT))
+        out += segs
+    return _clip_segments(out, width)
+
+
+def _node_tags(ctx: _Ctx, n: _N):
+    """Inline tags on an affected task row only: how many steps it holds up, how long a ready step
+    has waited, and whether its session is quiet or stuck."""
+    segs = []
+    if ctx.blocks.get(n.id):
+        segs.append((f"blocks {ctx.blocks[n.id]} ", WARN, True))
+    if n.id in ctx.lag:
+        segs.append((f"lag {_lag_text(ctx.lag[n.id])} ", WARN))
+    if n.stuck:
+        segs.append(("stuck ", WARN, True))
+    elif n.liveness in ("quiet", "orphan") and n.status == "running":
+        segs.append(("quiet ", WARN))
+    return segs
 
 
 # --- header, status lines and the dashboard ---------------------------------------------
@@ -1907,7 +2185,7 @@ def _run_summary_rows(ctx: _Ctx, width: int):
     """A complete, scrollable run summary; never dependent on header space."""
     g = ctx.graph
     passed, total, done, objectives, elapsed, cost, tokens = _run_values(ctx)
-    rows = [[("RUN SUMMARY", BLUE, True)]]
+    rows = [[("RUN SUMMARY", MUTED, True)]]
     rows += _label_rows("task", g.task if g else "No task graph", INK, width)
     rows += _label_rows("goal", g.goal if g else "No active graph goal", INK, width)
     rows += _label_rows("status", _label_status(g.status) if g else "IDLE",
@@ -1922,14 +2200,14 @@ def _header(c: Canvas, ctx: _Ctx, h: int) -> None:
     w, g, now = c.width, ctx.graph, ctx.now
     c.region(0, 0, w, h)
     c.fill(0, 0, w, h, BG)
-    c.put(2, 0, "◈", mix(TEAL, WHITE, 0.4 * _pulse(now)), BG, True)
+    c.put(2, 0, "◈", mix(WORK, INK, 0.4 * _pulse(now)), BG, True)
     c.put(4, 0, "AGENTGRAPH", INK, BG, True)
     where = "live system map" if ctx.state.focus == "all" else FOCUS_TITLE.get(ctx.state.focus, "ALL")
     if ctx.state.focus != "all" and w >= 80:
         where += "  ·  full screen"
     right = []
     if ctx.source:
-        badge = AMBER if ctx.source == "demo" else GREEN
+        badge = WARN if ctx.source == "demo" else INK
         right += [(f" {ctx.source.upper()} ", badge, True, True), ("   ", MUTED)]
     right.append((_when(ctx.snap.now, frame=True), MUTED))
     right_width = sum(len(_seg(seg)[0]) for seg in right)
@@ -1941,10 +2219,10 @@ def _header(c: Canvas, ctx: _Ctx, h: int) -> None:
     if g is not None and g.revision > 1:
         title_room -= len(f"rev {g.revision}") + 2
     title = _short((g.task if g else "No task graph").upper(), max(0, title_room))
-    c.put(2, 1, title, ORANGE if g else MUTED, BG, True)
+    c.put(2, 1, title, WORK if g else MUTED, BG, True)
     if g is not None and g.revision > 1:
-        c.put(2 + len(title) + 2, 1, f"rev {g.revision}", PURPLE, BG, True)
-    status_colour = {"RUNNING": TEAL, "PASSED": GREEN, "BLOCKED": AMBER}.get(status, MUTED)
+        c.put(2 + len(title) + 2, 1, f"rev {g.revision}", MUTED, BG, True)
+    status_colour = {"RUNNING": WORK, "PASSED": INK, "BLOCKED": WARN}.get(status, MUTED)
     _write_right(c, 1, [(f" {_short(status, 14)} ", status_colour, True, True)])
 
     if h >= 4:
@@ -1959,7 +2237,7 @@ def _header(c: Canvas, ctx: _Ctx, h: int) -> None:
         segs += (_bar(done_obj, total_obj, 6) + [(f" {done_obj}/{total_obj}", INK, True)]
                  if total_obj else [("none declared", FAINT)])
         segs += [("     ELAPSED ", MUTED), (elapsed, INK, True), ("     RUNNING ", MUTED),
-                 (str(ctx.running), TEAL if ctx.running else INK, True),
+                 (str(ctx.running), WORK if ctx.running else INK, True),
                  ("     COST ", MUTED), (f"${cost:.2f}", INK, True),
                  ("     TOKENS ", MUTED), (_tok(tokens), INK, True)]
     elif w < 80:
@@ -1973,11 +2251,12 @@ def _header(c: Canvas, ctx: _Ctx, h: int) -> None:
         segs = [(f"{passed}/{total} nodes", INK, True), ("  ·  ", FAINT),
                 (f"{done_obj}/{total_obj} obj", INK, True), ("  ·  ", FAINT),
                 (elapsed, INK, True), ("  ·  ", FAINT),
-                (f"{ctx.running} running", TEAL if ctx.running else INK, True), ("  ·  ", FAINT),
+                (f"{ctx.running} running", WORK if ctx.running else INK, True), ("  ·  ", FAINT),
                 (f"${cost:.2f}", INK, True), ("  ·  ", FAINT), (f"{_tok(tokens)} tok", INK, True)]
     _write_segments(c, 2, stat_y, segs, w - 4, BG)
-    if h >= 5:
-        c.put(2, 4, "─" * (w - 4), RULE, BG)
+    if h >= 5:  # the divider row carries the status strip: no extra row
+        _write_segments(c, 2, 4, _strip_segs(ctx, w - 4), w - 4, BG)
+        ctx.strip_shown = True
 
 
 def _check_rows(ctx: _Ctx, width: int):
@@ -1988,19 +2267,21 @@ def _check_rows(ctx: _Ctx, width: int):
     count = len(ctx.warnings)
     if count:
         suffix = "  · press 5 for all" if count > 1 else ""
-        rows.append([("▲ data   ", AMBER, True), (f"{count} warning{'s' if count != 1 else ''}", AMBER, True),
-                     (f" · {ctx.warnings[0]}{suffix}", AMBER)])
+        rows.append([("▲ data   ", WARN, True), (f"{count} warning{'s' if count != 1 else ''}", WARN, True),
+                     (f" · {ctx.warnings[0]}{suffix}", WARN)])
+    elif not ctx.strip_shown:  # the header had no room for the status strip: it takes this quiet row
+        rows.append(_strip_segs(ctx, max(1, width - 4)))
     else:
         rows.append([("✓ data   ", MUTED), ("no warnings", MUTED)])
     problems = g.problems if g is not None else []
     if problems:
         suffix = "  · press 5 for all" if len(problems) > 1 else ""
-        rows.append([("▲ graph  ", RED, True), (f"{len(problems)} problem{'s' if len(problems) != 1 else ''}", RED, True),
-                     (f" · {problems[0]}{suffix}", RED)])
+        rows.append([("▲ graph  ", FAIL, True), (f"{len(problems)} problem{'s' if len(problems) != 1 else ''}", FAIL, True),
+                     (f" · {problems[0]}{suffix}", FAIL)])
     elif g is None:
         rows.append([("· graph  ", MUTED), ("no task graph to check", MUTED)])
     else:
-        segs = [("✓ graph  ", GREEN, True), ("checks pass", GREEN)]
+        segs = [("✓ graph  ", INK, True), ("checks pass", INK)]
         open_items = [o for o, state in g.objectives if state != "delivered"]
         if open_items:
             segs.append(("  ·  open: " + ", ".join(o.id for o in open_items), MUTED))
@@ -2044,10 +2325,10 @@ def _footer_row(c: Canvas, ctx: _Ctx, y: int) -> None:
     head = [("ROOT ", MUTED)]
     if root is not None:
         title_limit = 12 if c.width < 80 else (20 if ctx.hint else 34)
-        head += [("● " if root.busy else "○ ", TEAL if root.busy else FAINT),
+        head += [("● " if root.busy else "○ ", WORK if root.busy else FAINT),
                  (_short(root.title or root.id, title_limit), INK)]
     else:
-        head += [("not selected", AMBER), ("  — pass --session ID", MUTED)]
+        head += [("not selected", WARN), ("  — pass --session ID", MUTED)]
     if c.width >= 110:
         counts = [("   ·   ", FAINT), (f"{len(ctx.sessions)} sessions incl. root, {ctx.running} running", MUTED),
                   ("   ·   ", FAINT), (f"IN {tin:,} / OUT {tout:,} tokens", MUTED)]
@@ -2076,25 +2357,25 @@ def _compact_lines(ctx: _Ctx, width: int) -> list:
     event last. `_compact` keeps the last line whatever the height."""
     g = ctx.graph
     lines = []
-    head = [("◈ AGENTGRAPH  ", TEAL, True)]
+    head = [("◈ AGENTGRAPH  ", WORK, True)]
     if ctx.source:
-        head.append((f"{ctx.source.upper()}  ", AMBER if ctx.source == "demo" else GREEN, True))
+        head.append((f"{ctx.source.upper()}  ", WARN if ctx.source == "demo" else INK, True))
     head.append((_when(ctx.snap.now, frame=True), MUTED))
     lines.append(head)
     if g is None:
-        lines.append([("TASKS  ", BLUE, True), ("no active task graph", MUTED)])
+        lines.append([("TASKS  ", MUTED, True), ("no active task graph", MUTED)])
     else:
-        lines.append([("TASKS  ", BLUE, True), (f"{g.task or 'unnamed'} ", INK, True),
+        lines.append([("TASKS  ", MUTED, True), (f"{g.task or 'unnamed'} ", INK, True),
                       (_label_status(g.status), STATUS_COLOR.get(g.status, MUTED), True),
                       (f"  {g.passed}/{len(g.flat)} passed · obj {g.coverage[0]}/{g.coverage[1]}", INK)])
-        lines.append([("GOAL   ", BLUE), (g.goal, INK)])
+        lines.append([("GOAL   ", MUTED), (g.goal, INK)])
     lines += _small_metrics(ctx)
     hub_model = "no root session" if ctx.root is None else (ctx.hub.model or "model not reported")
     if _agent_count(ctx):
-        lines.append([("AGENTS  ", TEAL, True), (f"{_agent_count(ctx)} known · {ctx.running} running · hub ", INK),
+        lines.append([("AGENTS  ", WORK, True), (f"{_agent_count(ctx)} known · {ctx.running} running · hub ", INK),
                       (hub_model, MUTED)])
     else:
-        lines.append([("AGENTS  ", TEAL, True), ("No roster available · no root session", MUTED)])
+        lines.append([("AGENTS  ", WORK, True), ("No roster available · no root session", MUTED)])
     if g is not None and g.loops:
         lines.append([("  ", MUTED)] + _loops_summary(g, width - 2))
         for n in g.loops[:2]:
@@ -2104,9 +2385,9 @@ def _compact_lines(ctx: _Ctx, width: int) -> list:
                           (f"latest {n.evidence or 'waiting for evidence'}", _value_colour(n))])
     if g is not None and g.events:
         e = g.events[-1]
-        lines.append([("LATEST  ", AMBER, True), (f"{_when(e.time)} {e.event} {e.node or 'graph'} · {e.note}", MUTED)])
+        lines.append([("LATEST  ", WARN, True), (f"{_when(e.time)} {e.event} {e.node or 'graph'} · {e.note}", MUTED)])
     else:
-        lines.append([("LATEST  ", AMBER, True), ("no graph events yet", MUTED)])
+        lines.append([("LATEST  ", WARN, True), ("no graph events yet", MUTED)])
     return lines
 
 
@@ -2124,7 +2405,7 @@ def _compact(c: Canvas, ctx: _Ctx, rows: int) -> None:
     hidden = len(lines) - keep - 1
     for i, segs in enumerate(lines[:keep]):
         _write_segments(c, 2, i, segs, width - 4, BG)
-    c.put(2, rows - 2, _short(f"+{hidden} more lines · 1 to 5 read each panel in full", width - 4), MUTED, BG)
+    c.put(2, rows - 2, _short(f"+{hidden} more lines · 1 to 6 read each panel in full", width - 4), MUTED, BG)
     _write_segments(c, 2, rows - 1, lines[-1], width - 4, BG)
 
 
@@ -2172,13 +2453,14 @@ def _label_status(status: str) -> str:
 
 # --- the focused panels: every field, every line, read by scrolling ----------------------
 
-_FOCUS_ACCENT = {"agents": TEAL, "tasks": BLUE, "loops": AMBER, "events": PURPLE, "issues": RED}
+_FOCUS_ACCENT = {"agents": WORK, "tasks": MUTED, "loops": WARN, "events": MUTED, "issues": FAIL, "usage": WORK}
 _FOCUS_BLURB = {
     "agents": "every agent: configuration, model, effort and its sessions",
     "tasks": "every node: its wave, goal, dependencies and done-when evaluation",
     "loops": "every node: tries, tiers, evaluation, baseline, evidence and all loop fields",
     "events": "the whole event log of the graph, oldest first",
     "issues": "every data warning and every graph problem",
+    "usage": "harvest heartbeat, OpenCode and Claude hosts, 14-day spend, cache and sessions, triggers",
 }
 
 
@@ -2187,20 +2469,20 @@ def _agent_rows(a: _A, width: int, hub: bool):
     title = "orchestrator (hub)" if hub else GROUP_TITLES.get(a.group, a.group)
     pool = f"  ·  pool ×{a.pool}" if a.pool else ""
     rows.append([(a.name, GROUP_COLOR.get(a.group, INK), True),
-                 (f"   {title}{pool} · {a.busy} running", TEAL if a.busy else MUTED)])
+                 (f"   {title}{pool} · {a.busy} running", WORK if a.busy else MUTED)])
     model = a.model or "model not reported"
     if a.model and a.model_from_sessions:
         model += "  (from sessions)"
     rows += _label_rows("model", model, INK if a.model else MUTED, width)
     rows += _label_rows("effort", a.effort or "effort not reported", INK if a.effort else MUTED, width)
     rows += _label_rows("config", "in the configured roster" if a.configured else "not in the configured roster",
-                        TEAL if a.configured else MUTED, width)
+                        WORK if a.configured else MUTED, width)
     rows += _label_rows("seen in", ", ".join(sorted(a.sources)) or "nowhere", MUTED, width)
     live = [s for s in a.sessions if s.busy]
     if live:
         for s in live:
             rows += _label_rows("running", f"{s.id} · {s.title or 'untitled'} · {s.model or '—'} · {s.effort or '—'}",
-                                TEAL, width)
+                                WORK, width)
     else:
         rows += _label_rows("running", "none", MUTED, width)
     idle = len(a.sessions) - len(live)
@@ -2254,10 +2536,10 @@ def _focus_rows(ctx: _Ctx, focus: str, width: int):
                        MUTED)])
         rows.append([])
         routes = _known_escalations(ctx)
-        rows.append([("ESCALATION ROUTES", PINK, True), (" · possible handoffs", MUTED)])
+        rows.append([("ESCALATION ROUTES", WARN, True), (" · possible handoffs", MUTED)])
         if routes:
             for source, target in routes:
-                rows.append([("  ", MUTED), (source, INK), (" → ", PINK), (target, INK)])
+                rows.append([("  ", MUTED), (source, INK), (" → ", WARN), (target, INK)])
         else:
             rows.append([("  No routes between the agents present.", MUTED)])
         rows.append([])
@@ -2279,15 +2561,23 @@ def _focus_rows(ctx: _Ctx, focus: str, width: int):
         if g is None:
             rows.append([("No active task graph.", MUTED)])
         else:
+            target = _jump_target(ctx)
             for n in g.flat:
                 colour = _status_colour(n)
-                head = [(f"W{n.wave:02}  ", BLUE, True), (f"{n.id}  ", INK, True),
+                head = [(f"W{n.wave:02}  ", MUTED, True), (f"{n.id}  ", INK, True),
                         (f"{_glyph(n, ctx.now)} {_state_text(n)}", colour, True)]
+                if n is target:
+                    head.insert(0, _JUMP_BADGE)
+                    head.insert(1, (" ", MUTED))
                 if n.stalled:
-                    head.append(("  STALLED ", RED, True, True))
+                    head.append(("  STALLED ", FAIL, True, True))
                 head.append((f"  {n.type} · {n.agent or '—'}", MUTED))
                 if n.attempts:
                     head.append((f"  try {n.attempts}", _try_colour(n)))
+                tags = _node_tags(ctx, n)
+                if tags:
+                    head.append(("  ", MUTED))
+                    head += tags
                 rows.append(head)
                 rows += _label_rows("goal", n.goal or "—", INK, width)
                 rows += _label_rows("needs", ", ".join(n.deps) or "nothing", MUTED, width)
@@ -2310,31 +2600,129 @@ def _focus_rows(ctx: _Ctx, focus: str, width: int):
             head = [(f"{i:>4}  ", FAINT), (f"{_when(e.time)}  ", MUTED),
                     (f"{e.event}  ", _event_colour(e), True), (f"{e.node or 'graph'}  ", INK)]
             rows.append(head + [(e.note, MUTED)])
+    elif focus == "usage":
+        rows += _usage_rows(ctx, width)
     elif focus == "issues":
-        rows.append([("DATA WARNINGS", AMBER, True), (f"  {len(ctx.warnings)}", INK, True)])
+        rows.append([("DATA WARNINGS", WARN, True), (f"  {len(ctx.warnings)}", INK, True)])
         if not ctx.warnings:
             rows.append([("  none", MUTED)])
         for i, text in enumerate(ctx.warnings, 1):
-            rows += _label_rows(f"{i}.", text, AMBER, width)
+            rows += _label_rows(f"{i}.", text, WARN, width)
         rows.append([])
         problems = g.problems if g is not None else []
-        rows.append([("GRAPH PROBLEMS", RED, True), (f"  {len(problems)}", INK, True)])
+        rows.append([("GRAPH PROBLEMS", FAIL, True), (f"  {len(problems)}", INK, True)])
         if not problems:
             rows.append([("  none" if g is not None else "  no task graph to check", MUTED)])
         for i, text in enumerate(problems, 1):
-            rows += _label_rows(f"{i}.", text, RED, width)
+            rows += _label_rows(f"{i}.", text, FAIL, width)
     return _wrap_rows(rows, width)
 
 
+_TRIGGERS = (("tool_errors", "tool_errors", 3), ("cache_compaction", "cache", 5),
+             ("cost_outliers", "cost", 3), ("delegation", "delegation", 3))
+
+
+def _meter(count, threshold, ascii: bool, width: int = 5):
+    if count is None or not threshold:
+        return [("·" * width if not ascii else "." * width, FAINT)]
+    filled = round(width * min(count, threshold) / threshold)
+    full, empty = ("#", ".") if ascii else ("█", "░")
+    colour = FAIL if count >= threshold else (WARN if count else MUTED)
+    return [(full * filled, colour), (empty * (width - filled), FAINT)]
+
+
+def _usage_rows(ctx: _Ctx, width: int):
+    """The usage panel: the harvest heartbeat and the host split, three 14-day sparklines and the
+    four improvement triggers. Every value the envelope does not carry is a dash, never a zero."""
+    harvest = _get(ctx.telemetry, "harvest")
+    harvest = harvest if isinstance(harvest, dict) else {}
+    lead = 10
+
+    def label(text):
+        return (f"{text:<{lead}}", FAINT)
+
+    rows = []
+    state = _harvest_state(ctx)
+    beat = [label("harvest")]
+    if state is None:
+        beat.append((GAP, MUTED))
+    else:
+        beat.append((state, {"alive": INK, "stale": WARN, "error": FAIL}[state], True))
+        age = _number_or_none(harvest.get("age_seconds"))
+        beat.append((f" · {_ago(age)} ago" if age is not None else f" · {GAP}", MUTED))
+        source = harvest.get("source")
+        beat.append((f" · {source}" if source in ("plugin", "cli") else f" · source {GAP}", MUTED))
+        if state == "error" and _s(harvest.get("last_error")):
+            beat.append((f" · {_flat(harvest.get('last_error'))}", FAIL))
+    rows.append(beat)
+    hosts = harvest.get("hosts") if isinstance(harvest.get("hosts"), dict) else {}
+
+    def count(value):
+        number = _number_or_none(value)
+        return GAP if number is None else str(int(number))
+    rows.append([label("hosts"), ("OpenCode ", MUTED), (count(hosts.get("opencode")), INK, True),
+                 (" · ", FAINT), ("Claude ", MUTED), (count(hosts.get("claude")), INK, True)])
+    daily = [d if isinstance(d, dict) else {} for d in _seq(harvest.get("daily"))][-14:]
+    spend = [_number_or_none(d.get("cost")) for d in daily]
+    cache = [_number_or_none(d.get("cache_share")) for d in daily]
+    sessions = [_number_or_none(d.get("sessions")) for d in daily]
+
+    def spark(values):
+        return (sparkline(values, ctx.ascii) if values else GAP, WORK)
+
+    paid = [v for v in spend if v is not None]
+    rows.append([label("spend"), spark(spend)] + ([(f"  ${sum(paid):.2f} in 14d", MUTED)] if paid else []))
+    shares = [v for v in cache if v is not None]
+    rows.append([label("cache %"), spark(cache)]
+                + ([(f"  latest {round(shares[-1] * 100)}%", MUTED)] if shares else []))
+    total = _number_or_none(harvest.get("total_14d"))
+    if total is None and any(v is not None for v in sessions):
+        total = sum(v for v in sessions if v is not None)
+    today = _number_or_none(harvest.get("today"))
+    rows.append([label("sessions"), spark(sessions),
+                 (f"  {count(total)} in 14d · {count(today)} today", MUTED)])
+    triggers = harvest.get("triggers") if isinstance(harvest.get("triggers"), dict) else {}
+    for key, name, default in _TRIGGERS:
+        trig = triggers.get(key) if isinstance(triggers.get(key), dict) else None
+        threshold = _number_or_none(trig.get("threshold")) if trig else None
+        threshold = int(threshold) if threshold else default
+        if trig is None:
+            value = None
+        elif key == "delegation":
+            parts = [_number_or_none(trig.get(k)) for k in ("over_solo", "unverified_impl")]
+            parts = [v for v in parts if v is not None]
+            value = int(max(parts)) if parts else None
+        else:
+            number = _number_or_none(trig.get("count"))
+            value = None if number is None else int(number)
+        rows.append([label("trigger" if key == "tool_errors" else ""), (f"{name:<12}", MUTED)]
+                    + _meter(value, threshold, ctx.ascii)
+                    + [(f" {GAP if value is None else value}/{threshold}", INK if value else MUTED)])
+    reasons = [_flat(r) for r in _seq(harvest.get("due_reasons")) if _flat(r)]
+    if reasons:
+        rows.append([label("due"), (", ".join(reasons), FAIL, True)])
+    return rows
+
+
 def _help_rows(width: int):
-    rows = [[("KEYS", AMBER, True)], [(KEY_HELP, INK, True)], []]
-    rows.append([("PANELS", TEAL, True)])
+    rows = [[("KEYS", WARN, True)], [(KEY_HELP, INK, True)], []]
+    rows.append([("PANELS", WORK, True)])
     for name in PANELS:
         if name == "all":
             rows.append([("0 dashboard  ", INK, True), ("the whole picture on one screen", MUTED)])
         else:
             rows.append([(f"{PANELS.index(name)} {name:<8}", INK, True), (_FOCUS_BLURB[name], MUTED)])
-    rows += [[], [("SCROLLING", TEAL, True)],
+    rows += [[("u usage     ", INK, True), ("the usage panel, the same as 6", MUTED)],
+             [("! blocker   ", INK, True), ("the tasks panel at the first blocked, then failed or stalled, then quiet "
+                                             "or stuck step; ! again goes to the next", MUTED)],
+             [("tab         ", INK, True), ("the next panel; shift-tab the one before", MUTED)]]
+    rows += [[], [("STATUS STRIP", WORK, True)],
+             [("blocked N · loop active|stalled|idle · lag Nm · data age|stale · harvest alive|stale|err; "
+               "— means not known", INK)],
+             [("Task rows: blocks N (pending steps it holds up), lag Xm (ready, waiting since its last "
+               "dependency finished), quiet or stuck (its session went quiet or stopped mid-stream).", MUTED)]]
+    rows += [[], [("ROSTER LEGEND", WORK, True)], list(LEGEND_ROSTER)]
+    rows += [[], [("SCROLLING", WORK, True)],
              [("j k or the arrows move one line; space and b move a page; g and G go to the top and the end.", INK)],
              [], [("? closes this help. q quits.", MUTED)]]
     out = []
@@ -2353,17 +2741,21 @@ def _help_rows(width: int):
     return out
 
 
-def _draw_panel_screen(c: Canvas, ctx: _Ctx, rows: list, title: str, accent: Color, empty: str) -> None:
+def _draw_panel_screen(c: Canvas, ctx: _Ctx, rows: list, title: str, accent: Color, empty: str,
+                       scroll=None, where: str = "") -> None:
     """A focused panel below the compact header: the box, the lines from the scroll
-    position, where the reader is, and the checks and footer."""
+    position (the state's, unless a jump gives one), where the reader is, and the checks and footer."""
     box_top, box_h = 3, c.height - 6
     capacity = max(1, box_h - 2)
     last = max(0, len(rows) - capacity)
-    scroll = min(max(0, _int(ctx.state.scroll)), last)
+    scroll = min(max(0, _int(ctx.state.scroll if scroll is None else scroll)), last)
     c.last_line = last
     c.page = capacity
+    c.scroll = scroll
     shown = rows[scroll: scroll + capacity]
-    if rows:
+    if where:
+        pass
+    elif rows:
         where = f"lines {scroll + 1}–{min(len(rows), scroll + capacity)} of {len(rows)}"
     else:
         where = empty
@@ -2375,32 +2767,55 @@ def _draw_panel_screen(c: Canvas, ctx: _Ctx, rows: list, title: str, accent: Col
     _footer_row(c, ctx, c.height - 1)
 
 
+_JUMP_BADGE = (" ! ", FAIL, True, True)
+
+
+def _jump_target(ctx: _Ctx):
+    """The node the `!` key points at: the jump-th trouble node, cycling; None without one."""
+    jump = _int(getattr(ctx.state, "jump", 0))
+    if not jump or not ctx.trouble:
+        return None
+    return ctx.trouble[(jump - 1) % len(ctx.trouble)]
+
+
 def _draw_focus(c: Canvas, ctx: _Ctx) -> None:
     focus = ctx.state.focus
     _header(c, ctx, 3)
     rows = _focus_rows(ctx, focus, c.width - 6)
+    scroll, where = None, ""
+    if focus == "tasks" and _int(getattr(ctx.state, "jump", 0)):
+        target = _jump_target(ctx)
+        if target is None:
+            where = "no blocked, failed, stalled, quiet or stuck step"
+        else:
+            scroll = next((i for i, row in enumerate(rows) if row and tuple(row[0]) == _JUMP_BADGE), None)
+            index = ctx.trouble.index(target) + 1
+            where = f"trouble {index}/{len(ctx.trouble)} · {target.id} · ! next"
     _draw_panel_screen(c, ctx, rows, FOCUS_TITLE[focus], _FOCUS_ACCENT[focus],
-                       "nothing to show in this panel")
+                       "nothing to show in this panel", scroll=scroll, where=where)
 
 
 def _draw_help(c: Canvas, ctx: _Ctx) -> None:
     """The key help. It scrolls like any panel when the terminal is too short for all of it,
     and its last_line says how far."""
     _header(c, ctx, 3)
-    _draw_panel_screen(c, ctx, _help_rows(c.width - 6), "HELP", AMBER, "")
+    _draw_panel_screen(c, ctx, _help_rows(c.width - 6), "HELP", WARN, "")
 
 
 # --- the entry points -------------------------------------------------------------------
 
 
 def render(snapshot: Snapshot, width: int = 160, height: int = 50, source: str = "",
-           hint: str = "", state=None) -> Canvas:
-    """One frame. The same snapshot, size, state and time always give the same frame.
-    `state` selects the dashboard (the default) or one panel, a scroll position, or help."""
+           hint: str = "", state=None, telemetry: dict | None = None, ascii: bool = False) -> Canvas:
+    """One frame. The same snapshot, size, state, telemetry and time always give the same frame.
+    `state` selects the dashboard (the default) or one panel, a scroll position, or help.
+    `telemetry` is the optional envelope the CLI builds (data age, loop health, harvest heartbeat,
+    hosts and the 14-day series); anything it lacks is drawn as a dash. `ascii` draws sparklines
+    with the ASCII ramp, for a terminal without UTF-8."""
     width, height = max(1, int(width)), max(1, int(height))
     state = state if isinstance(state, ViewState) else ViewState()
     if state.focus not in PANELS:
-        state = ViewState(focus="all", scroll=state.scroll, help=state.help)
+        state = ViewState(focus="all", scroll=state.scroll, help=state.help, jump=state.jump)
     c = Canvas(width, height)
     c.fill(0, 0, width, height, BG)
     if width < 56 or height < 14:
@@ -2409,7 +2824,7 @@ def render(snapshot: Snapshot, width: int = 160, height: int = 50, source: str =
         for i, line in enumerate(note):
             c.put(max(0, (width - len(line)) // 2), height // 2 - 1 + i, _short(line, width), MUTED, BG)
         return c
-    ctx = _context(snapshot, source, hint, state)
+    ctx = _context(snapshot, source, hint, state, telemetry, ascii)
     if state.help:
         _draw_help(c, ctx)
     elif state.focus != "all":
@@ -2430,17 +2845,17 @@ _HTML_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>agentgraph</title>
 <style>
-html,body{margin:0;background:#04080c;}
+html,body{margin:0;background:#0d0b0b;}
 body{min-height:100vh;display:flex;align-items:flex-start;justify-content:center;box-sizing:border-box;padding:32px;}
-.window{border-radius:12px;overflow:hidden;background:#060b11;box-shadow:0 0 0 1px #1d3140,0 30px 80px rgba(0,0,0,.55);}
-.bar{height:30px;display:flex;align-items:center;gap:8px;padding:0 14px;background:#0b141c;color:#5f7888;font:12px/1 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;}
+.window{border-radius:12px;overflow:hidden;background:#131111;box-shadow:0 0 0 1px #443a35,0 30px 80px rgba(0,0,0,.55);}
+.bar{height:30px;display:flex;align-items:center;gap:8px;padding:0 14px;background:#1d1918;color:#b0a39c;font:12px/1 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;}
 .dot{width:11px;height:11px;border-radius:50%;display:inline-block;}
 pre{margin:0;padding:14px 18px 18px;font:13px/1.32 ui-monospace,"SF Mono",Menlo,Consolas,monospace;white-space:pre;font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}
 </style>
 </head>
 <body>
 <div class="window">
-<div class="bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span style="margin-left:10px">{TITLE}</span></div>
+<div class="bar"><span class="dot" style="background:#e05852"></span><span class="dot" style="background:#d49a4a"></span><span class="dot" style="background:#cdb27c"></span><span style="margin-left:10px">{TITLE}</span></div>
 <pre>{BODY}</pre>
 </div>
 </body>

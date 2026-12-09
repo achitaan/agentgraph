@@ -27,7 +27,7 @@ from unittest import mock
 
 import agentgraph.__main__ as cli
 from agentgraph.demo import demo_snapshot
-from agentgraph.viewstate import KEY_HELP, ViewState
+from agentgraph.viewstate import FOOTER_HINT, ViewState
 from tests.winskip import posix_only
 
 try:  # the pseudo-terminal tests are POSIX; on Windows the module still loads and those classes skip (osproc/winconsole tests cover the console)
@@ -425,7 +425,7 @@ class LiveTerminal(unittest.TestCase):
         def draw(state):
             """The frame and plain rows the viewer must show for this state (the real view)."""
             view = dataclasses.replace(demo_snapshot(float(AT)), now=float(AT))
-            return cli._safe_frame(view, run.cols, run.rows, "demo", KEY_HELP, state, False)
+            return cli._safe_frame(view, run.cols, run.rows, "demo", FOOTER_HINT, state, False, ascii=True)
 
         def expect(state):
             return draw(state)[1]
@@ -541,7 +541,7 @@ class VirtualClock:
 class LiveLoop(unittest.TestCase):
     """The live loop in-process, with the view replaced by a recording stub."""
 
-    def run_loop(self, on_frame, argv=(), first_keys=b"", size=(100, 30)):
+    def run_loop(self, on_frame, argv=(), first_keys=b"", size=(100, 30), demo=True):
         """on_frame(n, state, send) -> rows, (rows, last_line) or a FakeCanvas;
         send(bytes) types keys."""
         read_fd, write_fd = os.pipe()
@@ -556,8 +556,8 @@ class LiveLoop(unittest.TestCase):
         def send(data):
             os.write(write_fd, data)
 
-        def stub(snapshot, width, height, source="", hint="", state=None):
-            calls.append({"state": state, "hint": hint, "size": (width, height)})
+        def stub(snapshot, width, height, source="", hint="", state=None, **extras):
+            calls.append({"state": state, "hint": hint, "size": (width, height), "extras": extras})
             if len(calls) > 200:  # safety net: never hang the test run
                 send(b"q")
             result = on_frame(len(calls), state, send)
@@ -566,7 +566,7 @@ class LiveLoop(unittest.TestCase):
             rows, last_line = result if isinstance(result, tuple) else (result, None)
             return FakeCanvas(rows, last_line)
 
-        args = cli._arguments(["--demo", "--at", AT, *argv])
+        args = cli._arguments((["--demo"] if demo else []) + ["--at", AT, *argv])
         send(first_keys)
         outcome = []
         with mock.patch.object(cli, "render", stub):
@@ -591,7 +591,7 @@ class LiveLoop(unittest.TestCase):
         self.assertIn(ViewState(focus="loops", scroll=1), states)
         self.assertLess(states.index(ViewState(focus="loops")),
                         states.index(ViewState(focus="loops", scroll=1)))
-        self.assertTrue(all(call["hint"] == KEY_HELP for call in calls))
+        self.assertTrue(all(call["hint"] == FOOTER_HINT for call in calls))
 
     def page_down(self, page_of):
         """Focus tasks, press Page Down once; page_of(state) is the canvas page.
@@ -710,6 +710,54 @@ class LiveLoop(unittest.TestCase):
                 self.assertTrue(_printable_ascii(out.replace("\x1b", "")), repr(out[:300]))
                 for bad in ("\x1b[31m", "\x7f", "\n", "🙂", "\u0301"):
                     self.assertNotIn(bad, out)
+
+    def test_live_frames_get_the_telemetry_envelope_built_once_per_read(self):
+        reads, loads = [], []
+        clock = VirtualClock()
+
+        class FakeTelemetry:
+            def after_read(self, snap, ok, note=""):
+                reads.append((ok, note))
+
+            def envelope(self):
+                return {"stale_seconds": 1.0, "harvest": None}
+
+        def live_load(args, previous):
+            loads.append(clock.monotonic())
+            return demo_snapshot(float(AT)), "live", ""
+
+        def on_frame(n, state, send):
+            send(b"j" if n < 10 else b"q")
+            return ["x"] * 30
+
+        with clock.installed(), mock.patch.object(cli, "_load", live_load), \
+                mock.patch.object(cli, "_Telemetry", FakeTelemetry):
+            calls, _ = self.run_loop(on_frame, argv=["--interval", "60"], demo=False)
+        self.assertEqual(len(loads), 1)
+        self.assertEqual(reads, [(True, "")])  # one data read, one telemetry refresh, many frames
+        self.assertGreater(len(calls), 5)
+        self.assertTrue(all(call["extras"].get("telemetry") == {"stale_seconds": 1.0, "harvest": None}
+                            for call in calls))
+        self.assertTrue(all(call["hint"] == FOOTER_HINT for call in calls))
+
+    def test_the_demo_has_no_telemetry(self):
+        calls, _ = self.run_loop(lambda n, state, send: send(b"q") or ["x"] * 30)
+        self.assertNotIn("telemetry", calls[0]["extras"])
+
+    def test_scrolling_after_bang_goes_on_from_where_it_jumped(self):
+        def on_frame(n, state, send):
+            canvas = FakeCanvas(["x"] * 30, last_line=50)
+            if state.jump == 1:
+                canvas.scroll = 12  # the view put the trouble node at line 12
+                send(b"j")
+            elif state.focus == "tasks" and not state.jump:
+                send(b"q")
+            return canvas
+
+        calls, _ = self.run_loop(on_frame, first_keys=b"!")
+        states = [call["state"] for call in calls]
+        self.assertIn(ViewState(focus="tasks", jump=1), states)
+        self.assertEqual(states[-1], ViewState(focus="tasks", scroll=13))
 
     def test_quit_keys(self):
         for key in ("q", "Q", "ctrl-c"):
@@ -914,7 +962,7 @@ class Arguments(unittest.TestCase):
     def test_focus_and_scroll_reach_render_in_once_and_html(self):
         seen = []
 
-        def stub(snapshot, width, height, source="", hint="", state=None):
+        def stub(snapshot, width, height, source="", hint="", state=None, **extras):
             seen.append(state)
             return FakeCanvas(["frame"])
 
@@ -1016,6 +1064,152 @@ class Arguments(unittest.TestCase):
         self.assertEqual(calls[0]["graph_dir"], Path(tmp))
         self.assertEqual(calls[0]["root_id"], "ses_x")
         self.assertEqual(len(out.getvalue().splitlines()), 30)
+
+
+class TtyBuffer(io.StringIO):
+    encoding = "utf-8"
+
+    def isatty(self):
+        return True
+
+
+class Colour(unittest.TestCase):
+    def once(self, *argv, env=None):
+        with mock.patch.dict(os.environ, env or {}, clear=False), contextlib.redirect_stdout(TtyBuffer()) as out:
+            for name in ("NO_COLOR", "COLORTERM", "TERM"):
+                if name not in (env or {}):
+                    os.environ.pop(name, None)
+            self.assertEqual(cli.main(["--demo", "--once", "--width", "80", "--height", "24", "--at", AT, *argv]), 0)
+        return out.getvalue()
+
+    def test_no_color_env_and_flag_strip_every_escape(self):
+        for argv, env in (((), {"NO_COLOR": "1"}), (("--no-color",), {"COLORTERM": "truecolor"})):
+            with self.subTest(argv=argv, env=env):
+                text = self.once(*argv, env=env)
+                self.assertNotIn("\x1b", text)
+                self.assertTrue(_printable_ascii(text))
+                self.assertEqual(len(text.splitlines()), 24)
+
+    def test_colour_depth_follows_the_terminal(self):
+        self.assertIn("38;2;", self.once(env={"COLORTERM": "truecolor"}))
+        c256 = self.once(env={"TERM": "xterm-256color"})
+        self.assertIn("38;5;", c256)
+        self.assertNotIn("38;2;", c256)
+        c16 = self.once(env={"TERM": "xterm"})
+        self.assertIn("\x1b[", c16)
+        self.assertNotIn("38;5;", c16)
+        self.assertNotIn("38;2;", c16)
+        self.assertIn("\x1b[", self.once(env={"NO_COLOR": ""}))  # an empty NO_COLOR does not count
+
+    def test_helpers(self):
+        args = cli._arguments(["--demo"])
+        self.assertFalse(cli._wants_color(args, {"NO_COLOR": "1"}))
+        self.assertTrue(cli._wants_color(args, {}))
+        self.assertFalse(cli._wants_color(cli._arguments(["--no-color"]), {}))
+        self.assertTrue(cli._ascii_output(False, "utf-8"))
+        self.assertTrue(cli._ascii_output(True, "ascii"))
+        self.assertTrue(cli._ascii_output(True, "latin-1"))
+        self.assertFalse(cli._ascii_output(True, "UTF-8"))
+        self.assertEqual(cli._render_extras(None, False), {})
+        self.assertEqual(cli._render_extras({"a": 1}, True), {"telemetry": {"a": 1}, "ascii": True})
+
+
+class Telemetry(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        (self.home / "sessions.jsonl").write_text("{}\n")
+        self.mono = [1000.0]
+        self.wall = [1795000000.0]
+        self.learning_calls = 0
+        self.beats = 0
+
+    def telemetry(self, beat=None, harvest=None):
+        def learning():
+            self.learning_calls += 1
+            return {"harvest": harvest if harvest is not None else {
+                "alive": True, "last_harvest": self.wall[0] - 60, "age_seconds": 60, "source": "plugin",
+                "hosts": {"opencode": 5, "claude": 2}, "daily": [{"cost": 1.0, "cache_share": None, "sessions": 2}],
+                "triggers": {}, "due_reasons": [], "total_14d": 7, "today": 1}}
+
+        def heartbeat(home, now):
+            self.beats += 1
+            self.assertEqual(Path(home), self.home)
+            return beat if beat is not None else {"alive": True, "last_harvest": now - 30, "age_seconds": 30,
+                                                  "last_error": None, "source": "plugin", "db_ok": True}
+
+        return cli._Telemetry(home=self.home, learning=learning, heartbeat=heartbeat,
+                              clock=lambda: self.mono[0], wall=lambda: self.wall[0])
+
+    def test_rollup_is_cached_by_interval_and_file_stat(self):
+        tel = self.telemetry()
+        snap = demo_snapshot(float(AT))
+        tel.after_read(snap, True)
+        self.assertEqual((self.learning_calls, self.beats), (1, 1))
+        for _ in range(5):  # data reads within the rollup interval: the heartbeat only
+            self.mono[0] += 1
+            tel.after_read(snap, True)
+        self.assertEqual((self.learning_calls, self.beats), (1, 6))
+        self.mono[0] += cli.ROLLUP_SECONDS  # interval passed, file unchanged: still cached
+        tel.after_read(snap, True)
+        self.assertEqual(self.learning_calls, 1)
+        (self.home / "sessions.jsonl").write_text("{}\n{}\n")  # size changed
+        tel.after_read(snap, True)
+        self.assertEqual(self.learning_calls, 1)  # not before the interval
+        self.mono[0] += cli.ROLLUP_SECONDS
+        tel.after_read(snap, True)
+        self.assertEqual(self.learning_calls, 2)
+        envelope = tel.envelope()
+        harvest = envelope["harvest"]
+        self.assertEqual(harvest["state"], "alive")
+        self.assertEqual(harvest["age_seconds"], 30)  # the newest heartbeat wins over the cached rollup
+        self.assertEqual(harvest["hosts"], {"opencode": 5, "claude": 2})
+        self.assertIn(envelope["loop"]["state"], ("active", "stalled", "idle"))
+
+    def test_envelope_reads_no_file(self):
+        tel = self.telemetry()
+        tel.after_read(demo_snapshot(float(AT)), True)
+        calls = (self.learning_calls, self.beats)
+        for _ in range(50):  # 50 frames at 125 ms
+            tel.envelope()
+        self.assertEqual((self.learning_calls, self.beats), calls)
+
+    def test_data_age_counts_from_the_last_good_read(self):
+        tel = self.telemetry()
+        self.assertIsNone(tel.envelope()["stale_seconds"])
+        tel.after_read(demo_snapshot(float(AT)), True)
+        self.wall[0] += 5
+        self.assertEqual(tel.envelope()["stale_seconds"], 5)
+        self.assertFalse(tel.envelope()["stale"])
+        self.wall[0] += 15
+        tel.after_read(demo_snapshot(float(AT)), False, "live data unavailable (locked)")
+        envelope = tel.envelope()
+        self.assertEqual(envelope["stale_seconds"], 20)  # the failed read does not refresh the age
+        self.assertTrue(envelope["stale"])
+        self.assertEqual(envelope["read_error"], "live data unavailable (locked)")
+
+    def test_missing_home_or_file_gives_no_harvest(self):
+        tel = cli._Telemetry(home=self.home / "absent", learning=lambda: self.fail("read"),
+                             heartbeat=lambda home, now: {}, clock=lambda: self.mono[0], wall=lambda: self.wall[0])
+        tel.after_read(demo_snapshot(float(AT)), True)
+        self.assertIsNone(tel.envelope()["harvest"])
+
+    def test_harvest_states(self):
+        self.assertIsNone(cli._harvest_view(None, None))
+        self.assertEqual(cli._harvest_view({}, {"alive": False, "last_error": "db locked"})["state"], "error")
+        self.assertEqual(cli._harvest_view({}, {"alive": False, "last_harvest": 5})["state"], "stale")
+        self.assertIsNone(cli._harvest_view({}, {"alive": False, "last_harvest": None})["state"])  # never run: a dash
+
+    def test_usage_frame_from_a_real_envelope(self):
+        tel = self.telemetry()
+        tel.after_read(demo_snapshot(float(AT)), True)
+        frame, rows = cli._safe_frame(demo_snapshot(float(AT)), 80, 24, "live", FOOTER_HINT, ViewState(focus="usage"),
+                                      False, tel.envelope(), True)
+        text = "\n".join(rows)
+        self.assertIn("OpenCode 5 . Claude 2", text)
+        self.assertIn("alive . 30s ago . plugin", text)
+        self.assertTrue(rows[-1].endswith("q quit"))
 
 
 if __name__ == "__main__":

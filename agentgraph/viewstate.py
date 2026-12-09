@@ -11,10 +11,15 @@ from dataclasses import dataclass, replace
 
 # "all" is the dashboard. Any other value gives that one panel the whole
 # screen, so everything it holds can be read by scrolling.
-PANELS = ("all", "agents", "tasks", "loops", "events", "issues")
+PANELS = ("all", "agents", "tasks", "loops", "events", "issues", "usage")
 PAGE = 10  # lines moved by a page key when the caller gives no page size
 
-KEY_HELP = "1 agents  2 tasks  3 loops  4 events  5 issues  0 dashboard  j/k scroll  ? help  q quit"
+# The whole keymap: the ? help overlay and the command line epilog.
+KEY_HELP = ("1 agents  2 tasks  3 loops  4 events  5 issues  6 usage  0 dashboard  "
+            "u usage  ! blocker  j/k scroll  ? help  q quit")
+# The footer hint: short enough (<= 50 columns) that "q quit" survives an 80-column footer.
+FOOTER_HINT = "1-6 panels  u usage  ! blocker  ? help  q quit"
+_SCROLL_KEYS = ("j", "down", "k", "up", " ", "pgdn", "b", "pgup", "g", "home", "G", "end")
 
 
 @dataclass(frozen=True)
@@ -22,12 +27,15 @@ class ViewState:
     focus: str = "all"  # one of PANELS
     scroll: int = 0  # first visible line of the focused panel; the view clamps the top end
     help: bool = False  # show the key help
+    jump: int = 0  # presses of ! in a row: the view shows the jump-th trouble node (cycling); 0 is none
 
 
 def handle_key(state: ViewState, key: str, page: int = PAGE) -> ViewState:
     """The state after one key. `key` is a single character or one of the
     names produced by `decode_keys`. Unknown keys leave the state unchanged."""
     page = max(1, int(page))
+    if key in _SCROLL_KEYS and state.jump:  # scrolling leaves the blocker cursor where the view put it
+        state = replace(state, jump=0)
     if key in ("j", "down"):
         return replace(state, scroll=state.scroll + 1)
     if key in ("k", "up"):
@@ -41,16 +49,27 @@ def handle_key(state: ViewState, key: str, page: int = PAGE) -> ViewState:
     if key in ("G", "end"):
         return replace(state, scroll=10**9)  # the view clamps to the last line
     if key in ("0", "a", "esc"):
-        return replace(state, focus="all", scroll=0, help=False)
-    if key in ("1", "2", "3", "4", "5"):
-        return replace(state, focus=PANELS[int(key)], scroll=0)
+        return replace(state, focus="all", scroll=0, help=False, jump=0)
+    if key in ("1", "2", "3", "4", "5", "6"):
+        return replace(state, focus=PANELS[int(key)], scroll=0, jump=0)
+    if key == "u":
+        return replace(state, focus="usage", scroll=0, jump=0)
+    if key == "!":  # jump_to_blocker: the tasks panel, at the next trouble node
+        nxt = state.jump + 1 if state.focus == "tasks" and state.jump else 1
+        return replace(state, focus="tasks", scroll=0, help=False, jump=nxt)
+    focus = state.focus if state.focus in PANELS else "all"
     if key == "tab":
-        return replace(state, focus=PANELS[(PANELS.index(state.focus) + 1) % len(PANELS)], scroll=0)
+        return replace(state, focus=PANELS[(PANELS.index(focus) + 1) % len(PANELS)], scroll=0, jump=0)
     if key == "shift-tab":
-        return replace(state, focus=PANELS[(PANELS.index(state.focus) - 1) % len(PANELS)], scroll=0)
+        return replace(state, focus=PANELS[(PANELS.index(focus) - 1) % len(PANELS)], scroll=0, jump=0)
     if key == "?":
         return replace(state, help=not state.help)
     return state
+
+
+def jump_to_blocker(state: ViewState) -> ViewState:
+    """The `!` key: focus the tasks panel at the first trouble node, or the next one on a repeat press."""
+    return handle_key(state, "!")
 
 
 def clamp(state: ViewState, last_line: int) -> ViewState:
