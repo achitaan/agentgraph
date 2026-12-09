@@ -54,7 +54,7 @@ function harness(extra = {}, { subscribeThrows = false, streamThrows = false, no
   return h;
 }
 const idle = (sid = "ses_1") => ({ type: "session.idle", data: { sessionID: sid } });
-const ARGS = ["harvest", "--quiet", "--plugin-tick"];
+const ARGS = ["harvest", "--quiet", "--plugin-tick", "--time-budget", "3"];   // the harness uses timeoutMs 5000: 60% = 3 s
 function ok(name) { n++; console.log("ok " + name); }
 
 (async () => {
@@ -152,6 +152,31 @@ function ok(name) { n++; console.log("ok " + name); }
     assert.strictEqual(h2.calls.length, 0);
     d2();
     ok("startupDelayMs null/false skips the startup tick");
+  }
+
+  // ---- the child's time budget stays below the kill timeout ----
+  {
+    const budgetOf = async (extra) => {
+      const h = harness({ startupDelayMs: 0, ...extra });
+      const d = await plugin.setup(h.ctx);
+      await sleep(30);
+      d();
+      const a = h.calls[0].args, i = a.indexOf("--time-budget");
+      assert.ok(i > 2, "has --time-budget: " + a);
+      return Number(a[i + 1]);
+    };
+    const def = await budgetOf({ timeoutMs: undefined });
+    assert.strictEqual(def, 35);
+    assert.ok(def * 1000 + 10000 <= 45000, "default budget leaves 10 s of headroom below the 45 s timeout");
+    for (const t of [20000, 90000, 15000, 14000, 5000, 1000]) {
+      const b = await budgetOf({ timeoutMs: t });
+      assert.ok(b > 0 && b * 1000 < t, `budget ${b} s is below ${t} ms`);
+      if (t >= 15000) assert.ok(b * 1000 + 10000 <= t, `${t} ms keeps 10 s of headroom`);
+    }
+    assert.strictEqual(await budgetOf({ timeoutMs: 90000, timeBudgetSec: 20 }), 20);
+    assert.strictEqual(await budgetOf({ timeoutMs: 20000, timeBudgetSec: 500 }), 10, "an explicit budget is clamped below the timeout");
+    assert.strictEqual(await budgetOf({ timeoutMs: 20000, timeBudgetSec: -3 }), 10);
+    ok("--time-budget is always strictly below timeoutMs (35 s of 45 s by default) and options.timeBudgetSec only lowers it");
   }
 
   // ---- args: --home and --db ----
