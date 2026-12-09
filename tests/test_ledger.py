@@ -1336,6 +1336,47 @@ class HarvestedSessionTests(unittest.TestCase):
             return {json.loads(line)["session_id"] for line in path.read_text(encoding="utf-8").splitlines()} if path.exists() else set()
         self.assertEqual((kept("memory-fast"), kept("memory-normal"), kept("memory")), ({"f"}, {"n"}, set()))
 
+    def test_catch_up_with_an_explicit_home_or_the_environment_sends_every_session_there(self):
+        import time
+        from tests.test_harvest import Fixture
+        root = self.project / "orch"
+        for name in ("memory", "memory-fast", "memory-normal"):
+            (root / name).mkdir(parents=True)
+        config = self.project / "cfg"
+        config.mkdir()
+        (config / "oh-my-opencode-slim.json").write_text(json.dumps({"preset": "normal", "presets": {
+            "fast": {"orchestrator": {"model": "openai/fast-model"}},
+            "normal": {"orchestrator": {"model": "anthropic/big"}}}}), encoding="utf-8")
+        db = Fixture(self.project / "real.db")
+        self.addCleanup(db.close)
+        recent = time.time() - 3600
+        db.session("f", model="openai/fast-model", updated=recent)
+        db.session("n", model="anthropic/big", updated=recent)
+
+        def kept(folder):
+            path = folder / "sessions.jsonl"
+            return {json.loads(line)["session_id"] for line in path.read_text(encoding="utf-8").splitlines()} if path.exists() else set()
+
+        def run(argv, env_home=None):
+            env = {key: value for key, value in os.environ.items() if key != "AGENTGRAPH_HOME"}
+            if env_home is not None:
+                env["AGENTGRAPH_HOME"] = str(env_home)
+            with (patch.dict(os.environ, env, clear=True), patch.object(ledger.sources, "CONFIG_DIR", config),
+                  patch.object(ledger.cost, "SETTINGS_LOG", self.project / "cost-settings.jsonl"),
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(ledger.main(argv), 0)
+
+        explicit = self.project / "explicit"
+        explicit.mkdir()
+        run(["--home", str(explicit), "signals", "--no-cost", "--db", str(db.path)])
+        self.assertEqual(kept(explicit), {"f", "n"})
+        chosen = self.project / "from-env"
+        chosen.mkdir()
+        run(["signals", "--no-cost", "--db", str(db.path)], env_home=chosen)
+        self.assertEqual(kept(chosen), {"f", "n"})
+        for name in ("memory", "memory-fast", "memory-normal"):
+            self.assertEqual(kept(root / name), set())
+
     def test_record_prints_the_harvested_sessions_that_are_due(self):
         self.plant_sessions()
         self.write_graph("first")

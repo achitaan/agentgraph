@@ -495,6 +495,22 @@ def _beat(prev: dict, now: float, plugin_tick: bool, counts: dict, total: int) -
             "skipped_errors": counts["skipped_errors"], "total_sessions": total, "db_ok": True}
 
 
+_ABS_PATH = re.compile(r"(?<![\w.~])(?:[A-Za-z]:)?[\\/](?:[^\s'\":,;)\\/]+[\\/])*[^\s'\":,;)\\/]*")
+
+
+def _safe_error(exc: BaseException, *paths: Path | None) -> str:
+    """A short message for the result and the heartbeat: no absolute path in it. An OS error keeps its reason and the
+    file's name; any path left in the text shrinks to its last part."""
+    text = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+    if isinstance(exc, OSError) and exc.strerror and exc.filename:
+        text = f"{text}: {Path(str(exc.filename)).name}"
+    for path in paths:
+        if path is not None and str(path):
+            text = text.replace(str(path), Path(path).name)
+    text = _ABS_PATH.sub(lambda match: re.split(r"[\\/]", match.group(0).rstrip("\\/"))[-1] or "", text)
+    return (text or type(exc).__name__)[:200]
+
+
 def _error_beat(prev: dict, error: str, total: int) -> dict:
     keep = {key: prev.get(key) if _number(prev.get(key)) else None for key in ("last_harvest", "last_plugin_tick")}
     return {**keep, "last_error": error[:200], "scanned": 0, "added": 0, "updated": 0, "skipped_errors": 0,
@@ -593,7 +609,7 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
                 found[home].append(record)
                 counts[home]["updated" if old is not None else "added"] += 1
     except Exception as exc:  # noqa: BLE001 - missing, locked, corrupt or foreign database
-        error = str(exc) or type(exc).__name__
+        error = _safe_error(exc, db_path)
         _record_error(targets, error)
         result.update(db_ok=False, last_error=error[:200])
         return result
@@ -621,8 +637,15 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
                 _write_heartbeat(home, _beat(_read_json(home / HEARTBEAT_FILE), now, plugin_tick, counts[home], len(rows)))
             result["homes"][names[home]] = {**counts[home], "total_sessions": len(rows)}
         except (OSError, ValueError) as exc:
-            result["homes"][names[home]] = {**counts[home], "error": str(exc)[:200]}
-            result["last_error"] = str(exc)[:200]
+            error = _safe_error(exc, home)
+            counts[home].update(added=0, updated=0)  # nothing was written
+            result["homes"][names[home]] = {**counts[home], "error": error}
+            result["last_error"] = error
+            try:  # the home's heartbeat says why, when the folder can be written at all
+                with _locked(home):
+                    _write_heartbeat(home, _error_beat(_read_json(home / HEARTBEAT_FILE), error, len(load_sessions(home))))
+            except (OSError, ValueError):
+                pass
         for key in ("scanned", "added", "updated", "skipped_errors"):
             result[key] += counts[home][key]
     return result

@@ -508,6 +508,36 @@ class ResilienceTests(Base):
             harvest.READ_LIMIT = original
         self.assertIn("larger than", result["homes"][self.home.name]["error"])
         self.assertEqual((self.home / harvest.SESSIONS_FILE).read_bytes(), before)
+        self.assertEqual((result["added"], result["updated"]), (0, 0))  # nothing was written
+        self.assertEqual(result["homes"][self.home.name]["added"], 0)
+        status = harvest.status_report(self.home, NOW)
+        self.assertIn("larger than", status["heartbeat"]["last_error"])
+        self.assertFalse(status["heartbeat"]["alive"])
+        self.assertIn("larger than", harvest.format_status(status))
+        self.assertIsNotNone(status["heartbeat"]["last_harvest"])  # the earlier harvest time is kept
+
+    def test_errors_never_carry_an_absolute_path(self):
+        self.db.session("s")
+        self.home.write_text("a file, not a folder\n")  # the home cannot be made
+        result = self.run_harvest()
+        self.assertIn("error", result["homes"][self.home.name])
+        self.assertIn(self.home.name, json.dumps(result))
+        self.assertNotIn(str(self.tmp), json.dumps(result))
+        for argv in (["--json"], []):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                harvest.main(["--home", str(self.home), "--db", str(self.db.path), *argv])
+            self.assertNotIn(str(self.tmp), out.getvalue())
+            self.assertNotIn("/private/", out.getvalue())
+        # a database that cannot be opened reports no path either
+        gone = self.tmp / "nowhere" / "opencode.db"
+        result = harvest.harvest(self.tmp / "home2", db_path=gone, now=NOW, config_path=self.config, root=self.tmp / "root")
+        self.assertFalse(result["db_ok"])
+        self.assertNotIn(str(self.tmp), json.dumps(result))
+        beat = json.loads((self.tmp / "home2" / harvest.HEARTBEAT_FILE).read_text())
+        self.assertNotIn(str(self.tmp), json.dumps(beat))
+        permission = PermissionError(13, "Permission denied", str(self.home / "sessions.jsonl"))
+        self.assertEqual(harvest._safe_error(permission, self.home), "Permission denied: sessions.jsonl")
 
 
 def row(sid, agent="orchestrator", updated=NOW - 3600, **fields):
