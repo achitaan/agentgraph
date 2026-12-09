@@ -824,6 +824,12 @@
       const loop = p.looped ? p.r + 13 : 0;
       return { left: Math.min(-p.r - 14, p.labelMin ?? -40, -loop), right: Math.max(p.r + 14, p.labelMax ?? 40, loop), top: Math.min(-p.r - (p.labelUp ? 26 : 16), -loop), bottom: Math.max(p.r + (p.labelUp ? 16 : 28), loop, loop ? (p.labelBottom ?? 0) + 5 : 0) };
     }
+    // extentOf, widened to where the name really is drawn once names have been placed (p.placedBox): a name set above its planet
+    // (a crowded neighbourhood) reaches past the usual room under it, and the agent opened must come into view with it.
+    function revealExtentOf(p) {
+      const e = extentOf(p), named = p.crowd ? null : p.placedBox;
+      return named ? { left: Math.min(e.left, named.left - 2), right: Math.max(e.right, named.right + 2), top: Math.min(e.top, named.top - 2), bottom: Math.max(e.bottom, named.bottom + 2) } : e;
+    }
     // What the hub's drawn chip (with its trail) takes up round the hub's centre, on the side it is on now; null when there is none
     // (and in 3D, where it is not drawn).
     function chipReach(p) {
@@ -924,7 +930,7 @@
         boxes.forEach(b => covers.forEach(c => { if (axis === 'y') { out.add(c.bottom - b.top + 1); out.add(c.top - b.bottom - 1); } else { out.add(c.right - b.left + 1); out.add(c.left - b.right - 1); } }));
         return [...out].filter(d => d >= low - .01 && d <= high + .01).sort((a, b) => Math.abs(a) - Math.abs(b));
       };
-      const kept = keep && (() => { const e = extentOf(keep); return { left: (keep.x + e.left) * s + camera.x, right: (keep.x + e.right) * s + camera.x, top: (keep.y + e.top) * s + camera.y, bottom: (keep.y + e.bottom) * s + camera.y }; })();
+      const kept = keep && (() => { const e = revealExtentOf(keep); return { left: (keep.x + e.left) * s + camera.x, right: (keep.x + e.right) * s + camera.x, top: (keep.y + e.top) * s + camera.y, bottom: (keep.y + e.bottom) * s + camera.y }; })();
       const inside = (dx, dy) => !kept || (kept.left + dx >= 0 && kept.right + dx <= width && kept.top + dy >= 0 && kept.bottom + dy <= height);
       const dy = shifts('y').find(d => inside(0, d) && !hits(0, d));
       if (dy !== undefined) { camera.y += dy; return; }
@@ -982,15 +988,30 @@
         const names = [selected.key, ...new Set(routes().flatMap(flow => (flow.path || []).flatMap((name, i, path) => name !== selected.key ? [] : [path[i - 1], path[i + 1]]).filter(name => name && name !== selected.key && positions.has(name))))];
         if (names.length > 1 && revealNames(names, true)) { clampPan(true); clearOfCovers(point); transform(); return; }
       }
-      const e = extentOf(point), s = camera.scale;
-      const top = (point.y + e.top) * s + camera.y, bottom = (point.y + e.bottom) * s + camera.y;
-      const left = (point.x + e.left) * s + camera.x, right = (point.x + e.right) * s + camera.x;
-      const inset = Math.max(EDGE, topInset());
-      const outside = top < inset || bottom > height - EDGE || left < EDGE || right > width - EDGE;
-      if (!outside) return;
-      // Only as far as it takes, so a view the user placed moves least (n103).
-      revealNames([selected.key]);
-      clampPan(camera.own); clearOfCovers(point); transform();
+      keepOpenInView(point);
+    }
+    // The open agent, with its name where the name really is drawn, inside the room the details leave. The names are placed
+    // again each time the camera moves, so a first pass can leave a name that moved out of its room: this is also asked once
+    // the names have settled (the end of labelsPlace), and looks again after each move.
+    let keepingOpen = false;
+    function keepOpenInView(point) {
+      if (keepingOpen || !point || !viewport.clientWidth || !viewport.clientHeight) return;
+      const width = viewport.clientWidth, height = viewport.clientHeight;
+      const outsideNow = () => {
+        const e = revealExtentOf(point), s = camera.scale;
+        const top = (point.y + e.top) * s + camera.y, bottom = (point.y + e.bottom) * s + camera.y;
+        const left = (point.x + e.left) * s + camera.x, right = (point.x + e.right) * s + camera.x;
+        const inset = Math.max(EDGE, topInset());
+        return top < inset || bottom > height - EDGE || left < EDGE || right > width - EDGE;
+      };
+      keepingOpen = true;
+      try {
+        for (let pass = 0; pass < 2 && outsideNow(); pass++) {
+          // Only as far as it takes, so a view the user placed moves least (n103).
+          revealNames([selected.key]);
+          clampPan(camera.own); clearOfCovers(point); transform();
+        }
+      } finally { keepingOpen = false; }
     }
     // Whether the whole picture (agents and loop rings) is in the canvas: as it is, or (`scale`) at that zoom anywhere.
     function fitsView(scale) {
@@ -1042,7 +1063,7 @@
       const width = viewport.clientWidth, height = viewport.clientHeight, s = camera.scale;
       const points = names.map(finalOf).filter(Boolean);
       if (!points.length || !width || !height) return false;
-      const spans = points.map(p => { const e = extentOf(p); return { left: (p.x + e.left) * s + camera.x, right: (p.x + e.right) * s + camera.x, top: (p.y + e.top) * s + camera.y, bottom: (p.y + e.bottom) * s + camera.y }; });
+      const spans = points.map(p => { const e = revealExtentOf(p); return { left: (p.x + e.left) * s + camera.x, right: (p.x + e.right) * s + camera.x, top: (p.y + e.top) * s + camera.y, bottom: (p.y + e.bottom) * s + camera.y }; });
       const box = { left: Math.min(...spans.map(b => b.left)), right: Math.max(...spans.map(b => b.right)), top: Math.min(...spans.map(b => b.top)), bottom: Math.max(...spans.map(b => b.bottom)) };
       // The margins the fit itself keeps (a narrow canvas is filled closer to its edges).
       let side = arrangement === 'compact' ? 2 : EDGE, foot = arrangement === 'compact' ? 8 : EDGE;
@@ -2375,6 +2396,8 @@
       side.chipBox = chips[0] || null;
       labelState.forEach((_, id) => { if (!seen.has(id)) labelState.delete(id); });
       if (chipMoved) chipRefit();
+      // A name that settled above or beside its planet may reach out of the canvas: the open agent is brought in with it.
+      if (!detail.hidden && !camera.own && arrangement === 'compact' && !orbit.shown && selected?.type === 'agent') keepOpenInView(positions.get(selected.key));
       if ((result.pending || chipWaits) && !labelTimer) labelTimer = later(() => { labelTimer = null; labelsPlace(); }, LABEL_HOLD + 20);
     }
     // A name asked for (the pointer over a planet, or the focus on it) is shown whatever the room.
@@ -3783,7 +3806,9 @@
       else {
         const reply = view.reply, added = countOf(reply.added), removed = countOf(reply.removed), head = el('p', 'ag-diff-head');
         const from = reply.previous_revision != null ? 'r' + text(reply.previous_revision) : '', to = reply.revision != null ? 'r' + text(reply.revision) : '';
+        const shownLines = (Array.isArray(reply.lines) ? reply.lines : []).filter(line => line && typeof line === 'object');
         if (reply.has_diff === false) item.append(el('p', 'ag-form-reason ag-diff-same', 'No difference' + (from && to ? ' between ' + from + ' and ' + to : '') + '.'));
+        else if (!shownLines.length) item.append(el('p', 'ag-form-reason ag-diff-same', 'No difference between revisions.'));
         else {
           head.append(el('span', 'ag-diff-revs', from && to ? from + ' → ' + to : 'Changes'), el('span', 'ag-diff-count ag-diff-count-add', '+' + added), el('span', 'ag-diff-count ag-diff-count-del', '−' + removed));
           head.setAttribute('aria-label', added + ' added, ' + removed + ' removed');
@@ -9372,7 +9397,7 @@
       orbitMark();
     }
     function orbitSpins() {
-      return !orbit.fixed && orbit.want === '3d' && !reducedMotion() && !document.hidden && root.clientWidth > 0 && !pointers.size && !draft?.held && performance.now() >= orbit.pausedUntil;
+      return !orbit.fixed && orbit.want === '3d' && !reducedMotion() && !document.hidden && root.dataset.stale !== 'true' && root.clientWidth > 0 && !pointers.size && !draft?.held && performance.now() >= orbit.pausedUntil;
     }
     function orbitRequest() { if (alive && orbit.shown && !orbit.raf) orbit.raf = requestAnimationFrame(orbitTick); }
     function orbitTick(now) {
@@ -10424,7 +10449,7 @@
         freshness.textContent = 'Stale · ' + ageWords(age) + ' ago';
         freshness.title = 'The host has not answered for ' + ageWords(age) + ': what is drawn may be out of date.';
       } else { delete root.dataset.stale; freshness.hidden = true; freshness.textContent = ''; freshness.removeAttribute('title'); }
-      if (stale !== was) fitFigures();
+      if (stale !== was) { fitFigures(); if (!stale) orbitRequest(); } // (the 3D self-turn holds still while stale and starts again here)
     }
     function refresh() {
       if (!alive) return Promise.resolve();
