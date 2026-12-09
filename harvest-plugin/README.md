@@ -14,7 +14,7 @@ in the background. It adds no model call and no cost, and it never blocks OpenCo
 - **Settle triggers.** It watches OpenCode's event stream for `session.idle`, `session.status` with an idle status, `session.updated` carrying an `idle_outcome` or a settled status, `message.updated` with finish `stop`, and the end of an execution (`session.execution.succeeded`, `.interrupted`, `.failed`). Every other event is ignored.
 - **Debounce and throttle.** A burst of events becomes one run, 30 seconds after the first. Runs finish at least 60 seconds apart.
 - **Single flight.** Two runs never overlap. Events that arrive during a run queue at most one follow-up, which starts after the interval.
-- **Hard timeout.** A child that is still running after 30 seconds is killed and the lock is released.
+- **Hard timeout.** A child that is still running after 45 seconds is killed and the lock is released. The child is also given `--time-budget <seconds>`, always strictly below that timeout (35 s at the default, so a 10 s margin for writes and lock waits; 60% of the timeout when it is under 15 s), so a slow first backfill stops by itself and saves its progress instead of being killed mid-read.
 - **Event-stream reconnect.** If the event subscription throws or ends while the plugin is alive, it subscribes again after a pause that starts at 2 seconds, doubles each time up to 60 seconds, and resets once an event arrives.
 - **Keepalive.** Every 10 minutes it asks for a run on its own, so harvesting and the `--plugin-tick` heartbeat keep going even if the event stream misses events or never works.
 - **Never stuck.** Every run ends by exit, error or timeout, so the single-flight lock is always released. Failures are only counted (`consecutiveFailures`, reset by a clean exit) and never stop later runs.
@@ -41,10 +41,11 @@ The plugin reads only the **type** of each event, plus its status or finish fiel
 | `options.startupDelayMs` | `5000` | Delay of the startup tick; `0` runs at once; `null` or `false` skips it |
 | `options.debounceMs` | `30000` | Window that coalesces a burst of settle events |
 | `options.minIntervalMs` | `60000` | Minimum time between the end of one run and the start of the next |
-| `options.timeoutMs` | `30000` | A child still running after this is killed |
+| `options.timeoutMs` | `45000` | A child still running after this is killed |
 | `options.keepaliveMs` | `600000` | Interval of the keepalive request; `null`, `false` or `0` turns it off |
 | `options.reconnectBaseMs` | `2000` | First pause before the event stream is subscribed again; doubles each failure |
 | `options.reconnectMaxMs` | `60000` | Longest pause between event-stream reconnects |
+| `options.timeBudgetSec` | derived | Lowers the `--time-budget` given to the child; it can never exceed the safe value below `timeoutMs` |
 | `options.home` | none | Passed as `--home <path>` |
 | `options.db` | none | Passed as `--db <path>` |
 | `options.spawn` | `child_process.spawn` | For tests: a stand-in for spawn |

@@ -4,7 +4,7 @@
 // heartbeat record `source: "plugin"`, which proves the loop is alive. No model is called, no cost is added, and no message text is read:
 // the plugin looks only at the TYPE of an event (and its status or finish fields), never at what was said.
 // Rapid idle events are coalesced (debounceMs), two runs never overlap, runs are at least minIntervalMs apart, and an event that arrives
-// during a run queues at most ONE follow-up. A child that hangs is killed after timeoutMs. Nothing here throws into OpenCode or blocks it.
+// during a run queues at most ONE follow-up. A child that hangs is killed after timeoutMs (45 s); it is given a --time-budget at least 10 s shorter, so a slow harvest ends itself first. Nothing here throws into OpenCode or blocks it.
 // It cannot get stuck: a failed or ended event stream is subscribed again after a capped, doubling pause; a keepalive timer asks for a run
 // every keepaliveMs even when no event ever comes; every run ends by exit, error or timeout, so the single-flight lock is always released,
 // and failures are only counted (state().consecutiveFailures), never a reason to stop.
@@ -15,13 +15,21 @@ const os = require("node:os");
 const path = require("node:path");
 const cp = require("node:child_process");
 
-const DEFAULTS = { debounceMs: 30000, minIntervalMs: 60000, startupDelayMs: 5000, timeoutMs: 30000, keepaliveMs: 600000, reconnectBaseMs: 2000, reconnectMaxMs: 60000 };
+const DEFAULTS = { debounceMs: 30000, minIntervalMs: 60000, startupDelayMs: 5000, timeoutMs: 45000, keepaliveMs: 600000, reconnectBaseMs: 2000, reconnectMaxMs: 60000 };
 const SETTLED = new Set(["idle", "settled", "completed", "done", "finished"]);
 const EXECUTION_DONE = new Set(["session.execution.succeeded", "session.execution.interrupted", "session.execution.failed"]);
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const ms = (v, d) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : d);
 const lower = (v) => (typeof v === "string" ? v.toLowerCase() : "");
+
+// the time budget (seconds) handed to the child, always strictly below the kill timeout so the child ends itself, with its writes done,
+// before it is killed: 10 s of margin from a 15 s timeout up (the default 45 s gives 35), 60% of a shorter one; options.timeBudgetSec can only lower it
+function budgetFor(timeoutMs, wanted) {
+  const secs = timeoutMs / 1000;
+  const safe = secs >= 15 ? Math.floor(secs) - 10 : Math.max(0.001, Math.floor(secs * 0.6 * 1000) / 1000);
+  return typeof wanted === "number" && Number.isFinite(wanted) && wanted > 0 ? Math.min(wanted, safe) : safe;
+}
 
 // the payload of an event: V2 puts it in `data`, older shapes in `properties`
 const payload = (ev) => (isObj(ev.data) ? ev.data : isObj(ev.properties) ? ev.properties : {});
@@ -81,7 +89,7 @@ module.exports = {
       const reconnectBase = Math.max(1, ms(options.reconnectBaseMs, DEFAULTS.reconnectBaseMs));
       const reconnectMax = Math.max(reconnectBase, ms(options.reconnectMaxMs, DEFAULTS.reconnectMaxMs));
       const spawn = typeof options.spawn === "function" ? options.spawn : cp.spawn;
-      const args = ["harvest", "--quiet", "--plugin-tick"];
+      const args = ["harvest", "--quiet", "--plugin-tick", "--time-budget", String(budgetFor(timeoutMs, options.timeBudgetSec))];
       if (typeof options.home === "string" && options.home) args.push("--home", options.home);
       if (typeof options.db === "string" && options.db) args.push("--db", options.db);
 
