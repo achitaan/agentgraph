@@ -1062,6 +1062,12 @@ class StatusLayoutTests(unittest.TestCase):
         self.assertIn("\x1b[", coloured)
         self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", coloured), fancy)
 
+    def test_a_null_delegation_count_does_not_break_the_meter(self):
+        report = dict(self.REPORT, triggers=dict(
+            self.REPORT["triggers"], delegation={"over_solo": None, "unverified_impl": None, "threshold": 3}))
+        text = harvest.format_status(report)
+        self.assertIn("over_solo 0, unverified_impl 0", text)
+
     def test_a_sparse_report_still_formats(self):
         text = harvest.format_status({})
         self.assertIn("harvest: never run", text)

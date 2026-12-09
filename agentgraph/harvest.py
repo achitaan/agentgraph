@@ -1195,7 +1195,7 @@ def format_status(report: dict, *, unicode: bool = False, color: bool = False) -
         rows.append((name, trigger.get("count", 0), trigger.get("threshold"),
                      f"top {trigger['top_agent']}" if trigger.get("top_agent") else "", bool(trigger.get("due"))))
     delegation = triggers.get("delegation") or {}
-    over, unverified = delegation.get("over_solo", 0), delegation.get("unverified_impl", 0)
+    over, unverified = delegation.get("over_solo") or 0, delegation.get("unverified_impl") or 0
     rows.append(("delegation", max(over, unverified), delegation.get("threshold"),
                  f"over_solo {over}, unverified_impl {unverified}", bool(delegation.get("due"))))
     ratio = max((len(f"{count}/{limit}") for _, count, limit, _, _ in rows), default=0)

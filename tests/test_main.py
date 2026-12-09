@@ -712,12 +712,12 @@ class LiveLoop(unittest.TestCase):
                     self.assertNotIn(bad, out)
 
     def test_live_frames_get_the_telemetry_envelope_built_once_per_read(self):
-        reads, loads = [], []
+        reads, loads, made = [], [], []
         clock = VirtualClock()
 
         class FakeTelemetry:
             def __init__(self, **options):
-                self.options = options
+                made.append(options)
 
             def after_read(self, snap, ok, note=""):
                 reads.append((ok, note))
@@ -738,6 +738,7 @@ class LiveLoop(unittest.TestCase):
             calls, _ = self.run_loop(on_frame, argv=["--interval", "60"], demo=False)
         self.assertEqual(len(loads), 1)
         self.assertEqual(reads, [(True, "")])  # one data read, one telemetry refresh, many frames
+        self.assertEqual(made[0]["activity_interval"], 60.0)  # the database is read no faster than the data
         self.assertGreater(len(calls), 5)
         self.assertTrue(all(call["extras"].get("telemetry") == {"stale_seconds": 1.0, "harvest": None}
                             for call in calls))
@@ -1252,12 +1253,83 @@ class Telemetry(unittest.TestCase):
         tel.after_read(snap, True)
         self.assertEqual([(a["tool"], a["agent"]) for a in tel.envelope()["actions"]],
                          [("read", "orchestrator"), ("bash", "orchestrator")])
+        self.mono[0] += cli.ACTIVITY_SECONDS
         tel.after_read(snap, True)
         actions = tel.envelope()["actions"]
         self.assertEqual([(a["tool"], a["status"]) for a in actions],
                          [("read", "completed"), ("bash", "error"), ("edit", "running")])  # the same call, updated
         self.assertEqual(actions[-1]["agent"], "impl-claude")
         self.assertIn("ses_g", tel.envelope()["activity"])
+
+    def test_a_finished_worker_call_stops_running(self):
+        reads = [
+            {"ses_g": {"kind": "tool", "tool": "edit", "zone": "files", "target": "a.py", "status": "running", "time": 100.0},
+             "ses_h": {"kind": "tool", "tool": "bash", "zone": "terminal", "target": "npm test", "status": "running",
+                       "time": 101.0}},
+            {"ses_g": {"kind": "reasoning", "text": "thinking", "time": 105.0}},  # ses_g moved on, ses_h is gone
+            {},  # everyone idle
+        ]
+        tel = cli._Telemetry(home=self.home, learning=lambda: {}, heartbeat=lambda home, now: {},
+                             clock=lambda: self.mono[0], wall=lambda: self.wall[0], activity=lambda snap: reads.pop(0),
+                             activity_interval=0)
+        snap = demo_snapshot(float(AT))
+        tel.after_read(snap, True)
+        self.assertEqual([a["status"] for a in tel.envelope()["actions"]], ["running", "running"])
+        tel.after_read(snap, True)
+        actions = tel.envelope()["actions"]
+        self.assertEqual([(a["tool"], a["status"]) for a in actions], [("edit", "done"), ("bash", "done")])
+        self.assertFalse(any(a["status"] == "running" for a in actions))
+        tel.after_read(snap, True)
+        self.assertEqual(tel.envelope()["activity"], {})
+        # the view draws a finished call in the quiet colour, not as working
+        from agentgraph import view
+        canvas = view.render(snap, 120, 40, source="live", state=ViewState(focus="events"), telemetry=tel.envelope())
+        rows = ["".join(cell.ch for cell in row) for row in canvas.rows]
+        y = next(i for i, row in enumerate(rows) if "edit" in row and "a.py" in row)
+        x = rows[y].index("edit")
+        self.assertEqual(canvas.rows[y][x].fg, view.MUTED)  # not the amber of a working call
+        drawer = view.render(snap, 120, 40, source="live", telemetry=tel.envelope(),
+                             state=ViewState(focus="agents", inspect=True,
+                                             scroll=[a.name for a in view._roster_list(view._context(
+                                                 snap, "", "", ViewState()))].index("impl-claude")))
+        self.assertRegex("\n".join(drawer.rows_ansi(color=False)), r"edit\s+a\.py\s+\S+\s+done")
+
+    def test_a_failed_activity_read_keeps_what_the_last_read_said(self):
+        reads = [{"ses_g": {"kind": "tool", "tool": "edit", "target": "a.py", "status": "running", "time": 100.0}}]
+
+        def activity(snap):
+            if reads:
+                return reads.pop(0)
+            raise OSError("database is locked")
+
+        tel = cli._Telemetry(home=self.home, learning=lambda: {}, heartbeat=lambda home, now: {},
+                             clock=lambda: self.mono[0], wall=lambda: self.wall[0], activity=activity, activity_interval=0)
+        snap = demo_snapshot(float(AT))
+        tel.after_read(snap, True)
+        tel.after_read(snap, True)
+        self.assertEqual([a["status"] for a in tel.envelope()["actions"]], ["running"])
+        self.assertIn("ses_g", tel.envelope()["activity"])
+
+    def test_activity_is_read_at_most_every_interval(self):
+        calls = []
+        tel = cli._Telemetry(home=self.home, learning=lambda: {}, heartbeat=lambda home, now: {},
+                             clock=lambda: self.mono[0], wall=lambda: self.wall[0],
+                             activity=lambda snap: calls.append(1) or {})
+        snap = demo_snapshot(float(AT))
+        tel.after_read(snap, True)  # the first read always goes
+        for _ in range(3):  # data reads every second
+            self.mono[0] += 0.5
+            tel.after_read(snap, True)
+        self.assertEqual(len(calls), 1)
+        self.mono[0] += cli.ACTIVITY_SECONDS
+        tel.after_read(snap, True)
+        self.assertEqual(len(calls), 2)
+        slow = cli._Telemetry(home=self.home, clock=lambda: self.mono[0], activity=lambda snap: calls.append(1) or {},
+                              activity_interval=10)
+        slow.after_read(snap, True)
+        self.mono[0] += 5
+        slow.after_read(snap, True)
+        self.assertEqual(len(calls), 3)
 
     def test_actions_are_capped_and_a_failing_reader_gives_none(self):
         def many(snap):
@@ -1294,6 +1366,44 @@ class Telemetry(unittest.TestCase):
         doc = refused.envelope()["diff"]("t", "n", "a", 2)
         self.assertFalse(doc["has_diff"])
         self.assertTrue(_printable_ascii(doc["error"]))
+
+    def test_a_diff_error_is_not_kept_and_shows_no_path(self):
+        from agentgraph import outputs
+        failures = [outputs.GraphBusy("the graph folder is busy"),
+                    outputs.OutputError("the graph folder /some/where/project/.opencode/graph cannot be opened")]
+        reads = []
+
+        def differ(task, node, artifact, *, block=True):
+            reads.append(block)
+            if failures:
+                raise failures.pop(0)
+            return {"has_diff": True, "revision": 2, "previous_revision": 1, "lines": [], "added": 0, "removed": 0}
+
+        tel = cli._Telemetry(home=self.home, clock=lambda: self.mono[0], activity=lambda snap: {}, differ=differ)
+        busy = tel.diff("t", "n4", "limiter", 2)
+        self.assertEqual(busy["error"], "diff not available (busy)")
+        self.assertIs(tel.diff("t", "n4", "limiter", 2), busy)  # not read again on the next frame
+        self.assertEqual(reads, [False])  # never waits for the folder's lock
+        self.mono[0] += cli.DIFF_RETRY_SECONDS
+        refused = tel.diff("t", "n4", "limiter", 2)
+        self.assertNotIn("/some", refused["error"])
+        self.assertNotIn("project", refused["error"])
+        self.assertIn("cannot be opened", refused["error"])
+        self.mono[0] += cli.DIFF_RETRY_SECONDS
+        self.assertTrue(tel.diff("t", "n4", "limiter", 2)["has_diff"])  # the error cleared: read once more, then kept
+        tel.diff("t", "n4", "limiter", 2)
+        self.assertEqual(len(reads), 3)
+
+    def test_the_real_diff_reader_does_not_wait_for_the_lock(self):
+        seen = []
+
+        def fake_diff(task, node, artifact, *, dirs, block=True):
+            seen.append(block)
+            return {"has_diff": False}
+
+        with mock.patch("agentgraph.outputs.diff_output", fake_diff):
+            cli._Telemetry(home=self.home, activity=lambda snap: {}).diff("t", "n", "a", 2)
+        self.assertEqual(seen, [False])
 
     def test_inspect_frame_with_a_real_envelope(self):
         from agentgraph.contract import Artifact

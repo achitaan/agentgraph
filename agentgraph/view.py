@@ -1632,7 +1632,8 @@ def _footer_row(c: Canvas, ctx: _Ctx, y: int) -> None:
                              (_short(root.title or root.id, 28), INK)]))
     else:
         chips.append((2, 1, [("○ ", FAINT), ("no root session", MUTED)]))
-    chips.append((3, 2, [(f"{len(ctx.sessions)} sessions · {ctx.running} running", MUTED)]))
+    count = len(ctx.sessions)
+    chips.append((3, 2, [(f"{count} session{'s' if count != 1 else ''} · {ctx.running} running", MUTED)]))
     left = _pick(chips, max(0, left_room)) if left_room > 0 else []
     _draw_segments(c, 1, y, left, BG)
     if hint:
@@ -1884,6 +1885,10 @@ def _field(label: str, text, fg: Color, width: int, lines=None):
     return [[(lead if i == 0 else " " * 10, FAINT), (line, fg)] for i, line in enumerate(wrapped)]
 
 
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
 def _diff_doc(ctx: _Ctx, n: _N):
     """(artifact, diff) for the newest output of `n` with a revision above 1, through the envelope's read-only
     `diff` reader; diff is None when there is no reader or it could not compare."""
@@ -1936,14 +1941,18 @@ def _task_inspect_rows(ctx: _Ctx, n: _N, width: int):
     artifact, doc = _diff_doc(ctx, n)
     if artifact is not None:
         rev = artifact[2]
+        if isinstance(doc, dict) and _is_count(doc.get("revision")):
+            rev = doc["revision"]  # the document read from disk wins over a snapshot that may lag behind it
+        prev = doc.get("previous_revision") if isinstance(doc, dict) else None
+        prev = prev if _is_count(prev) else rev - 1
         rows.append([])
-        head = f"r{rev - 1}→r{rev}"
+        head = f"r{prev}→r{rev}"
         if doc is None:
             rows.append(_section(f"Diff {head} {artifact[0]}", width))
             rows.append([("diff not available here (live data reads it)", FAINT)])
         elif not doc.get("has_diff"):
             rows.append(_section(f"Diff {head} {artifact[0]}", width))
-            rows.append([(_s(doc.get("error")) or f"no r{rev - 1} on disk to compare", FAINT)])
+            rows.append([(_s(doc.get("error")) or f"no r{prev} on disk to compare", FAINT)])
         else:
             rows.append(_section(f"Diff {head} {artifact[0]}", width))
             rows.append([(f"+{_int(doc.get('added'))}", INK, True), ("  ", MUTED),
@@ -2003,7 +2012,8 @@ def _agent_inspect_rows(ctx: _Ctx, a: _A, width: int):
         colour = FAIL if status == "error" else (WORK if status == "running" else MUTED)
         when = _ago(ctx.now - x["time"]) if x["time"] is not None else GAP
         tail = "✗ error" if status == "error" else ("running" if status == "running" else
-                                                    (f"{x['seconds']:.1f}s" if x["seconds"] is not None else ""))
+                                                    (f"{x['seconds']:.1f}s" if x["seconds"] is not None
+                                                     else ("done" if status == "done" else "")))
         head = [(_ZONE_GLYPH.get(x["zone"], "•"), colour, True), (" ", MUTED), (_fit(x["tool"], 9), colour, True),
                 ("  ", MUTED)]
         right = [("  ", MUTED), (when.rjust(4), FAINT), ("  ", MUTED), (tail.rjust(7), colour, status == "error")]
@@ -2394,8 +2404,11 @@ def _meter(count, threshold, width: int = 16):
 
 def _chart(title: str, values: list, days: list, width: int, height: int, fmt, colour: Color, summary: str = ""):
     """A scaled bar chart: one column group per day spread across `width`, block glyphs for the partial top
-    cell, a real gap (—) for a missing day, the peak and the floor on the right, and the date range below."""
-    rows = [[(title, INK, True)] + ([("  ", MUTED), (summary, MUTED)] if summary else [])]
+    cell, a real gap (—) for a missing day, the peak and the floor on the right, and the date range below. The
+    summary beside the title is shown whole or left out (the totals row above says it too)."""
+    title = _short(title, max(4, width))
+    fits = summary and len(title) + 2 + len(summary) <= width
+    rows = [[(title, INK, True)] + ([("  ", MUTED), (summary, MUTED)] if fits else [])]
     present = [v for v in values if v is not None]
     if not values or not present:
         rows.append([(GAP, FAINT), ("  no data", FAINT)])
@@ -2448,7 +2461,11 @@ def _chart(title: str, values: list, days: list, width: int, height: int, fmt, c
     return rows
 
 
-def _side_by_side(left: list, right: list, lw: int, gap: int = 3) -> list:
+def _side_by_side(left: list, right: list, lw: int, gap: int = 3, rw: int | None = None) -> list:
+    """Two columns of rows: the left padded to `lw`, each wrapped at spaces to its own width first (`rw`
+    defaults to `lw`), so neither column is ever cut or runs into the other."""
+    left = _wrap_rows(left, lw)
+    right = _wrap_rows(right, rw if rw is not None else lw)
     out = []
     for i in range(max(len(left), len(right))):
         a = left[i] if i < len(left) else []
@@ -2564,8 +2581,12 @@ def _usage_parts(ctx: _Ctx, width: int, chart_h: int, col_w: int):
                          + [(f" {GAP if value is None else value}/{threshold}", INK if value else MUTED),
                             ("  due" if due else "", FAIL, True)])
     reasons = [_flat(r) for r in _seq(harvest.get("due_reasons")) if _flat(r)]
-    trig_rows.append([("due         ", FAINT), (", ".join(reasons), FAIL, True)] if reasons
-                     else [("due         ", FAINT), ("nothing", MUTED)])
+    if reasons:  # wrapped under its label, whole names only
+        lines = textwrap.wrap(", ".join(reasons), max(8, col_w - 12), break_long_words=False, break_on_hyphens=False)
+        for i, line in enumerate(lines):
+            trig_rows.append([("due         " if i == 0 else " " * 12, FAINT), (line, FAIL, True)])
+    else:
+        trig_rows.append([("due         ", FAINT), ("nothing", MUTED)])
     return _wrap_rows([beat, host_row, totals], width), charts, by_agent, trig_rows
 
 
@@ -2577,11 +2598,12 @@ def _usage_rows(ctx: _Ctx, width: int, capacity: int = 0):
     for chart_h in (6, 5, 4, 3):
         summary, charts, by_agent, trig = _usage_parts(ctx, width, chart_h, col_w)
         if two:
-            rows = summary + [[]] + _side_by_side(charts["spend"], charts["cache"], col_w)
-            rows += [[]] + _side_by_side(charts["sessions"], trig, col_w) + [[]] + by_agent
+            rw = width - col_w - 3
+            rows = summary + [[]] + _side_by_side(charts["spend"], charts["cache"], col_w, rw=rw)
+            rows += [[]] + _side_by_side(charts["sessions"], trig, col_w, rw=rw) + [[]] + by_agent
         else:
             rows = summary + [[]] + charts["spend"] + [[]] + charts["cache"] + [[]] + charts["sessions"]
-            rows += [[]] + by_agent + [[]] + trig
+            rows += [[]] + by_agent + [[]] + _wrap_rows(trig, width)
         if not capacity or len(rows) <= capacity:
             break
     return rows

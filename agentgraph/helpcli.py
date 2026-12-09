@@ -13,7 +13,7 @@ import sys
 
 WARM = "1;38;5;179"  # headers: a muted amber
 DIM = "2"
-OK = "38;5;108"
+OK = "38;5;187"  # warm sand; the palette has no green
 HOT = "1;38;5;173"
 
 
@@ -71,6 +71,10 @@ GROUPS: dict[str, tuple[str, list[tuple[str, str]], list[str]]] = {
         ("flow", "add, edit or remove a drawn path (flow add A B C)"),
         ("team", "agents that report to one lead"),
         ("route", "who gets which work (route use-when NAME --text T)"),
+        ("structure", "the drawn flows and teams (structure flows|teams; flow, team)"),
+        ("node", "run one graph node as a loop (node run|status|wait|cancel)"),
+        ("review-copy", "run a node's check and e2e in a throwaway copy of the project"),
+        ("handoff", "notes for a lane that rolls over (handoff build|check|path)"),
     ], ["agentgraph check --task my-task", "agentgraph status --task my-task",
         "agentgraph output read TASK NODE ARTIFACT", "agentgraph flow add planner impl verifier"]),
     "learning": ("Self-Learning & Telemetry", [
@@ -84,6 +88,7 @@ GROUPS: dict[str, tuple[str, list[tuple[str, str]], list[str]]] = {
         ("bloat", "the fixed text each agent's turn costs"),
         ("cost", "where a chat's money went (--trend, --check)"),
         ("spend", "the project's spend limit (spend limit AMOUNT)"),
+        ("improved", "mark that a prompt improvement was applied"),
         ("mark", "mark an improvement row superseded or needs_recheck"),
     ], ["agentgraph harvest --status", "agentgraph signals --json", "agentgraph cost --check --days 7"]),
     "config": ("Config & Tools", [

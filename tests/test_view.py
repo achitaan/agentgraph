@@ -482,6 +482,51 @@ class Usage(unittest.TestCase):
         narrow = self.usage(RICH, width=56)
         self.assertIn("14d Cache %", narrow)
 
+    def test_every_trigger_due_wraps_whole_names_at_any_width(self):
+        reasons = ["tool_errors", "cache_compaction", "cost_outliers", "delegation"]
+        harvest = {**RICH["harvest"], "due_reasons": reasons, "total_14d": 12345, "today": 678,
+                   "triggers": {"tool_errors": {"count": 9, "threshold": 3}, "cache_compaction": {"count": 7, "threshold": 5},
+                                "cost_outliers": {"count": 4, "threshold": 3},
+                                "delegation": {"over_solo": 5, "unverified_impl": 1, "threshold": 3}}}
+        telemetry = {**RICH, "harvest": harvest}
+        original = view._clip_segments
+        cut = []
+
+        def spy(segs, width):
+            text = "".join(view._s(seg[0]) for seg in segs)
+            if len(text) > width and text[width:].strip():
+                cut.append((width, text))
+            return original(segs, width)
+
+        for width in (40, 100, 110, 140):
+            for height in ((100,) if width < 96 else (28, 60)):
+                with self.subTest(width=width, height=height), mock.patch.object(view, "_clip_segments", spy):
+                    text = self.usage(telemetry, width=width, height=height)
+                    lines = text.splitlines()
+                    label = re.compile(r"\bdue {3,}tool_errors")
+                    start = next(i for i, line in enumerate(lines) if label.search(line))
+                    column = label.search(lines[start]).start() + 12  # the due value's own column
+                    block = []
+                    for line in lines[start:]:
+                        piece = line[column:].rstrip("│").rstrip()
+                        block.append(piece)
+                        if "delegation" in piece:
+                            break
+                    words = re.findall(r"[a-z_]+", " ".join(block))
+                    for reason in reasons:
+                        self.assertIn(reason, words, f"{reason} cut in {block!r}")
+                    for line in lines:
+                        self.assertLessEqual(len(line), width)
+                        for fragment in ("cost_outl ", "cache_comp ", "delegat│", "cost_outl│"):
+                            self.assertNotIn(fragment, line)
+                    self.assertNotIn("…", "".join(block))
+                self.assertEqual(cut, [], cut[:2])
+        narrow = self.usage(telemetry, width=40, height=80)
+        self.assertNotIn("12,345 in 14d · 678 today", line_with(narrow, "14d Sessions"))  # left out whole, never cut
+        self.assertIn("12,345 sessions", narrow)  # the totals row still says it, wrapped
+        wide = self.usage(telemetry, width=140, height=60)
+        self.assertIn("14d Sessions  12,345 in 14d · 678 today", wide)
+
     def test_harvest_error_and_hosts_only_in_the_usage_tab(self):
         telemetry = {**TELEMETRY, "harvest": {**TELEMETRY["harvest"], "state": "error", "last_error": "db locked"}}
         text = self.usage(telemetry)
@@ -531,6 +576,9 @@ class Inspect(unittest.TestCase):
             return DIFF
 
         text = self.drawer(ViewState(focus="tasks", scroll=3, inspect=True), {**RICH, "diff": diff})
+        lagging = self.drawer(ViewState(focus="tasks", scroll=3, inspect=True),
+                              {"diff": lambda *a: {**DIFF, "revision": 3, "previous_revision": 2}})
+        self.assertIn("Diff r2→r3 limiter", lagging)  # the document read from disk names the revisions
         self.assertIn("Inspect n4", text)
         self.assertIn("Evidence", text)
         self.assertIn("18 passed in 1.2s", text)

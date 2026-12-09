@@ -455,25 +455,35 @@ def find_graph(task, dirs) -> Path:
     raise OutputError(f"there is no task graph {task[:80]!r}")
 
 
+class GraphBusy(OutputError):
+    """The graph folder is locked by someone else and the caller asked not to wait (`block=False`)."""
+
+
 class _GraphFolder:
     """The graph folder, open and locked for one writer at a time (a flock of the folder, and a lock inside this
-    process)."""
+    process). `shared` takes a reader's lock, which other readers may hold at the same time; `block` False raises
+    GraphBusy at once instead of waiting when the lock is held."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, shared: bool = False, block: bool = True):
         self.path = Path(path)
+        self.shared = shared
+        self.block = block
 
     def __enter__(self) -> int:
-        _LOCK.acquire()
+        if not _LOCK.acquire(blocking=self.block):
+            raise GraphBusy("the graph folder is busy (another edit holds it)")
         try:
             self.fd = osfs.open(self.path, os.O_RDONLY | osfs.O_DIRECTORY)
         except OSError as exc:
             _LOCK.release()
             raise OutputError(f"the graph folder {self.path} cannot be opened ({exc.strerror})") from None
         try:
-            osfs.lock(self.fd)
+            osfs.lock(self.fd, shared=self.shared, block=self.block)
         except BaseException as exc:
             osfs.close(self.fd)
             _LOCK.release()
+            if isinstance(exc, BlockingIOError) and not self.block:
+                raise GraphBusy("the graph folder is busy (another edit holds it)") from None
             if isinstance(exc, OSError):
                 raise OutputError(f"the graph folder {self.path} cannot be locked ({exc.strerror}); nothing was "
                                   "changed") from None
@@ -1030,16 +1040,17 @@ def _diff_text(found: dict, what: str) -> str:
     return data.decode("utf-8")
 
 
-def diff_output(task, node_id, artifact_id, *, dirs) -> dict:
+def diff_output(task, node_id, artifact_id, *, dirs, block: bool = True) -> dict:
     """The unified diff from an output's revision N-1 to its revision N (read only; nothing is written):
     {"task", "node", "artifact", "revision", "previous_revision", "has_diff", "lines": [{"kind": "hunk" | "ctx" |
     "add" | "del", "text"}], "added", "removed", "truncated"}. Revision N-1 is read from beside revision N with the
     same checks as a read (inside the task's artifacts folder, never through a link, one name, text of at most
     TEXT_LIMIT). A first revision, or an earlier one that is not on disk, has no diff. At most DIFF_SHOWN lines are
-    listed (`truncated` then); `added` and `removed` count the whole diff."""
+    listed (`truncated` then); `added` and `removed` count the whole diff. It takes a reader's (shared) lock of the
+    graph folder; with `block` False a folder locked by an edit raises GraphBusy at once instead of waiting."""
     graph_path = find_graph(task, dirs)
     project = project_of(graph_path)
-    with _GraphFolder(graph_path.parent) as folder:
+    with _GraphFolder(graph_path.parent, shared=True, block=block) as folder:
         raw = _parse(_read_graph(folder, graph_path.name), graph_path.name)
         node, artifact = _locate(raw, node_id, artifact_id)
         revision = artifact["revision"]

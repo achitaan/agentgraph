@@ -1070,5 +1070,47 @@ class RevisionDiff(Base):
         self.assertEqual(status, 400)
 
 
+class DiffLock(Base):
+    """`diff_output` takes a reader's (shared) lock; `block=False` never waits for a folder an edit holds."""
+
+    def folder_lock(self, shared=False):
+        fd = outputs.osfs.open(self.graphs, os.O_RDONLY | outputs.osfs.O_DIRECTORY)
+        outputs.osfs.lock(fd, shared=shared)
+        self.addCleanup(outputs.osfs.close, fd)
+
+    def test_a_normal_read_without_waiting_gives_the_same_diff(self):
+        self.write("line one\nline 2\n")
+        self.assertEqual(outputs.diff_output("t1", "n1", "report", dirs=[self.graphs], block=False),
+                         outputs.diff_output("t1", "n1", "report", dirs=[self.graphs]))
+        self.assertFalse(outputs._LOCK.locked())
+
+    def test_a_folder_held_in_this_process_is_busy_at_once(self):
+        self.write()
+        outputs._LOCK.acquire()
+        try:
+            started = time.monotonic()
+            with self.assertRaises(outputs.GraphBusy):
+                outputs.diff_output("t1", "n1", "report", dirs=[self.graphs], block=False)
+            self.assertLess(time.monotonic() - started, 5)
+        finally:
+            outputs._LOCK.release()
+        self.assertTrue(outputs.diff_output("t1", "n1", "report", dirs=[self.graphs], block=False)["has_diff"])
+
+    @posix_only  # flock: a second open description of the folder conflicts with the first
+    def test_a_folder_an_edit_locks_is_busy_and_released_cleanly(self):
+        self.write()
+        self.folder_lock()  # an edit's exclusive lock
+        with self.assertRaises(outputs.GraphBusy):
+            outputs.diff_output("t1", "n1", "report", dirs=[self.graphs], block=False)
+        self.assertFalse(outputs._LOCK.locked(), "the process lock was kept")
+        self.assertTrue(issubclass(outputs.GraphBusy, outputs.OutputError))
+
+    @posix_only
+    def test_readers_share_the_folder(self):
+        self.write()
+        self.folder_lock(shared=True)  # another reader
+        self.assertTrue(outputs.diff_output("t1", "n1", "report", dirs=[self.graphs], block=False)["has_diff"])
+
+
 if __name__ == "__main__":
     unittest.main()

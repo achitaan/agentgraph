@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import inspect
 import math
 import os
 import re
@@ -65,6 +66,9 @@ PIPE_CLOSED_STATUS = 128 + getattr(signal, "SIGPIPE", 13)  # 141, as for a tool 
 ROLLUP_SECONDS = 30.0      # the 14-day harvest rollup and hosts are refreshed at most this often
 ACTIONS_KEPT = 200         # recent tool actions the telemetry keeps for the Stream tab and the inspect drawer
 DIFFS_KEPT = 32            # artifact diffs the telemetry keeps
+ACTIVITY_SECONDS = 2.0     # the busy sessions' tool calls (SQLite) are read at most this often
+DIFF_RETRY_SECONDS = 5.0   # a diff that could not be read is tried again after this long
+_PATHS = re.compile(r"(?:[A-Za-z]:)?(?:[\\/][^\s'\"\\/]+){2,}[\\/]?|~[\\/][^\s'\"]*")  # absolute or ~ paths in a message
 
 ENTER_SCREEN = "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J"  # alternate screen, hidden cursor, cleared
 LEAVE_SCREEN = "\x1b[0m\x1b[?25h\x1b[?1049l"        # plain style, cursor shown, main screen
@@ -274,10 +278,12 @@ class _Telemetry:
     sessions' current tool calls are read at each data read, the 14-day rollup and hosts at most every
     ROLLUP_SECONDS and only when sessions.jsonl's (mtime_ns, size) or the day changed. Data age counts from the
     last successful snapshot read, not the frame clock. The envelope's `diff` reads an output's r(N-1)->r(N) diff
-    (read only) the first time a frame asks for it and keeps it, so a frame never reads the same diff twice."""
+    (read only, never waiting for the graph folder's lock) the first time a frame asks for it and keeps it, so a
+    frame never reads the same diff twice; a diff that could not be read is kept only for DIFF_RETRY_SECONDS.
+    The busy sessions' tool calls are read at most every `activity_interval` seconds (the first read always)."""
 
     def __init__(self, home=None, learning=None, heartbeat=None, clock=None, wall=None, activity=None,
-                 differ=None, graph_dir=None):
+                 differ=None, graph_dir=None, activity_interval: float = ACTIVITY_SECONDS):
         self._home = home          # the ledger home; looked up lazily when None
         self._home_known = home is not None
         self._learning = learning  # () -> learning_document() (tests pass a fake)
@@ -299,7 +305,11 @@ class _Telemetry:
         self.calls = {}            # (session, tool, time, target) -> one action record
         self.actions = []          # the records, oldest first, at most ACTIONS_KEPT
         self.diffs = {}            # (task, node, artifact, revision) -> diff document or None
+        self.diff_errors = {}      # the same key -> (error document, monotonic time to try again)
         self.diff_reads = 0
+        self.activity_interval = max(0.0, float(activity_interval))
+        self.activity_at = None    # monotonic time of the last activity read
+        self.activity_reads = 0
 
     def home(self):
         if not self._home_known:
@@ -361,17 +371,25 @@ class _Telemetry:
 
     def _poll_activity(self, snap) -> None:
         """The busy sessions' current tool calls (and the hub's short trail), folded into the kept actions: a call
-        seen again updates its status, a new one is added, the oldest beyond ACTIONS_KEPT drop out."""
+        seen again updates its status, a new one is added, the oldest beyond ACTIONS_KEPT drop out. A worker's
+        entry holds only its current call, so a kept call that is still `running` but no longer in this read (the
+        worker moved on, went idle or left) has finished: it becomes `done`. A read that fails changes nothing."""
+        now = self._clock()
+        if self.activity_at is not None and now - self.activity_at < self.activity_interval:
+            return
+        self.activity_at = now
+        self.activity_reads += 1
         try:
             if self._activity is not None:
                 found = self._activity(snap)
             else:
                 from .snapshot_json import live_activity
                 found = live_activity(snap)
-        except Exception:  # noqa: BLE001 - no database or a locked one: no actions this read
-            found = {}
+        except Exception:  # noqa: BLE001 - no database or a locked one: keep what the last read said
+            return
         self.activity = found if isinstance(found, dict) else {}
         agents = _agent_of_sessions(snap)
+        seen = set()
         for sid, entry in self.activity.items():
             if not isinstance(entry, dict):
                 continue
@@ -384,6 +402,7 @@ class _Telemetry:
                 if not isinstance(when, (int, float)) or isinstance(when, bool):
                     continue
                 key = (sid, call.get("tool"), when, call.get("target"))
+                seen.add(key)
                 record = self.calls.get(key)
                 if record is None:
                     record = self.calls[key] = {"time": float(when), "session": sid, "agent": agents.get(sid, ""),
@@ -393,25 +412,46 @@ class _Telemetry:
                 else:
                     record["status"] = call.get("status") or record["status"]
                     record["seconds"] = call.get("seconds") if call.get("seconds") is not None else record["seconds"]
+        for key, record in self.calls.items():
+            if record.get("status") == "running" and key not in seen:
+                record["status"] = "done"
         if len(self.calls) > ACTIONS_KEPT:
             for key in sorted(self.calls, key=lambda k: self.calls[k]["time"])[:len(self.calls) - ACTIONS_KEPT]:
                 del self.calls[key]
         self.actions = sorted(self.calls.values(), key=lambda record: record["time"])
 
+    def _read_diff(self, task, node, artifact):
+        if self._differ is None:
+            from .outputs import diff_output, graph_dirs
+            return diff_output(task, node, artifact, dirs=graph_dirs(self._graph_dir), block=False)
+        try:
+            takes_block = "block" in inspect.signature(self._differ).parameters
+        except (TypeError, ValueError):
+            takes_block = False
+        return self._differ(task, node, artifact, block=False) if takes_block else self._differ(task, node, artifact)
+
     def diff(self, task, node, artifact, revision=None):
-        """The r(N-1)->r(N) diff document of one output, read once and kept; None when it cannot be read."""
+        """The r(N-1)->r(N) diff document of one output, read once and kept; None when it has no document. A read
+        that fails (the folder is busy with an edit, or the output is refused) gives an error document with no
+        path in it, kept only until DIFF_RETRY_SECONDS have passed, then read again."""
         key = (task, node, artifact, revision)
         if key in self.diffs:
             return self.diffs[key]
+        failed = self.diff_errors.get(key)
+        if failed is not None and self._clock() < failed[1]:
+            return failed[0]
         self.diff_reads += 1
         try:
-            if self._differ is not None:
-                doc = self._differ(task, node, artifact)
-            else:
-                from .outputs import diff_output, graph_dirs
-                doc = diff_output(task, node, artifact, dirs=graph_dirs(self._graph_dir))
-        except Exception as exc:  # noqa: BLE001 - refused or unreadable: said once in the drawer
-            doc = {"has_diff": False, "error": _plain_text(f"diff not available: {exc}", 200)}
+            doc = self._read_diff(task, node, artifact)
+        except Exception as exc:  # noqa: BLE001 - refused, unreadable or busy: said in the drawer, tried again later
+            busy = type(exc).__name__ == "GraphBusy" or isinstance(exc, BlockingIOError)
+            message = "diff not available (busy)" if busy else f"diff not available: {_PATHS.sub('…', str(exc))}"
+            error = {"has_diff": False, "error": _plain_text(message, 160), "transient": busy}
+            if len(self.diff_errors) >= DIFFS_KEPT:
+                self.diff_errors.clear()
+            self.diff_errors[key] = (error, self._clock() + DIFF_RETRY_SECONDS)
+            return error
+        self.diff_errors.pop(key, None)
         if len(self.diffs) >= DIFFS_KEPT:
             self.diffs.clear()
         self.diffs[key] = doc if isinstance(doc, dict) else None
@@ -917,7 +957,8 @@ def _loop(args, term) -> int:
     color = _wants_color(args)
     depth = color_depth(os.environ)
     ascii = _ascii_output(getattr(term, "encoding", "utf-8"), args.ascii)
-    telemetry = None if args.demo else _Telemetry(graph_dir=args.graph_dir)
+    telemetry = None if args.demo else _Telemetry(graph_dir=args.graph_dir,
+                                                  activity_interval=max(interval, ACTIVITY_SECONDS))
     state = _initial_state(args)
     snap, source, note = None, "demo", ""
     last_good = None

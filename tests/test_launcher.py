@@ -113,8 +113,32 @@ class HelpCommandTests(unittest.TestCase):
         self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
         self.assertNotIn("\x1b", text)  # a captured stream is not a terminal
         listed = {name for _title, rows, _examples in helpcli.GROUPS.values() for name, _ in rows}
-        table, _default, _home = parse_launcher()
-        self.assertEqual(set(table) - listed, {"structure", "improved", "help"})  # aliases and the guide itself
+        self.assertEqual(set(cli.COMMANDS) - listed, {"help"})  # the guide itself
+        self.assertTrue({"handoff", "node", "review-copy"} <= listed)  # the viewer's own subcommands
+
+    def test_every_command_has_a_guide_entry_and_help_for_it(self):
+        words = [name for name in cli.COMMANDS if name != "help" and not name.startswith("-")]
+        words += ["handoff", "node", "review-copy"]
+        for name in words:
+            with self.subTest(command=name):
+                code, text, err = self.run_help(name)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn(f"  {name} ", text)
+                self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
+
+    def test_the_palette_has_no_green(self):
+        for name in ("WARM", "DIM", "OK", "HOT"):
+            parts = getattr(helpcli, name).split(";")
+            if parts[-2:-1] != ["5"] or "38" not in parts:
+                continue
+            index = int(parts[-1])
+            if index >= 232:
+                continue
+            self.assertGreaterEqual(index, 16, name)
+            level = lambda n: (0, 95, 135, 175, 215, 255)[n]
+            red, green, blue = level((index - 16) // 36), level((index - 16) // 6 % 6), level((index - 16) % 6)
+            self.assertFalse(green > red + 16 and green > blue + 16, f"{name} is xterm {index}: green")
+        self.assertNotIn("108", helpcli.OK.split(";"))
 
     def test_a_topic_prints_one_group_with_examples(self):
         for topic, title, example in (("views", "Live Views", "agentgraph serve"),
