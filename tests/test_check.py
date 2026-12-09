@@ -64,6 +64,38 @@ class Check(unittest.TestCase):
         self.assertTrue(output.splitlines()[0].startswith("OK"), output)
         self.assertIn("test-task: 1/1 nodes passed, 1/1 objectives delivered, revision 1", output)
 
+    def test_graph_flag_prints_the_live_graph_after_the_status_line_and_keeps_exit_codes(self):
+        self.write_graph(valid_graph())
+        db = self.directory / "none.db"
+        plain_code, plain = self.run_check(None, "--task", "test-task")
+        code, output = self.run_check(None, "--task", "test-task", "--graph", "--db", str(db))
+        self.assertEqual((plain_code, code), (0, 0))
+        lines = output.splitlines()
+        self.assertTrue(lines[0].startswith("OK          test-task: 1/1 nodes passed"), lines[0])
+        self.assertTrue(lines[1].strip().startswith("test-task"), lines[1])
+        self.assertIn("steps 1/1", lines[1])
+        self.assertIn("all idle", lines[1])
+        self.assertTrue(any(line.strip().startswith("Flow  [") for line in lines), output)
+        self.assertTrue(all(line.startswith("            ") for line in lines[1:4]))
+        self.assertEqual([line for line in lines if not line.startswith("            ")],
+                         [line for line in plain.splitlines() if not line.startswith("            ")])
+        broken = valid_graph()
+        broken["nodes"][0]["evidence"] = ""
+        self.write_graph(broken)
+        code, output = self.run_check(None, "--task", "test-task", "--graph", "--db", str(db))
+        self.assertEqual(code, 1)
+        lines = output.splitlines()
+        self.assertTrue(lines[0].startswith("PROBLEMS"), lines[0])
+        self.assertIn("steps 1/1", lines[1])
+        self.assertTrue(any(line.startswith("            - ") for line in lines))
+        self.assertEqual(self.run_check(None, "--task", "nope", "--graph")[0], 2)
+
+    def test_status_reads_the_check_without_the_graph(self):
+        from agentgraph import status
+        self.write_graph(valid_graph())
+        summary = status.check_summary("test-task", self.directory)
+        self.assertEqual((summary["ok"], summary["problems"]), (True, []))
+
     def test_raw_graph_record_caps_are_problems_not_silent_truncation(self):
         from agentgraph.check import read_graph
 

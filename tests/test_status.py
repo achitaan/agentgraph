@@ -163,6 +163,36 @@ class StatusTests(unittest.TestCase):
         self.assertEqual((code, out.getvalue()), (2, ""))
         self.assertIn("not found", err.getvalue())
 
+    def test_graph_flag_appends_the_compact_live_graph_and_leaves_json_alone(self):
+        _, plain, _ = self.run_status()
+        code, text, err = self.run_status("--graph")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(text.startswith(plain), "the normal text comes first, unchanged")
+        block = text[len(plain):].strip("\n").splitlines()
+        self.assertTrue(block[0].startswith("fixture . running . steps 2/13 . "), block)  # ASCII: not a terminal
+        self.assertTrue(any(line.startswith("Flow  ") for line in block), block)
+        self.assertTrue(any("impl-openai" in line for line in block), block)
+        self.assertTrue(all(ord(ch) < 128 for line in block for ch in line))
+        self.assertNotIn("\x1b", text)
+        self.assertEqual(self.run_status("--json", "--graph")[1], self.run_status("--json")[1])
+
+    def test_graph_snapshot_and_block(self):
+        graph, _ = status.find_graph("fixture", self.graph_dir)
+        from agentgraph.sources import _read_checked
+        sessions, _ = _read_checked(self.db)
+        known = {item.id: item for item in sessions}
+        snap = status.graph_snapshot(graph, known, now=NOW)
+        self.assertEqual(snap.root.id, "owner")
+        self.assertEqual({item.id for item in snap.sessions}, {"ses_busy", "ses_other_busy", "ses_idle"})
+        self.assertEqual(snap.graphs, [graph])
+        bare = status.graph_snapshot(graph, None, now=NOW)
+        self.assertEqual((bare.root, bare.sessions, bare.known), (None, [], None))
+        for width in (40, 80, 120):
+            block = status.graph_block(graph, known, now=NOW, width=width, unicode=True)
+            self.assertTrue(all(len(line) <= width for line in block.splitlines()))
+            self.assertIn("2 running", block.splitlines()[0])
+        self.assertIn("[▶ live]", status.graph_block(graph, known, now=NOW, width=120, unicode=True))
+
 
 if __name__ == "__main__":
     unittest.main()

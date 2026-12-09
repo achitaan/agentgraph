@@ -1,7 +1,8 @@
 import unittest
+from dataclasses import replace
 
-from agentgraph.viewstate import (FOOTER_HINT, KEY_HELP, LIST_PANELS, PANELS, ViewState, clamp, decode_keys,
-                                  handle_key, jump_to_blocker)
+from agentgraph.viewstate import (FOOTER_HINT, GRAPH_MODES, KEY_HELP, LIST_PANELS, PANELS, ViewState, clamp,
+                                  decode_keys, handle_key, jump_to_blocker)
 
 # The documented keys (KEY_HELP), written out literally so that reordering
 # PANELS or the key handling cannot pass unnoticed.
@@ -177,6 +178,50 @@ class DecodeKeys(unittest.TestCase):
         self.assertEqual(decode_keys(b"\x1bOM"), ["enter"])  # keypad Enter
         self.assertEqual(decode_keys(b"\x7f\x08"), ["backspace", "backspace"])
         self.assertEqual(decode_keys(b"j\rk\x1b"), ["j", "enter", "k", "esc"])
+
+
+class GraphKeys(unittest.TestCase):
+    """The 7 Graph tab's own keys: f (the active-only spotlight) and z (the zoom level); s is the live loop's."""
+
+    def test_the_new_fields_default_so_old_states_compare_equal(self):
+        self.assertEqual(ViewState(), ViewState(focus="all", scroll=0, help=False, jump=0, inspect=False,
+                                                active_only=False, graph_mode="both"))
+        self.assertEqual(GRAPH_MODES, ("both", "dag", "topology"))
+
+    def test_f_toggles_the_spotlight_on_the_graph_tab_and_resets_the_selection(self):
+        state = handle_key(ViewState(focus="graph", scroll=5, inspect=True), "f")
+        self.assertEqual(state, ViewState(focus="graph", scroll=0, inspect=True, active_only=True))
+        self.assertEqual(handle_key(state, "f"), ViewState(focus="graph", inspect=True))
+
+    def test_z_cycles_both_dag_topology_and_back(self):
+        state = ViewState(focus="graph", scroll=3)
+        seen = []
+        for _ in range(4):
+            state = handle_key(state, "z")
+            seen.append((state.graph_mode, state.scroll))
+            state = replace(state, scroll=2)
+        self.assertEqual(seen, [("dag", 0), ("topology", 0), ("both", 0), ("dag", 0)])
+        self.assertEqual(handle_key(ViewState(focus="graph", graph_mode="nonsense"), "z").graph_mode, "both")
+
+    def test_f_and_z_do_nothing_elsewhere_or_under_help(self):
+        for start in (ViewState(), ViewState(focus="tasks", scroll=2), ViewState(focus="usage"),
+                      ViewState(focus="graph", help=True)):
+            for key in ("f", "z", "s"):
+                with self.subTest(start=start, key=key):
+                    self.assertEqual(handle_key(start, key), start)
+        self.assertEqual(handle_key(ViewState(focus="graph", scroll=4), "s"), ViewState(focus="graph", scroll=4))
+
+    def test_the_spotlight_and_zoom_survive_a_trip_to_another_tab(self):
+        state = handle_key(handle_key(ViewState(focus="graph"), "f"), "z")
+        state = handle_key(handle_key(state, "2"), "7")
+        self.assertEqual((state.focus, state.active_only, state.graph_mode), ("graph", True, "dag"))
+
+    def test_the_keymap_names_the_new_keys_and_the_footer_still_fits(self):
+        for words in ("f active", "z zoom", "s sidechat"):
+            self.assertIn(words, KEY_HELP)
+        self.assertTrue(KEY_HELP.endswith("q quit"))
+        self.assertLessEqual(len(FOOTER_HINT), 50)
+        self.assertTrue(FOOTER_HINT.endswith("q quit"))
 
 
 if __name__ == "__main__":

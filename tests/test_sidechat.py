@@ -242,6 +242,31 @@ class BriefTests(Case):
         self.assertLessEqual(len(brief.parts["graph"]), sidechat.GRAPH_CAP)
         self.assertIn("n1 [research]", brief.parts["graph"])  # the first nodes survive the cap
 
+    def test_the_graph_section_carries_the_compact_live_graph(self):
+        brief, snapshot = self.brief()
+        part = brief.parts["graph"]
+        self.assertIn("n1 [research] explorer passed", part)  # the task graph in short comes first
+        head, live = part.split("live graph (compact, newest):\n")
+        lines = live.splitlines()
+        self.assertTrue(lines[0].startswith("t1 . running . steps 1/2"), lines)
+        self.assertTrue(any(line.startswith("Flow  [v n1]") for line in lines), lines)
+        self.assertLessEqual(len(lines), sidechat.LIVE_LINES)
+        self.assertTrue(all(len(line) <= sidechat.LIVE_WIDTH and line.isascii() for line in lines))
+        self.assertLessEqual(len(part), sidechat.GRAPH_CAP)
+        self.assertEqual(sidechat.live_graph(snapshot, None), "")
+        self.assertIn("## task graph\n", brief.text("q"))
+
+    def test_the_live_graph_keeps_the_section_under_its_cap_on_a_big_graph(self):
+        self.write_graph(graph_raw(extra_nodes=120))
+        brief, _ = self.brief()
+        part = brief.parts["graph"]
+        self.assertLessEqual(len(part), sidechat.GRAPH_CAP)
+        self.assertIn("live graph (compact, newest):", part)
+        self.assertIn("n1 [research]", part)
+        with mock.patch("agentgraph.view.compact_graph", side_effect=RuntimeError("boom")):
+            plain, _ = self.brief()
+        self.assertNotIn("live graph", plain.parts["graph"])  # a drawing error leaves the brief as it was
+
     def test_a_follow_up_sends_only_what_changed(self):
         self.ask()
         first_chars = self.calls()[0]["message"]

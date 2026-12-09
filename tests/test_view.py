@@ -843,9 +843,10 @@ class Usage(unittest.TestCase):
         chart = lines[start + 1: start + 7]
         self.assertTrue(any("$412" in line for line in chart[:1]), chart)  # the peak on the right of the top row
         self.assertTrue(any("$0" in line for line in chart), chart)  # the floor
-        blocks = set("▁▂▃▄▅▆▇█")
-        spend_cols = max(sum(ch in blocks for ch in line[: len(line) // 2]) for line in chart)
+        braille = {chr(c) for c in range(0x2801, 0x2900)}  # the charts are drawn in Braille, 2 x 4 dots a cell
+        spend_cols = max(sum(ch in braille for ch in line[: len(line) // 2]) for line in chart)
         self.assertGreater(spend_cols, 28, "each day spans more than one column")
+        self.assertFalse(set("▁▂▃▄▅▆▇█") & set("".join(chart)), "no coarse block bars are left")
         self.assertTrue(any("Nov 26" in line and "Dec 09" in line for line in lines[start: start + 9]))
         cache_bottom = next(line for line in chart if "0%" in line)
         self.assertIn("——", cache_bottom)  # an empty day is a real gap, never a zero bar
@@ -1202,6 +1203,399 @@ class Widths(unittest.TestCase):
         self.assertIn("needs at least 40 × 10", text)
         text = text_of(view.render(demo_snapshot(AT), 80, 9, state=ViewState()))
         self.assertIn("needs at least", text)
+
+
+def non_ascii(text):
+    return [ch for ch in text if ord(ch) > 0x7E or (ord(ch) < 0x20 and ch != "\n")]
+
+
+BRAILLE = {chr(c) for c in range(0x2801, 0x2900)}
+
+
+class Braille(unittest.TestCase):
+    def test_each_pixel_lights_its_own_dot(self):
+        expected = {(0, 0): 0x01, (0, 1): 0x02, (0, 2): 0x04, (0, 3): 0x40,
+                    (1, 0): 0x08, (1, 1): 0x10, (1, 2): 0x20, (1, 3): 0x80}
+        for (px, py), bit in expected.items():
+            grid = view.BrailleGrid(1, 1)
+            grid.dot(px, py)
+            self.assertEqual(grid.cells()[0][0][0], chr(0x2800 + bit), (px, py))
+        grid = view.BrailleGrid(2, 2)
+        for px in range(4):
+            for py in range(8):
+                grid.dot(px, py, view.WORK)
+        self.assertEqual([[ch for ch, _ in row] for row in grid.cells()], [["⣿", "⣿"], ["⣿", "⣿"]])
+        self.assertEqual(grid.cells()[1][1][1], view.WORK)  # a cell takes the colour of its last dot
+        grid.dot(-1, 0)
+        grid.dot(4, 8)  # off the grid: ignored
+        self.assertEqual(grid.width, 4)
+
+    def test_line_arc_and_curve(self):
+        grid = view.BrailleGrid(4, 2)
+        grid.line(0, 0, 7, 7)
+        lit = [(x, y) for y in range(8) for x in range(8) if grid.bits[y // 4][x // 2] & view._BRAILLE_BITS[x % 2][y % 4]]
+        self.assertEqual(lit, [(i, i) for i in range(8)])  # Bresenham: the diagonal, both ends
+        arc = view.BrailleGrid(10, 5)
+        points = arc.arc(10, 18, 8, 16, 0, 180)
+        self.assertAlmostEqual(points[0][0], 18)
+        self.assertAlmostEqual(points[-1][0], 2)
+        self.assertAlmostEqual(min(y for _, y in points), 2)  # the top of the semicircle
+        curve = view.BrailleGrid(10, 5).curve(0, 10, 5, 0, 18, 0)
+        self.assertEqual((curve[0], curve[-1]), ((0, 10), (18, 0)))
+
+    def test_ascii_shapes_and_flush(self):
+        shapes = {0: " ", 0xFF: "#", 0x40 | 0x80: ".", 0x01 | 0x08: "-", 0x01 | 0x02 | 0x20 | 0x80: "\\",
+                  0x08 | 0x10 | 0x04 | 0x40: "/", 0x04 | 0x40 | 0x20 | 0x80: ":"}
+        for bits, ch in shapes.items():
+            self.assertEqual(view._braille_ascii(bits), ch, hex(bits))
+        self.assertTrue(all(32 <= ord(view._braille_ascii(b)) < 127 for b in range(256)))
+        self.assertEqual(view._ascii("⣿"), "#")  # a Braille cell that reaches an ASCII canvas
+        canvas = view.Canvas(6, 2)
+        canvas.ascii = True
+        grid = view.BrailleGrid(6, 2)
+        grid.line(0, 0, 11, 7, view.WORK)
+        grid.flush(canvas, 0, 0)
+        self.assertEqual(non_ascii("\n".join(canvas.rows_ansi(color=False))), [])
+        self.assertIn("\\", canvas.plain())
+        plain = view.Canvas(6, 2)
+        grid.flush(plain, 0, 0)
+        self.assertTrue(set(plain.plain()) & BRAILLE)
+
+
+def graph_frame(snap, state, width=110, height=36, telemetry=None, ascii=False):
+    canvas = view.render(snap, width, height, source="live", hint=FOOTER_HINT, state=state, telemetry=telemetry,
+                         ascii=ascii)
+    return canvas, ("\n".join(canvas.rows_ansi(color=False)) if ascii else text_of(canvas))
+
+
+def items_of(snap, **state):
+    ctx = view._context(snap, "", "", ViewState(focus="graph", **state))
+    return [item_key(item) for item in view._graph_items(ctx)]
+
+
+class CompactGraph(unittest.TestCase):
+    def test_the_demo_card(self):
+        text = view.compact_graph(demo_snapshot(AT), width=100, telemetry={"activity": ACTIVITY})
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "add-rate-limit · running · steps 4/11 · 6 running")
+        self.assertTrue(lines[1].startswith("✳ orchestrator"), lines[1])
+        branches = [line for line in lines if line.startswith(("├─▸", "╰─▸"))]
+        self.assertEqual(len(branches), 5)  # at most five agent rows, then the idle count
+        self.assertIn("✳ impl-claude", text)
+        self.assertIn("r5 ↺ STALLED", text)
+        self.assertIn("⇄ reviewer", text)
+        self.assertIn("● shell python3 -m unittest", text)  # the live tool call from the telemetry
+        self.assertIn("╰─ +9 idle", text)
+        flow = [line for line in lines if line.startswith("Flow")]
+        self.assertEqual(len(flow), 1)
+        self.assertIn("[✓ n1, n2] ──▶", flow[0])
+        self.assertIn("[▶ n6 STALLED]", text)
+        self.assertIn("[✗ n9 !2]", text)
+        self.assertLessEqual(len(lines), 12)
+
+    def test_fits_every_width_with_no_escape_and_ascii_when_asked(self):
+        snaps = (demo_snapshot(AT), delegation_snapshot(seats=24), trouble_snapshot(), snapshot(),
+                 Snapshot(now=NOW, roster=[], root=None, sessions=[], graphs=[]))
+        for snap in snaps:
+            for width in (20, 40, 56, 80, 110, 140):
+                for unicode in (True, False):
+                    with self.subTest(width=width, unicode=unicode, task=getattr(snap.graphs[0], "task", None)
+                                      if snap.graphs else None):
+                        text = view.compact_graph(snap, width=width, unicode=unicode)
+                        self.assertNotIn("\x1b", text)
+                        self.assertTrue(all(len(line) <= width for line in text.splitlines()), text)
+                        if not unicode:
+                            self.assertEqual(non_ascii(text), [], text)
+                            self.assertEqual(text.encode("ascii").decode("ascii"), text)
+        ascii = view.compact_graph(demo_snapshot(AT), width=100, unicode=False)
+        self.assertIn("+-> * impl-claude", ascii)
+        self.assertIn("Flow  [v n1, n2] --> [v n3]", ascii)
+
+    def test_idle_and_empty_snapshots(self):
+        text = view.compact_graph(Snapshot(now=NOW, roster=[], root=None, sessions=[], graphs=[]))
+        self.assertEqual(text.splitlines()[0], "no active graph · all idle")
+        self.assertIn("no hub session", text)
+        quiet = snapshot()
+        for s in quiet.sessions:
+            s.busy = False
+        idle = view.compact_graph(quiet)
+        self.assertIn("all idle", idle.splitlines()[0])
+        self.assertNotIn("├─▸", idle)
+
+    def test_motion_is_left_out_and_data_text_is_made_safe(self):
+        a, b = demo_snapshot(AT), demo_snapshot(AT)
+        b.now = AT + 0.5  # the animation clock moves: the text does not
+        self.assertEqual(view.compact_graph(a), view.compact_graph(b))
+        snap = demo_snapshot(AT)
+        snap.graphs[0].task = "evil\x1b[31mtask\x07"
+        text = view.compact_graph(snap)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\x07", text)
+        self.assertIn("evil", text)
+
+    def test_seats_and_selection_brief(self):
+        text = view.compact_graph(delegation_snapshot(seats=9), width=100)
+        self.assertIn("9/9 seats", text)
+        target, question = view.selection_brief(demo_snapshot(AT), ViewState(focus="graph", scroll=10))
+        self.assertEqual(target, "agent impl-claude")
+        self.assertIn("open steps: n6 running r5", question)
+        self.assertIn("Live graph (compact):\nadd-rate-limit . running", question)  # the ASCII card
+        index = items_of(demo_snapshot(AT)).index(("task", "n9"))
+        target, question = view.selection_brief(demo_snapshot(AT), ViewState(focus="graph", scroll=index))
+        self.assertEqual(target, "step n9")
+        self.assertIn("step n9 [", question)
+        self.assertIn("marks:", question)
+        self.assertLessEqual(len(question), 3800)
+        self.assertIsNone(view.selection_brief(Snapshot(now=NOW, roster=[], root=None, sessions=[], graphs=[]),
+                                               ViewState(focus="graph")))
+
+
+class GraphModes(unittest.TestCase):
+    def test_active_only_keeps_working_agents_and_open_steps_in_stable_order(self):
+        snap = demo_snapshot(AT)
+        every = items_of(snap)
+        active = items_of(snap, active_only=True)
+        self.assertEqual(active, [item for item in every if item in active])  # a subset, in the same order
+        agents = [name for kind, name in active if kind == "agent"]
+        self.assertEqual(agents, ["orchestrator", "explorer", "impl-openai", "impl-claude", "designer", "verifier"])
+        steps = [name for kind, name in active if kind == "task"]
+        self.assertEqual(steps, ["n5", "n6", "n7", "n8", "n9", "n10", "n11"])  # every step not passed
+        _, text = graph_frame(snap, ViewState(focus="graph", active_only=True))
+        self.assertIn("7 Graph · active", text)
+        self.assertIn("Live agents · active only", text)
+        self.assertNotIn("researcher", text)
+        self.assertNotIn(" n1 ", text)
+        self.assertIn("Task dependency DAG · open steps", text)
+
+    def test_active_only_without_active_work_says_so(self):
+        snap = demo_snapshot(AT)
+        for n in snap.graphs[0].nodes:
+            n.status, n.stalled = "passed", False
+        for s in [snap.root] + list(snap.sessions):
+            s.busy = False
+        _, text = graph_frame(snap, ViewState(focus="graph", active_only=True), width=140)
+        self.assertIn("no working, quiet or stuck agent · f shows all", text)
+        self.assertIn("every step passed · 11/11 · f shows them all", text)
+
+    def test_dag_zoom_is_the_dag_alone(self):
+        snap = demo_snapshot(AT)
+        items = items_of(snap, graph_mode="dag")
+        self.assertEqual(items, [("task", f"n{i}") for i in range(1, 12)])
+        _, text = graph_frame(snap, ViewState(focus="graph", graph_mode="dag", scroll=5, inspect=True), width=140)
+        self.assertIn("7 Graph · dag", text)
+        self.assertNotIn("Live agents", text)
+        self.assertIn("Inspect n6", text)
+        self.assertEqual(items_of(snap, graph_mode="dag", active_only=True),
+                         [("task", f"n{i}") for i in range(5, 12)])
+
+    def test_topology_items_and_frames(self):
+        snap = demo_snapshot(AT)
+        items = items_of(snap, graph_mode="topology")
+        self.assertEqual(items, [item for item in items_of(snap) if item[0] == "agent"])
+        self.assertEqual(items_of(snap, graph_mode="topology", active_only=True)[1:],
+                         [("agent", n) for n in ("explorer", "impl-openai", "impl-claude", "designer", "verifier")])
+        for width, height in ((110, 36), (80, 24)):
+            with self.subTest(width=width):
+                canvas, text = graph_frame(snap, ViewState(focus="graph", graph_mode="topology"), width, height)
+                lines = text.splitlines()
+                self.assertIn("7 Graph · topology", lines[2])
+                hub = line_with(text, "✳ orchestrator ◉")
+                self.assertTrue(set(hub) & BRAILLE, hub)  # the spokes leave the hub in Braille
+                self.assertIn("● 6 running", text)
+                for name in ("explorer", "impl-claude", "verifier", "reviewer"):
+                    self.assertIn(f" {name}", text)
+                self.assertTrue(sum(ch in BRAILLE for ch in text) > 80)
+                self.assertTrue(all(len(line) <= width for line in lines))
+                self.assertIn("r5 ↺ STALLED", line_with(text, "✳ impl-claude"))
+        _, text = graph_frame(snap, ViewState(focus="graph", graph_mode="topology", scroll=10, inspect=True),
+                              width=140, height=40)
+        self.assertIn("Inspect impl-claude", text)
+        self.assertIn("▸● ✳ impl-claude", text)  # the selection shows without colour too
+
+    def test_labels_sit_clear_of_the_spokes(self):
+        snap = demo_snapshot(AT)
+        for width, height in ((110, 36), (80, 24), (140, 40)):
+            _, text = graph_frame(snap, ViewState(focus="graph", graph_mode="topology"), width, height)
+            for line in text.splitlines()[3:-2]:
+                match = re.search(r"[●◌○] [✳⬡✦○] (\S+)", line)
+                if match:
+                    label = line[match.start():].rstrip("│ ")
+                    self.assertFalse(set(label) & BRAILLE, f"a spoke crosses {label!r}")
+
+    def test_a_council_sits_in_a_semicircle_of_seats(self):
+        canvas, text = graph_frame(delegation_snapshot(seats=9), ViewState(focus="graph", graph_mode="topology"))
+        lines = text.splitlines()
+        self.assertIn("◆ 9/9", text)
+        caption = next(i for i, line in enumerate(lines) if "◆ 9/9" in line)
+        column = lines[caption].index("◆")
+        self.assertIn("council", lines[caption + 1][column - 6: column + 12])
+        seats = [(y, x) for y, line in enumerate(lines[:caption + 1]) for x, ch in enumerate(line)
+                 if ch in "✳⬡✦" and x > column - 30 and y >= 3]
+        self.assertEqual(len(seats), 9)
+        top = min(y for y, _ in seats)
+        self.assertLess(top, caption - 2)  # the arc rises above the rostrum
+        left, right = min(x for _, x in seats), max(x for _, x in seats)
+        self.assertLess(left, column - 8)
+        self.assertGreater(right, column + 8)
+        feet = [x for y, x in seats if y >= caption - 1]
+        self.assertTrue(any(x < column for x in feet) and any(x > column for x in feet), seats)
+        self.assertTrue(set("".join(lines[top:caption + 1])) & BRAILLE)
+        two_rows = graph_frame(delegation_snapshot(seats=14), ViewState(focus="graph", graph_mode="topology"))[1]
+        self.assertIn("◆ 14/14", two_rows)
+
+    def test_twenty_four_seats_are_grouped_by_provider(self):
+        for width, height in ((110, 36), (80, 24)):
+            with self.subTest(width=width):
+                _, text = graph_frame(delegation_snapshot(seats=24), ViewState(focus="graph", graph_mode="topology"),
+                                      width, height)
+                for mark in ("✳×8", "⬡×8", "✦×8"):
+                    self.assertIn(mark, text)
+                self.assertIn("◆ 24/24", text)
+        narrow = graph_frame(delegation_snapshot(seats=24), ViewState(focus="graph", graph_mode="topology"), 60, 20)[1]
+        self.assertRegex(line_with(narrow, "✳ council"), r"● 24/24.*\[24( seats)?\]")  # no room for the semicircle
+        self.assertNotIn("◆ 24/24", narrow)
+
+    def test_packets_move_along_busy_spokes(self):
+        a = graph_frame(demo_snapshot(AT), ViewState(focus="graph", graph_mode="topology"))[0]
+        snap = demo_snapshot(AT)
+        snap.now = AT + 0.8
+        b = graph_frame(snap, ViewState(focus="graph", graph_mode="topology"))[0]
+        packets = lambda c: {(x, y) for y, row in enumerate(c.rows) for x, cell in enumerate(row)  # noqa: E731
+                             if cell.fg == view.PACKET and cell.ch in BRAILLE}
+        self.assertTrue(packets(a))
+        self.assertNotEqual(packets(a), packets(b))
+
+    def test_many_agents_scroll_with_the_selection(self):
+        snap = demo_snapshot(AT)
+        last = len(items_of(snap, graph_mode="topology")) - 1
+        canvas, text = graph_frame(snap, ViewState(focus="graph", graph_mode="topology", scroll=last), 80, 14)
+        self.assertIn("reviewer", text)
+        self.assertIn("above", text)
+        self.assertEqual(canvas.scroll, last)
+
+
+class GraphAscii(unittest.TestCase):
+    def test_every_tab_and_mode_is_pure_ascii(self):
+        states = [ViewState(focus=p) for p in PANELS] + [
+            ViewState(focus="graph", graph_mode=m, active_only=a, inspect=i, scroll=s)
+            for m in ("both", "dag", "topology") for a in (False, True) for i in (False, True) for s in (0, 3)]
+        side = {"sidechat": {"target": "agent impl-claude", "status": "ready", "text": "n6 loops → fix it", "updated": 1}}
+        for snap in (demo_snapshot(AT), delegation_snapshot(seats=9), delegation_snapshot(seats=24)):
+            for width, height in ((110, 36), (80, 24), (40, 12)):
+                for state in states:
+                    with self.subTest(width=width, state=state):
+                        canvas = view.render(snap, width, height, source="live", hint=FOOTER_HINT, state=state,
+                                             telemetry={**RICH, **side}, ascii=True)
+                        out = "\n".join(canvas.rows_ansi(color=False))
+                        self.assertEqual(out.encode("utf-8"), out.encode("ascii", "strict"))
+                        self.assertNotIn("?", out.replace("? help", ""))  # every glyph has its ASCII shape
+
+    def test_no_text_is_cut_mid_word_at_any_width(self):
+        original = view._clip_segments
+        cut = []
+
+        def spy(segs, width):
+            text = "".join(view._s(seg[0]) for seg in segs)
+            if len(text) > width and text[width:].strip():
+                cut.append((width, text))
+            return original(segs, width)
+
+        states = [ViewState(focus="graph", graph_mode=m, active_only=a, inspect=i)
+                  for m in ("both", "dag", "topology") for a in (False, True) for i in (False, True)]
+        states.append(ViewState(focus="usage"))
+        with mock.patch.object(view, "_clip_segments", spy):
+            for snap in (demo_snapshot(AT), delegation_snapshot(seats=24)):
+                for width in (40, 56, 80, 100, 110, 140):
+                    for state in states:
+                        view.render(snap, width, 36, source="live", hint=FOOTER_HINT, state=state,
+                                    telemetry={**RICH, "activity": ACTIVITY})
+        self.assertEqual(cut[:3], [])
+
+
+class UsageBraille(unittest.TestCase):
+    def chart(self, values, width=40, height=3, ascii=False):
+        days = [f"2026-11-{d:02}" for d in range(26, 31)] + [f"2026-12-{d:02}" for d in range(1, 10)]
+        return view._chart("14d Spend", values, days[: len(values)], width, height, lambda v: f"${v:,.0f}",
+                           view.WORK, "x", ascii=ascii)
+
+    def test_four_levels_a_row_and_two_samples_a_cell(self):
+        rows = self.chart([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12], width=40, height=3)
+        plot = ["".join(view._seg(seg)[0] for seg in row) for row in rows[1:4]]
+        self.assertTrue(all(len(line) <= 40 for line in plot), plot)
+        self.assertEqual(len(plot[0]), 40)
+        heights = []
+        for col in range(34):
+            lit = 0
+            for r, line in enumerate(plot):
+                ch = line[col]
+                if ch in BRAILLE:
+                    bits = ord(ch) - 0x2800
+                    lit = max(lit, max((2 - r) * 4 + (4 - py) for px in (0, 1) for py in range(4)
+                                       if bits & view._BRAILLE_BITS[px][py]))
+            heights.append(lit)
+        self.assertEqual(max(heights), 12)  # 3 rows x 4 dots: 12 levels
+        self.assertGreater(len(set(heights)), 8)  # a smooth ramp, not three coarse steps
+        self.assertEqual(heights, sorted(heights))
+        self.assertIn("$12", plot[0])
+        self.assertIn("$0", plot[2])
+
+    def test_missing_days_are_gaps_and_the_dates_stay(self):
+        rows = self.chart([5, None, None, 5, 0, 5, 5, 5, 5, 5, 5, 5, 5, 5], width=60, height=4)
+        plot = ["".join(view._seg(seg)[0] for seg in row) for row in rows[1:5]]
+        self.assertIn("——", plot[-1])
+        self.assertNotIn("—", "".join(plot[:-1]))
+        dates = "".join(view._seg(seg)[0] for seg in rows[5])
+        self.assertTrue(dates.startswith("Nov 26") and dates.rstrip().endswith("Dec 09"), dates)
+        ascii = self.chart([5, None, None, 5, 0, 5, 5, 5, 5, 5, 5, 5, 5, 5], width=60, height=4, ascii=True)
+        text = "".join(view._seg(seg)[0] for row in ascii for seg in row)
+        self.assertEqual(non_ascii(text), [])
+        self.assertIn("--", text)
+        self.assertIn("#", text)
+
+    def test_usage_tab_charts_in_braille_and_ascii(self):
+        for width in (40, 80, 110, 140):
+            with self.subTest(width=width):
+                text = text_of(view.render(demo_snapshot(AT), width, 60, source="live", hint=FOOTER_HINT,
+                                           state=ViewState(focus="usage"), telemetry=RICH))
+                self.assertTrue(set(text) & BRAILLE)
+                self.assertFalse(set("▁▂▃▄▅▆▇") & set(text))
+                self.assertIn("Nov 26", text)
+                self.assertIn("Dec 09", text)
+                self.assertTrue(all(len(line) <= width for line in text.splitlines()))
+                ascii = "\n".join(view.render(demo_snapshot(AT), width, 60, source="live", hint=FOOTER_HINT,
+                                              state=ViewState(focus="usage"), telemetry=RICH,
+                                              ascii=True).rows_ansi(color=False))
+                self.assertEqual(non_ascii(ascii), [])
+                self.assertNotIn("?", ascii.replace("? help", ""))
+
+
+class SideChatDrawer(unittest.TestCase):
+    def drawer(self, side, focus="graph", width=140):
+        state = ViewState(focus=focus, scroll=10, inspect=True)
+        return text_of(view.render(demo_snapshot(AT), width, 44, source="live", hint=FOOTER_HINT, state=state,
+                                   telemetry={"sidechat": side}))
+
+    def test_asking_then_the_wrapped_reply(self):
+        text = self.drawer({"target": "agent impl-claude", "status": "asking", "text": "", "updated": 1})
+        self.assertIn("── Side Chat · agent impl-claude", text)
+        self.assertIn("asking sidechat…", text)
+        reply = "n6 repeats the same failing test. " * 8 + "\nNext: give it to impl-hard."
+        text = self.drawer({"target": "agent impl-claude", "status": "ready", "text": reply, "updated": 2})
+        self.assertNotIn("asking sidechat", text)
+        self.assertIn("Next: give it to impl-hard.", text)
+        self.assertIn("Inspect impl-claude", text)
+        for width in (140, 80):
+            lines = self.drawer({"target": "agent impl-claude", "status": "ready", "text": reply * 5}, width=width)
+            self.assertTrue(all(len(line) <= width for line in lines.splitlines()))
+            self.assertIn("…", lines)  # capped at SIDE_LINES
+
+    def test_errors_and_the_demo_hint_and_only_on_the_graph_tab(self):
+        text = self.drawer({"target": "step n6", "status": "error", "text": "side chat: refused"})
+        self.assertIn("side chat: refused", text)
+        text = self.drawer({"target": "step n6", "status": "demo", "text": "not asked in --demo"})
+        self.assertIn("not asked in --demo", text)
+        self.assertNotIn("Side Chat", self.drawer({"target": "x", "status": "ready", "text": "hi"}, focus="agents"))
+        self.assertNotIn("Side Chat", self.drawer("junk"))
 
 
 if __name__ == "__main__":

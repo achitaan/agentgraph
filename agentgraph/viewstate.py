@@ -20,9 +20,13 @@ PAGE = 10  # lines moved by a page key when the caller gives no page size
 
 # The whole keymap: the ? help overlay and the command line epilog.
 KEY_HELP = ("1 agents  2 tasks  3 loops  4 events (stream)  5 issues  6 usage  7 graph  0 dashboard  "
-            "u usage  v graph  ! blocker  enter inspect  esc back  j/k move  ? help  q quit")
+            "u usage  v graph  ! blocker  enter inspect  esc back  j/k move  "
+            "f active  z zoom  s sidechat  ? help  q quit")
 # The footer hint: short enough (<= 50 columns) that "q quit" survives an 80-column footer.
 FOOTER_HINT = "1-7 tabs  v graph  ! jump  ↵ open  ? help  q quit"
+# The Graph tab's zoom levels, in the order `z` cycles them: the delegation tree with the DAG, the DAG alone, and
+# the 2D topology (the hub, its spokes and a council's seats in Braille).
+GRAPH_MODES = ("both", "dag", "topology")
 _SCROLL_KEYS = ("j", "down", "k", "up", " ", "pgdn", "b", "pgup", "g", "home", "G", "end")
 
 
@@ -33,6 +37,8 @@ class ViewState:
     help: bool = False  # show the key help
     jump: int = 0  # presses of ! in a row: the view shows the jump-th trouble node (cycling); 0 is none
     inspect: bool = False  # the detail drawer for the selected agent, step or loop is open
+    active_only: bool = False  # Graph tab (`f`): only working, quiet or stuck agents and open or troubled steps
+    graph_mode: str = "both"  # Graph tab (`z`): one of GRAPH_MODES
 
 
 def handle_key(state: ViewState, key: str, page: int = PAGE) -> ViewState:
@@ -77,6 +83,12 @@ def handle_key(state: ViewState, key: str, page: int = PAGE) -> ViewState:
         return replace(state, focus=PANELS[(PANELS.index(focus) - 1) % len(PANELS)], scroll=0, jump=0, inspect=False)
     if key == "?":
         return replace(state, help=not state.help)
+    if focus == "graph" and not state.help:
+        if key == "f":  # the active-only spotlight
+            return replace(state, active_only=not state.active_only, scroll=0)
+        if key == "z":  # the next zoom level
+            mode = state.graph_mode if state.graph_mode in GRAPH_MODES else GRAPH_MODES[-1]
+            return replace(state, graph_mode=GRAPH_MODES[(GRAPH_MODES.index(mode) + 1) % len(GRAPH_MODES)], scroll=0)
     return state
 
 

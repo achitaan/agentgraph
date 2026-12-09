@@ -24,7 +24,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 
 from .contract import ESCALATION, GROUPS, GROUP_TITLES, POOL, Snapshot, graph_liveness, group_of, validate
-from .viewstate import KEY_HELP, LIST_PANELS, PANELS, ViewState
+from .viewstate import GRAPH_MODES, KEY_HELP, LIST_PANELS, PANELS, ViewState
 
 Color = tuple[int, int, int]
 
@@ -115,6 +115,8 @@ def _cell(ch: str) -> str:
 def _ascii(ch: str) -> str:
     if ord(ch) < 128:
         return ch
+    if 0x2800 <= ord(ch) <= 0x28FF:  # a Braille cell that reached the canvas: its shape in ASCII
+        return _braille_ascii(ord(ch) - 0x2800)
     return _ASCII.get(ch, "?")
 
 
@@ -521,6 +523,118 @@ class Canvas:
         return (f'<span style="color:rgb({fg[0]},{fg[1]},{fg[2]});'
                 f'background:rgb({bg[0]},{bg[1]},{bg[2]});font-weight:{weight}">'
                 f"{html.escape(text)}</span>")
+
+
+# --- Braille: 2 x 4 dots a cell, for curves, arcs and fine charts ---------------------------
+
+# The dot bit of pixel (column, row) inside one cell: U+2800 plus the sum of the lit dots.
+_BRAILLE_BITS = ((0x01, 0x02, 0x04, 0x40), (0x08, 0x10, 0x20, 0x80))
+_BRAILLE_DIAG_DOWN = 0x01 | 0x02 | 0x20 | 0x80  # top left to bottom right: "\"
+_BRAILLE_DIAG_UP = 0x08 | 0x10 | 0x04 | 0x40    # top right to bottom left: "/"
+
+
+def _braille_ascii(bits: int) -> str:
+    """One Braille cell's shape as one ASCII character: a fill from the bottom by its height (`.` `:` `+` `#`), a
+    diagonal (`/` `\\`), a level line (`-`), an upright line (`:`), one or two loose dots (`.`), anything else `+`."""
+    bits &= 0xFF
+    if not bits:
+        return " "
+    lit = [[bool(bits & _BRAILLE_BITS[c][r]) for r in range(4)] for c in range(2)]
+    count = bin(bits).count("1")
+    if count >= 7:
+        return "#"
+    rows = {r for c in range(2) for r in range(4) if lit[c][r]}
+    if len(rows) == 1 and 3 not in rows:
+        return "-"
+    heights = []
+    for column in lit:
+        top = next((r for r in range(4) if column[r]), 4)
+        if any(not column[r] for r in range(top, 4)):
+            heights = None
+            break
+        heights.append(4 - top)
+    if heights is not None:
+        return ".:+#"[max(heights) - 1]
+    if not bits & ~_BRAILLE_DIAG_DOWN and rows & {0, 1} and rows & {2, 3}:
+        return "\\"
+    if not bits & ~_BRAILLE_DIAG_UP and rows & {0, 1} and rows & {2, 3}:
+        return "/"
+    if not any(lit[0]) or not any(lit[1]):
+        return ":"
+    return "." if count <= 2 else "+"
+
+
+class BrailleGrid:
+    """A sub-cell drawing surface: `cols` x `rows` terminal cells hold (2 cols) x (4 rows) pixels, each cell one
+    Braille character U+2800..U+28FF. Pixel (0, 0) is the top left; a cell takes the colour of the last dot drawn in
+    it. Pure: `cells` gives the characters (ASCII shapes when asked) and `flush` writes the lit cells to a canvas."""
+
+    def __init__(self, cols: int, rows: int):
+        self.cols, self.rows = max(0, int(cols)), max(0, int(rows))
+        self.width, self.height = self.cols * 2, self.rows * 4
+        self.bits = [[0] * self.cols for _ in range(self.rows)]
+        self.colors = [[FAINT] * self.cols for _ in range(self.rows)]
+
+    def dot(self, px, py, color: Color = INK) -> None:
+        px, py = int(round(px)), int(round(py))
+        if 0 <= px < self.width and 0 <= py < self.height:
+            self.bits[py // 4][px // 2] |= _BRAILLE_BITS[px % 2][py % 4]
+            self.colors[py // 4][px // 2] = color
+
+    def line(self, x0, y0, x1, y1, color: Color = INK) -> None:
+        """Bresenham, both ends included."""
+        x0, y0, x1, y1 = (int(round(v)) for v in (x0, y0, x1, y1))
+        dx, dy = abs(x1 - x0), -abs(y1 - y0)
+        sx, sy = (1 if x0 < x1 else -1), (1 if y0 < y1 else -1)
+        err = dx + dy
+        for _ in range(dx - dy + 1):
+            self.dot(x0, y0, color)
+            if x0 == x1 and y0 == y1:
+                break
+            e2 = 2 * err
+            if e2 >= dy:
+                err += dy
+                x0 += sx
+            if e2 <= dx:
+                err += dx
+                y0 += sy
+
+    def arc(self, cx, cy, rx, ry, a0, a1, color: Color = INK) -> list:
+        """An elliptic arc from angle a0 to a1 (degrees, counter-clockwise from +x, y up). Returns its points."""
+        steps = max(8, int(abs(a1 - a0) / 360 * 2 * math.pi * max(abs(rx), abs(ry), 1)))
+        points = [(cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / steps)),
+                   cy - ry * math.sin(math.radians(a0 + (a1 - a0) * i / steps))) for i in range(steps + 1)]
+        self.polyline(points, color)
+        return points
+
+    def curve(self, x0, y0, cx, cy, x1, y1, color: Color = INK) -> list:
+        """A quadratic Bezier from (x0, y0) to (x1, y1) bent towards (cx, cy). Returns its points, start first."""
+        steps = max(4, int((abs(x1 - x0) + abs(y1 - y0)) / 2))
+        points = []
+        for i in range(steps + 1):
+            t = i / steps
+            points.append(((1 - t) ** 2 * x0 + 2 * (1 - t) * t * cx + t * t * x1,
+                           (1 - t) ** 2 * y0 + 2 * (1 - t) * t * cy + t * t * y1))
+        self.polyline(points, color)
+        return points
+
+    def polyline(self, points, color: Color = INK) -> None:
+        for (ax, ay), (bx, by) in zip(points, points[1:]):
+            self.line(ax, ay, bx, by, color)
+        if len(points) == 1:
+            self.dot(points[0][0], points[0][1], color)
+
+    def cells(self, ascii: bool = False) -> list:
+        """Rows of (character, colour); a cell with no dot is a space."""
+        return [[((_braille_ascii(b) if ascii else chr(0x2800 + b)) if b else " ", self.colors[y][x])
+                 for x, b in enumerate(row)] for y, row in enumerate(self.bits)]
+
+    def flush(self, canvas, x0: int, y0: int, bg=None) -> None:
+        """Write every lit cell at (x0, y0) on `canvas`; ASCII shapes on an ASCII canvas (no byte above 0x7F)."""
+        for y, row in enumerate(self.cells(bool(getattr(canvas, "ascii", False)))):
+            for x, (ch, colour) in enumerate(row):
+                if ch != " ":
+                    canvas.put(x0 + x, y0 + y, ch, colour, bg)
 
 
 # --- what a frame needs, normalised once ------------------------------------------------
@@ -2106,6 +2220,35 @@ def _inspect_target(ctx: _Ctx, focus: str):
     return ("agent", roster[0]) if roster else (None, None)
 
 
+SIDE_LINES = 12  # reply lines the drawer's Side Chat section shows
+
+
+def _side_rows(ctx: _Ctx, width: int) -> list:
+    """The drawer's Side Chat section (the Graph tab's `s`): what was asked about, then `asking sidechat…`, the
+    reply wrapped to the drawer (at most SIDE_LINES lines), or why it could not answer. [] when nothing was asked."""
+    side = ctx.telemetry.get("sidechat")
+    if not isinstance(side, dict):
+        return []
+    status = _flat(side.get("status"))
+    target = _flat(side.get("target"))
+    rows = [_section("Side Chat" + (f" · {target}" if target else ""), width)]
+    text = _s(side.get("text"))
+    if status == "asking":
+        rows.append([("◌ ", WORK, True), ("asking sidechat…", WORK, True)])
+    else:
+        colour = {"ready": INK, "error": FAIL}.get(status, WARN)
+        lines = []
+        for para in text.splitlines() or [""]:
+            lines += textwrap.wrap(_flat(para), max(8, width), break_long_words=True, break_on_hyphens=False) or []
+        lines = lines or [{"ready": "(no answer)", "error": "the side chat could not answer"}.get(status, "—")]
+        if len(lines) > SIDE_LINES:
+            lines = lines[:SIDE_LINES]
+            lines[-1] = _short(lines[-1] + " …", max(8, width))
+        rows += [[(line, colour)] for line in lines]
+    rows.append([])
+    return rows
+
+
 def _draw_inspect(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int, focus: str) -> None:
     kind, item = _inspect_target(ctx, focus)
     inner = w - 4
@@ -2115,6 +2258,8 @@ def _draw_inspect(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int, focus: s
         title, rows = f"Inspect {item.name}", _agent_inspect_rows(ctx, item, inner)
     else:
         title, rows = "Inspect", [[("nothing to inspect here", FAINT)]]
+    if focus == "graph":
+        rows = _side_rows(ctx, inner) + rows
     rows = _wrap_rows(rows, inner)
     capacity = max(0, h - 2)
     hidden = max(0, len(rows) - capacity)
@@ -2413,7 +2558,7 @@ def _edge(ctx: _Ctx, trunk: str, state: str, index: int, kid: bool = False) -> l
 
 
 def _tree_lines(ctx: _Ctx, width: int, branches: list, *, card: bool, kid_rows: bool, cap: int | None = None,
-                labels: bool = False, hub: bool = True) -> list:
+                labels: bool = False, hub: bool = True, empty: str = "no agents seen yet") -> list:
     """Rows of (segments, agent or None, select column) for the hub and its branches, each at most `width` wide.
     `card` draws the hub as a card with a bus into the trunk, else the hub is one row above the trunk; without a
     `hub` (no root session and none configured) that row is a muted note and nothing is selectable on it.
@@ -2521,7 +2666,7 @@ def _tree_lines(ctx: _Ctx, width: int, branches: list, *, card: bool, kid_rows: 
             note = f"+{more} more · v full graph"
             segs.append((note if len(note) <= avail else _short(f"+{more} more", avail), FAINT))
         elif r == 1 and card and not entries:
-            segs.append((" " + _short("no agents seen yet", max(1, avail + 4)), FAINT))
+            segs.append((" " + _short(empty, max(1, avail + 4)), FAINT))
         rows.append((segs, item, left if r and item is not None else 0))
     return rows
 
@@ -2609,6 +2754,10 @@ def _flow_lines(ctx: _Ctx, width: int, max_lines: int) -> list:
         else:
             waves.append([n])
     tick = _tick(ctx)
+    static = bool(ctx.memo.get("static"))  # the compact text graph: no motion, a working step is always ▶
+
+    def glyph_of(n):
+        return "▶" if static and _moves(n) else _glyph(n, ctx.now)
 
     def pill(glyph, gcolour, ids, idcolour, tag=None, bold=False):
         segs = [("[", RULE), (glyph, gcolour, True), (" ", MUTED), (ids, idcolour, bold)]
@@ -2636,14 +2785,15 @@ def _flow_lines(ctx: _Ctx, width: int, max_lines: int) -> list:
                 tag = ("QUIET", WARN, True)
             else:
                 tag = None
-            out.append((pill(_glyph(n, ctx.now), _status_colour(n), n.id, FAIL if _alarm(n) else INK, tag, True), 1))
+            out.append((pill(glyph_of(n), _status_colour(n), n.id, FAIL if _alarm(n) else INK, tag, True), 1))
         if pending:
             out.append((pill("○", MUTED, ", ".join(n.id for n in pending), FAINT), len(pending)))
         return out
 
     def arrow(moving):
-        if not moving:
-            return [(" ", MUTED), ("──", RULE), ("▶", MUTED), (" ", MUTED)]
+        if not moving or static:
+            return [(" ", MUTED), ("──", WORK if moving else RULE), ("▶", WORK if moving else MUTED, moving),
+                    (" ", MUTED)]
         at = tick % 3
         return [(" ", MUTED), ("─" * at, WORK), ("●", INK, True), ("─" * (2 - at), WORK), ("▶", WORK, True),
                 (" ", MUTED)]
@@ -2761,10 +2911,16 @@ def _ladder_rows(ctx: _Ctx, width: int) -> list:
     return _wrap_rows([segs], width)
 
 
-def _dag_rows(ctx: _Ctx, width: int) -> list:
+def _spotlit(n: _N) -> bool:
+    """A step the active-only spotlight (`f`) keeps: anything not passed, and a passed step still marked in trouble."""
+    return n.status != "passed" or _troubled(n)
+
+
+def _dag_rows(ctx: _Ctx, width: int, keep=None) -> list:
     """The task graph wave by wave as rows of (segments, node or None): `W03─┬─ ▶  n6  RUNNING  impl-claude  ← n3
     ↺ → n1  STALLED  goal`. Dependencies (←), the steps a check sends work back to (↺ →) and the badges are added
-    only when they fit whole; a ▼ joins one wave to the next, amber while the next one works."""
+    only when they fit whole; a ▼ joins one wave to the next, amber while the next one works. `keep` (a predicate)
+    leaves out the other steps, and a wave with none left, in the same stable wave order."""
     g = ctx.graph
     if g is None:
         return [([(line, MUTED if i == 0 else FAINT)], None) for i, line in enumerate(
@@ -2772,8 +2928,13 @@ def _dag_rows(ctx: _Ctx, width: int) -> list:
                                                      max(10, width)))]
     if not g.flat:
         return [([("This graph has no nodes yet", MUTED)], None)]
+    if keep is not None and not any(keep(n) for n in g.flat):
+        return [([(_short(f"every step passed · {g.passed}/{len(g.flat)} · f shows them all", max(1, width)), FAINT)],
+                 None)]
     waves: list = []
     for n in g.flat:
+        if keep is not None and not keep(n):
+            continue
         if waves and waves[-1][0].wave == n.wave:
             waves[-1].append(n)
         else:
@@ -2817,8 +2978,31 @@ def _dag_rows(ctx: _Ctx, width: int) -> list:
     return rows
 
 
+def _graph_mode(ctx: _Ctx) -> str:
+    mode = getattr(ctx.state, "graph_mode", "both")
+    return mode if mode in GRAPH_MODES else "both"
+
+
+def _active_only(ctx: _Ctx) -> bool:
+    return bool(getattr(ctx.state, "active_only", False))
+
+
+def _graph_branches(ctx: _Ctx) -> list:
+    """Every agent's branch in the stable roster order (`_live_tree(full=True)`); the spotlight (`f`) keeps the
+    working, quiet and stuck ones, in the same order. Once per frame."""
+    found = ctx.memo.get("graph_branches")
+    if found is None:
+        found = _live_tree(ctx, full=True)[0]
+        if _active_only(ctx):
+            found = [br for br in found if br.state != "idle"]
+        ctx.memo["graph_branches"] = found
+    return found
+
+
 def _graph_items(ctx: _Ctx) -> list:
-    """The Graph tab's selectable items; the same at every width, so a frame's layout gives them."""
+    """The Graph tab's selectable items in its zoom level; the same at every width, so a frame's layout gives them."""
+    if _graph_mode(ctx) == "topology":
+        return _topology_items(ctx)
     items = ctx.memo.get("graph_items")
     return items if items is not None else _graph_layout(ctx, 80)[2]
 
@@ -2827,7 +3011,8 @@ def _graph_layout(ctx: _Ctx, width: int):
     """(rows, marks, items, offsets) of the Graph tab at `width`: every row, the row of each selectable item, the
     items (("agent", agent) or ("task", node)) and the column where each row's highlight starts. The order is
     stable while agents start and stop: the hub (when there is one), every agent in the Agents tab's roster
-    order, then every step in wave order. Built once per frame and width."""
+    order, then every step in wave order. The `dag` zoom has the steps only; the spotlight (`f`) keeps the active
+    agents and the open or troubled steps. Built once per frame and width."""
     key = ("graph_layout", width)
     if key in ctx.memo:
         return ctx.memo[key]
@@ -2840,29 +3025,39 @@ def _graph_layout(ctx: _Ctx, width: int):
             marks.append(len(rows) - 1)
             items.append(item)
 
-    branches, _idle, _quiet = _live_tree(ctx, full=True)
-    running = sum(1 for br in branches if br.state == "working")
-    head = _section("Live agents · delegation tree", width)
-    add(head + [(f"  {running} working" if running else "  all idle", WORK if running else FAINT)]
-        if _width(head) + 14 <= width else head)
-    card = width >= 64
-    for segs, agent, offset in _tree_lines(ctx, width, branches, card=card, kid_rows=True, labels=True,
-                                           hub=_has_hub(ctx)):
-        add(segs, ("agent", agent) if agent is not None else None, offset)
-    for segs in ([[]] + _ladder_rows(ctx, width) if _ladder_rows(ctx, width) else []) + [[]]:
-        add(segs)
-    add(_section("Task dependency DAG", width))
-    for segs, node in _dag_rows(ctx, width):
+    spot = _active_only(ctx)
+    if _graph_mode(ctx) != "dag":
+        branches = _graph_branches(ctx)
+        running = sum(1 for br in branches if br.state == "working")
+        head = _section("Live agents · " + ("active only" if spot else "delegation tree"), width)
+        add(head + [(f"  {running} working" if running else "  all idle", WORK if running else FAINT)]
+            if _width(head) + 14 <= width else head)
+        card = width >= 64
+        empty = "no working, quiet or stuck agent · f shows all" if spot else "no agents seen yet"
+        for segs, agent, offset in _tree_lines(ctx, width, branches, card=card, kid_rows=True, labels=True,
+                                               hub=_has_hub(ctx), empty=empty):
+            add(segs, ("agent", agent) if agent is not None else None, offset)
+        ladder = _ladder_rows(ctx, width)
+        for segs in ([[]] + ladder if ladder else []) + [[]]:
+            add(segs)
+    add(_section("Task dependency DAG" + (" · open steps" if spot else ""), width))
+    for segs, node in (_dag_rows(ctx, width, _spotlit) if spot else _dag_rows(ctx, width)):
         add(segs, ("task", node) if node is not None else None)
     ctx.memo[key] = (rows, marks, items, offsets)
     ctx.memo["graph_items"] = items
     return ctx.memo[key]
 
 
+def _graph_title(ctx: _Ctx) -> str:
+    mode = _graph_mode(ctx)
+    return "7 Graph" + ("" if mode == "both" else f" · {mode}") + (" · active" if _active_only(ctx) else "")
+
+
 def _graph_screen(c: Canvas, ctx: _Ctx) -> None:
-    """The Graph tab: the live delegation tree (hub card, bus, branches, child sessions and seats, idle agents),
-    the escalation ladder and the task DAG. j and k select an agent or a step, enter inspects it: the drawer splits
-    the screen on a wide terminal and takes it on a narrow one."""
+    """The Graph tab in its zoom level (`z`): `both`, the live delegation tree (hub card, bus, branches, child sessions
+    and seats, idle agents), the escalation ladder and the task DAG; `dag`, the DAG alone; `topology`, the 2D Braille
+    map of the hub, its agents and a council's seats. `f` keeps only the active agents and open steps. j and k select
+    an agent or a step, enter inspects it: the drawer splits the screen on a wide terminal and takes it on a narrow one."""
     top, h = 2, c.height - 3
     width = c.width
     inspect = ctx.state.inspect
@@ -2875,24 +3070,258 @@ def _graph_screen(c: Canvas, ctx: _Ctx) -> None:
         _draw_inspect(c, ctx, 0, top, width, h, "graph")
         return
     lw = width if not inspect else max(56, (width * 11) // 20)
-    rows, marks, items, offsets = _graph_layout(ctx, lw - 6)
-    count = len(items)
-    selected = min(_int(ctx.state.scroll), max(0, count - 1))
-    sel_row = marks[selected] if items else None
-    first = _list_window(len(rows), sel_row or 0, capacity)
-    c.last_line = max(0, count - 1)
-    c.page = capacity
-    c.scroll = selected
     g = ctx.graph
     where = f"{ctx.running} running" + (f" · {g.passed}/{len(g.flat)} passed" if g is not None else "")
-    c.box(0, top, lw, h, "7 Graph", WORK, PANEL, right=where, edge=RULE,
-          foot=f"{selected + 1}/{count}" if count else "")
-    c.region(1, top + 1, lw - 2, h - 2)
-    _draw_rows(c, 1, top + 1, lw - 2, rows[first: first + capacity],
-               (sel_row - first) if sel_row is not None else None, offsets=offsets[first: first + capacity])
-    c.region(0, 0, c.width, c.height)
+    if _graph_mode(ctx) == "topology":
+        items = _topology_items(ctx)
+        count = len(items)
+        selected = min(_int(ctx.state.scroll), max(0, count - 1))
+        c.last_line, c.page, c.scroll = max(0, count - 1), capacity, selected
+        c.box(0, top, lw, h, _graph_title(ctx), WORK, PANEL, right=where, edge=RULE,
+              foot=f"{selected + 1}/{count} · z zoom" if count else "z zoom")
+        c.region(1, top + 1, lw - 2, h - 2)
+        _draw_topology(c, ctx, 2, top + 1, lw - 4, h - 2, selected)
+        c.region(0, 0, c.width, c.height)
+    else:
+        rows, marks, items, offsets = _graph_layout(ctx, lw - 6)
+        count = len(items)
+        selected = min(_int(ctx.state.scroll), max(0, count - 1))
+        sel_row = marks[selected] if items else None
+        first = _list_window(len(rows), sel_row or 0, capacity)
+        c.last_line = max(0, count - 1)
+        c.page = capacity
+        c.scroll = selected
+        c.box(0, top, lw, h, _graph_title(ctx), WORK, PANEL, right=where, edge=RULE,
+              foot=f"{selected + 1}/{count}" if count else "")
+        c.region(1, top + 1, lw - 2, h - 2)
+        _draw_rows(c, 1, top + 1, lw - 2, rows[first: first + capacity],
+                   (sel_row - first) if sel_row is not None else None, offsets=offsets[first: first + capacity])
+        c.region(0, 0, c.width, c.height)
     if inspect:
         _draw_inspect(c, ctx, lw, top, width - lw, h, "graph")
+
+
+# --- the 2D topology: the hub, Braille spokes to its agents and a council's semicircle of seats --------------
+
+PACKET: Color = mix(WORK, INK, 0.5)  # a bright amber packet on a busy spoke
+_EDGE_COLOUR = {"working": WORK, "stuck": FAIL, "quiet": WARN}
+_STATE_GLYPH = {"working": "●", "stuck": "◌", "quiet": "◌", "idle": "○"}
+SEAT_MARKS = 20  # at most this many seats get a marker each; more are grouped by provider
+
+
+def _topology_items(ctx: _Ctx) -> list:
+    """The topology's selectable items: the hub (when there is one), then every shown agent in the stable roster
+    order (the spotlight keeps the active ones)."""
+    items = ctx.memo.get("topology_items")
+    if items is None:
+        items = ([("agent", ctx.hub)] if _has_hub(ctx) else []) + [("agent", br.agent) for br in _graph_branches(ctx)]
+        ctx.memo["topology_items"] = items
+    return items
+
+
+def _council_branch(branches: list):
+    """The branch whose seats are drawn as a semicircle: a council first, else the team with the most child
+    sessions; None without one of at least two seats."""
+    teams = [br for br in branches if len(br.seats) >= 2]
+    if not teams:
+        return None
+    return max(teams, key=lambda br: (group_of(br.agent.name) == "council"
+                                      or any(group_of(s.agent) == "council" for s in br.seats), len(br.seats)))
+
+
+def _seat_plan(seats: list, cx: int, cy: int, rx: int, ry: int, box) -> list:
+    """[(column, row, text, colour, bold)] for the seats of a semicircle centred on cell (cx, cy): one marker a seat
+    (its provider's glyph: amber and bold while busy, faint when idle) on one row of seats, or two for more than
+    nine, from the left foot over the top to the right one. More than SEAT_MARKS seats, or markers that would
+    touch, are grouped: one `✳×12` marker a provider. `box` is (x0, y0, x1, y1), the cells it may use."""
+    x0, y0, x1, y1 = box
+    order = sorted(seats, key=lambda s: (_GLYPH_ORDER.index(provider_glyph(s.model)[0]), not s.busy))
+
+    def place(entries, rings):
+        out, used = [], set()
+        start = 0
+        for factor, count in rings:
+            for k in range(count):
+                text, colour, bold = entries[start + k]
+                angle = math.radians(180 - 180 * (k + 0.5) / count)
+                col = round(cx + rx * factor * math.cos(angle) - (len(text) - 1) / 2)
+                row = round(cy - ry * factor * math.sin(angle))
+                cells = {(col + i, row) for i in range(-1, len(text) + 1)}
+                if col < x0 or col + len(text) > x1 or not y0 <= row < y1 or any((x, row) in used for x in
+                                                                                  range(col, col + len(text))):
+                    return None
+                used |= cells
+                out.append((col, row, text, colour, bold))
+            start += count
+        return out
+
+    if len(order) <= SEAT_MARKS:
+        entries = []
+        for s in order:
+            glyph, colour = provider_glyph(s.model)
+            entries.append((glyph, WORK if s.busy else (FAINT if colour is FAINT else mix(colour, PANEL, 0.45)),
+                            s.busy))
+        rings = [(1.0, len(entries))] if len(entries) <= 9 else [(1.0, (len(entries) + 1) // 2 + 1),
+                                                                (0.62, len(entries) - (len(entries) + 1) // 2 - 1)]
+        found = place(entries, [r for r in rings if r[1] > 0])
+        if found is not None:
+            return found
+    groups: dict = {}
+    for s in order:
+        groups.setdefault(provider_glyph(s.model)[0], []).append(s)
+    entries = []
+    for glyph in [g for g in _GLYPH_ORDER if g in groups]:
+        busy = any(s.busy for s in groups[glyph])
+        entries.append((f"{glyph}×{len(groups[glyph])}", WORK if busy else MUTED, busy))
+    return place(entries, [(1.0, len(entries))]) or []
+
+
+def _topology_label(ctx: _Ctx, br: _Br, room: int, cluster: bool) -> list:
+    """`✳ impl-claude  ● shell limit.ts  r5 ↺ STALLED`: the provider glyph and the name always, then the richest
+    work/check tag (or seat cluster) that fits whole beside at least a short activity, then the live activity in
+    the room left, all within `room`."""
+    a = br.agent
+    idle = br.state == "idle"
+    glyph, gcolour = provider_glyph(a.model)
+    segs = [(glyph, gcolour, True), (" ", MUTED), (_short(a.name, max(1, room - 2)), MUTED if idle else INK, not idle)]
+    used = _width(segs)
+    if cluster:
+        text, colour, variants = _seat_segs(br)
+        act = (text, colour, br.state == "working")
+    else:
+        variants = []
+        act = _live_activity(ctx, a, br.state)
+    tags = []
+    for options in ([variants] if variants else []) + [_loop_tag(ctx, a)]:
+        least = 0 if idle else min(len(act[0]), 6) + 2
+        spare = room - used - least - sum(2 + _width(t) for t in tags)
+        fits = next((v for v in options if 2 + _width(v) <= spare), None)
+        if fits is not None:
+            tags.append(fits)
+    left = room - used - sum(2 + _width(t) for t in tags) - 2
+    if not (idle and tags) and left >= min(len(act[0]), 6):
+        segs += [("  ", MUTED), (_short(act[0], left), act[1], act[2])]
+    for tag in tags:
+        segs += [("  ", MUTED)] + tag
+    return segs
+
+
+def _draw_topology(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int, selected: int) -> None:
+    """The topology in the cells (x0, y0, w, h): the hub on the left of the middle row, a Braille spoke curving to
+    each shown agent on an arc to its right (a packet runs along a working agent's spoke), each agent's label right
+    of its node so no spoke crosses it, and, when a team has seats, a semicircle of seats round it on the right
+    (`_seat_plan`). More agents than rows scroll with the selection; `--ascii` draws the same shapes in ASCII."""
+    if w < 8 or h < 1:
+        return
+    items = _topology_items(ctx)
+    branches = _graph_branches(ctx)
+    has_hub = _has_hub(ctx)
+    lead = 1 if has_hub else 0
+    sel_branch = selected - lead if selected >= lead else -1
+    council = _council_branch(branches)
+    aw = 0
+    if council is not None and w >= 64 and h >= 6:
+        aw = max(20, min(40, w // 3))
+    # the hub, its node and its status line
+    hub = ctx.hub
+    glyph, gcolour = provider_glyph(hub.model)
+    hub_name = _short(hub.name if has_hub else "no hub session", max(4, min(18, w // 4)))
+    hub_segs = ([(glyph, gcolour, True), (" ", MUTED), (hub_name, WORK, True)] if has_hub
+                else [("◌ ", FAINT), (hub_name, FAINT)])
+    hub_w = _width(hub_segs)
+    hy = y0 + (h - 1) // 2
+    hx = x0 + hub_w + 1  # the hub's node cell
+    status = (f"● {ctx.running} running" if ctx.running else "○ idle") if has_hub else ""
+    # the agents' rows: a window round the selection when there are more agents than rows
+    first = _list_window(len(branches), max(0, sel_branch), h)
+    shown = branches[first: first + h]
+    gap = 2 if 2 * len(shown) - 1 <= h else 1
+    total = (len(shown) - 1) * gap + 1 if shown else 0
+    start = y0 + (h - total) // 2
+    ys = [start + i * gap for i in range(len(shown))]
+    right = x0 + w - aw - (1 if aw else 0)  # the labels end before the semicircle's cells
+    span = right - hx  # the labels take about three fifths of the room right of the hub, the spokes the rest
+    room = max(10, min(56, span - 10 if span < 45 else max(26, span * 3 // 5)))
+    ax_max = max(hx + 4, right - room - 2)
+    room = max(4, right - ax_max - 2)
+    reach = max((abs(y - hy) for y in ys), default=0) or 1
+    bend = max(0, min(6, (ax_max - hx) // 3))
+    axs = [ax_max - round(bend * ((y - hy) / reach) ** 2) for y in ys]
+    grid = BrailleGrid(w, h)
+
+    def pixel(col, row, dx=1):
+        return 2 * (col - x0) + dx, 4 * (row - y0) + 2
+
+    hpx, hpy = pixel(hx, hy, 2)
+    for i, (br, y, ax) in enumerate(zip(shown, ys, axs)):
+        apx, apy = pixel(ax, y, -1)
+        colour = _EDGE_COLOUR.get(br.state, RULE)
+        points = grid.curve(hpx, hpy, hpx + (apx - hpx) * 0.3, apy, apx, apy, colour)
+        if br.state == "working" and len(points) > 2:
+            at = int(((ctx.now * 0.5 + (first + i) * 0.29) % 1.0) * (len(points) - 1))
+            px, py = points[at]
+            grid.dot(px, py, PACKET)
+            grid.dot(px + 1, py, PACKET)
+    seats_at, centre = [], None
+    if aw and council is not None:
+        ax0 = x0 + w - aw
+        ry = max(2, min(h - 3, (aw - 4) // 4, 7))
+        rx = min(2 * ry, aw // 2 - 2)
+        cy_row = ys[shown.index(council)] if council in shown else hy
+        ccy = min(max(cy_row, y0 + ry + 1), y0 + h - 2)
+        ccx = ax0 + aw // 2
+        centre = (ccx, ccy)
+        busy = any(s.busy for s in council.seats)
+        cpx, cpy = pixel(ccx, ccy)
+        grid.arc(cpx, cpy, 2 * rx, 4 * ry, 0, 180, mix(RULE, WORK, 0.35) if busy else RULE)
+        grid.arc(cpx, cpy, 2 * rx * 0.38, 4 * ry * 0.38, 0, 180, RULE)
+        if council in shown:  # the council's row runs into the semicircle's left foot
+            i = shown.index(council)
+            lpx, lpy = pixel(axs[i] + 2 + _width(_topology_label(ctx, council, room, False)) + 1, ys[i])
+            fx, fy = pixel(ax0 - 1, ys[i])
+            foot = pixel(ccx - rx, ccy)
+            if lpx < fx:
+                grid.line(lpx, lpy, fx, fy, RULE)
+                grid.line(fx, fy, fx, foot[1], RULE)
+                grid.line(fx, foot[1], foot[0], foot[1], RULE)
+        seats_at = _seat_plan(council.seats, ccx, ccy, rx, ry, (ax0, y0, x0 + w, ccy))
+    grid.flush(c, x0, y0)
+    # text over the dots: the hub, the seats, the agents
+    hub_bg = SELECT if selected == 0 and has_hub else None
+    _draw_segments(c, x0, hy, _clip_segments(hub_segs, hx - x0), hub_bg)
+    if hub_bg is not None and hx + 1 < x0 + w:
+        c.put(hx + 1, hy, "◂", WORK, None, True)
+    c.put(hx, hy, "◉" if has_hub else "◌", WORK if ctx.running else FAINT, hub_bg, True)
+    if status and hy + 1 < y0 + h and len(status) <= hx - x0:
+        c.put(x0, hy + 1, status, WORK if ctx.running else FAINT, None, bool(ctx.running))
+    for col, row, text, colour, bold in seats_at:
+        c.put(col, row, text, colour, None, bold)
+    if centre is not None:
+        busy = sum(1 for s in council.seats if s.busy)
+        caption = f"◆ {busy}/{len(council.seats)}"
+        c.put(centre[0] - len(caption) // 2, centre[1], caption, WORK if busy else MUTED, None, True)
+        name = _short(council.agent.name, aw - 2)
+        if centre[1] + 1 < y0 + h:
+            c.put(centre[0] - len(name) // 2, centre[1] + 1, name, INK, None, True)
+    for i, (br, y, ax) in enumerate(zip(shown, ys, axs)):
+        picked = first + i == sel_branch
+        bg = SELECT if picked else None
+        glyph = _STATE_GLYPH.get(br.state, "○")
+        c.put(ax, y, glyph, _EDGE_COLOUR.get(br.state, FAINT), bg, br.state != "idle")
+        if picked:  # the selection, visible without colour too
+            c.put(ax - 1, y, "▸", WORK, None, True)
+        label = _topology_label(ctx, br, room, council is br and not aw)
+        if picked:
+            c.fill(ax + 1, y, room + 1, 1, SELECT, content=True)
+        _draw_segments(c, ax + 2, y, _clip_segments(label, room), bg)
+    if not shown:
+        note = "no working, quiet or stuck agent · f shows all" if _active_only(ctx) else "no agents seen yet"
+        col = min(x0 + w - 1, hx + 4)
+        c.put(col, hy, _short(note, max(1, x0 + w - col)), FAINT)
+    hidden = len(branches) - len(shown)
+    if hidden:
+        more = f"{first} above · {hidden - first} below" if first else f"+{hidden} more · j/k"
+        c.put(x0, y0 + h - 1, _short(more, max(1, hx - x0 - 1)), FAINT)
 
 
 # --- the overview cards ----------------------------------------------------------------------
@@ -3012,7 +3441,7 @@ _FOCUS_BLURB = {
     "issues": "every data warning and every graph problem",
     "usage": "harvest, hosts, 14-day spend, cache and sessions, spend by agent, triggers",
     "graph": "the live graph: hub, agents and their child sessions, the escalation ladder and the task DAG; "
-             "enter inspects the selected agent or step",
+             "enter inspects the selected agent or step, f spotlights the active ones, z zooms, s asks the side chat",
 }
 
 
@@ -3185,10 +3614,58 @@ def _meter(count, threshold, width: int = 16):
     return [("█" * filled, colour), ("░" * (width - filled), FAINT)]
 
 
-def _chart(title: str, values: list, days: list, width: int, height: int, fmt, colour: Color, summary: str = ""):
-    """A scaled bar chart: one column group per day spread across `width`, block glyphs for the partial top
-    cell, a real gap (—) for a missing day, the peak and the floor on the right, and the date range below. The
-    summary beside the title is shown whole or left out (the totals row above says it too)."""
+def _chart_cells(values: list, peak: float, span: int, height: int, colour: Color, ascii: bool = False) -> list:
+    """The plot of a 14-day chart as rows of (character, colour), `span` cells wide and `height` high, drawn in
+    Braille: 2 samples a cell across and 4 levels a cell up. Each day owns an equal run of pixel columns and its
+    curve is a straight line from its centre to half-way to each present neighbour, so the area is smooth; a zero day
+    is one faint baseline dot row, any value above zero at least one lit dot, and a missing day a real gap (`—` along
+    the bottom row of its cells), never a zero."""
+    grid = BrailleGrid(span, height)
+    n = len(values)
+    per = grid.width / n
+    for x in range(grid.width):
+        i = min(n - 1, int(x / per))
+        v = values[i]
+        if v is None:
+            continue
+        centre = (i + 0.5) * per
+        j = i - 1 if x + 0.5 < centre else i + 1
+        value = v
+        if 0 <= j < n and values[j] is not None:
+            value = v + (values[j] - v) * min(0.5, abs(x + 0.5 - centre) / per)
+        if peak <= 0 or value <= 0:
+            if v <= 0:
+                grid.dot(x, grid.height - 1, FAINT)
+            continue
+        lit = max(1, round(value / peak * grid.height))
+        for py in range(grid.height - lit, grid.height):
+            grid.dot(x, py, colour)
+    cells = grid.cells(ascii)
+    for i, v in enumerate(values):
+        if v is not None:
+            continue
+        for x in range(span):
+            if i * per <= 2 * x + 1 < (i + 1) * per:  # the cell's centre is inside the missing day
+                cells[-1][x] = ("-" if ascii else GAP, FAINT)
+    return cells
+
+
+def _cell_segments(row) -> list:
+    """(character, colour) cells joined into segments, one per run of a colour."""
+    segs = []
+    for ch, colour in row:
+        if segs and segs[-1][1] == colour:
+            segs[-1] = (segs[-1][0] + ch, colour)
+        else:
+            segs.append((ch, colour))
+    return segs
+
+
+def _chart(title: str, values: list, days: list, width: int, height: int, fmt, colour: Color, summary: str = "",
+           ascii: bool = False):
+    """A scaled 14-day chart in Braille (`_chart_cells`) across `width`: a real gap (—) for a missing day, the peak
+    and the floor on the right, and the date range below. The summary beside the title is shown whole or left out
+    (the totals row above says it too). `ascii` draws the same shapes in ASCII."""
     title = _short(title, max(4, width))
     fits = summary and len(title) + 2 + len(summary) <= width
     rows = [[(title, INK, True)] + ([("  ", MUTED), (summary, MUTED)] if fits else [])]
@@ -3200,36 +3677,14 @@ def _chart(title: str, values: list, days: list, width: int, height: int, fmt, c
     low = 0.0
     labels = [fmt(peak), fmt(low)]
     scale_w = max(len(t) for t in labels) + 1
-    plot_w = max(len(values), width - scale_w - 1)
     n = len(values)
-    gap = 1 if plot_w >= 2 * n - 1 else 0
-    col_w = max(1, (plot_w + gap) // n - gap)
-    span = n * col_w + (n - 1) * gap
+    span = max(n, width - scale_w - 1)
+    plot_w = span
     height = max(1, height)
-    units = []
-    for v in values:
-        if v is None:
-            units.append(None)
-        elif peak <= 0:
-            units.append(0)
-        else:
-            units.append(max(1 if v > 0 else 0, round(v / peak * height * 8)))
+    plot = _chart_cells([None if v is None else max(0.0, v) for v in values], peak, span, height, colour, ascii)
     for r in range(height):
-        segs = []
-        floor = (height - 1 - r) * 8
-        for i, u in enumerate(units):
-            if i and gap:
-                segs.append((" ", MUTED))
-            if u is None:
-                cell, fg = (GAP if r == height - 1 else " "), FAINT
-            elif u == 0:
-                cell, fg = ("▁" if r == height - 1 else " "), FAINT
-            else:
-                level = u - floor
-                cell = " " if level <= 0 else ("█" if level >= 8 else BLOCK_RAMP[level - 1])
-                fg = colour
-            segs.append((cell * col_w, fg))
-        segs.append((" " * (plot_w - span + 1), MUTED))
+        segs = _cell_segments(plot[r])
+        segs.append((" ", MUTED))
         if r == 0:
             segs.append((labels[0].rjust(scale_w), MUTED))
         elif r == height - 1:
@@ -3305,11 +3760,12 @@ def _usage_parts(ctx: _Ctx, width: int, chart_h: int, col_w: int):
         span = f"{_day_label(days[0])} → {_day_label(days[-1])}"
     charts = {
         "spend": _chart("14d Spend", spend, days, col_w, chart_h, lambda v: f"${v:,.0f}" if v >= 10 or v == 0 else f"${v:,.2f}",
-                        WORK, span),
+                        WORK, span, ascii=ctx.ascii),
         "cache": _chart("14d Cache %", [None if v is None else v * 100 for v in cache], days, col_w, chart_h,
-                        lambda v: f"{v:.0f}%", WARN, f"latest {round(shares[-1] * 100)}%" if shares else ""),
+                        lambda v: f"{v:.0f}%", WARN, f"latest {round(shares[-1] * 100)}%" if shares else "",
+                        ascii=ctx.ascii),
         "sessions": _chart("14d Sessions", sessions, days, col_w, chart_h, lambda v: f"{v:,.0f}", INK,
-                           f"{count(total)} in 14d · {count(today)} today"),
+                           f"{count(total)} in 14d · {count(today)} today", ascii=ctx.ascii),
     }
     # spend by agent: the harvested 14-day stats, else the live sessions
     agents = harvest.get("agents") if isinstance(harvest.get("agents"), dict) else {}
@@ -3408,7 +3864,13 @@ def _help_rows(width: int):
                                              "or stuck step; ! again goes to the next", MUTED)],
              [("enter       ", INK, True), ("inspect the selected agent or step: recent actions, evidence and the "
                                              "r(N-1)→r(N) diff of its output; esc or backspace closes it", MUTED)],
-             [("tab         ", INK, True), ("the next tab; shift-tab the one before", MUTED)]]
+             [("tab         ", INK, True), ("the next tab; shift-tab the one before", MUTED)],
+             [("f active    ", INK, True), ("Graph tab: only the working, quiet or stuck agents and the open or "
+                                             "troubled steps; f again shows all", MUTED)],
+             [("z zoom      ", INK, True), ("Graph tab: the tree and the DAG, the DAG alone, then the 2D topology "
+                                             "(the hub, its agents and a council's seats in Braille)", MUTED)],
+             [("s sidechat  ", INK, True), ("Graph tab: ask the side chat about the selected agent or step; the "
+                                             "answer shows in the drawer", MUTED)]]
     rows += [[], [("KPI strip", WORK, True)],
              [("task  status · steps N/M · obj N/M · elapsed · cost · tokens in↑ out↓ · loop active|stalled|idle · "
                "blocked N · harvest alive|stale|err; — means not known", INK)],
@@ -3517,3 +3979,118 @@ def render_html(snapshot: Snapshot, width: int = 160, height: int = 50, source: 
     if isinstance(state, ViewState) and state.focus in FOCUS_TITLE:
         title += f" · {FOCUS_TITLE[state.focus]}"
     return _HTML_PAGE.replace("{TITLE}", html.escape(title)).replace("{BODY}", canvas.to_html())
+
+
+# --- the compact live graph: plain text for the CLI, the web API and the side chat ---------------------------
+
+COMPACT_AGENTS = 5  # agent rows of the compact graph before the rest become `+N more`
+
+
+def _plain_row(segs, width: int, unicode: bool) -> str:
+    """Segments as one line of plain text (no ANSI) of at most `width` columns: every character one cell
+    (`_cell`), in ASCII unless `unicode`; a line that is still too long is cut with an ellipsis."""
+    text = "".join(_cell(ch) for seg in segs for ch in _s(_seg(seg)[0])).rstrip()
+    if len(text) > width:
+        text = text[: max(0, width - 1)].rstrip() + "…"
+    return text if unicode else "".join(_ascii(ch) for ch in text)
+
+
+def compact_graph(snap: Snapshot, *, width: int = 80, unicode: bool = True, telemetry: dict | None = None) -> str:
+    """The live graph as a short plain-text card (no ANSI, at most `width` columns, ASCII only when `unicode` is
+    False): `<task> · <status> · steps X/Y · N running` (or `all idle`), the hub and the agents it runs (at most
+    COMPACT_AGENTS rows, each with its provider glyph, short model, live activity and work/check tag, then `+N
+    idle`), and the task flow strip `Flow  [✓ n1, n2] ──▶ [▶ n6 STALLED] ──▶ …`. Motion is left out, so the same
+    data gives the same text. Used by `status --graph`, `check --graph`, GET /api/ascii and the side chat's brief."""
+    width = max(20, _int(width, 80) or 80)
+    ctx = _context(snap, "", "", ViewState(), telemetry, ascii=not unicode)
+    ctx.memo["static"] = True
+    g = ctx.graph
+    rows = []
+    chips = [(3, 1, [(f"{ctx.running} running" if ctx.running else "all idle", WORK if ctx.running else FAINT)])]
+    if g is not None:
+        chips += [(0, 0, [(_short(_flat(g.task) or "unnamed", max(8, width - 24)), INK, True)]),
+                  (1, 2, [(_flat(g.status) or "unknown", MUTED)]), (2, 1, [(f"steps {g.passed}/{len(g.flat)}", INK)])]
+    else:
+        chips.append((0, 0, [("no active graph", MUTED)]))
+    rows.append(_pick(chips, width))
+    rows.append(_hub_line(ctx, width) if _has_hub(ctx) else [("◌ no hub session", FAINT)])
+    branches, idle, quiet = _live_tree(ctx)
+    entries = []
+    for br in ([] if quiet else branches):
+        entries.append((br, 0))
+        if not _clusters(br, True):
+            entries += [(kid, 1) for kid in br.kids]
+    shown = entries[:COMPACT_AGENTS]
+    more = sum(1 for _, depth in entries[COMPACT_AGENTS:] if depth == 0) or len(entries) - len(shown)
+    idle_n = len(idle) + (len(branches) if quiet else 0)
+    tail = []
+    if more:
+        tail.append(f"+{more} more active")
+    if idle_n:
+        tail.append(f"+{idle_n} idle")
+    for i, (br, depth) in enumerate(shown):
+        last = i == len(shown) - 1 and not tail
+        later_top = any(d == 0 for _, d in shown[i + 1:]) or bool(tail)
+        if depth:
+            trunk = [("│" if later_top else " ", RULE), ("  ", MUTED), ("╰─▸ " if last or not any(
+                d == 1 for _, d in shown[i + 1: i + 2]) else "├─▸ ", RULE)]
+        else:
+            trunk = [("╰─▸ " if last else "├─▸ ", _EDGE_COLOUR.get(br.state, RULE))]
+        room = width - _width(trunk)
+        model = short_model(br.agent.model, br.agent.effort) if br.agent.model else ""
+        with_model = bool(model) and room - len(model) - 2 >= 30
+        label = _topology_label(ctx, br, room - (len(model) + 2 if with_model else 0), _clusters(br, True))
+        if with_model:
+            label = label[:3] + [("  ", MUTED), (model, MUTED)] + label[3:]
+        rows.append(trunk + label)
+    if tail:
+        rows.append([("╰─ ", RULE), (" · ".join(tail), FAINT)])
+    rows += _flow_lines(ctx, width, 2)
+    return "\n".join(_plain_row(segs, width, unicode) for segs in rows)
+
+
+def _item_details(ctx: _Ctx, kind: str, item) -> list:
+    """Short plain lines about one agent or step of the live graph, for the side chat's question."""
+    if kind == "task":
+        n = item
+        lines = [f"step {n.id} [{n.type or '-'}] by {n.agent or '-'}: {_state_text(n).lower()}, attempt {n.attempts}"]
+        badges = [_flat(_seg(b)[0]) for b in _node_badges(ctx, n)]
+        if badges:
+            lines.append("marks: " + ", ".join(b for b in badges if b))
+        lines.append("needs: " + (", ".join(n.deps) or "nothing"))
+        for label, text in (("goal", n.goal), ("evidence", n.evidence), ("failure", n.failure),
+                            ("verdict", n.verdict), ("tiers", " > ".join(n.tiers))):
+            if text:
+                lines.append(f"{label}: {_short(_flat(text), 240)}")
+        return lines
+    a = item
+    state = _agent_state(ctx, a)[0]
+    lines = [f"agent {a.name} ({short_model(a.model, a.effort) or 'model not reported'}): {state}"
+             + (" (the hub)" if a is ctx.hub else "")]
+    act = _live_activity(ctx, a, state)[0]
+    if act:
+        lines.append(f"now: {_short(_flat(act), 160)}")
+    steps = _open_steps(ctx).get(a.name) or []
+    if steps:
+        lines.append("open steps: " + ", ".join(f"{n.id} {_state_text(n, short=True).lower()} r{n.attempts}"
+                                                for n in steps[:8]))
+    busy = sum(1 for s in a.sessions if s.busy)
+    lines.append(f"sessions: {len(a.sessions)} ({busy} busy)")
+    return lines
+
+
+def selection_brief(snap: Snapshot, state=None, telemetry: dict | None = None, width: int = 80):
+    """(target, question) for the Graph tab's `s` key: the selected agent or step (`agent impl-claude`, `step n6`)
+    and a short question to the side chat with that item's status, evidence and errors and the compact live graph
+    in ASCII. None when nothing is selected."""
+    state = state if isinstance(state, ViewState) else ViewState(focus="graph")
+    ctx = _context(snap, "", "", replace(state, focus="graph"), telemetry)
+    kind, item = _inspect_target(ctx, "graph")
+    if kind is None:
+        return None
+    target = f"step {item.id}" if kind == "task" else f"agent {item.name}"
+    details = "\n".join(_item_details(ctx, kind, item))
+    graph = compact_graph(snap, width=width, unicode=False, telemetry=telemetry)
+    question = (f"In the live graph, what is going on with {target}, and what should happen next? Answer in at most "
+                f"six short lines.\n\nSelected {target}:\n{details}\n\nLive graph (compact):\n{graph}")
+    return target, question[:3800]
