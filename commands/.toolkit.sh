@@ -1,6 +1,6 @@
 # This allowlist is shared by installation, sync, and the command checker.
 toolkit_commands() {
-  printf '%s\n' agent-skills flow flows graph-check learn note spend
+  printf '%s\n' agent-skills flow flows graph-check learn note quiz spend
 }
 
 toolkit_no_links() {
