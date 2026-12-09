@@ -224,11 +224,19 @@ def _presets(config: dict) -> tuple[dict[str, dict[str, str]], str]:
     return found, active if isinstance(active, str) and AGENT_NAME.fullmatch(active) else ""
 
 
+def _is_link(path: Path) -> bool:
+    """A symlink, or on Windows also a junction (osfs.is_link), which `Path.is_symlink` misses; a missing path is none."""
+    try:
+        return osfs.is_link(os.lstat(path))
+    except OSError:
+        return False
+
+
 def _preset_home(root: Path, preset: str) -> Path | None:
     """The existing ledger folder of a preset, or None. A folder is never created for a preset: the ledger readers
     pick the active preset's folder only when it exists, and an empty new one would hide the shared `memory`."""
     for name in (PRESET_HOMES.get(preset), f"memory-{preset}" if preset else None):
-        if name and (root / name).is_dir() and not (root / name).is_symlink():
+        if name and (root / name).is_dir() and not _is_link(root / name):
             return root / name
     return None
 
@@ -477,6 +485,17 @@ def _claude_default() -> Path | None:
         return None
 
 
+def _plain_entry(entry, *, folder: bool) -> bool:
+    """Whether a scandir entry is a real folder (`folder`) or regular file, not a link. `is_dir(follow_symlinks=False)`
+    is True for a Windows directory junction, so the entry's own lstat is asked too (osfs.is_link sees reparse points)."""
+    try:
+        if not (entry.is_dir(follow_symlinks=False) if folder else entry.is_file(follow_symlinks=False)):
+            return False
+        return not osfs.is_link(entry.stat(follow_symlinks=False))
+    except OSError:  # gone or unreadable: skipped, as is_dir and is_file skip it
+        return False
+
+
 def _claude_files(claude_dir: Path | None, since: float, now: float) -> list[tuple[float, str, str, Path]]:
     """(modification time, session uuid, project folder name, path) of each settled transcript changed since `since`.
     A missing or unreadable folder gives none; a link (folder or file) is never followed."""
@@ -485,10 +504,11 @@ def _claude_files(claude_dir: Path | None, since: float, now: float) -> list[tup
     projects = Path(claude_dir) / "projects"
     found = []
     try:
-        if not stat.S_ISDIR(os.lstat(projects).st_mode):
+        info = os.lstat(projects)
+        if not stat.S_ISDIR(info.st_mode) or osfs.is_link(info):
             return []
         with os.scandir(projects) as folders:
-            project_entries = [entry for entry in folders if entry.is_dir(follow_symlinks=False)]
+            project_entries = [entry for entry in folders if _plain_entry(entry, folder=True)]
     except OSError:
         return []
     for project in project_entries:
@@ -496,7 +516,7 @@ def _claude_files(claude_dir: Path | None, since: float, now: float) -> list[tup
             with os.scandir(project.path) as entries:
                 for entry in entries:
                     uuid = entry.name[:-6] if entry.name.endswith(".jsonl") else ""
-                    if not claudecode.SESSION.fullmatch(uuid) or not entry.is_file(follow_symlinks=False):
+                    if not claudecode.SESSION.fullmatch(uuid) or not _plain_entry(entry, folder=False):
                         continue
                     mtime = entry.stat(follow_symlinks=False).st_mtime
                     if since <= mtime <= now - IDLE_SETTLE_SECONDS:

@@ -1302,7 +1302,7 @@ class SideChat(unittest.TestCase):
         self.wait(side)
         view = side.view()
         self.assertEqual((view["target"], view["status"]), ("step n6", "ready"))
-        self.assertTrue(view["text"].startswith("line one\n\nline two ?[31mred?[0m"), view["text"][:60])
+        self.assertTrue(view["text"].startswith("line one\n\nline two  red\n"), view["text"][:60])  # escapes removed
         self.assertLessEqual(len(view["text"]), cli.SIDE_REPLY_CHARS)
         self.assertEqual(asked, [("q?", "ses_root")])
         self.assertTrue(side.request("step n7", "again?", "ses_root"))  # done: the next question may go
@@ -1327,6 +1327,76 @@ class SideChat(unittest.TestCase):
         self.assertEqual(never.view()["status"], "error")
         self.assertIn("no main session", never.view()["text"])
 
+    def test_a_reply_keeps_its_unicode_and_loses_controls_and_paths(self):
+        reply = ("Ready \u2014 n2 is running\u2026 caf\u00e9, \u65e5\u672c\u8a9e ok\n"
+                 "\tsee C:\\Users\\Jane Doe\\AppData\\Local\\notes.txt and https://example.com/a/b\x07\x1b[2J\x9b1m\n"
+                 "token=abcdefgh12345678\n\n")
+        text = cli._side_text(reply)
+        self.assertEqual(text.splitlines()[0], "Ready \u2014 n2 is running\u2026 caf\u00e9, \u65e5\u672c\u8a9e ok")
+        self.assertNotIn("?", text)
+        for gone in ("Jane", "Doe", "AppData", "\x07", "\x1b", "\x9b"):
+            self.assertNotIn(gone, text)
+        self.assertIn("see \u2026 and https://example.com/a/b", text)  # the URL is not a path
+        self.assertIn("token=[masked]", text)
+        self.assertFalse(text.endswith("\n"))
+
+    def test_close_stops_a_run_in_flight_and_one_that_starts_after(self):
+        started, stopped = threading.Event(), []
+        release = threading.Event()
+        proc = object()
+
+        def ask(question, main, on_proc=None):
+            on_proc(proc)
+            started.set()
+            release.wait(5)  # the host runs until it is stopped
+            on_proc(None)
+            raise RuntimeError("the side chat failed: it exited with code -15")
+
+        def stop(target):
+            stopped.append(target)
+            release.set()
+
+        side = cli._SideChat(ask, stop=stop)
+        side.request("agent oracle", "q", "ses_root")
+        self.assertTrue(started.wait(5))
+        side.close()
+        self.wait(side)
+        self.assertEqual(stopped, [proc])
+        self.assertEqual(side.view()["status"], "error")
+        side.close()  # again: nothing is left to stop
+        self.assertEqual(stopped, [proc])
+        late = []
+        closed = cli._SideChat(lambda q, m, on_proc=None: on_proc(proc) or "x", stop=late.append)
+        closed.close()
+        closed.request("agent oracle", "q", "ses_root")
+        self.wait(closed)
+        self.assertEqual(late, [proc])  # started after the view quit: stopped at once
+        plain = cli._SideChat(lambda q, m: "fine", stop=late.append)  # an ask without on_proc still works
+        plain.request("agent oracle", "q", "ses_root")
+        self.wait(plain)
+        plain.close()
+        self.assertEqual(plain.view()["text"], "fine")
+
+    def test_the_live_loop_closes_the_side_chat_however_it_ends(self):
+        closed = []
+        real = cli._SideChat
+
+        class Side(real):
+            def close(self):
+                closed.append(True)
+                super().close()
+
+        args = types.SimpleNamespace(interval=1.0, demo=True, ascii=False, at=None, sidechat=None)
+        for failure in (cli._Stop(), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__), mock.patch.object(cli, "_SideChat", Side), \
+                    mock.patch.object(cli, "_wants_color", return_value=False), \
+                    mock.patch.object(cli, "_initial_state", return_value=ViewState()), \
+                    mock.patch.object(cli, "_load", side_effect=failure):
+                closed.clear()
+                with self.assertRaises(type(failure)):
+                    cli._loop(args, types.SimpleNamespace(stop=None, encoding="utf-8"))
+                self.assertEqual(closed, [True])
+
     def test_s_is_only_a_graph_tab_key(self):
         asked = []
         ask = lambda state: asked.append(state) or True  # noqa: E731
@@ -1350,6 +1420,27 @@ class SideChat(unittest.TestCase):
         self.assertEqual(side.view()["text"], "fine")
         empty = dataclasses.replace(snap, roster=[], root=None, sessions=[], graphs=[])
         self.assertFalse(cli._ask_about(cli._SideChat(), empty, ViewState(focus="graph"), None, False))
+
+
+class PathScrubbing(unittest.TestCase):
+    def test_windows_profile_paths_with_spaces_are_shortened_whole(self):
+        for text, expected in (
+                ("C:\\Users\\Jane Doe\\AppData\\Local\\x.txt is locked", "\u2026 is locked"),
+                ("denied: 'C:\\\\Users\\\\Jane Doe\\\\AppData\\\\x'", "denied: '\u2026'"),  # a repr doubles them
+                ("in C:\\Users\\Jane Doe now", "in \u2026 now"),  # a profile name ending the path: one space
+                ("\\Users\\Mary Ann Lee\\Documents\\a.md", "\u2026"),
+                ("D:/work/proj/x and /srv/build/secret/project", "\u2026 and \u2026"),
+                ("\\\\server\\share\\dir\\f", "\u2026"),
+                ("see ~/x/y", "see \u2026")):
+            with self.subTest(text=text):
+                self.assertEqual(cli._PATHS.sub("\u2026", text), expected)
+
+    def test_urls_prose_and_a_name_after_the_path_are_left(self):
+        for text in ("open https://example.com/a/b/c now", "and/or this/that", "C:\\Users is the folder",
+                     "a relative/path/here"):
+            with self.subTest(text=text):
+                self.assertEqual(cli._PATHS.sub("\u2026", text), text)
+        self.assertEqual(cli._PATHS.sub("\u2026", "C:\\Users\\Jane\\x.txt is gone"), "\u2026 is gone")
 
 
 class Telemetry(unittest.TestCase):

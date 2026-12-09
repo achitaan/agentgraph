@@ -1,14 +1,21 @@
 import contextlib
 import io
 import json
+import os
 import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agentgraph import status
+from tests.launch import bare_env
 from tests.test_sources import make_db, row
+
+ROOT = Path(__file__).resolve().parent.parent
 
 NOW = 100_000.0
 
@@ -192,6 +199,54 @@ class StatusTests(unittest.TestCase):
             self.assertTrue(all(len(line) <= width for line in block.splitlines()))
             self.assertIn("2 running", block.splitlines()[0])
         self.assertIn("[▶ live]", status.graph_block(graph, known, now=NOW, width=120, unicode=True))
+
+
+class NarrowStdoutTests(unittest.TestCase):
+    """A task name the stdout encoding cannot write (Windows: a cp1252 pipe or file) never ends `status` with
+    UnicodeEncodeError, run straight or through the Python launcher (agentgraph.cli)."""
+
+    TASK = "win-\u6d4b\u8bd5"
+
+    def setUp(self):
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.graph_dir = self.dir / ".opencode" / "graph"
+        self.graph_dir.mkdir(parents=True)
+        raw = {**GRAPH, "task": self.TASK, "session": None, "objectives": [{"id": "o1", "text": "t", "nodes": ["done"]}],
+               "nodes": [node("done", "passed", evidence="ok")], "events": []}
+        (self.graph_dir / "win.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    def args(self, *extra):
+        return ["--task", self.TASK, "--dir", str(self.graph_dir), "--db", str(self.dir / "none.db"), *extra]
+
+    def test_a_cp1252_child_exits_0_with_the_name_escaped(self):
+        env = bare_env(PYTHONIOENCODING="cp1252", PYTHONPATH=str(ROOT))
+        for module in (["agentgraph.status"], ["agentgraph.cli", "status"]):
+            for extra in ((), ("--graph",)):
+                with self.subTest(module=module[0], extra=extra):
+                    done = subprocess.run([sys.executable, "-P", "-m", *module, *self.args(*extra)], env=env,
+                                          capture_output=True, timeout=60)
+                    self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[-400:])
+                    self.assertNotIn(b"UnicodeEncodeError", done.stderr)
+                    out = done.stdout.decode("utf-8" if os.name == "nt" else "cp1252")
+                    self.assertTrue(self.TASK in out or "win-\\u6d4b\\u8bd5" in out, out[:200])
+                    self.assertIn("ready:", out)
+
+    def test_the_print_fallback_escapes_what_the_stream_cannot_write(self):
+        raw = io.BytesIO()
+        narrow = io.TextIOWrapper(raw, encoding="cp1252", newline="\n")
+        with contextlib.redirect_stdout(narrow):
+            status._print(f"{self.TASK}  done \u2014 ok")
+        narrow.flush()
+        self.assertEqual(raw.getvalue(), b"win-\\u6d4b\\u8bd5  done \x97 ok\n")  # cp1252 has the em dash
+
+    def test_a_drawing_error_never_breaks_the_text_or_the_exit_code(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(status, "graph_block", side_effect=RuntimeError("no room")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = status.main(self.args("--graph"))
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        self.assertIn("ready:", out.getvalue())
+        self.assertTrue(out.getvalue().rstrip().endswith("(live graph not drawn: no room)"), out.getvalue())
 
 
 if __name__ == "__main__":

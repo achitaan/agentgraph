@@ -59,13 +59,23 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def is_link(path: Path) -> bool:
+    """Whether `path` is a link: a symlink, or on Windows also a directory junction or any other reparse point
+    (osfs.is_link), which `Path.is_symlink` does not see. A path that is not there is no link."""
+    try:
+        return osfs.is_link(os.lstat(path))
+    except (OSError, ValueError):
+        return False
+
+
 def no_links(path: Path, root: Path | None = None) -> None:
-    """Refuse a path with a symlink in it (the same rule as commands/.toolkit.sh). With `root` (the config
-    folder, already resolved) the check stops there: the folder itself and what is above it may be links."""
+    """Refuse a path with a symlink (on Windows also a junction) in it (the same rule as commands/.toolkit.sh).
+    With `root` (the config folder, already resolved) the check stops there: the folder itself and what is above
+    it may be links."""
     for part in (path, *path.parents):
         if str(part) in ("", ".", "/") or str(part) == part.anchor or part == root:
             break
-        if part.is_symlink():
+        if is_link(part):
             raise InstallError(f"refusing symlink: {part}")
 
 
@@ -143,7 +153,7 @@ def _tree(folder: Path, rel: str) -> list[tuple[str, Path]]:
     found = []
     for path in sorted(folder.rglob("*")) if folder.is_dir() else []:
         parts = path.relative_to(folder).parts
-        if path.is_file() and not path.is_symlink() and not SKIP_NAMES.intersection(parts):
+        if path.is_file() and not is_link(path) and not SKIP_NAMES.intersection(parts):
             found.append((f"{rel}/{'/'.join(parts)}", path))
     return found
 
@@ -247,7 +257,7 @@ class Installer:
     def _drop_stale(self, dst: Path, sh: str) -> None:
         """The toolkit's copy beside a file that now matches it is no longer needed."""
         new = dst.with_name(dst.name + NEW_SUFFIX)
-        if new.is_file() and not new.is_symlink() and digest(new) == sh and not self.dry:
+        if new.is_file() and not is_link(new) and digest(new) == sh and not self.dry:
             new.unlink()
 
     # -- one file
@@ -352,9 +362,9 @@ class Installer:
 
 def backups(target: Path) -> list[Path]:
     root = target.resolve() / "backups"
-    if not root.is_dir() or root.is_symlink():
+    if not root.is_dir() or is_link(root):
         return []
-    return sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink()
+    return sorted(p for p in root.iterdir() if p.is_dir() and not is_link(p)
                   and any(mark in p.name for mark in RESTORABLE))
 
 
@@ -376,10 +386,10 @@ def list_backups(target: Path, out=print) -> int:
 def restore(target: Path, name: str, dry: bool = False, out=print) -> int:
     target = target.resolve()
     root = target / "backups"
-    if root.is_symlink():
+    if is_link(root):
         raise InstallError(f"refusing symlink: {root}")
     folder = Path(name) if "/" in name or os.sep in name else root / name
-    if folder.is_symlink():
+    if is_link(folder):
         raise InstallError(f"refusing symlink: {folder}")
     folder = folder.resolve() if folder.exists() else folder
     if not folder.is_dir() or folder.parent != root or not any(m in folder.name for m in RESTORABLE):
@@ -387,7 +397,7 @@ def restore(target: Path, name: str, dry: bool = False, out=print) -> int:
     saved: Path | None = None
     restored: list[str] = []
     for path in _files(folder):
-        if path.is_symlink():
+        if is_link(path):
             raise InstallError(f"refusing symlink in backup: {path}")
         rel = path.relative_to(folder)
         dst = target / rel

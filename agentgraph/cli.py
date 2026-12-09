@@ -9,6 +9,7 @@ Each module runs as `python -m MODULE` does (runpy, as `__main__`), with the sam
 """
 from __future__ import annotations
 
+import os
 import runpy
 import sys
 
@@ -70,8 +71,21 @@ def resolve(argv: list[str]) -> tuple[str, list[str]]:
     return module, [*before, *(argv[1:] if drop else argv)]
 
 
+def _utf8_streams() -> None:
+    """Windows only: stdout and stderr write UTF-8 (winconsole.utf8_streams) before any command runs, so a task name or
+    reply the console or locale code page (cp1252) lacks never ends a command with UnicodeEncodeError. Never raises."""
+    if os.name != "nt":
+        return
+    try:
+        from . import winconsole
+        winconsole.utf8_streams()
+    except Exception:  # noqa: BLE001 - the command still runs, as it did before
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     given = list(sys.argv[1:] if argv is None else argv)
+    _utf8_streams()
     module, args = resolve(given)
     sys.argv = [module, *args]
     runpy.run_module(module, run_name="__main__", alter_sys=True)

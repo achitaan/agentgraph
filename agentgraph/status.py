@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import check, contract
+from . import check, contract, osfs
 from .contract import Node, Snapshot, TaskGraph
 from .helpcli import DIM, HOT, OK, WARM, bar, paint, use_color, use_unicode
 from .sources import DB_PATH, _read_checked, _select, find_graph_dir, graph_files, graph_from_raw
@@ -197,7 +197,18 @@ def graph_block(graph: TaskGraph, known, *, now: float | None = None, width: int
                          unicode=use_unicode() if unicode is None else unicode)
 
 
+def _print(text: str) -> None:
+    """Print one block; a character the stdout encoding lacks (a task name on a cp1252 pipe) is written as a
+    backslash escape instead of ending the command with UnicodeEncodeError."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(encoding, "backslashreplace").decode(encoding, "replace"))
+
+
 def main(argv: list[str] | None = None, now: float | None = None) -> int:
+    osfs.utf8_stdout()  # Windows: UTF-8 whatever the code page; POSIX is left as it is
     parser = argparse.ArgumentParser(prog="agentgraph status", description=__doc__.splitlines()[0])
     parser.add_argument("--task", metavar="NAME", required=True, help="the declared task name")
     parser.add_argument("--dir", type=Path, help="directory of graph JSON files (default: nearest .opencode/graph)")
@@ -219,11 +230,15 @@ def main(argv: list[str] | None = None, now: float | None = None) -> int:
     known = {item.id: item for item in sessions} if sessions is not None else None
     doc = build_status(graph, known, now=now, check_result=check_summary(args.task, graph_dir))
     if args.json:
-        print(json.dumps(doc, indent=2))
+        _print(json.dumps(doc, indent=2))
         return 0
-    print(render(doc, unicode=use_unicode(), color=use_color()))
+    _print(render(doc, unicode=use_unicode(), color=use_color()))
     if args.graph:
-        print("\n" + graph_block(graph, known, now=now))
+        try:
+            block = graph_block(graph, known, now=now)
+        except Exception as exc:  # noqa: BLE001 - the status text and its exit code never depend on the drawing
+            block = f"(live graph not drawn: {exc})"
+        _print("\n" + block)
     return 0
 
 

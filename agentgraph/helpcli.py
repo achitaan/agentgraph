@@ -17,16 +17,48 @@ OK = "38;5;187"  # warm sand; the palette has no green
 HOT = "1;38;5;173"
 
 
-def use_color(stream=None, environ=None) -> bool:
-    """Colour only on a terminal, and never when NO_COLOR is set to a non-empty value."""
+_VT = None  # Windows: whether the console takes ANSI (asked once per process), None until asked
+
+
+def _vt_on(console=None) -> bool:
+    """Windows: switch the stdout console to ANSI (winconsole.enable_vt) and say whether it takes it now. A classic
+    conhost without the mode, or no console, gives False. The real console is asked once and put back at exit;
+    a `console` passed in (a test's fake) is asked every time and nothing is remembered."""
+    global _VT
+    if console is None and _VT is not None:
+        return _VT
+    try:
+        from . import winconsole
+        real = console is None
+        target = winconsole.load_console() if real else console
+        state = winconsole.enable_vt(target)
+        on = state.mode is not None and bool(state.changed_mode
+                                             or state.mode & winconsole.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+        if real:
+            if state.changed_mode:
+                import atexit
+                atexit.register(winconsole.restore, target, state)
+            _VT = on
+    except Exception:  # noqa: BLE001 - no ANSI is the safe answer
+        on = False
+        if console is None:
+            _VT = False
+    return on
+
+
+def use_color(stream=None, environ=None, *, console=None) -> bool:
+    """Colour only on a terminal, and never when NO_COLOR is set to a non-empty value. On Windows also only when the
+    console takes ANSI (`_vt_on`), so a classic console never shows raw escape codes; `console` is for tests."""
     stream = sys.stdout if stream is None else stream
     env = os.environ if environ is None else environ
     if env.get("NO_COLOR"):
         return False
     try:
-        return bool(stream.isatty())
+        if not stream.isatty():
+            return False
     except (AttributeError, ValueError):
         return False
+    return _vt_on(console) if os.name == "nt" else True
 
 
 def use_unicode(stream=None) -> bool:

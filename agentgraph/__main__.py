@@ -71,7 +71,17 @@ ACTIONS_KEPT = 200         # recent tool actions the telemetry keeps for the Str
 DIFFS_KEPT = 32            # artifact diffs the telemetry keeps
 ACTIVITY_SECONDS = 2.0     # the busy sessions' tool calls (SQLite) are read at most this often
 DIFF_RETRY_SECONDS = 5.0   # a diff that could not be read is tried again after this long
-_PATHS = re.compile(r"(?:[A-Za-z]:)?(?:[\\/][^\s'\"\\/]+){2,}[\\/]?|~[\\/][^\s'\"]*")  # absolute or ~ paths in a message
+# Absolute or ~ paths in a message, shortened to … wherever they are shown. A path starts a word (so a URL's host and
+# path, `https://host/a/b`, are left whole); a separator is "/", "\\" or the "\\\\" of a repr. A backslash folder may
+# have single spaces in its name when another backslash follows (`C:\\Users\\First Last\\AppData\\...`), and the folder
+# right after `\\Users\\` may end the path with one space in it, so a Windows profile name is never left half shown.
+_NAME = r"[^\s'\"\\/]+"
+_PATHS = re.compile(
+    r"(?<![^\s'\"`(\[{<=,;:])(?:(?:[A-Za-z]:)?(?:"
+    rf"\\{{1,2}}{_NAME}(?: {_NAME})*(?=\\)"                                       # a folder, spaces allowed
+    rf"|\\{{1,2}}(?:(?<=[Uu][Ss][Ee][Rr][Ss]\\)|(?<=[Uu][Ss][Ee][Rr][Ss]\\\\)){_NAME}(?: {_NAME})?"  # a profile name
+    rf"|(?:\\{{1,2}}|/){_NAME}"                                                     # any other part
+    r"){2,}[\\/]?|~[\\/][^\s'\"]*)")
 
 ENTER_SCREEN = "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J"  # alternate screen, hidden cursor, cleared
 LEAVE_SCREEN = "\x1b[0m\x1b[?25h\x1b[?1049l"        # plain style, cursor shown, main screen
@@ -488,22 +498,27 @@ DEMO_SIDE_HINT = ("the side chat is not asked in --demo (no model runs here); ru
                   "press s on an agent or step of the 7 Graph tab")
 
 
-def _ask_sidechat(question: str, main: str) -> str:
-    """The real side chat (agentgraph.sidechat.ask) about the main session `main`, from the current folder."""
+def _ask_sidechat(question: str, main: str, on_proc=None) -> str:
+    """The real side chat (agentgraph.sidechat.ask) about the main session `main`, from the current folder.
+    `on_proc` is told of the host process while it runs (so `_SideChat.close` can stop it)."""
     from . import sidechat
-    result = sidechat.ask(question, main=main, project=Path.cwd())
+    result = sidechat.ask(question, main=main, project=Path.cwd(), on_proc=on_proc)
     return result.get("answer", "") if isinstance(result, dict) else str(result)
 
 
+_SIDE_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # C0 and C1 controls, but tab and newline
+
+
 def _side_text(text) -> str:
-    """A reply made safe for the drawer: each line printable ASCII only (`_plain_text`), paths shortened to …,
-    obvious secrets masked, at most SIDE_REPLY_LINES lines and SIDE_REPLY_CHARS characters."""
+    """A reply made safe for the drawer: escape sequences and control characters removed and obvious secrets masked
+    (chatfeed.clean), paths shortened to …, at most SIDE_REPLY_LINES lines and SIDE_REPLY_CHARS characters. Any
+    other Unicode (an em dash, …, a reply in another language) is kept: the view draws each character in one cell."""
     try:
-        from .chatfeed import mask_secrets
-        text = mask_secrets(str(text))
-    except Exception:  # noqa: BLE001 - masking is a second line of defence only
-        text = str(text)
-    lines = [_plain_text(_PATHS.sub("…", line), SIDE_REPLY_CHARS) for line in text.splitlines()]
+        from .chatfeed import clean
+        text = clean(str(text))
+    except Exception:  # noqa: BLE001 - masking is a second line of defence only; controls go either way
+        text = _SIDE_CONTROLS.sub("", str(text))
+    lines = [_PATHS.sub("…", line.rstrip())[:SIDE_REPLY_CHARS] for line in text.splitlines()]
     while lines and not lines[-1]:
         lines.pop()
     return "\n".join(lines[:SIDE_REPLY_LINES])[:SIDE_REPLY_CHARS]
@@ -513,14 +528,43 @@ class _SideChat:
     """The Graph tab's `s` key: one side chat question at a time, asked on a daemon thread so the frame loop never
     waits for it. `view()` is what the inspect drawer shows: {target, status: "asking" | "ready" | "error" |
     "demo", text, updated}. A key pressed while a question is out is ignored. `ask(question, main) -> text` is the
-    side chat (tests pass a fake); `clock` stamps `updated`."""
+    side chat (tests pass a fake); an `ask` that takes `on_proc` (the real one does) reports the host process it
+    runs, which `close` stops. `clock` stamps `updated`; `stop(proc)` stops a process family (osproc.stop_family)."""
 
-    def __init__(self, ask=None, clock=None):
+    def __init__(self, ask=None, clock=None, stop=None):
         self._ask = ask or _ask_sidechat
         self._clock = clock or time.time
+        self._stop = stop or _stop_family
+        self._tracks = _takes(self._ask, "on_proc")
+        self._lock = threading.Lock()
+        self._proc = None
+        self._closed = False
         self.state = None
         self.thread = None
         self.asked = 0
+
+    def _track(self, proc) -> None:
+        """The host process now running (None: it is done). One that starts after `close` is stopped at once."""
+        with self._lock:
+            self._proc = proc
+            closed = self._closed
+        if proc is not None and closed:
+            self._halt(proc)
+
+    def _halt(self, proc) -> None:
+        try:
+            self._stop(proc)
+        except Exception:  # noqa: BLE001 - quitting the view never fails on it
+            pass
+
+    def close(self) -> None:
+        """The view is quitting: stop a side chat run still in flight (and its children), so no paid model run is
+        left behind, and stop any the question would still start. Safe to call more than once."""
+        with self._lock:
+            self._closed = True
+            proc, self._proc = self._proc, None
+        if proc is not None:
+            self._halt(proc)
 
     def busy(self) -> bool:
         return isinstance(self.state, dict) and self.state.get("status") == "asking"
@@ -551,10 +595,26 @@ class _SideChat:
 
     def _run(self, target, question, main) -> None:
         try:
-            reply = _side_text(self._ask(question, main))
+            answer = self._ask(question, main, on_proc=self._track) if self._tracks else self._ask(question, main)
+            reply = _side_text(answer)
             self._set(target, "ready", reply or "(the side chat gave no answer)")
         except Exception as exc:  # noqa: BLE001 - said in the drawer, never raised into the frame loop
             self._set(target, "error", _plain_text("side chat: " + _PATHS.sub("…", str(exc)), 300))
+
+
+def _takes(function, name: str) -> bool:
+    """Whether `function` takes a keyword argument `name`."""
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+
+def _stop_family(proc) -> None:
+    """Stop a side chat host process and its descendants, as the side chat itself does on a timeout."""
+    from . import osproc
+    osproc.stop_family(proc, listing=osproc.children)
 
 
 def _with_sidechat(envelope, side):
@@ -1073,6 +1133,14 @@ def _live_keys(state: ViewState, keys, page: int, ask):
 
 
 def _loop(args, term) -> int:
+    side = _SideChat(getattr(args, "sidechat", None))
+    try:
+        return _frames(args, term, side)
+    finally:
+        side.close()  # q, Ctrl-C or a stop signal: no side chat run is left going
+
+
+def _frames(args, term, side) -> int:
     interval = max(0.1, args.interval)
     color = _wants_color(args)
     depth = color_depth(os.environ)
@@ -1080,7 +1148,6 @@ def _loop(args, term) -> int:
     telemetry = None if args.demo else _Telemetry(graph_dir=args.graph_dir,
                                                   activity_interval=max(interval, ACTIVITY_SECONDS))
     state = _initial_state(args)
-    side = _SideChat(getattr(args, "sidechat", None))
     if telemetry is not None:
         telemetry.sidechat = side  # the side chat's latest answer travels with the live telemetry
     snap, source, note = None, "demo", ""

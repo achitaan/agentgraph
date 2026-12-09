@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout, redirect_stderr
 
 from agentgraph import cli, helpcli, installcli, installer
@@ -164,7 +165,8 @@ class HelpCommandTests(unittest.TestCase):
         class Tty(io.StringIO):
             def isatty(self):
                 return True
-        self.assertTrue(helpcli.use_color(Tty(), {}))
+        with mock.patch.object(helpcli.os, "name", "posix"):  # Windows also asks the console (test_portable_windows)
+            self.assertTrue(helpcli.use_color(Tty(), {}))
         self.assertFalse(helpcli.use_color(Tty(), {"NO_COLOR": "1"}))
         self.assertFalse(helpcli.use_color(io.StringIO(), {}))
         self.assertIn("\x1b[", helpcli.render(None, color=True))

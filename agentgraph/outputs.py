@@ -462,7 +462,8 @@ class GraphBusy(OutputError):
 class _GraphFolder:
     """The graph folder, open and locked for one writer at a time (a flock of the folder, and a lock inside this
     process). `shared` takes a reader's lock, which other readers may hold at the same time; `block` False raises
-    GraphBusy at once instead of waiting when the lock is held."""
+    GraphBusy at once instead of waiting when the lock is held. On Windows `osfs.lock` is exclusive only (a
+    `msvcrt.locking` byte lock), so readers take turns there: a second reader waits, or with `block` False gets GraphBusy and tries later."""
 
     def __init__(self, path: Path, *, shared: bool = False, block: bool = True):
         self.path = Path(path)
@@ -1047,7 +1048,8 @@ def diff_output(task, node_id, artifact_id, *, dirs, block: bool = True) -> dict
     same checks as a read (inside the task's artifacts folder, never through a link, one name, text of at most
     TEXT_LIMIT). A first revision, or an earlier one that is not on disk, has no diff. At most DIFF_SHOWN lines are
     listed (`truncated` then); `added` and `removed` count the whole diff. It takes a reader's (shared) lock of the
-    graph folder; with `block` False a folder locked by an edit raises GraphBusy at once instead of waiting."""
+    graph folder; with `block` False a folder locked by an edit raises GraphBusy at once instead of waiting. On Windows
+    the shared lock is exclusive (`msvcrt.locking`), so another reader holding it also gives GraphBusy, and the caller retries."""
     graph_path = find_graph(task, dirs)
     project = project_of(graph_path)
     with _GraphFolder(graph_path.parent, shared=True, block=block) as folder:
