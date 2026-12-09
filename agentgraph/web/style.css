@@ -191,6 +191,8 @@
 .agentgraph .ag-text-button:disabled, .agentgraph .ag-pill-btn:disabled, .agentgraph .ag-form-submit:disabled { box-shadow: none; opacity: .45; cursor: default; }
 .agentgraph .ag-text-button[aria-disabled="true"] { cursor: progress; opacity: 0.6; box-shadow: none; }
 .agentgraph .ag-notice { flex: 0 0 auto; padding: 6px 12px; background: var(--ag-notice-bg); color: var(--ag-notice-ink); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A narrow or touch pane wraps a notice (an error says all of itself) instead of cutting it. */
+@container (max-width: 439px) { .agentgraph .ag-notice { white-space: normal; overflow-wrap: anywhere; } }
 .agentgraph .ag-network { position: relative; flex: 1; display: flex; min-height: 0; min-width: 0; }
 .agentgraph .ag-activity { position: absolute; top: 10px; left: 12px; z-index: 1; color: var(--ag-work); font-size: 11px; font-variant-numeric: tabular-nums; pointer-events: none; }
 .agentgraph .ag-activity::before { content: ''; display: inline-block; width: 5px; height: 5px; margin: 0 6px 1px 0; border-radius: 50%; background: var(--ag-work); box-shadow: 0 0 0 3px var(--ag-activity-glow); }
@@ -612,9 +614,9 @@
 .agentgraph .ag-loop:not([data-moving="true"]) .ag-loop-half, .agentgraph .ag-work-loop:not([data-moving="true"]) .ag-work-loop-edge { animation: none !important; }
 /* A checker's links to the agents it can check. */
 /* Readouts: usage top right, what needs the user top left, an alert dot on the agent. */
-.agentgraph .ag-network > .ag-status { position: absolute; top: 9px; left: 12px; z-index: 3; display: flex; align-items: center; gap: 10px; pointer-events: none; }
+.agentgraph .ag-network > .ag-status { position: absolute; top: 9px; left: 12px; z-index: 3; max-width: calc(100% - 24px); display: flex; align-items: center; gap: 10px; pointer-events: none; }
 .agentgraph .ag-activity { position: static; }
-.agentgraph .ag-status-note { max-width: min(46ch, 60vw); border-radius: 5px; padding: 2px 7px; background: var(--ag-paper); color: var(--ag-danger); box-shadow: 0 0 0 1px var(--ag-divider); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }
+.agentgraph .ag-status-note { white-space: normal; max-width: min(46ch, 60vw, calc(100cqw - 24px)); border-radius: 5px; padding: 2px 7px; background: var(--ag-paper); color: var(--ag-danger); box-shadow: 0 0 0 1px var(--ag-divider); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }
 .agentgraph .ag-attention { pointer-events: auto; border: 1px solid var(--ag-danger); border-radius: 5px; padding: 0 6px; background: var(--ag-danger); color: var(--ag-paper); font-size: 11px; line-height: 16px; font-weight: 600; box-shadow: 0 1px 0 var(--ag-shadow); cursor: pointer; }
 .agentgraph .ag-usage { position: absolute; top: 5px; right: 8px; z-index: 3; display: flex; align-items: baseline; gap: 9px; border: 0; border-radius: 6px; padding: 4px 6px; background: none; color: var(--ag-muted); font-size: 11px; line-height: 15px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .agentgraph .ag-usage:hover { background: var(--ag-control-hover); }
@@ -639,6 +641,8 @@
 .agentgraph .ag-network.ag-drop-context .ag-usage-context,
 .agentgraph .ag-network.ag-drop-counts .ag-activity { display: none; }
 .agentgraph .ag-network > .ag-status, .agentgraph .ag-usage { white-space: nowrap; }
+/* A narrow pane hangs a status note below the readouts and the usage figures (it wraps there; it never runs under them). */
+@container (max-width: 650px) { .agentgraph .ag-network > .ag-status .ag-status-note { position: absolute; top: 30px; left: 0; width: max-content; } }
 /* A narrow view always drops them (in the same order: dots and tokens, then the bar); the measuring adds to that. */
 @container (max-width: 330px) { .agentgraph .ag-usage-tokens, .agentgraph .ag-wear-dots, .agentgraph .ag-wear-count { display: none; } }
 @container (max-width: 300px) { .agentgraph .ag-wear-bar { display: none; } }
@@ -820,7 +824,8 @@
 .agentgraph .ag-add { font-size: 18px; font-weight: 400; }
 .agentgraph .ag-add-menu { position: absolute; right: 8px; bottom: 40px; z-index: 6; display: flex; flex-direction: column; min-width: 150px; max-height: min(320px, 70%); overflow: auto; padding: 4px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-paper); box-shadow: 0 10px 30px var(--ag-panel-shadow); font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; font-size: 11px; }
 .agentgraph .ag-add-item { padding: 6px 8px; border: 0; border-radius: 5px; background: none; color: var(--ag-ink); font: inherit; text-align: left; cursor: pointer; }
-.agentgraph .ag-add-item:hover, .agentgraph .ag-add-item:focus-visible { background: var(--ag-control-hover); outline: none; }
+.agentgraph .ag-add-item:hover, .agentgraph .ag-add-item:focus-visible { background: var(--ag-control-hover); }
+.agentgraph .ag-add-item:focus-visible { outline: 2px solid var(--ag-work); outline-offset: -2px; }
 .agentgraph .ag-add-head { padding: 8px 8px 2px; color: var(--ag-muted); font-size: 11px; }
 .agentgraph .ag-draft { pointer-events: none; }
 .agentgraph .ag-draft .ag-core { fill: var(--ag-node-fill); stroke: var(--ag-work); stroke-width: 1.6; opacity: .85; }
@@ -1414,7 +1419,9 @@
 .agentgraph .ag-step-compact summary { flex-wrap: wrap; row-gap: 2px; }
 .agentgraph .ag-step-run { position: absolute; top: 0; bottom: 0; background: var(--ag-muted); }
 .agentgraph .ag-step-bar[data-status="running"] .ag-step-run { background: var(--ag-work); }
-.agentgraph .ag-step-bar:is([data-status="failed"], [data-status="blocked"]) .ag-step-run { background: var(--ag-danger); }
+/* Crimson is for a failure only; a blocked step waits, in warm sand stripes. */
+.agentgraph .ag-step-bar[data-status="failed"] .ag-step-run { background: var(--ag-danger); }
+.agentgraph .ag-step-bar[data-status="blocked"] .ag-step-run { background: repeating-linear-gradient(135deg, var(--ag-notice-ink) 0 3px, var(--ag-notice-bg) 3px 4.5px); }
 .agentgraph .ag-step-idle { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(135deg, var(--ag-paper) 0 1.5px, transparent 1.5px 3px); }
 
 /* The usage chart: a day with no sessions is a gap (a faint dot on the baseline), never a zero bar. */
@@ -1528,7 +1535,8 @@
 .agentgraph .ag-tl-bar { position: absolute; top: 2px; bottom: 2px; min-width: 3px; border-radius: 3px; background: var(--ag-idle); }
 .agentgraph .ag-tl-row[data-status="running"] .ag-tl-bar { background: var(--ag-work); }
 .agentgraph .ag-tl-row[data-status="returned"] .ag-tl-bar { background: var(--ag-loop); }
-.agentgraph .ag-tl-row:is([data-status="failed"], [data-status="blocked"]) .ag-tl-bar, .agentgraph .ag-tl-row[data-stalled="true"] .ag-tl-bar { background: var(--ag-danger); }
+.agentgraph .ag-tl-row[data-status="failed"] .ag-tl-bar, .agentgraph .ag-tl-row[data-stalled="true"] .ag-tl-bar { background: var(--ag-danger); }
+.agentgraph .ag-tl-row[data-status="blocked"]:not([data-stalled="true"]) .ag-tl-bar { background: repeating-linear-gradient(135deg, var(--ag-notice-ink) 0 3px, var(--ag-notice-bg) 3px 4.5px); }
 .agentgraph .ag-tl-row[data-stalled="true"]:not([data-status="failed"]) .ag-tl-bar { background-image: repeating-linear-gradient(135deg, transparent 0 3px, var(--ag-paper) 3px 4.5px); }
 .agentgraph .ag-tl-row[data-critical="true"] .ag-tl-bar { box-shadow: 0 0 0 1.5px var(--ag-paper), 0 0 0 3px var(--ag-work); }
 .agentgraph .ag-tl-lag { position: absolute; top: 50%; height: 0; border-top: 1.5px dashed var(--ag-muted); opacity: .75; }

@@ -14032,6 +14032,71 @@
     });
     // ==== end Desktop UI Pack v3 ====
 
+    // ==== council polish (wave 2) ====
+    const polishColour = (root, name) => { const probe = document.createElement('i'); probe.style.color = 'var(' + name + ')'; root.append(probe); const colour = getComputedStyle(probe).color; probe.remove(); return colour; };
+    await test('polish: a blocked step is drawn in warm sand stripes and only a failed or stalled one in crimson, on the timeline and on the list bars (no green)', async () => {
+      const data = pkFixture(), t = PK_NOW, nodes = data.graph.nodes;
+      Object.assign(nodes[4], { status: 'blocked', started: t - 240, finished: t - 120 });
+      Object.assign(nodes[5], { status: 'failed', started: t - 200, finished: t - 60 });
+      Object.assign(nodes[3], { stalled: true });
+      await using(data, async root => {
+        const danger = polishColour(root, '--ag-danger');
+        await pkOpenSteps(root);
+        const run = id => root.querySelector('.ag-step[data-step="' + id + '"] .ag-step-run');
+        assert(run('n5') && run('n6'), 'the blocked and failed steps have no list bar');
+        assert(getComputedStyle(run('n6')).backgroundColor === danger && getComputedStyle(run('n6')).backgroundImage === 'none', 'a failed list bar is not crimson: ' + getComputedStyle(run('n6')).backgroundColor);
+        const blockedRun = getComputedStyle(run('n5'));
+        assert(/repeating-linear-gradient/.test(blockedRun.backgroundImage) && blockedRun.backgroundColor !== danger && !blockedRun.backgroundImage.includes(danger) && !(blockedRun.backgroundImage.match(/rgba?\([^)]*\)/g) || []).some(pkGreen), 'a blocked list bar is not warm sand stripes: ' + blockedRun.backgroundColor + ' ' + blockedRun.backgroundImage);
+        root.querySelector('[data-steps-mode="timeline"]').click(); await settled();
+        const bar = id => getComputedStyle(root.querySelector('[data-tl-step="' + id + '"] .ag-tl-bar'));
+        assert(bar('n6').backgroundColor === danger, 'a failed timeline bar is not crimson: ' + bar('n6').backgroundColor);
+        assert(/repeating-linear-gradient/.test(bar('n5').backgroundImage) && bar('n5').backgroundColor !== danger && !bar('n5').backgroundImage.includes(danger) && !(bar('n5').backgroundImage.match(/rgba?\([^)]*\)/g) || []).some(pkGreen), 'a blocked timeline bar is not warm sand stripes: ' + bar('n5').backgroundColor + ' ' + bar('n5').backgroundImage);
+        assert(root.querySelector('[data-tl-step="n4"]').dataset.stalled === 'true' && bar('n4').backgroundColor === danger, 'a stalled timeline bar is not crimson: ' + bar('n4').backgroundColor);
+      }, pkOptions());
+    });
+    await test('polish: at 300, 360 and 440 px a long status note wraps inside the pane below the usage figures (never clipped, never under them), a long error notice wraps below 440 px, and from 440 px the notice stays one line', async () => {
+      const long = 'This agent stays because the hub still runs it, and an agent that is running cannot be removed until its session ends';
+      for (const width of [300, 360, 440]) {
+        await using(pkFixture(), async root => {
+          await resizeTo(root, width, 600); await settled();
+          const note = root.querySelector('.ag-status-note'), pane = root.querySelector('.ag-network').getBoundingClientRect();
+          note.textContent = long; note.hidden = false; await settled();
+          const box = note.getBoundingClientRect(), style = getComputedStyle(note);
+          assert(style.whiteSpace === 'normal' && box.height > parseFloat(style.lineHeight) * 1.5, width + ' px: the note does not wrap (' + style.whiteSpace + ', ' + box.height.toFixed(1) + ' px)');
+          assert(box.left >= pane.left && box.right <= pane.right - 8 && note.scrollWidth <= note.clientWidth + 1, width + ' px: the note runs out of the pane: ' + box.left.toFixed(0) + '–' + box.right.toFixed(0) + ' of ' + pane.left.toFixed(0) + '–' + pane.right.toFixed(0));
+          const usage = root.querySelector('.ag-usage'), figures = !usage.hidden && usage.getClientRects().length ? usage.getBoundingClientRect() : null;
+          assert(!figures || box.bottom <= figures.top || box.top >= figures.bottom || box.right <= figures.left || box.left >= figures.right, width + ' px: the note overlaps the usage figures: note ' + [box.left, box.top, box.right, box.bottom].map(Math.round) + ' figures ' + [figures?.left, figures?.top, figures?.right, figures?.bottom].map(Math.round));
+        }, pkOptions());
+        await using(null, async root => {
+          await resizeTo(root, width, 600); await settled();
+          const notice = root.querySelector('.ag-notice'), frame = root.getBoundingClientRect(), box = notice.getBoundingClientRect();
+          assert(!notice.hidden && notice.textContent === long && box.left >= frame.left && box.right <= frame.right + .5, width + ' px: the notice is not inside the pane');
+          if (width < 440) {  // below 440 px a notice wraps whole; from 440 px it keeps its one line with an ellipsis
+            assert(getComputedStyle(notice).whiteSpace === 'normal', width + ' px: the notice does not wrap');
+            assert(notice.scrollWidth <= notice.clientWidth + 1 && box.height > 24, width + ' px: the notice is clipped: ' + notice.scrollWidth + ' > ' + notice.clientWidth);
+          } else assert(getComputedStyle(notice).whiteSpace === 'nowrap' && getComputedStyle(notice).textOverflow === 'ellipsis', width + ' px: the notice is not one line');
+        }, { fetchSnapshot: async () => { throw new Error(long); } });
+      }
+      await using(null, async root => {
+        assert(getComputedStyle(root.querySelector('.ag-notice')).whiteSpace === 'nowrap', 'a wide notice is no longer one line');
+      }, { fetchSnapshot: async () => { throw new Error(long); } });
+    });
+    await test('polish: the + menu shows a warm 2 px focus ring on the item the keyboard is on (never outline: none)', async () => {
+      const rules = [...document.styleSheets].flatMap(sheet => { try { return [...sheet.cssRules]; } catch { return []; } }).filter(rule => rule.selectorText && /\.ag-add-item:focus-visible/.test(rule.selectorText));
+      assert(rules.length && rules.every(rule => rule.style.outlineStyle !== 'none' && rule.style.outline !== 'none'), 'a rule still removes the add menu focus ring');
+      assert(rules.some(rule => /outline:\s*2px solid var\(--ag-work\)/.test(rule.style.cssText) && rule.style.outlineOffset === '-2px'), 'no warm 2 px ring on a focused add item: ' + rules.map(rule => rule.style.cssText).join(' | '));
+      const data = worldFixture();
+      await using(data, async root => {
+        press(viewportOf(root), 'n'); await settle();
+        const item = menuItem(root, 'Blank agent');
+        assert(document.activeElement === item, 'the keyboard menu does not focus its first item');
+        if (item.matches(':focus-visible')) {
+          const style = getComputedStyle(item);
+          assert(style.outlineStyle === 'solid' && style.outlineWidth === '2px' && style.outlineColor === polishColour(root, '--ag-work'), 'the focused item has no warm ring: ' + style.outline);
+        }
+      }, { actions: worldHost(data).actions });
+    });
+
     document.getElementById('results').textContent = results.join('\n') + '\nRESULT: ' + (results.every(r => r.startsWith('PASS ')) ? 'PASS' : 'FAIL') + ' (' + results.filter(r => r.startsWith('PASS ')).length + '/' + results.length + ')';
   })().catch(error => { document.getElementById('results').textContent = 'RESULT: FAIL ' + error.stack; });
 </script>

@@ -520,7 +520,7 @@ class LiveGraph(unittest.TestCase):
         bus = line_with(text, "Fable 5.2F · hi")
         self.assertRegex(bus, r"┃[━●]{5}┬[─●]{2}▸ ✳ explorer")  # the bus runs from the card into the trunk
         claude = line_with(text, "impl-claude  ")
-        self.assertRegex(claude, r"├[─●]{2}▸ ✳ impl-claude\s+Opus 5\.5F · xhi\s+● shell python3 -m unitt")
+        self.assertRegex(claude, r"├[─●]{2}▸ ✳ impl-claude\s+Opus 5\.5F · xhi\s+● shell python3 -m…\s")  # cut at a word
         self.assertIn("r5 ↺ STALLED", claude)  # the work/check loop of its stalled step
         self.assertRegex(line_with(text, "⬡ designer"), r"● edit 429\.html\s+r1 ⇄ reviewer")
         self.assertIn("● thinking", line_with(text, "✳ explorer"))
@@ -554,7 +554,7 @@ class LiveGraph(unittest.TestCase):
         self.assertIn("r2 ⇄ verifier", claude)  # the gate c1 sends its findings back to w1
         lines = text.splitlines()
         kid = lines[lines.index(claude) + 1]
-        self.assertRegex(kid, r"    ╰[─●]▸ ⬡ verifier\s+Astra 6\.2 · hi\s+● verify: Build the par")
+        self.assertRegex(kid, r"    ╰[─●]▸ ⬡ verifier\s+Astra 6\.2 · hi\s+● verify: Build the…\s")
         self.assertLess(kid.index("╰"), kid.index("verifier"))
         self.assertGreater(kid.index("╰"), claude.index("▸"), "the child hangs one level below its parent")
         for seat in ("councillor-fable", "councillor-astra"):
@@ -662,7 +662,7 @@ class LiveGraph(unittest.TestCase):
                                 text = "\n".join(re.sub(r"\x1b\[[0-9;]*m", "", row) for row in rows)
                                 self.assertTrue(all(ch < "\x7f" for ch in text), [ch for ch in text if ch >= "\x7f"][:5])
         hero = self.overview(width=110, height=36, ascii=True)
-        self.assertRegex(hero, r"\|[=*]{5}\+[-*]{2}> \* explorer")
+        self.assertRegex(hero, r"\|[=@]{5}\+[-@]{2}> A explorer")
         self.assertIn("Flow  [v n1, n2] --> [v n3]", hero)
 
     def test_every_live_graph_colour_is_warm(self):
@@ -771,7 +771,7 @@ class GraphReview(unittest.TestCase):
                         self.assertRegex(council, r"\[(✳×8 ⬡×8 ✦×8|24 seats|24)\]")
                         _, plain = self.graph(snap, state, width=width, height=40, ascii=True)
                         self.assertTrue(all(ch < "\x7f" for ch in plain))
-                        self.assertRegex(line_with(plain, "* council "), r"\[(\*x8 ox8 \+x8|24 seats|24)\]")
+                        self.assertRegex(line_with(plain, "A council "), r"\[(Ax8 Hx8 \+x8|24 seats|24)\]")
         self.assertEqual(cut, [])
         wide = line_with(self.graph(snap, ViewState(), width=140, height=40)[1], "✳ council ")
         self.assertIn("[✳×8 ⬡×8 ✦×8]", wide)
@@ -1308,7 +1308,7 @@ class CompactGraph(unittest.TestCase):
                             self.assertEqual(non_ascii(text), [], text)
                             self.assertEqual(text.encode("ascii").decode("ascii"), text)
         ascii = view.compact_graph(demo_snapshot(AT), width=100, unicode=False)
-        self.assertIn("+-> * impl-claude", ascii)
+        self.assertIn("+-> A impl-claude", ascii)
         self.assertIn("Flow  [v n1, n2] --> [v n3]", ascii)
 
     def test_idle_and_empty_snapshots(self):
@@ -1596,6 +1596,71 @@ class SideChatDrawer(unittest.TestCase):
         self.assertIn("not asked in --demo", text)
         self.assertNotIn("Side Chat", self.drawer({"target": "x", "status": "ready", "text": "hi"}, focus="agents"))
         self.assertNotIn("Side Chat", self.drawer("junk"))
+
+
+class Polish(unittest.TestCase):
+    """Prose cut at a word, one meaning per count, ASCII legend glyphs that never share a character, and busy
+    topology spokes that keep their amber where they meet idle ones."""
+
+    def test_prose_is_cut_at_a_word_with_no_space_before_the_ellipsis(self):
+        self.assertEqual(view._short_prose("Map every public route handler", 12), "Map every…")
+        self.assertEqual(view._short_prose("Choose the algorithm", 12), "Choose the…")
+        self.assertEqual(view._short_prose("Choose  the  algorithm", 13), "Choose  the…")  # no stranded space
+        self.assertEqual(view._short_prose("ab cdefghijklmnop", 10), "ab cdefgh…")  # the last space is too early
+        self.assertEqual(view._short_prose("supercalifragilistic", 8), "superca…")
+        self.assertEqual(view._short_prose("fits", 8), "fits")
+        self.assertEqual(view._short_prose("long words", 1), "…")
+        self.assertEqual(view._short_prose("long words", 0), "")
+        self.assertEqual(view._short("impl-claude-long-name", 8), "impl-cl…")  # ids keep the hard cut
+
+    def test_goals_in_the_tables_end_on_a_whole_word(self):
+        snap = demo_snapshot(AT)
+        goals = [n.goal for n in snap.graphs[0].nodes if n.goal]
+        seen = 0
+        for state in (ViewState(), ViewState(focus="tasks"), ViewState(focus="graph")):
+            for width in (80, 110, 140):
+                text = text_of(view.render(snap, width, 36, source="live", hint=FOOTER_HINT, state=state))
+                for goal in goals:
+                    for match in re.finditer(re.escape(goal[:10]) + r"[^…│]*…", text):
+                        cut = match.group(0)[:-1]
+                        with self.subTest(state=state.focus, width=width, cut=cut):
+                            seen += 1
+                            self.assertFalse(cut.endswith(" "), cut)
+                            self.assertTrue(goal.startswith(cut), cut)
+                            self.assertEqual(goal[len(cut)], " ", f"{cut!r} breaks a word of {goal!r}")
+        self.assertGreater(seen, 0)
+
+    def test_graph_counts_agents_working_beside_the_sessions_running(self):
+        _, text = graph_frame(demo_snapshot(AT), ViewState(focus="graph"), 110, 36)
+        self.assertIn("6 running", text.splitlines()[2])  # sessions, the hub's among them
+        self.assertIn("5 agents working", line_with(text, "Live agents"))
+        self.assertNotRegex(line_with(text, "Live agents"), r"  \d+ working")
+
+    def test_ascii_legend_glyphs_never_share_a_character(self):
+        glyphs = []
+        for legend in (view.LEGEND_TASKS, view.LEGEND_ROSTER, view.LEGEND_PROVIDERS):
+            for text, _ in legend:
+                mark = text.split()[0] if text.split() else ""
+                if len(mark) == 1 and mark not in glyphs:
+                    glyphs.append(mark)
+        self.assertGreaterEqual(len(glyphs), 12, glyphs)
+        mapped = {g: view._ascii(g) for g in glyphs}
+        self.assertTrue(all(0x20 < ord(ch) < 0x7F and ch != "?" for ch in mapped.values()), mapped)
+        self.assertEqual(len(set(mapped.values())), len(mapped), mapped)
+        for glyph in ("✳", "⬡", "✦"):  # a provider never reads as busy (*), idle (o) or a corner (+ is Gemini's)
+            self.assertNotIn(view._ascii(glyph), ("*", "o", "O"), glyph)
+
+    def test_idle_spokes_are_muted_and_busy_spokes_stay_amber_where_they_meet(self):
+        canvas, _ = graph_frame(demo_snapshot(AT), ViewState(focus="graph", graph_mode="topology", scroll=3), 110, 36)
+        hx, hy = next((x, y) for y, row in enumerate(canvas.rows) for x, cell in enumerate(row) if cell.ch == "◉")
+        spokes = [cell.fg for row in canvas.rows for cell in row if cell.ch in BRAILLE]
+        self.assertIn(view.RULE, spokes)  # the idle ones
+        self.assertIn(view.WORK, spokes)
+        self.assertIn(view.PACKET, spokes)
+        near = [canvas.rows[y][x].fg for y in (hy - 1, hy, hy + 1) for x in (hx + 1, hx + 2)
+                if canvas.rows[y][x].ch in BRAILLE]
+        self.assertTrue(near)
+        self.assertTrue(set(near) <= {view.WORK, view.PACKET}, near)  # an idle spoke never paints over a busy one
 
 
 if __name__ == "__main__":

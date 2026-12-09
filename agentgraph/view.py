@@ -73,21 +73,22 @@ STALE_AFTER = 15.0       # seconds without a successful data read before the dat
 LAG_AFTER = 60.0         # seconds a ready step may wait after its newest dependency finished
 
 # ASCII output (a terminal without UTF-8, or --ascii) is one character per cell, so widths can be
-# checked with any tool regardless of locale.
+# checked with any tool regardless of locale. Each legend glyph keeps its own character (busy @, quiet or
+# stuck c, idle o; Claude A, OpenAI H, Gemini +; failed X beside blocked x), so no two meanings share one.
 _ASCII = {
     "━": "=", "┃": "|", "┏": "+", "┓": "+", "┗": "+", "┛": "+", "┣": "+", "┫": "+",
     "┳": "+", "┻": "+", "╋": "+", "─": "-", "│": "|", "┌": "+", "┐": "+", "└": "+",
     "┘": "+", "├": "+", "┤": "+", "┬": "+", "┴": "+", "┼": "+", "┈": "-", "┊": ":",
     "╭": "+", "╮": "+", "╰": "+", "╯": "+", "▌": "|", "▍": "|", "█": "#", "░": ".",
-    "◈": "*", "●": "*", "◉": "*", "○": "o", "◐": "o", "▶": ">", "▷": ">", "◂": "<",
-    "▲": "^", "▼": "v", "✓": "v", "✗": "x", "×": "x", "→": ">", "←": "<", "⇢": ">",
+    "◈": "*", "●": "@", "◉": "*", "○": "o", "◐": "o", "▶": ">", "▷": ">", "◂": "<",
+    "▲": "^", "▼": "v", "✓": "v", "✗": "X", "×": "x", "→": ">", "←": "<", "⇢": ">",
     "⇠": "<", "◇": "o", "◆": "*", "·": ".", "…": "~", "•": "*", "↳": ">",
     "◎": "O", "◓": "o", "◑": "o", "◒": "o", "◜": "(", "◝": ")", "◞": ")", "◟": "(",
     "—": "-", "–": "-", "½": "1",
     "▁": ".", "▂": ":", "▃": "=", "▄": "+", "▅": "*", "▆": "#", "▇": "%",
-    "✳": "*", "⬡": "o", "✦": "+", "◌": "o", "↵": "<", "↑": "^", "↓": "v", "✎": "e", "❯": ">",
+    "✳": "A", "⬡": "H", "✦": "+", "◌": "c", "↵": "<", "↑": "^", "↓": "v", "✎": "e", "❯": ">",
     "⌕": "?", "▪": "#", "»": ">", "▏": "|", "▰": "#", "▱": ".", "−": "-",
-    "▸": ">", "⇄": "=", "↺": "@",
+    "▸": ">", "⇄": "=", "↺": "&",
 }
 
 
@@ -236,6 +237,20 @@ def _short(value, width: int) -> str:
     if width == 1:
         return "…"
     return text[: width - 1] + "…"
+
+
+def _short_prose(value, width: int) -> str:
+    """Prose (a goal, a note, an activity, a session title) cut to at most `width` characters: at the last space
+    when that keeps at least half the room, else at a character, with no space left before the ellipsis. Ids,
+    names and paths use `_short`, whose cut is always at the same character."""
+    text = _s(value)
+    if width <= 1 or len(text) <= width:
+        return _short(text, width)
+    cut = text[: width - 1]
+    space = text.rfind(" ", 0, width)
+    if space >= width // 2:
+        cut = text[:space]
+    return cut.rstrip() + "…"
 
 
 def _fit(value, width: int) -> str:
@@ -1692,7 +1707,7 @@ def _kpi_chips(ctx: _Ctx, width: int):
     if g is not None:
         status = _label_status(g.status)
         colour = {"RUNNING": WORK, "PASSED": INK, "BLOCKED": WARN, "FAILED": FAIL}.get(status, MUTED)
-        name = _short(g.task or "unnamed", max(8, min(30, width - 16)))
+        name = _short_prose(g.task or "unnamed", max(8, min(30, width - 16)))
         chips.append((0, 0, [(name, INK, True)]))
         chips.append((0.5, 3, [(status.lower(), colour, True)]))
         chips.append((1, 3, [("steps ", FAINT), (f"{passed}/{total}", INK, True)]))
@@ -1751,7 +1766,7 @@ def _footer_row(c: Canvas, ctx: _Ctx, y: int) -> None:
     root = ctx.root
     if root is not None:
         chips.append((2, 1, [("● " if root.busy else "○ ", WORK if root.busy else FAINT),
-                             (_short(root.title or root.id, 28), INK)]))
+                             (_short_prose(root.title or root.id, 28), INK)]))
     else:
         chips.append((2, 1, [("○ ", FAINT), ("no root session", MUTED)]))
     count = len(ctx.sessions)
@@ -1856,7 +1871,7 @@ def _task_row(ctx: _Ctx, n: _N, cols: dict, width: int, jump=None):
         used += size
     rest = width - used
     if rest >= 6:
-        segs.append((_short(n.goal, rest), _goal_colour(n)))
+        segs.append((_short_prose(n.goal, rest), _goal_colour(n)))
     return segs
 
 
@@ -1957,7 +1972,7 @@ def _loop_row(ctx: _Ctx, n: _N, id_w: int, width: int):
     rest = width - used
     if rest >= 6:
         text = n.evidence or ("waiting for evidence" if started else "not started")
-        segs.append((_short(text, rest), _value_colour(n) if started else FAINT))
+        segs.append((_short_prose(text, rest), _value_colour(n) if started else FAINT))
     return segs
 
 
@@ -2016,7 +2031,7 @@ def _stream_row(item: dict, width: int, card: bool = False):
             ("  ", MUTED)]
     rest = width - _width(segs)
     if rest >= 4:
-        segs.append((_short(item["note"], rest), MUTED))
+        segs.append((_short_prose(item["note"], rest), MUTED))
     return segs
 
 
@@ -2156,7 +2171,7 @@ def _agent_inspect_rows(ctx: _Ctx, a: _A, width: int):
     for s in a.sessions:
         entry = activity.get(s.id)
         if isinstance(entry, dict) and entry.get("kind") in ("reasoning", "text") and not actions:
-            now_rows.append([("◌ ", WARN), (_short(_flat(entry.get("text")) or entry.get("kind"), width - 2), MUTED)])
+            now_rows.append([("◌ ", WARN), (_short_prose(_flat(entry.get("text")) or entry.get("kind"), width - 2), MUTED)])
     if not actions and not now_rows:
         rows.append([("no recent actions" + ("" if ctx.telemetry.get("actions") is not None
                                              else " (live data shows them)"), FAINT)])
@@ -2180,7 +2195,7 @@ def _agent_inspect_rows(ctx: _Ctx, a: _A, width: int):
     for s in sorted(a.sessions, key=lambda s: (not s.busy, -(s.updated or 0.0))):
         dot = ("◌ " if s.stuck else "● ") if s.busy else "○ "
         cost = _money(s.cost)
-        title = _short(s.title or s.id, max(4, width - len(cost) - 4))
+        title = _short_prose(s.title or s.id, max(4, width - len(cost) - 4))
         rows.append([(dot, WORK if s.busy else FAINT), (_fit(title, max(4, width - len(cost) - 4)), INK if s.busy else MUTED),
                      ("  ", MUTED), (cost, FAINT)])
     if ctx.graph is not None:
@@ -2190,7 +2205,7 @@ def _agent_inspect_rows(ctx: _Ctx, a: _A, width: int):
             rows.append(_section("Steps", width))
             for n in steps:
                 rows.append([(_glyph(n, ctx.now), _status_colour(n), True), (" ", MUTED), (_fit(n.id, 8), INK, True),
-                             ("  ", MUTED), (_short(n.goal, max(4, width - 12)), MUTED)])
+                             ("  ", MUTED), (_short_prose(n.goal, max(4, width - 12)), MUTED)])
     return rows
 
 
@@ -2702,7 +2717,7 @@ def _branch_content(br: _Br, depth: int, act, model: str, name_w: int, model_w: 
         segs += [("  ", MUTED), (_fit(model, model_w), FAINT if idle else MUTED)]
     slack, at = 0, None  # the activity column's padding on this row, given up when no tag fits otherwise
     if act_w:
-        text = _short(act[0], act_w)
+        text = _short_prose(act[0], act_w)
         segs += [("  ", MUTED), (text.ljust(act_w), act[1], act[2])]
         slack, at = act_w - len(text), len(segs) - 1
     used = _width(segs)
@@ -2973,7 +2988,7 @@ def _dag_rows(ctx: _Ctx, width: int, keep=None) -> list:
             rest = width - used - 2
             text = n.goal or n.evidence
             if rest >= 8 and text:
-                segs += [("  ", MUTED), (_short(text, rest), _goal_colour(n))]
+                segs += [("  ", MUTED), (_short_prose(text, rest), _goal_colour(n))]
             rows.append((segs, n))
     return rows
 
@@ -3030,8 +3045,9 @@ def _graph_layout(ctx: _Ctx, width: int):
         branches = _graph_branches(ctx)
         running = sum(1 for br in branches if br.state == "working")
         head = _section("Live agents · " + ("active only" if spot else "delegation tree"), width)
-        add(head + [(f"  {running} working" if running else "  all idle", WORK if running else FAINT)]
-            if _width(head) + 14 <= width else head)
+        # agents, not sessions: the header's "N running" counts busy sessions, the hub's among them
+        note = f"  {running} agent{'s' if running != 1 else ''} working" if running else "  all idle"
+        add(head + [(note, WORK if running else FAINT)] if _width(head) + len(note) <= width else head)
         card = width >= 64
         empty = "no working, quiet or stuck agent · f shows all" if spot else "no agents seen yet"
         for segs, agent, offset in _tree_lines(ctx, width, branches, card=card, kid_rows=True, labels=True,
@@ -3200,7 +3216,7 @@ def _topology_label(ctx: _Ctx, br: _Br, room: int, cluster: bool) -> list:
             tags.append(fits)
     left = room - used - sum(2 + _width(t) for t in tags) - 2
     if not (idle and tags) and left >= min(len(act[0]), 6):
-        segs += [("  ", MUTED), (_short(act[0], left), act[1], act[2])]
+        segs += [("  ", MUTED), (_short_prose(act[0], left), act[1], act[2])]
     for tag in tags:
         segs += [("  ", MUTED)] + tag
     return segs
@@ -3253,15 +3269,21 @@ def _draw_topology(c: Canvas, ctx: _Ctx, x0: int, y0: int, w: int, h: int, selec
         return 2 * (col - x0) + dx, 4 * (row - y0) + 2
 
     hpx, hpy = pixel(hx, hy, 2)
-    for i, (br, y, ax) in enumerate(zip(shown, ys, axs)):
+    # idle spokes first in the rule tone, then the busy ones over them, then the packets: where spokes share a cell
+    # (next to the hub) a busy path keeps its amber and a packet is never painted over
+    packets = []
+    order = sorted(range(len(shown)), key=lambda i: shown[i].state != "idle")
+    for i in order:
+        br, y, ax = shown[i], ys[i], axs[i]
         apx, apy = pixel(ax, y, -1)
         colour = _EDGE_COLOUR.get(br.state, RULE)
         points = grid.curve(hpx, hpy, hpx + (apx - hpx) * 0.3, apy, apx, apy, colour)
         if br.state == "working" and len(points) > 2:
             at = int(((ctx.now * 0.5 + (first + i) * 0.29) % 1.0) * (len(points) - 1))
-            px, py = points[at]
-            grid.dot(px, py, PACKET)
-            grid.dot(px + 1, py, PACKET)
+            packets.append(points[at])
+    for px, py in packets:
+        grid.dot(px, py, PACKET)
+        grid.dot(px + 1, py, PACKET)
     seats_at, centre = [], None
     if aw and council is not None:
         ax0 = x0 + w - aw
@@ -4008,7 +4030,7 @@ def compact_graph(snap: Snapshot, *, width: int = 80, unicode: bool = True, tele
     rows = []
     chips = [(3, 1, [(f"{ctx.running} running" if ctx.running else "all idle", WORK if ctx.running else FAINT)])]
     if g is not None:
-        chips += [(0, 0, [(_short(_flat(g.task) or "unnamed", max(8, width - 24)), INK, True)]),
+        chips += [(0, 0, [(_short_prose(_flat(g.task) or "unnamed", max(8, width - 24)), INK, True)]),
                   (1, 2, [(_flat(g.status) or "unknown", MUTED)]), (2, 1, [(f"steps {g.passed}/{len(g.flat)}", INK)])]
     else:
         chips.append((0, 0, [("no active graph", MUTED)]))
@@ -4061,7 +4083,7 @@ def _item_details(ctx: _Ctx, kind: str, item) -> list:
         for label, text in (("goal", n.goal), ("evidence", n.evidence), ("failure", n.failure),
                             ("verdict", n.verdict), ("tiers", " > ".join(n.tiers))):
             if text:
-                lines.append(f"{label}: {_short(_flat(text), 240)}")
+                lines.append(f"{label}: {_short_prose(_flat(text), 240)}")
         return lines
     a = item
     state = _agent_state(ctx, a)[0]
@@ -4069,7 +4091,7 @@ def _item_details(ctx: _Ctx, kind: str, item) -> list:
              + (" (the hub)" if a is ctx.hub else "")]
     act = _live_activity(ctx, a, state)[0]
     if act:
-        lines.append(f"now: {_short(_flat(act), 160)}")
+        lines.append(f"now: {_short_prose(_flat(act), 160)}")
     steps = _open_steps(ctx).get(a.name) or []
     if steps:
         lines.append("open steps: " + ", ".join(f"{n.id} {_state_text(n, short=True).lower()} r{n.attempts}"
