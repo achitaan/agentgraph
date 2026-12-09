@@ -47,6 +47,7 @@ COMMANDS: dict[str, tuple[str, bool, tuple[str, ...]]] = {
     "blocks": ("agentgraph.blocks", True, ()),
     "graph": ("agentgraph.graphedit", True, ()),
     "status": ("agentgraph.status", True, ()),
+    "harvest": ("agentgraph.harvest", True, ()),
     "bench": ("agentgraph.bench", True, ()),
     "route": ("agentgraph.routing", True, ()),
     "mcp": ("agentgraph.mcpserver", True, ()),

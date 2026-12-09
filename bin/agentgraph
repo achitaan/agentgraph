@@ -46,6 +46,8 @@
 #   agentgraph blocks init|set|show|unset|start|status|list|cancel   a loop body built from control blocks, repeated until the check passes (docs/BLOCKS.md)
 #   agentgraph graph set TASK NODE --status S ...   change one node under the lock, refused if check would object (graph event TASK [NODE] KIND --note T)
 #   agentgraph status --task T [--json]    read-only resume view: ready, running (live/quiet/orphan), returned, stale, stall candidates
+#   agentgraph harvest [--status]   settled OpenCode sessions as privacy-safe counters in sessions.jsonl, and their signals
+#                                   (--home DIR, --db PATH, --json, --quiet, --backfill-days N, --plugin-tick)
 #   agentgraph mcp                  the commands as MCP tools on stdio, for any host that speaks MCP (agentgraph/mcpserver.py)
 #   agentgraph claude export        the roster and rules as Claude Code agents and a skill (--to DIR, --check; agentgraph/claudeexport.py)
 #   agentgraph bench scratch-config --to DIR   a fixed-task bench on a scratch copy of the config (bench run|probe|report|scenarios|plain-config|suite|card)
@@ -139,6 +141,9 @@ case "$1" in
   status)
     shift
     run_python -P -m agentgraph.status "$@" ;;
+  harvest)
+    shift
+    run_python -P -m agentgraph.harvest "$@" ;;
   bench)
     shift
     run_python -P -m agentgraph.bench "$@" ;;
