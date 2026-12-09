@@ -62,7 +62,7 @@
   // The orchestrator's quiet outer arc: how full its context is against the ceiling the host asks or forces a summary at.
   function contextArcOf(root) {
     const info = wearOf(root); if (!info) return null;
-    const positive = value => (value != null && Number(value) > 0 ? Number(value) : 0), ask = positive(info.wear.ask_at), hard = positive(info.wear.hard_at), ceiling = hard || ask;
+    const positive = value => (value != null && Number(value) > 0 ? Number(value) : 0), ask = positive(info.wear.ask_at) || (info.toNext ? info.limit : 0), hard = positive(info.wear.hard_at), ceiling = hard || ask; // (the host sends compact_at, not ask_at: that is the ask line then)
     if (!ceiling) return null;
     return { share: Math.min(1, info.context / ceiling), level: hard && info.context >= hard * .9 ? 'hard' : ask && info.context >= ask * .85 ? 'ask' : 'ok', context: info.context, ceiling };
   }
@@ -303,7 +303,7 @@
   // chip: { cx, cy, r, s, top, bottom, width } (r the sun's radius, top/bottom the chip's and its row's reach under the centre at
   // size s = 1); planets: [{ cx, cy, r }] (the sun not among them); opts: { now, hold, prev }.
   // Returns { side, box, covers, since, dx, dy } (dx, dy: where the group moves, at size 1, from its place under the sun).
-  const CHIP_SIDES = ['below', 'above', 'right', 'left'], CHIP_BESIDE = 34;
+  const CHIP_SIDES = ['below', 'above', 'right', 'left'], CHIP_BESIDE = 40;
   function placeChip(chip, planets, opts = {}) {
     const now = Number.isFinite(opts.now) ? opts.now : 0, hold = Number.isFinite(opts.hold) ? opts.hold : 300, s = Number(chip.s) || 1;
     const height = chip.bottom - chip.top, width = chip.width, reach = (Number(chip.r) || 0) + CHIP_BESIDE;
@@ -335,7 +335,7 @@
     const chars = room > 0 ? Math.max(4, Math.min(LIVE_CHIP_CHARS, Math.floor((room - fixed) / LIVE_CHAR))) : LIVE_CHIP_CHARS;
     const shown = live.target ? liveCut(live.target, chars) : '';
     const verbW = live.chip.length * LIVE_CHAR, targetW = shown.length * LIVE_CHAR;
-    const width = 8 + 12 + 5 + verbW + (shown ? 6 + targetW : 0) + 9, top = r + 31, height = 20, left = -width / 2;
+    const width = 8 + 12 + 5 + verbW + (shown ? 6 + targetW : 0) + 9, top = r + 38, height = 20, left = -width / 2;
     // The reach of the chip and its row of icons under the hub's centre (labelsPlace puts them above when that covers fewer planets).
     group.dataset.boxW = String(width); group.dataset.boxTop = String(top - 2); group.dataset.boxBottom = String(live.recent.length ? top + height + 10 + 6.6 + 2 : top + height + 2);
     const chip = svg('g', { class: 'ag-live-chip' });

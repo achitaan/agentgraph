@@ -13608,13 +13608,13 @@
       });
     });
 
-    await test('3d craft 5: the rings are two paths a group (near .38, far about .115 and dashed 2 4) under the planets; the depth wash is capped at .50 and still deepens with distance; equal depths are ordered by name, whatever order the agents came in', async () => {
+    await test('3d craft 5: the rings are two paths a group (near .38, far .24 and dashed 2 4) under the planets; the depth wash is capped at .50 and still deepens with distance; equal depths are ordered by name, whatever order the agents came in', async () => {
       const seen = [];
       for (const reversed of [false, true]) await tcMount(900, 'dark', async root => {
         const rings = [...root.querySelectorAll('.ag-orbit-ring')], groups = new Set(rings.map(ring => ring.dataset.group));
         assert(rings.length === groups.size * 2 && groups.size >= 5 && [...groups].every(group => rings.filter(ring => ring.dataset.group === group).map(ring => ring.dataset.side).sort().join() === 'far,near'), 'not exactly two paths a group: ' + rings.length + ' for ' + groups.size);
         const near = rings.find(ring => ring.dataset.side === 'near'), far = rings.find(ring => ring.dataset.side === 'far');
-        assert(Number(getComputedStyle(near).opacity) === .38 && Math.abs(Number(getComputedStyle(far).opacity) - .115) < .006 && /^2(px)?,? 4(px)?$/.test(getComputedStyle(far).strokeDasharray) && getComputedStyle(near).strokeDasharray === 'none', 'ring looks: ' + getComputedStyle(near).opacity + ' near, ' + getComputedStyle(far).opacity + ' far, dash ' + getComputedStyle(far).strokeDasharray);
+        assert(Number(getComputedStyle(near).opacity) === .38 && Math.abs(Number(getComputedStyle(far).opacity) - .24) < .006 && /^2(px)?,? 4(px)?$/.test(getComputedStyle(far).strokeDasharray) && getComputedStyle(near).strokeDasharray === 'none', 'ring looks: ' + getComputedStyle(near).opacity + ' near, ' + getComputedStyle(far).opacity + ' far, dash ' + getComputedStyle(far).strokeDasharray);
         assert(rings[0].closest('.ag-orbits').compareDocumentPosition(root.querySelector('.ag-nodes')) & Node.DOCUMENT_POSITION_FOLLOWING, 'the rings are painted over the planets');
         const resting = tcPlanets(root).filter(node => node.dataset.busy === '0'), mixes = resting.map(node => Number(node.querySelector(':scope > .ag-depth-mix').style.opacity));
         assert(mixes.every(mix => mix >= 0 && mix <= .5 + 1e-3) && Math.max(...mixes) >= .3 && Math.max(...mixes) - Math.min(...mixes) > .2, 'the depth wash is ' + mixes.map(mix => mix.toFixed(2)).join());
@@ -13632,6 +13632,40 @@
         const p95 = Number(root.dataset.agFrameP95), mean = Number(root.dataset.agFrameMs);
         window.n3dFrames = { mean, p95 };
         assert(p95 > 0 && p95 <= 16.7 && mean > 0 && mean <= p95 + 1e-6, 'frame times: mean ' + mean + ' ms, p95 ' + p95 + ' ms');
+      });
+    });
+    // ==== critique round: the arc in production, the chip clear of it, far planets that recede ====
+    await test('critique 1: the context arc draws from what the host really sends (compact_at, no ask_at or hard_at): the fill is context over compact_at, amber near it, and with only a window and no line there is no arc', async () => {
+      const make = wear => { const data = teleFixture(teleDays()); data.root = { agent: 'orchestrator', context: wear.context, wear: { summaries: 0, turns: 3, history: [wear.context], ...wear } }; return data; };
+      for (const [wear, level, share] of [[{ context: 60000, window: 200000, compact_at: 150000 }, 'ok', .4], [{ context: 140000, window: 200000, compact_at: 150000 }, 'ask', 140000 / 150000], [{ context: 150000, window: 200000, compact_at: 150000 }, 'ask', 1]]) await using(make(wear), async root => {
+        const arc = root.querySelector('.ag-hub .ag-hub-context'), fill = arc.querySelector('.ag-ctx-fill'), got = Number(fill.getAttribute('stroke-dasharray').split(' ')[0]) / (2 * Math.PI * Number(fill.getAttribute('r')));
+        assert(arc.dataset.shown === 'true' && getComputedStyle(arc).display !== 'none' && arc.dataset.level === level && Math.abs(got - share) < .01, 'no arc from compact_at alone: ' + arc.dataset.shown + ' ' + arc.dataset.level + ' ' + got.toFixed(3));
+      });
+      await using(make({ context: 60000, window: 200000 }), async root => { assert(root.querySelector('.ag-hub .ag-hub-context').dataset.shown === 'false', 'an arc with no line to measure against'); });
+    });
+
+    await test('critique 2: the orchestrator\'s chip keeps clear of the context arc (its band starts outside the arc) at 300, 360, 440 and 1100 px, light and dark', async () => {
+      for (const scheme of ['light', 'dark']) for (const width of [300, 360, 440, 1100]) {
+        const data = hubChipFixture(); data.root = { agent: 'orchestrator', context: 140000, wear: { context: 140000, window: 200000, compact_at: 150000, summaries: 0, turns: 3, history: [140000] } };
+        await using(data, async (root, app) => {
+          await resizeTo(root, width, 760); await app.refresh(); await settled(); await new Promise(resolve => setTimeout(resolve, 450)); await settled();
+          const fill = root.querySelector('.ag-hub .ag-ctx-fill'), ring = fill.getBoundingClientRect(), cx = ring.left + ring.width / 2, cy = ring.top + ring.height / 2, radius = ring.width / 2;
+          const chip = root.querySelector('.ag-drawing [data-agent="orchestrator"] > .ag-live .ag-live-box'); assert(chip && ring.width > 20, width + ': no chip or no arc');
+          const b = chip.getBoundingClientRect(), dx = Math.max(b.left - cx, 0, cx - b.right), dy = Math.max(b.top - cy, 0, cy - b.bottom);
+          assert(Math.hypot(dx, dy) >= radius - .5, scheme + ' ' + width + ': the chip reaches into the arc (' + Math.hypot(dx, dy).toFixed(1) + ' px from the centre, the arc at ' + radius.toFixed(1) + ')');
+        }, { scheme });
+      }
+    });
+
+    await test('critique 3: a far planet recedes into the canvas (the mix is the canvas colour, in light and dark), the far rings read at .24, and the rim is the muted ink in light and the warm one in dark', async () => {
+      for (const scheme of ['light', 'dark']) await tcMount(900, scheme, async root => {
+        const bg = dsVar(root, '--ag-bg'), mixers = [...root.querySelectorAll('.ag-depth-mix')];
+        assert(mixers.length >= 10 && mixers.every(item => dsRgb(getComputedStyle(item).fill).join() === bg.join()), scheme + ': a mixer is not the canvas colour');
+        const rim = root.querySelector('[id$="-rim"] stop'), tone = dsRgb(getComputedStyle(rim).stopColor);
+        assert(scheme === 'light' ? tone.join() === dsVar(root, '--ag-muted').join() : getComputedStyle(rim).stopColor === tcHex('#fff2e6'), scheme + ': the rim is ' + getComputedStyle(rim).stopColor);
+        assert(Math.abs(Number(getComputedStyle(root.querySelector('.ag-orbit-ring[data-side="far"]')).opacity) - .24) < .006, 'far rings are not .24');
+        const lumOf = value => dsLum(dsRgb(value)), far = tcPlanets(root).filter(node => node.dataset.busy === '0').sort((x, y) => Number(y.querySelector(':scope > .ag-depth-mix').style.opacity) - Number(x.querySelector(':scope > .ag-depth-mix').style.opacity))[0];
+        assert(Number(far.querySelector(':scope > .ag-depth-mix').style.opacity) > .3, 'no far planet');
       });
     });
     // ==== council round: end ====
