@@ -72,12 +72,12 @@ function customBin(options) {
 
 // Native Windows has no `sh`, so bin/agentgraph (a /bin/sh script) cannot be run there. The same command is `python -P -m agentgraph.cli`
 // with the folder above bin/ as PYTHONPATH (what bin\agentgraph.cmd does). Python: options.python, else `py -3`, then `python` (3.11 or newer);
-// each prints its real sys.executable, so a kill ends Python itself and the Windows Store stub (which prints nothing) is passed over.
+// each prints its real sys.executable (as UTF-8, whatever the console code page, so a non-ASCII user folder is read right), so a kill ends Python itself and the Windows Store stub (which prints nothing) is passed over.
 const PYTHON_PROBE = "import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)";
 function probePython(execFileSync) {
   for (const [file, lead] of [["py", ["-3"]], ["python", []]]) {
     try {
-      const out = String(execFileSync(file, [...lead, "-c", PYTHON_PROBE], { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }));
+      const out = String(execFileSync(file, [...lead, "-c", PYTHON_PROBE], { encoding: "utf8", timeout: 1500, windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" } }));
       const line = out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop();
       if (line) return line;
     } catch { /* try the next one */ }
@@ -186,7 +186,13 @@ module.exports = {
           } catch { finish(false); return; }
           child = c;
           if (!c || typeof c.on !== "function") { finish(false); return; }
-          try { c.on("error", () => finish(false)); c.on("exit", (code) => finish(code === 0)); c.on("close", (code) => finish(code === 0)); } catch { finish(false); return; }
+          // a Python that is gone (ENOENT: uninstalled or moved since it was found) is forgotten, so the next run looks again instead of using a dead path forever
+          const spawnedCmd = target.cmd;
+          const onError = (err) => {
+            try { if (err && err.code === "ENOENT" && foundPython === spawnedCmd) { foundPython = undefined; pythonFailedAt = -Infinity; } } catch { /* ignore */ }
+            finish(false);
+          };
+          try { c.on("error", onError); c.on("exit", (code) => finish(code === 0)); c.on("close", (code) => finish(code === 0)); } catch { finish(false); return; }
           try { if (typeof c.unref === "function") c.unref(); } catch { /* ignore */ }
           guard = unref(setTimeout(() => { killChild(); finish(false); }, timeoutMs));
         } catch { running = false; child = null; failures++; }

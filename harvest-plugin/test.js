@@ -670,7 +670,9 @@ function ok(name) { n++; console.log("ok " + name); }
       assert.strictEqual(asked[1][1][0], "-c");
       assert.ok(asked[0][1][2].includes("sys.executable") && asked[0][1][2].includes("(3, 11)"));
       assert.strictEqual(asked[0][2].windowsHide, true);
-      assert.strictEqual(asked[0][2].timeout, 5000);
+      assert.strictEqual(asked[0][2].timeout, 1500);
+      assert.strictEqual(asked[0][2].env.PYTHONIOENCODING, "utf-8");
+      assert.strictEqual(asked[0][2].env.PYTHONUTF8, "1");
       h.children[0].emit("exit", 0);
       d.trigger();
       await sleep(40);
@@ -686,7 +688,43 @@ function ok(name) { n++; console.log("ok " + name); }
       check(h2.calls[0], PY, orch);
       assert.deepStrictEqual(asked2, ["py"]);
       d2();
-      ok("win32 default: probes `py -3` then `python` once (5 s limit, hidden window) and reuses the answer");
+      ok("win32 default: probes `py -3` then `python` once (1.5 s limit, UTF-8 output, hidden window) and reuses the answer");
+    }
+    // a non-ASCII user folder comes through whole (the probe asks Python for UTF-8), and a Python that has vanished (ENOENT) is looked up again
+    {
+      const UPY = "C:\\Users\\J\u00fcrgen\\AppData\\Local\\Programs\\Python\\Python312\\python.exe";
+      const envs = [];
+      let probes = 0;
+      const answers = [UPY, PY];
+      const h = harness({ platform: "win32", bin: winBin, startupDelayMs: 0, debounceMs: 5, minIntervalMs: 5,
+        execFileSync: (f, a, o) => { envs.push(o.env); return answers[probes++] + "\r\n"; } });
+      const d = await plugin.setup(h.ctx);
+      await until(() => h.calls.length >= 1);
+      assert.strictEqual(h.calls[0].bin, UPY);
+      assert.strictEqual(envs[0].PYTHONIOENCODING, "utf-8");
+      assert.strictEqual(envs[0].PYTHONUTF8, "1");
+      h.children[0].emit("exit", 0);
+      d.trigger();
+      await until(() => h.calls.length >= 2);
+      assert.strictEqual(h.calls[1].bin, UPY);
+      assert.strictEqual(probes, 1, "cached while it works");
+      const err = new Error("spawn ENOENT"); err.code = "ENOENT";
+      h.children[1].emit("error", err);                  // the cached Python is gone
+      await sleep(20);
+      d.trigger();
+      await until(() => h.calls.length >= 3);
+      assert.strictEqual(probes, 2, "an ENOENT clears the cached Python: the next run looks again");
+      assert.strictEqual(h.calls[2].bin, PY);
+      // another kind of error keeps the cache
+      const other = new Error("boom"); other.code = "EACCES";
+      h.children[2].emit("error", other);
+      await sleep(20);
+      d.trigger();
+      await until(() => h.calls.length >= 4);
+      assert.strictEqual(probes, 2);
+      assert.strictEqual(h.calls[3].bin, PY);
+      d();
+      ok("win32: the probe asks for UTF-8 (non-ASCII user folder kept whole); a spawn ENOENT forgets the cached Python so it is looked up again");
     }
     // the resolvePython hook, and the default command folder
     {

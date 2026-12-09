@@ -77,7 +77,7 @@ jobs:
         run: node rollover-plugin/test.js
 
       - name: Harvest plugin tests
-        if: ${{ always() && !matrix.no-sh }}
+        if: ${{ always() }}
         run: node harvest-plugin/test.js
 
       - name: Output caps plugin tests

@@ -14043,6 +14043,9 @@
       // Idle all round: the card says so.
       const calm = pkFixture(); calm.agents.forEach(item => { item.busy = 0; delete item.activity; });
       await using(calm, async (root, app) => { assert(/all idle/.test(app.asciiGraph().split('\n')[0]) && /└─ all idle/.test(app.asciiGraph()), 'idle card:' + JSON.stringify(app.asciiGraph())); }, pkOptions());
+      // A carriage return or a bidi / zero-width control in a task name never reaches the copied text (a CR would overwrite a terminal line on paste).
+      const hostile = pkFixture(); hostile.graph.task = 'safe\rEVIL\u202edone\u200bok\ufeff';
+      await using(hostile, async (root, app) => { const text = app.asciiGraph(); assert(!/[\r\u202e\u200b\ufeff]/.test(text) && text.split('\n')[0].includes('EVILdoneok'), 'control characters were copied: ' + JSON.stringify(text.split('\n')[0])); }, pkOptions());
       // No task graph: the flow line says so.
       const bare = pkFixture(); bare.graph = null;
       await using(bare, async (root, app) => { assert(/Flow\s+no task graph/.test(app.asciiGraph()), 'no-graph card:' + JSON.stringify(app.asciiGraph())); }, pkOptions());

@@ -149,11 +149,39 @@ def toolkit_files(source: Path, commands: list[str]) -> list[tuple[str, Path]]:
     return found
 
 
+def _walk(folder: Path, *, links: bool) -> list[Path]:
+    """Every regular file below `folder`, sorted, without following a link: a symlink, or on Windows a directory
+    junction or other reparse point (osfs.is_link on each entry's own lstat), is never descended into, which
+    `Path.rglob` does for a junction. With `links` each link found (file or folder) is listed too, for the caller to
+    refuse; otherwise it is left out. A folder that cannot be read gives nothing."""
+    found, pending = [], [folder]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as listing:
+                entries = list(listing)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if osfs.is_link(info):
+                if links:
+                    found.append(Path(entry.path))
+            elif stat.S_ISDIR(info.st_mode):
+                pending.append(Path(entry.path))
+            elif stat.S_ISREG(info.st_mode):
+                found.append(Path(entry.path))
+    return sorted(found)
+
+
 def _tree(folder: Path, rel: str) -> list[tuple[str, Path]]:
+    """(path relative to the config folder, file) of each plain file below `folder`; links are left out."""
     found = []
-    for path in sorted(folder.rglob("*")) if folder.is_dir() else []:
+    for path in _walk(folder, links=False) if folder.is_dir() else []:
         parts = path.relative_to(folder).parts
-        if path.is_file() and not is_link(path) and not SKIP_NAMES.intersection(parts):
+        if not SKIP_NAMES.intersection(parts):
             found.append((f"{rel}/{'/'.join(parts)}", path))
     return found
 
@@ -369,7 +397,9 @@ def backups(target: Path) -> list[Path]:
 
 
 def _files(folder: Path) -> list[Path]:
-    return sorted(p for p in folder.rglob("*") if p.is_file())
+    """The files of a backup, and any link in it (a file link, or a linked or junctioned folder, never descended),
+    which `restore` refuses."""
+    return _walk(folder, links=True)
 
 
 def list_backups(target: Path, out=print) -> int:
@@ -396,9 +426,11 @@ def restore(target: Path, name: str, dry: bool = False, out=print) -> int:
         raise InstallError(f"not a toolkit backup of {root}: {name} (see --list-backups)")
     saved: Path | None = None
     restored: list[str] = []
-    for path in _files(folder):
+    files = _files(folder)
+    for path in files:  # all checked first: a refused backup restores nothing
         if is_link(path):
             raise InstallError(f"refusing symlink in backup: {path}")
+    for path in files:
         rel = path.relative_to(folder)
         dst = target / rel
         no_links(dst, target)

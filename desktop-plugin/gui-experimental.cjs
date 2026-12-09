@@ -10353,7 +10353,7 @@ var AGENTGRAPH_ASSETS = (function () {
         rows.push(line + (used < idle.length ? (used ? ' · ' : '') + '+' + (idle.length - used) + ' more' : ''));
       }
       rows.push(...asciiFlow(graph));
-      return rows.join('\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
+      return rows.join('\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '');
     }
     function copyLegacy(value) {
       const holder = document.activeElement, box = document.createElement('textarea');

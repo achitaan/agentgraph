@@ -1377,6 +1377,34 @@ class SideChat(unittest.TestCase):
         plain.close()
         self.assertEqual(plain.view()["text"], "fine")
 
+    def test_close_stops_model_one_starts_no_fallback_and_joins_the_thread(self):
+        started, stopped, release, procs = threading.Event(), [], threading.Event(), []
+        first, second = object(), object()
+
+        def ask(question, main, on_proc=None, cancelled=None):
+            for proc in (first, second):  # as sidechat.ask: the fallback model only when not cancelled
+                if cancelled():
+                    raise RuntimeError("the side chat was stopped; the other model was not tried")
+                procs.append(proc)
+                on_proc(proc)
+                started.set()
+                release.wait(5)  # runs until it is stopped, then fails
+                on_proc(None)
+            return "never"
+
+        def stop(target):
+            stopped.append(target)
+            release.set()
+
+        side = cli._SideChat(ask, stop=stop)
+        side.request("agent oracle", "q", "ses_root")
+        self.assertTrue(started.wait(5))
+        side.close()
+        self.assertFalse(side.thread.is_alive())  # joined by close
+        self.assertEqual((procs, stopped), ([first], [first]))  # model two never started
+        self.assertIn("other model was not tried", side.view()["text"])
+        self.assertTrue(side.closed())
+
     def test_the_live_loop_closes_the_side_chat_however_it_ends(self):
         closed = []
         real = cli._SideChat
@@ -1422,6 +1450,11 @@ class SideChat(unittest.TestCase):
         self.assertFalse(cli._ask_about(cli._SideChat(), empty, ViewState(focus="graph"), None, False))
 
 
+def fwd(text):
+    """`text` with forward slashes for its backslashes (a Windows path written the other way)."""
+    return text.replace("\\", "/")
+
+
 class PathScrubbing(unittest.TestCase):
     def test_windows_profile_paths_with_spaces_are_shortened_whole(self):
         for text, expected in (
@@ -1431,16 +1464,35 @@ class PathScrubbing(unittest.TestCase):
                 ("\\Users\\Mary Ann Lee\\Documents\\a.md", "\u2026"),
                 ("D:/work/proj/x and /srv/build/secret/project", "\u2026 and \u2026"),
                 ("\\\\server\\share\\dir\\f", "\u2026"),
-                ("see ~/x/y", "see \u2026")):
+                ("see ~/x/y", "see \u2026"),
+                (fwd("C:\\Users\\Jane Doe\\AppData\\Local\\x.txt is locked"), "\u2026 is locked"),  # forward slashes too
+                ("C:\\Users\\O'Brien\\AppData\\x.txt is locked", "\u2026 is locked"),  # an apostrophe in a name
+                ("'C:\\Users\\O'Brien\\x' denied", "'\u2026' denied"),  # the closing quote is not the name's
+                ("in C:\\Users\\Mary Ann Lee", "in \u2026"),  # a three-word profile name ending the path
+                (fwd("in C:\\Users\\Mary Ann Lee."), "in \u2026"),
+                ("in C:\\Users\\Jane said so", "in \u2026 said so")):  # a lower-case word after it is prose
             with self.subTest(text=text):
                 self.assertEqual(cli._PATHS.sub("\u2026", text), expected)
 
     def test_urls_prose_and_a_name_after_the_path_are_left(self):
         for text in ("open https://example.com/a/b/c now", "and/or this/that", "C:\\Users is the folder",
-                     "a relative/path/here"):
+                     "a relative/path/here", "see http://example.com" + fwd("\\Users\\Jane Doe\\x and/or more"),
+                     "file://host/share/a b/c", "it's a/b test"):
             with self.subTest(text=text):
                 self.assertEqual(cli._PATHS.sub("\u2026", text), text)
         self.assertEqual(cli._PATHS.sub("\u2026", "C:\\Users\\Jane\\x.txt is gone"), "\u2026 is gone")
+        self.assertEqual(cli._PATHS.sub("\u2026", "/usr/lib and then/more"), "\u2026 and then/more")  # POSIX: no spaces
+
+    def test_adversarial_text_takes_linear_time(self):
+        shapes = ("C:\\" + "a " * 40000, " \\a" * 30000, fwd("C:\\Users\\") + "Ab " * 40000,
+                  "C:\\Users\\" + "x'" * 40000,
+                  "/" + "a/" * 40000 + " ", " C:" * 40000, "C:\\" + "a b" * 30000 + "'", "x " * 40000 + "\\",
+                  " C:\\a" + " b" * 40000, "C:\\Users\\" + "Ab " * 40000 + "\\x")
+        for text in shapes:
+            with self.subTest(shape=text[:12]):
+                started = time.perf_counter()
+                cli._PATHS.sub("\u2026", text)
+                self.assertLess(time.perf_counter() - started, 1.0)  # about 0.03 s; a quadratic match takes minutes
 
 
 class Telemetry(unittest.TestCase):

@@ -225,6 +225,43 @@ class JunctionTests(unittest.TestCase):
             self.assertTrue(installer.is_link(target / "agents"))
             self.assertFalse(installer.is_link(target / "missing"))
 
+    def junction_lstat(self, *junctions):
+        real, linked = os.lstat, {str(path) for path in junctions}
+
+        def lstat(path, *args, **kw):
+            info = real(path, *args, **kw)
+            return reparse_stat(info) if os.fspath(path) in linked else info
+
+        return mock.patch.object(installer.os, "lstat", side_effect=lstat)
+
+    def test_installer_never_copies_a_file_from_inside_a_junctioned_source_folder(self):
+        skill = self.dir / "kit" / "skills" / "demo"
+        (skill / "deep" / "inside").mkdir(parents=True)
+        (skill / "SKILL.md").write_text("plain\n")
+        (skill / "deep" / "inside" / "elsewhere.md").write_text("behind a junction\n")
+        names = lambda: [rel for rel, _ in installer._tree(skill, "skills/demo")]  # noqa: E731
+        self.assertEqual(names(), ["skills/demo/SKILL.md", "skills/demo/deep/inside/elsewhere.md"])
+        for folder in ("deep", "inside"):  # the junction first below the skill, then one level deeper
+            with self.subTest(junction=folder), self.scandir_with({folder: MOUNT_POINT}):
+                self.assertEqual(names(), ["skills/demo/SKILL.md"])
+        with self.scandir_with({"deep": CLOUD}):  # a cloud-files placeholder is no link
+            self.assertEqual(len(names()), 2)
+
+    def test_restore_refuses_a_backup_with_a_junction_in_it(self):
+        target = self.dir / "config"
+        backup = target / "backups" / "2026-01-01-000000-pre-toolkit.abc"
+        (backup / "skills" / "nested").mkdir(parents=True)
+        (backup / "AGENTS.md").write_text("mine\n")
+        (backup / "skills" / "nested" / "x.md").write_text("behind a junction\n")
+        self.assertEqual(installer._files(backup), [backup / "AGENTS.md", backup / "skills" / "nested" / "x.md"])
+        junction = backup / "skills" / "nested"
+        with self.scandir_with({"nested": MOUNT_POINT}), self.junction_lstat(junction):
+            self.assertEqual(installer._files(backup), [backup / "AGENTS.md", junction])  # listed, never descended
+            with self.assertRaisesRegex(installer.InstallError, "refusing symlink in backup"):
+                installer.restore(target, backup.name, out=lambda line: None)
+        self.assertFalse((target / "skills").exists())  # nothing from behind it was written
+        self.assertFalse((target / "AGENTS.md").exists())  # nor anything else: a refused backup restores nothing
+
 
 if __name__ == "__main__":
     unittest.main()

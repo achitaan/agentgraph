@@ -445,10 +445,14 @@ class RunTests(Case):
         self.assertEqual(seen[1:], [None])  # and the caller is told it is done
         self.assertFalse(sidechat.is_busy(self.project))
 
-    def test_the_live_view_closing_stops_the_host_in_flight(self):
+    def test_the_live_view_closing_stops_the_host_and_never_starts_the_fallback(self):
         import agentgraph.__main__ as viewer
-        self.plan([{"text": "never", "sleep": 30, "session": SIDE}])
-        side = viewer._SideChat(lambda question, main, on_proc=None: self.ask(question, on_proc=on_proc)["answer"])
+        self.plan([{"text": "never", "sleep": 30, "session": SIDE}, {"text": "from haiku"}])
+
+        def ask(question, main, on_proc=None, cancelled=None):
+            return self.ask(question, on_proc=on_proc, cancelled=cancelled)["answer"]
+
+        side = viewer._SideChat(ask)
         side.request("agent oracle", "where are we?", MAIN)
         pid_file = self.bin / "slept.pid"
         deadline = time.time() + 20
@@ -456,13 +460,21 @@ class RunTests(Case):
             time.sleep(0.05)
         pid = int(pid_file.read_text())
         started = time.time()
-        side.close()  # q in the live view
-        side.thread.join(15)
+        side.close()  # q in the live view: the first model is stopped and the thread joined
         self.assertFalse(side.thread.is_alive())
-        self.assertLess(time.time() - started, 15)
+        self.assertLess(time.time() - started, 10)
         time.sleep(0.2)
         self.assertFalse(osproc.is_alive(pid))
+        calls = self.calls()
+        self.assertEqual([call["args"][call["args"].index("--model") + 1] for call in calls], [sidechat.MODELS[0]])
         self.assertEqual(side.view()["status"], "error")
+        self.assertIn("stopped", side.view()["text"])
+        self.assertFalse(sidechat.is_busy(self.project))
+
+    def test_a_cancelled_question_starts_no_model_at_all(self):
+        with self.assertRaisesRegex(sidechat.SidechatCancelled, "stopped"):
+            self.ask(cancelled=lambda: True)
+        self.assertEqual(self.calls(), [])
         self.assertFalse(sidechat.is_busy(self.project))
 
     def test_a_failure_falls_back_once_to_the_other_model(self):

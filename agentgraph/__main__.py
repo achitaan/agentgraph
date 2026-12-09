@@ -72,16 +72,26 @@ DIFFS_KEPT = 32            # artifact diffs the telemetry keeps
 ACTIVITY_SECONDS = 2.0     # the busy sessions' tool calls (SQLite) are read at most this often
 DIFF_RETRY_SECONDS = 5.0   # a diff that could not be read is tried again after this long
 # Absolute or ~ paths in a message, shortened to … wherever they are shown. A path starts a word (so a URL's host and
-# path, `https://host/a/b`, are left whole); a separator is "/", "\\" or the "\\\\" of a repr. A backslash folder may
-# have single spaces in its name when another backslash follows (`C:\\Users\\First Last\\AppData\\...`), and the folder
-# right after `\\Users\\` may end the path with one space in it, so a Windows profile name is never left half shown.
-_NAME = r"[^\s'\"\\/]+"
+# path, `https://host/a/b`, and prose such as `and/or this/that` are left whole). A Windows path (a drive, or a
+# backslash first; "/" or "\", or the "\\" of a repr, between its parts) may have spaces in a folder name when the
+# same separator follows (`C:\Users\First Last\AppData\...`, or the same with "/"), and the folder after `Users` may
+# end the path with up to three more capitalised words (`in C:\Users\Mary Ann Lee`), so a profile name is never left
+# half shown. Its names take no character Windows forbids in one (`:` `*` `?` `<` `>` `|`). An apostrophe inside a name
+# is part of it (`O'Brien`). Every repeat is delimited by a character the one before cannot take, so the match is
+# linear in the text.
+_WORD = r"[^\s'\"\\/]+(?:'[^\s'\"\\/]+)*"
+_WIN_WORD = r"[^\s'\"\\/:*?<>|]+(?:'[^\s'\"\\/:*?<>|]+)*"
+_SEP = r"(?:\\{1,2}|/)"
+_AFTER_USERS = r"(?:(?<=[\\/:][Uu][Ss][Ee][Rr][Ss][\\/])|(?<=\\[Uu][Ss][Ee][Rr][Ss]\\\\))"
 _PATHS = re.compile(
-    r"(?<![^\s'\"`(\[{<=,;:])(?:(?:[A-Za-z]:)?(?:"
-    rf"\\{{1,2}}{_NAME}(?: {_NAME})*(?=\\)"                                       # a folder, spaces allowed
-    rf"|\\{{1,2}}(?:(?<=[Uu][Ss][Ee][Rr][Ss]\\)|(?<=[Uu][Ss][Ee][Rr][Ss]\\\\)){_NAME}(?: {_NAME})?"  # a profile name
-    rf"|(?:\\{{1,2}}|/){_NAME}"                                                     # any other part
-    r"){2,}[\\/]?|~[\\/][^\s'\"]*)")
+    r"(?<![^\s'\"`(\[{<=,;:])(?:"
+    rf"(?:[A-Za-z]:|(?=\\))(?:"                                                # a Windows path
+    rf"\\{{1,2}}{_WIN_WORD}(?: {_WIN_WORD})*(?=\\)|/{_WIN_WORD}(?: {_WIN_WORD})*(?=/)"  # a folder, spaces allowed
+    rf"|{_SEP}{_AFTER_USERS}{_WIN_WORD}(?: (?![a-z0-9]){_WIN_WORD}){{0,3}}"     # a profile name that ends the path
+    rf"|{_SEP}{_WIN_WORD}"                                                     # any other part
+    r"){2,}[\\/]?"
+    rf"|(?:/{_WORD}){{2,}}/?"                                                  # a POSIX path
+    r"|~[\\/][^\s'\"]*)")
 
 ENTER_SCREEN = "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J"  # alternate screen, hidden cursor, cleared
 LEAVE_SCREEN = "\x1b[0m\x1b[?25h\x1b[?1049l"        # plain style, cursor shown, main screen
@@ -494,15 +504,17 @@ class _Telemetry:
 
 SIDE_REPLY_CHARS = 2000   # the most of a side chat reply the drawer keeps
 SIDE_REPLY_LINES = 40     # and the most lines of it
+CLOSE_JOIN_SECONDS = 1.5  # how long quitting waits for a side chat question's thread to end
 DEMO_SIDE_HINT = ("the side chat is not asked in --demo (no model runs here); run agentgraph on live data and "
                   "press s on an agent or step of the 7 Graph tab")
 
 
-def _ask_sidechat(question: str, main: str, on_proc=None) -> str:
+def _ask_sidechat(question: str, main: str, on_proc=None, cancelled=None) -> str:
     """The real side chat (agentgraph.sidechat.ask) about the main session `main`, from the current folder.
-    `on_proc` is told of the host process while it runs (so `_SideChat.close` can stop it)."""
+    `on_proc` is told of the host process while it runs (so `_SideChat.close` can stop it); once `cancelled()` is
+    true no other host process (the fallback model) is started."""
     from . import sidechat
-    result = sidechat.ask(question, main=main, project=Path.cwd(), on_proc=on_proc)
+    result = sidechat.ask(question, main=main, project=Path.cwd(), on_proc=on_proc, cancelled=cancelled)
     return result.get("answer", "") if isinstance(result, dict) else str(result)
 
 
@@ -536,6 +548,7 @@ class _SideChat:
         self._clock = clock or time.time
         self._stop = stop or _stop_family
         self._tracks = _takes(self._ask, "on_proc")
+        self._cancels = _takes(self._ask, "cancelled")
         self._lock = threading.Lock()
         self._proc = None
         self._closed = False
@@ -559,12 +572,21 @@ class _SideChat:
 
     def close(self) -> None:
         """The view is quitting: stop a side chat run still in flight (and its children), so no paid model run is
-        left behind, and stop any the question would still start. Safe to call more than once."""
+        left behind, and start no other (the fallback model). Waits up to CLOSE_JOIN_SECONDS for the question's thread
+        to end. Safe to call more than once."""
         with self._lock:
             self._closed = True
             proc, self._proc = self._proc, None
         if proc is not None:
             self._halt(proc)
+        thread = self.thread
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(CLOSE_JOIN_SECONDS)
+
+    def closed(self) -> bool:
+        """Whether `close` was called: the `cancelled` predicate the side chat checks before it starts a model."""
+        with self._lock:
+            return self._closed
 
     def busy(self) -> bool:
         return isinstance(self.state, dict) and self.state.get("status") == "asking"
@@ -595,7 +617,10 @@ class _SideChat:
 
     def _run(self, target, question, main) -> None:
         try:
-            answer = self._ask(question, main, on_proc=self._track) if self._tracks else self._ask(question, main)
+            hooks = {"on_proc": self._track} if self._tracks else {}
+            if self._cancels:
+                hooks["cancelled"] = self.closed
+            answer = self._ask(question, main, **hooks)
             reply = _side_text(answer)
             self._set(target, "ready", reply or "(the side chat gave no answer)")
         except Exception as exc:  # noqa: BLE001 - said in the drawer, never raised into the frame loop

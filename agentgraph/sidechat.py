@@ -119,6 +119,10 @@ class SidechatError(skillset.SkillsetError):
     """A refused request; the message says why and nothing was changed."""
 
 
+class SidechatCancelled(SidechatError):
+    """The caller stopped the question (`cancelled()` said so, the live view quit): no further model is tried."""
+
+
 def windows_binary(*, which=None, environ=None, isfile=None) -> str | None:
     """Where the OpenCode CLI is on Windows: the one on PATH (`opencode.exe`, or the `opencode.cmd` shim npm makes, found through
     PATHEXT), else the usual install places under the user's profile; None when none is there. Used only when OPENCODE_CLI is not set."""
@@ -805,11 +809,12 @@ def _snapshot(project, main, db_path, config_dir, session_graph_dir):
 
 def ask(question, *, main, project=None, db_path=None, config_dir=None, session_graph_dir=sources.ORCHESTRATION_GRAPH_DIR,
         model: str | None = None, timeout: float = TIMEOUT, full: bool = False, executable: str | None = None,
-        on_proc=None) -> dict:
+        on_proc=None, cancelled=None) -> dict:
     """Ask the side chat one question about the main session `main`. Returns {answer, session, model, fallback, route,
     brief: {chars, full, task, sections: {name: chars}, files}, cost, tokens, tools, seconds}. Refused
     (SidechatError) for a bad question or session, a second question at the same time, a timeout, or a failed run.
-    `on_proc` is told of each host process as it starts and ends (`_run`)."""
+    `on_proc` is told of each host process as it starts and ends (`_run`); once `cancelled()` is true no host process
+    is started, not even the fallback model's after the first was stopped (SidechatCancelled)."""
     question = clean_question(question)
     project = Path(project) if project is not None else Path.cwd()
     db_path = Path(db_path) if db_path is not None else sources.DB_PATH
@@ -833,6 +838,9 @@ def ask(question, *, main, project=None, db_path=None, config_dir=None, session_
         total_cost, tokens, attempt, last = 0.0, {}, 0, None
         deadline = time.monotonic() + timeout
         for index, chosen in enumerate(models):
+            if cancelled is not None and cancelled():
+                raise SidechatCancelled("the side chat was stopped"
+                                        + ("; the other model was not tried" if index else ""))
             cmd = command(model=chosen, side=side, title=title, tree=tree, executable=executable, route=route)
             left = deadline - time.monotonic()
             if left <= 0:
