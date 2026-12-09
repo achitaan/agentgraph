@@ -59,6 +59,14 @@
     const share = Math.min(1, context / limit), summaries = Math.max(0, Math.floor(Number(wear.summaries) || 0));
     return { wear, context, limit, share, summaries, step: share >= 0.85 ? 'high' : share >= 0.6 ? 'mid' : 'low', toNext: positive(wear.compact_at) > 0 };
   }
+  // The orchestrator's quiet outer arc: how full its context is against the ceiling the host asks or forces a summary at.
+  function contextArcOf(root) {
+    const info = wearOf(root); if (!info) return null;
+    const positive = value => (value != null && Number(value) > 0 ? Number(value) : 0), ask = positive(info.wear.ask_at), hard = positive(info.wear.hard_at), ceiling = hard || ask;
+    if (!ceiling) return null;
+    return { share: Math.min(1, info.context / ceiling), level: hard && info.context >= hard * .9 ? 'hard' : ask && info.context >= ask * .85 ? 'ask' : 'ok', context: info.context, ceiling };
+  }
+  function contextRing() { const ring = svg('g', { class: 'ag-hub-context', 'aria-hidden': 'true', transform: 'rotate(-90)' }); ring.append(svg('circle', { class: 'ag-ctx-track' }), svg('circle', { class: 'ag-ctx-fill' })); return ring; }
   function plural(count, one, many) { return count + ' ' + (count === 1 ? one : many); }
   function wearTip(info) {
     const wear = info.wear, turns = Math.max(0, Math.floor(Number(wear.turns) || 0));
@@ -2425,7 +2433,7 @@
         if (!node) {
           node = svg('g', { class: 'ag-agent', 'data-agent': agent.name, role: 'button', tabindex: 0 });
           node.style.setProperty('--ag-order', String(nodes.size)); node.style.setProperty('--ag-phase', (-(nodes.size * 1.37) % 7).toFixed(2) + 's');
-          node.append(svg('circle', { class: 'ag-ping' }), svg('circle', { class: 'ag-halo' }), svg('circle', { class: 'ag-quiet-ring' }), svg('circle', { class: 'ag-hub-wake' }), svg('circle', { class: 'ag-hub-orbit' }), svg('circle', { class: 'ag-core' }), svg('circle', { class: 'ag-hub-progress', transform: 'rotate(-90)' }), svg('circle', { class: 'ag-spark' }));
+          node.append(svg('circle', { class: 'ag-ping' }), svg('circle', { class: 'ag-halo' }), svg('circle', { class: 'ag-quiet-ring' }), svg('circle', { class: 'ag-hub-wake' }), svg('circle', { class: 'ag-hub-orbit' }), contextRing(), svg('circle', { class: 'ag-core' }), svg('circle', { class: 'ag-hub-progress', transform: 'rotate(-90)' }), svg('circle', { class: 'ag-spark' }));
           node.append(svg('text', { class: 'ag-agent-name', 'text-anchor': 'middle' }));
           // What the agent has spent, dim, on the line of its name (drawn only above one cent, and not for the orchestrator).
           node.append(svg('text', { class: 'ag-agent-cost', 'text-anchor': 'start', 'aria-hidden': 'true' }));
@@ -2523,6 +2531,14 @@
         const arc = node.querySelector('.ag-hub-progress'), around = 2 * Math.PI * (p.r - 6);
         arc.setAttribute('r', p.r - 6); arc.setAttribute('stroke-dasharray', (around * share) + ' ' + around);
         arc.dataset.shown = String(isHub && share > 0);
+        const ctxArc = isHub ? contextArcOf(snapshot.root) : null, ctxRing = node.querySelector('.ag-hub-context');
+        ctxRing.dataset.shown = String(!!ctxArc);
+        if (ctxArc) {
+          const reachCtx = p.r + 34, aroundCtx = 2 * Math.PI * reachCtx;
+          ctxRing.querySelectorAll('circle').forEach(ring => ring.setAttribute('r', reachCtx));
+          ctxRing.querySelector('.ag-ctx-fill').setAttribute('stroke-dasharray', (aroundCtx * ctxArc.share).toFixed(2) + ' ' + aroundCtx.toFixed(2));
+          ctxRing.dataset.level = ctxArc.level; node.dataset.contextShare = ctxArc.share.toFixed(3);
+        } else delete node.dataset.contextShare;
         p.labelUp = !!p.parent && p.dy < -1;
         node.querySelector('.ag-agent-name').setAttribute('y', p.labelUp ? -p.r - 8 : p.r + 20);
         const badge = node.querySelector('.ag-busy-count'), corner = (p.r + 10) * Math.SQRT1_2;
@@ -4232,7 +4248,7 @@
     const modeAction = action('mode'), filesAction = action('files');
     const SETUP_NAME = /^[a-z0-9][a-z0-9-]{0,79}$/, LIMIT_TEXT = /^\$?\s*(\d{1,7}(?:\.\d{1,2})?)$/;
     const PRESET_APPLIES = 'It applies at the next start of OpenCode; a session already open keeps its models.';
-    let setupAsking = '', setupWhere = '', setupLine = null, setupUndo = null, setupBusy = new Set(), setupDraft = '', limitDraft = '', presetDraft = '', setupRefocus = null;
+    let setupAsking = '', setupWhere = '', setupLine = null, setupUndo = null, setupBusy = new Set(), setupDraft = '', limitDraft = '', limitOpen = false, presetPick = '', presetDraft = '', setupRefocus = null;
     // The new-preset form, the model boxes and the drawer's open agent.
     let presetForm = null, modelCustom = '', modelDraft = '', modelOpen = '', modelCardOpen = '';
     // The council's seats: the add-seat form (open, the model picked, a custom model and its draft, the angle) and the seat asked about removing.
@@ -4317,13 +4333,20 @@
       const line = el('p', 'ag-limit-line'); line.dataset.limit = found.state;
       line.textContent = found.state === 'none' ? 'No limit' : cost(found.spent) + ' / ' + dollars(found.limit) + (found.state === 'over' ? ' · over' : found.state === 'at' ? ' · at limit' : found.state === 'warn' ? ' · past ' + dollars(Number(figures.warn)) : '');
       if (found.state !== 'none') line.title = 'Nothing is stopped at the limit; it only marks the total.';
-      block.append(line);
+      // One row: the name, the figure and the Edit toggle; the bar is a thin line under it.
+      const head = el('div', 'ag-limit-head'); head.append(block.querySelector('h3'), line);
+      if (spendAction) {
+        const edit = setupButton('Edit', { limitEdit: '' }, () => { limitOpen = !limitOpen; forceDetail(); detailScroll.querySelector('[data-limit-edit]')?.focus({ preventScroll: true }); }, 'ag-text-button ag-limit-edit');
+        edit.setAttribute('aria-expanded', String(limitOpen)); edit.setAttribute('aria-label', 'Edit the spend limit'); head.append(edit);
+      }
+      block.append(head);
       if (found.state !== 'none') { const bar = el('span', 'ag-limit-bar'), fill = el('i'); bar.dataset.limit = found.state; fill.style.width = (found.share * 100).toFixed(1) + '%'; bar.append(fill); block.append(bar); }
       // The rate (over the last 30 minutes) and the chat-against-workers split, on one short muted line.
       const facts = el('p', 'ag-wear-fact ag-spend-facts');
       if (figures.rate != null && Number.isFinite(Number(figures.rate))) { const rate = el('span', '', cost(figures.rate) + '/hr'); rate.dataset.spendRate = ''; rate.title = 'Spend rate over the last 30 minutes'; facts.append(rate, ' · '); }
       const split = el('span', '', 'chat ' + cost(figures.chat) + ' · workers ' + cost(figures.workers)); split.dataset.spendSplit = ''; facts.append(split); block.append(facts);
       if (!spendAction) return;
+      if (!limitOpen) { setupSaid(block, 'limit'); return; }
       const field = el('label', 'ag-field ag-limit-field'), box = el('input', 'ag-input'); box.type = 'text'; box.inputMode = 'decimal'; box.autocomplete = 'off'; box.maxLength = 12;
       box.dataset.setupField = 'limit'; box.dataset.saved = ''; box.value = limitDraft; box.placeholder = found.state === 'none' ? '50' : dollars(found.limit).slice(1);
       box.addEventListener('input', () => { limitDraft = box.value; });
@@ -4332,7 +4355,7 @@
         const match = LIMIT_TEXT.exec(box.value.trim()), amountNow = match ? Number(match[1]) : NaN;
         if (!(amountNow > 0)) { setupInvalid(box, 'limit', 'Give the limit as dollars, such as 50 or 7.50.'); return; }
         setupWrite(spendAction, { op: 'limit', limit: amountNow }, 'limit', reply => {
-          limitDraft = ''; const before = reply?.previous || {};
+          limitDraft = ''; limitOpen = false; const before = reply?.previous || {};
           setupLine = { kind: 'ok', text: reply?.changed === false ? 'The limit is already ' + dollars(amountNow) + '.' : 'The limit is ' + dollars(amountNow) + '.' };
           setupUndo = reply?.changed === false ? setupUndo : { kind: 'limit', what: 'The limit changed.', fn: () => spendAction, request: before.limit != null ? { op: 'limit', limit: before.limit, warn: before.warn } : { op: 'off' }, undone: () => before.limit != null ? 'The limit is back to ' + dollars(before.limit) + '.' : 'The limit is removed.' };
         });
@@ -4341,7 +4364,7 @@
       const actions = el('div', 'ag-form-actions'), buttons = el('div', 'ag-form-buttons');
       buttons.append(setupButton(found.state === 'none' ? 'Set limit' : 'Change', { setupLimit: 'set' }, set, 'ag-form-submit'));
       if (found.state !== 'none') buttons.append(setupButton('Remove limit', { setupLimit: 'off' }, () => setupWrite(spendAction, { op: 'off' }, 'limit', reply => {
-        const before = reply?.previous || {};
+        const before = reply?.previous || {}; limitOpen = false;
         setupLine = { kind: 'ok', text: 'The limit is removed.' };
         setupUndo = before.limit != null ? { kind: 'limit', what: 'The limit was removed.', fn: () => spendAction, request: { op: 'limit', limit: before.limit, warn: before.warn }, undone: () => 'The limit is back at ' + dollars(before.limit) + '.' } : null;
       })));
@@ -4592,48 +4615,58 @@
       const setup = setupOf(); if (!setup) return;
       const block = runSection('Preset', 'preset'), active = typeof setup.preset === 'string' ? setup.preset : '';
       const names = (Array.isArray(setup.presets) ? setup.presets : []).filter(name => typeof name === 'string' && name).slice(0, LIST_LIMIT);
-      const head = el('p', 'ag-setup-active', active ? 'Active: ' + active : 'No preset is set'); head.dataset.setupActive = active; block.append(head);
       const override = setup.override === 'env' ? 'the environment variable OH_MY_OPENCODE_SLIM_PRESET' : setup.override === 'project' ? 'a project config (.opencode/oh-my-opencode-slim)' : '';
-      if (override) { const said = el('p', 'ag-wear-fact ag-setup-override', 'Set by ' + override + '; it overrides the preset, so switching here would change nothing.'); said.dataset.setupOverride = setup.override; block.append(said); }
-      const list = el('ul', 'ag-setup-list ag-preset-list'); block.append(list);
       const editable = !!setupAction && !override;
-      names.forEach(name => {
-        const row = el('li', 'ag-setup-row ag-preset-row'); row.dataset.preset = name; row.dataset.active = String(name === active);
-        row.append(el('span', 'ag-setup-name', name));
-        if (name === active) { const tag = el('span', 'ag-setup-tag', 'active'); row.append(tag); row.setAttribute('aria-current', 'true'); }
-        else if (editable) {
-          const buttons = el('span', 'ag-form-buttons ag-pill-group');
-          if (setupAsking === 'preset:' + name) {
-            row.dataset.asking = 'true';
-            row.append(el('span', 'ag-setup-ask', 'Use ' + name + '? ' + PRESET_APPLIES));
-            buttons.append(setupButton('Use', { setupConfirm: 'preset', setupName: name }, () => setupWrite(setupAction, { op: 'preset-switch', name }, 'preset', reply => {
-              setupLine = { kind: 'ok', text: 'Switched to ' + name + '. ' + PRESET_APPLIES };
-              setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'preset', what: 'The preset changed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => 'The preset is back to ' + (active || 'what it was') + '. ' + PRESET_APPLIES } : null;
-            }), 'ag-pill-btn ag-pill-primary'), setupButton('Cancel', { setupCancel: '' }, setupCancel, 'ag-pill-btn'));
-          } else if (setupAsking === 'premove:' + name) {
-            row.dataset.asking = 'true';
-            row.append(el('span', 'ag-setup-ask', 'Remove the preset ' + name + '? Undo puts it back.'));
-            buttons.append(setupButton('Remove', { setupConfirm: 'preset-remove', setupName: name }, () => setupWrite(setupAction, { op: 'preset-remove', name }, 'preset', reply => {
-              setupLine = { kind: 'ok', text: 'Removed the preset ' + name + '.' };
-              setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'preset-remove', what: name + ' was removed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => 'The preset ' + name + ' is back.' } : null;
-            }), 'ag-pill-btn ag-pill-danger'), setupButton('Cancel', { setupCancel: '' }, setupCancel, 'ag-pill-btn'));
-          } else {
-            buttons.append(setupButton('Use', { setupUse: name }, () => { if (!setupBusy.size) setupOpenAsk('preset:' + name); }, 'ag-pill-btn'));
-            if (names.length > 1) buttons.append(setupButton('Remove', { presetRemove: name }, () => { if (!setupBusy.size) setupOpenAsk('premove:' + name); }, 'ag-pill-btn ag-pill-quiet'));
-          }
-          row.append(buttons);
-        }
-        list.append(row);
+      // One row: the name, a dropdown of the presets (the active one shown) and + New.
+      if (!names.includes(presetPick) || presetPick === active || !editable) presetPick = '';
+      const head = el('div', 'ag-preset-head'), select = el('select', 'ag-preset-select');
+      select.dataset.presetSelect = ''; select.dataset.setupActive = active; select.setAttribute('aria-label', 'Preset');
+      if (!active) { const none = el('option', '', 'No preset is set'); none.value = ''; select.append(none); }
+      names.forEach(name => { const item = el('option', '', name === active ? name + ' (active)' : name); item.value = name; select.append(item); });
+      if (!names.length) { const none = el('option', '', 'No presets'); none.value = ''; select.append(none); }
+      select.value = presetPick || active; select.disabled = !editable || names.length < 2;
+      select.addEventListener('change', () => {
+        if (setupBusy.size) { select.value = presetPick || active; return; }
+        presetPick = select.value === active ? '' : select.value; setupAsking = ''; setupLine = null; forceDetail();
+        detailScroll.querySelector('[data-preset-select]')?.focus({ preventScroll: true });
       });
+      head.append(block.querySelector('h3'), select);
+      if (editable && names.length && !presetForm) head.append(setupButton('+ New', { presetNew: '' }, () => {
+        if (setupBusy.size) return;
+        presetForm = { base: '', defaultModel: '', models: {} }; setupAsking = ''; presetPick = ''; setupLine = null; forceDetail();
+        detailScroll.querySelector('[data-preset-field]')?.focus({ preventScroll: true });
+      }, 'ag-pill-btn ag-pill-add'));
+      block.append(head);
+      if (override) { const said = el('p', 'ag-wear-fact ag-setup-override', 'Set by ' + override + '; it overrides the preset, so switching here would change nothing.'); said.dataset.setupOverride = setup.override; block.append(said); }
       if (!names.length) block.append(el('p', 'ag-run-empty', 'No presets'));
-      if (editable && names.length) {
-        if (!presetForm) block.append(setupButton('+ New preset', { presetNew: '' }, () => {
-          if (setupBusy.size) return;
-          presetForm = { base: '', defaultModel: '', models: {} }; setupAsking = ''; setupLine = null; forceDetail();
-          detailScroll.querySelector('[data-preset-field]')?.focus({ preventScroll: true });
-        }, 'ag-pill-btn ag-pill-add'));
-        else block.append(presetFormBlock(names, active));
+      // A different preset is picked: Use and Remove for it, each asking once, on one line under the row.
+      if (presetPick) {
+        const name = presetPick, row = el('div', 'ag-preset-pick'), buttons = el('span', 'ag-form-buttons ag-pill-group');
+        row.dataset.preset = name;
+        if (setupAsking === 'preset:' + name) {
+          row.dataset.asking = 'true';
+          row.append(el('span', 'ag-setup-ask', 'Use ' + name + '? ' + PRESET_APPLIES));
+          buttons.append(setupButton('Use', { setupConfirm: 'preset', setupName: name }, () => setupWrite(setupAction, { op: 'preset-switch', name }, 'preset', reply => {
+            presetPick = '';
+            setupLine = { kind: 'ok', text: 'Switched to ' + name + '. ' + PRESET_APPLIES };
+            setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'preset', what: 'The preset changed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => 'The preset is back to ' + (active || 'what it was') + '. ' + PRESET_APPLIES } : null;
+          }), 'ag-pill-btn ag-pill-primary'), setupButton('Cancel', { setupCancel: '' }, setupCancel, 'ag-pill-btn'));
+        } else if (setupAsking === 'premove:' + name) {
+          row.dataset.asking = 'true';
+          row.append(el('span', 'ag-setup-ask', 'Remove the preset ' + name + '? Undo puts it back.'));
+          buttons.append(setupButton('Remove', { setupConfirm: 'preset-remove', setupName: name }, () => setupWrite(setupAction, { op: 'preset-remove', name }, 'preset', reply => {
+            presetPick = '';
+            setupLine = { kind: 'ok', text: 'Removed the preset ' + name + '.' };
+            setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'preset-remove', what: name + ' was removed.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => 'The preset ' + name + ' is back.' } : null;
+          }), 'ag-pill-btn ag-pill-danger'), setupButton('Cancel', { setupCancel: '' }, setupCancel, 'ag-pill-btn'));
+        } else {
+          row.append(el('span', 'ag-setup-name', name));
+          buttons.append(setupButton('Use', { setupUse: name }, () => { if (!setupBusy.size) setupOpenAsk('preset:' + name); }, 'ag-pill-btn'));
+          if (names.length > 1) buttons.append(setupButton('Remove', { presetRemove: name }, () => { if (!setupBusy.size) setupOpenAsk('premove:' + name); }, 'ag-pill-btn ag-pill-quiet'));
+        }
+        row.append(buttons); block.append(row);
       }
+      if (editable && names.length && presetForm) block.append(presetFormBlock(names, active));
       setupSaid(block, 'preset');
     }
     // + New preset: build one here. A name; where it starts (From scratch: the active preset's agents, roles and prompts,
@@ -4706,7 +4739,7 @@
         setupWrite(setupAction, request, 'preset', reply => {
           presetDraft = ''; presetForm = null;
           const how = [defaultModel ? 'every agent on ' + (shortModelLabel(defaultModel) || defaultModel) : '', changed ? changed + (changed === 1 ? ' agent model' : ' agent models') + ' set' : ''].filter(Boolean).join(', ');
-          setupLine = { kind: 'ok', text: 'Created ' + name + (base ? ', a copy of ' + base : ' from scratch') + (how ? ' (' + how + ')' : '') + '. Use it from the list to make it the active one.' };
+          setupLine = { kind: 'ok', text: 'Created ' + name + (base ? ', a copy of ' + base : ' from scratch') + (how ? ' (' + how + ')' : '') + '. Pick it in the Preset menu to make it the active one.' };
           setupUndo = typeof reply?.record === 'string' && reply.record ? { kind: 'preset-add', what: name + ' was created.', fn: () => setupAction, request: { op: 'preset-restore', record: reply.record }, undone: () => 'The preset ' + name + ' is removed again.' } : null;
         });
       };
@@ -6755,6 +6788,17 @@
           row.append(el('span', 'ag-meter-label', label), bar, el('span', 'ag-meter-count', count + '/' + limit)); meters.append(row);
         });
         if (meters.childNodes.length) health.append(meters);
+        // Which host ran the sessions: one bar of two segments, OpenCode and Claude Code (counts only).
+        const hostCounts = harvest && harvest.hosts && typeof harvest.hosts === 'object' ? { opencode: countOf(harvest.hosts.opencode), claude: countOf(harvest.hosts.claude) } : null;
+        if (hostCounts && hostCounts.opencode + hostCounts.claude > 0) {
+          const total = hostCounts.opencode + hostCounts.claude, box = el('div', 'ag-hosts'), bar = el('span', 'ag-hosts-bar'), key = el('div', 'ag-hosts-key');
+          box.dataset.hosts = ''; bar.setAttribute('role', 'img'); bar.setAttribute('aria-label', 'OpenCode ' + hostCounts.opencode + ', Claude ' + hostCounts.claude);
+          [['opencode', 'OpenCode'], ['claude', 'Claude']].forEach(([name, label]) => {
+            const part = el('i'); part.dataset.host = name; part.style.flex = hostCounts[name] ? hostCounts[name] + ' 1 0' : '0 0 0'; if (!hostCounts[name]) part.style.display = 'none'; bar.append(part);
+            const item = el('span'), dot = el('i'); dot.dataset.host = name; item.dataset.hostCount = name; item.append(dot, el('span', '', label + ' ' + hostCounts[name])); key.append(item);
+          });
+          box.append(bar, key); health.append(box);
+        }
         const beat = harvestReadout(), source = harvest && (harvest.source === 'plugin' || harvest.source === 'cli') ? harvest.source : '', age = harvest ? ageOfStamp(harvest.last_harvest, harvest.age_seconds) : null;
         const loopsNow = loopHealthOf(snapshot.graph);
         cells(health, [['Heartbeat', harvest ? [source, age === null ? '' : spanWords(age)].filter(Boolean).join(' · ') || beat.state : '—'], ['Loops', loopsNow.active + ' active' + (loopsNow.stalled || loopsNow.quiet ? ' · ' + (loopsNow.stalled + loopsNow.quiet) + ' stuck' : '')]]);
@@ -10492,7 +10536,7 @@
       // Writes sent before this are not heard (call()); what waited on them starts clean.
       busyFlows = 0; skillPending.clear(); flowsOut.clear(); replyRevs.clear(); writing.clear(); ownMoves.clear(); teamOverride.clear(); textSessions.clear(); agentTexts.clear(); skillDrafts.clear(); outputViews.clear(); diffViews.clear(); outputOpen = '';
       if (draft || failedDraft) { draft = null; failedDraft = null; drawDraft(); }
-      freshRoutes.clear(); flowErrors.clear(); flowHistory.length = 0; routeViews.clear(); teamLines.clear(); agentNotes.clear(); skillView = null; teamDraft = null; pickedMember = ''; pickedFlow = ''; formBusy = false; setupAsking = ''; setupWhere = ''; setupLine = null; setupUndo = null; setupBusy.clear(); setupDraft = ''; limitDraft = ''; presetForm = null; presetDraft = ''; modelCustom = ''; modelDraft = ''; modelOpen = ''; modelCardOpen = ''; filesReset(); trailStatus.textContent = ''; delete root.dataset.agTrail;
+      freshRoutes.clear(); flowErrors.clear(); flowHistory.length = 0; routeViews.clear(); teamLines.clear(); agentNotes.clear(); skillView = null; teamDraft = null; pickedMember = ''; pickedFlow = ''; formBusy = false; setupAsking = ''; setupWhere = ''; setupLine = null; setupUndo = null; setupBusy.clear(); setupDraft = ''; limitDraft = ''; limitOpen = false; presetPick = ''; presetForm = null; presetDraft = ''; modelCustom = ''; modelDraft = ''; modelOpen = ''; modelCardOpen = ''; filesReset(); trailStatus.textContent = ''; delete root.dataset.agTrail;
       selected = null; selectedOrigin = null; initialSelection = ''; highlightedStep = ''; detailSignature = '';
       teamChoice = null; activeTeam = 'main'; teamChoices = []; layoutSignature = ''; renderStamp = '';
       arrangement = root.clientWidth > 0 && root.clientWidth <= 650 ? 'compact' : 'wide';

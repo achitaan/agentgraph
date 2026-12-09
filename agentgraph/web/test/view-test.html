@@ -7649,12 +7649,19 @@
           const keys = target => { for (const [key, extra] of [...SWEEP_KEYS, ...listedKeys(target)]) if (target.isConnected) press(target, key, extra); };
           const detail = root.querySelector('.ag-detail'), toggle = root.querySelector('.ag-orbit-toggle');
           // With details open, the details' controls (the bar's would replace them); else the bar's.
-          const controls = [...root.querySelectorAll('button, input, textarea, select, summary, [tabindex]')].filter(item => item !== toggle && !item.closest('.ag-drawing') && shown(item) && (detail.hidden ? !item.closest('.ag-viewport') : detail.contains(item)));
+          // The details' Edit toggle and Preset dropdown draw them again, so they are used here, before the drive, which then meets
+          // the limit's box and Use and Remove of the picked preset as well; the toggle and the dropdown themselves are left out of the drive.
+          if (!detail.hidden) {
+            detail.querySelector('[data-limit-edit]')?.click();
+            const menu = detail.querySelector('[data-preset-select]');
+            if (menu && !menu.disabled) { menu.value = [...menu.options].find(option => option.value !== menu.value)?.value ?? menu.value; menu.dispatchEvent(new Event('change', { bubbles: true })); }
+          }
+          const collect = () => [...root.querySelectorAll('button, input, textarea, select, summary, [tabindex]')].filter(item => item !== toggle && !item.matches('[data-preset-select], [data-limit-edit]') && !item.closest('.ag-drawing') && shown(item) && (detail.hidden ? !item.closest('.ag-viewport') : detail.contains(item)));
           // Fields first, then the buttons that act here, then those that open something else, remove, or close.
           const rank = item => item.matches('input, textarea, select') ? 0 : item.matches('.ag-close') ? 4
             : /^(Delete|Remove this)/.test(item.getAttribute('aria-label') || item.textContent) ? 3
             : item.matches('summary, [data-beat-row], .ag-skill-open, .ag-family-link, .ag-flow-row, [data-output-open], [data-team-start], [data-skill-new], .ag-proposal-head') ? 2 : 1;
-          controls.sort((a, b) => rank(a) - rank(b));
+          const controls = collect(); controls.sort((a, b) => rank(a) - rank(b));
           for (const item of controls) {
             if (!shown(item)) continue;
             if (item.matches('input, textarea, select')) {
@@ -9368,8 +9375,18 @@
     const n10Detail = root => root.querySelector('.ag-detail');
     const n10Q = (root, selector) => n10Detail(root)?.querySelector(selector);
     const n10Open = async root => { root.querySelector('.ag-run-button').click(); await settled(); assert(n10Detail(root) && !n10Detail(root).hidden, 'the run details did not open'); };
-    const n10Click = async (root, selector) => { const item = n10Q(root, selector); assert(item, 'no ' + selector); item.click(); await settled(); };
-    const n10Type = (root, selector, value) => { const box = n10Q(root, selector); assert(box, 'no ' + selector); box.focus(); box.value = value; box.dispatchEvent(new Event('input', { bubbles: true })); return box; };
+    // The limit's editor opens on its Edit button, and a preset other than the active one is reached by picking it in the
+    // Preset dropdown: a control not drawn yet is reached the way a person reaches it, then used.
+    const n10Pick = (root, name) => { const select = n10Q(root, '[data-preset-select]'); assert(select && !select.disabled, 'no preset dropdown to pick ' + name); select.value = name; select.dispatchEvent(new Event('change', { bubbles: true })); };
+    const n10Reach = (root, selector) => {
+      if (n10Q(root, selector)) return;
+      const limit = /^\[data-setup-field="limit"\]|^\[data-setup-limit=/.test(selector), use = /^\[data-(?:setup-use|preset-remove)="([^"]+)"\]/.exec(selector);
+      if (limit) n10Q(root, '[data-limit-edit]')?.click(); else if (use) n10Pick(root, use[1]);
+    };
+    const uiPresets = root => [...(n10Q(root, '[data-preset-select]')?.options || [])].map(item => item.value);
+    const n10Active = root => n10Q(root, '[data-preset-select]')?.dataset.setupActive ?? '';
+    const n10Click = async (root, selector) => { n10Reach(root, selector); const item = n10Q(root, selector); assert(item, 'no ' + selector); item.click(); await settled(); };
+    const n10Type = (root, selector, value) => { n10Reach(root, selector); const box = n10Q(root, selector); assert(box, 'no ' + selector); box.focus(); box.value = value; box.dispatchEvent(new Event('input', { bubbles: true })); return box; };
     const n10Said = root => n10Q(root, '[data-setup-line]')?.textContent || '';
     const n10Mount = (data, run, options = {}) => { const fakes = options.fakes || setupFakes(data, options); return using(data, root => run(root, fakes), { actions: fakes.actions, ...(options.mount || {}) }); };
     const n10Danger = root => { const probe = document.createElement('span'); probe.className = 'ag-status-note'; probe.style.cssText = 'position:absolute;visibility:hidden'; root.querySelector('.agentgraph, .ag-viewport')?.append?.(probe); root.append(probe); const color = getComputedStyle(probe).color; probe.remove(); return color; };
@@ -9442,18 +9459,18 @@
       const data = setupFixture();
       await n10Mount(data, async (root, fakes) => {
         await n10Open(root);
-        assert(/Active: normal/.test(n10Q(root, '[data-setup-active]').textContent), 'the active preset is not named');
-        const rows = [...n10Detail(root).querySelectorAll('[data-preset]')];
-        assert(rows.map(r => r.dataset.preset).join() === 'normal,ultra-fast,fast' && rows.filter(r => r.dataset.active === 'true').map(r => r.dataset.preset).join() === 'normal' && !rows[0].querySelector('button'), 'the list: ' + rows.map(r => r.dataset.preset + r.dataset.active).join());
+        assert(n10Active(root) === 'normal', 'the active preset is not named');
+        const menu = n10Q(root, '[data-preset-select]');
+        assert(menu && uiPresets(root).join() === 'normal,ultra-fast,fast' && menu.value === 'normal' && /\(active\)/.test(menu.selectedOptions[0].textContent) && !n10Q(root, '[data-setup-use], [data-preset-remove]'), 'the dropdown: ' + uiPresets(root).join() + ' ' + menu?.value);
         await n10Click(root, '[data-setup-use="fast"]');
         assert(!fakes.calls.length && /applies at the next start/.test(n10Q(root, '[data-preset="fast"]').textContent), 'it did not ask first');
         await n10Click(root, '[data-setup-cancel]');
         assert(!fakes.calls.length && !n10Q(root, '[data-asking]'), 'cancel wrote or kept the question');
         await n10Click(root, '[data-setup-use="fast"]'); await n10Click(root, '[data-setup-confirm="preset"]');
         assert(JSON.stringify(fakes.calls) === JSON.stringify([{ api: 'setup', op: 'preset-switch', name: 'fast' }]), 'asked ' + JSON.stringify(fakes.calls));
-        assert(/Active: fast/.test(n10Q(root, '[data-setup-active]').textContent) && /next start/.test(n10Said(root)), 'not said: ' + n10Said(root));
+        assert(n10Active(root) === 'fast' && /next start/.test(n10Said(root)), 'not said: ' + n10Said(root));
         await n10Click(root, '[data-setup-undo]');
-        assert(fakes.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.calls[1].record) && /Active: normal/.test(n10Q(root, '[data-setup-active]').textContent), 'undo: ' + JSON.stringify(fakes.calls[1]));
+        assert(fakes.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.calls[1].record) && n10Active(root) === 'normal', 'undo: ' + JSON.stringify(fakes.calls[1]));
       }, { mount: { motion: 'none' } });
     });
 
@@ -9498,9 +9515,9 @@
         await n10Click(root, '[data-setup-cancel]'); assert(!fakes.calls.length, 'cancel wrote');
         await n10Click(root, '[data-setup-restore="cheap-week"]'); await n10Click(root, '[data-setup-confirm="restore"]');
         assert(JSON.stringify(fakes.calls) === JSON.stringify([{ api: 'setup', op: 'restore', name: 'cheap-week', expect: 'r-cheap' }]), 'asked ' + JSON.stringify(fakes.calls));
-        assert(/Active: fast/.test(n10Q(root, '[data-setup-active]').textContent) && /next start/.test(n10Said(root)), 'the restore is not said: ' + n10Said(root));
+        assert(n10Active(root) === 'fast' && /next start/.test(n10Said(root)), 'the restore is not said: ' + n10Said(root));
         await n10Click(root, '[data-setup-undo]');
-        assert(fakes.calls[1].op === 'undo' && /^undo-\d+\.json$/.test(fakes.calls[1].record) && /Active: normal/.test(n10Q(root, '[data-setup-active]').textContent), 'undo of restore: ' + JSON.stringify(fakes.calls[1]));
+        assert(fakes.calls[1].op === 'undo' && /^undo-\d+\.json$/.test(fakes.calls[1].record) && n10Active(root) === 'normal', 'undo of restore: ' + JSON.stringify(fakes.calls[1]));
         await n10Click(root, '[data-setup-remove="full-power"]');
         assert(fakes.calls.length === 2 && /Remove full-power/.test(n10Q(root, '[data-saved-setup="full-power"] .ag-setup-ask').textContent), 'remove did not ask first');
         await n10Click(root, '[data-setup-confirm="remove"]');
@@ -9517,7 +9534,7 @@
         const before = JSON.stringify(data);
         await n10Click(root, '[data-setup-use="fast"]'); await n10Click(root, '[data-setup-confirm="preset"]');
         assert(n10Said(root).includes(line) && n10Q(root, '[data-setup-line]').dataset.setupLine === 'error', 'the refusal is not shown: ' + n10Said(root));
-        assert(/Active: normal/.test(n10Q(root, '[data-setup-active]').textContent) && !n10Q(root, '[data-setup-undo]') && JSON.stringify(data) === before, 'something changed or an Undo is offered');
+        assert(n10Active(root) === 'normal' && !n10Q(root, '[data-setup-undo]') && JSON.stringify(data) === before, 'something changed or an Undo is offered');
         n10Type(root, '[data-setup-field="limit"]', '70'); await n10Click(root, '[data-setup-limit="set"]');
         assert(n10Said(root).includes(line) && data.spend.limit === 50, 'the limit refusal');
       }, { refuse: line, mount: { motion: 'none' } });
@@ -9538,7 +9555,7 @@
       const data = setupFixture();
       await n10Mount(data, async (root, fakes) => {
         await n10Open(root); await foldOpen(root, 'setups');
-        n10Type(root, '[data-setup-field="save"]', 'new-one'); n10Type(root, '[data-setup-field="limit"]', '60');
+        n10Type(root, '[data-setup-field="save"]', 'new-one'); n10Type(root, '[data-setup-field="limit"]', '60'); n10Pick(root, 'fast'); await settled();
         viewportOf(root).focus(); press(viewportOf(root), 'd'); await chatUntil(() => n10in3d(root));
         for (const selector of ['[data-setup-limit="set"]', '[data-setup-limit="off"]', '[data-setup-save]', '[data-setup-use="fast"]', '[data-setup-restore="cheap-week"]', '[data-setup-remove="cheap-week"]']) {
           const control = n10Q(root, selector); assert(control, 'no ' + selector); control.click(); await settled();
@@ -9560,7 +9577,7 @@
         assert(!n10Detail(root).querySelector('img, b, i[class=""], script') && window.n10pwned === 0, 'markup was built from a name');
         assert(n10Detail(root).textContent.includes(evil) && n10Detail(root).textContent.includes('<i>p</i>'), 'the names are not shown as text');
         assert(!n10Detail(root).querySelector('[data-setup-use], [data-setup-restore], [data-setup-remove], [data-setup-save], [data-setup-limit], [data-setup-field]'), 'a write control shows without a host action');
-        assert(n10Detail(root).querySelectorAll('[data-saved-setup]').length === 4 && n10Detail(root).querySelectorAll('[data-preset]').length === 4, 'the lists are not shown');
+        assert(n10Detail(root).querySelectorAll('[data-saved-setup]').length === 4 && uiPresets(root).length === 4 && n10Q(root, '[data-preset-select]').disabled, 'the lists are not shown or the dropdown can be used without an action');
       }, { motion: 'none' });
     });
 
@@ -9568,9 +9585,9 @@
       const data = setupFixture(); data.totals.cost = 46; data.setup.saved[0].name = 'a-very-long-setup-name-' + 'x'.repeat(40);
       for (const scheme of ['light', 'dark']) for (const width of [1400, 620, 420]) {
         await n10Mount(data, async root => {
-          await resizeTo(root, width, 800); await n10Open(root); await foldOpen(root, 'setups');
+          await resizeTo(root, width, 800); await n10Open(root); await foldOpen(root, 'setups'); await n10Click(root, '[data-limit-edit]');
           const box = n10Detail(root).getBoundingClientRect(), scroll = n10Q(root, '.ag-detail-scroll');
-          const parts = [...n10Detail(root).querySelectorAll('.ag-limit-line, .ag-limit-bar, .ag-limit-bar *, .ag-setup-list, .ag-setup-list *, .ag-setup-active, .ag-setup-save, .ag-setup-save *, .ag-limit-field, .ag-limit-field *, .ag-wear-fact')];
+          const parts = [...n10Detail(root).querySelectorAll('.ag-limit-head, .ag-limit-head *, .ag-preset-head, .ag-preset-head *, .ag-limit-line, .ag-limit-bar, .ag-limit-bar *, .ag-setup-list, .ag-setup-list *, .ag-setup-save, .ag-setup-save *, .ag-limit-field, .ag-limit-field *, .ag-wear-fact')];
           assert(parts.length > 30 && n10Q(root, '[data-spend-rate]'), 'the places are not drawn at ' + scheme + ' ' + width);
           parts.forEach(item => {
             const style = getComputedStyle(item);
@@ -9679,10 +9696,10 @@
         await n10Click(root, '[data-preset-base="fast"]'); assert(uiPressed(root, '[data-preset-base]').join() === 'fast' && n10Q(root, '[data-preset-field="name"]').value === 'normal', 'the base or the typing did not stay');
         uiType(root, '[data-preset-field="name"]', 'fast-custom'); await n10Click(root, '[data-preset-create]');
         assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'preset-add', name: 'fast-custom', base: 'fast' }]), 'asked ' + JSON.stringify(fakes.setup.calls));
-        assert(uiAll(root, '[data-preset]').map(item => item.dataset.preset).join() === 'normal,ultra-fast,fast,fast-custom' && !n10Q(root, '[data-preset-form]') && n10Q(root, '[data-preset-new]') && /Created fast-custom, a copy of fast/.test(n10Said(root)), 'not created or not said: ' + n10Said(root));
-        assert(/Active: normal/.test(uiLabel(root, '[data-setup-active]')), 'the active preset changed');
+        assert(uiPresets(root).join() === 'normal,ultra-fast,fast,fast-custom' && !n10Q(root, '[data-preset-form]') && n10Q(root, '[data-preset-new]') && /Created fast-custom, a copy of fast/.test(n10Said(root)), 'not created or not said: ' + n10Said(root));
+        assert(n10Active(root) === 'normal', 'the active preset changed');
         await n10Click(root, '[data-setup-undo]');
-        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && uiAll(root, '[data-preset]').length === 3 && /removed again/.test(n10Said(root)), 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
+        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && uiPresets(root).length === 3 && /removed again/.test(n10Said(root)), 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
         await n10Click(root, '[data-preset-new]'); await n10Click(root, '[data-preset-cancel]');
         assert(!n10Q(root, '[data-preset-form]') && n10Q(root, '[data-preset-new]') && fakes.setup.calls.length === 2, 'Cancel wrote or kept the form');
       });
@@ -9691,15 +9708,17 @@
     await test('controls preset 2: a preset that is not active has Remove (asks once, preset-remove, Undo through preset-restore); the active one has none; nor do a lone preset, an override, or a view with no action', async () => {
       await uiMount(uiFixture(), async (root, fakes) => {
         await n10Open(root);
-        assert(!n10Q(root, '[data-preset="normal"] button') && uiAll(root, '[data-preset-remove]').map(item => item.dataset.presetRemove).join() === 'ultra-fast,fast', 'Remove is on the wrong rows');
+        assert(!n10Q(root, '[data-setup-use], [data-preset-remove]'), 'Use or Remove shows before a preset is picked');
+        for (const name of uiPresets(root).filter(item => item !== 'normal')) { n10Pick(root, name); await settled(); assert(n10Q(root, '[data-preset-remove]')?.dataset.presetRemove === name && n10Q(root, '[data-setup-use]')?.dataset.setupUse === name, 'Use and Remove are not offered for ' + name); }
+        n10Pick(root, 'normal'); await settled(); assert(!n10Q(root, '[data-preset-remove], [data-setup-use]'), 'the active preset has Use or Remove');
         await n10Click(root, '[data-preset-remove="fast"]');
         assert(!fakes.setup.calls.length && /Remove the preset fast\?/.test(uiLabel(root, '[data-preset="fast"]')), 'it did not ask first');
         await n10Click(root, '[data-setup-cancel]'); assert(!fakes.setup.calls.length && !n10Q(root, '[data-asking]'), 'cancel wrote');
         await n10Click(root, '[data-preset-remove="fast"]'); await n10Click(root, '[data-setup-confirm="preset-remove"]');
         assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'preset-remove', name: 'fast' }]), 'asked ' + JSON.stringify(fakes.setup.calls));
-        assert(uiAll(root, '[data-preset]').map(item => item.dataset.preset).join() === 'normal,ultra-fast' && /Removed the preset fast/.test(n10Said(root)), 'not removed or not said: ' + n10Said(root));
+        assert(uiPresets(root).join() === 'normal,ultra-fast' && /Removed the preset fast/.test(n10Said(root)), 'not removed or not said: ' + n10Said(root));
         await n10Click(root, '[data-setup-undo]');
-        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && uiAll(root, '[data-preset]').map(item => item.dataset.preset).includes('fast') && /is back/.test(n10Said(root)), 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
+        assert(fakes.setup.calls[1].op === 'preset-restore' && /^undo-\d+\.json$/.test(fakes.setup.calls[1].record) && uiPresets(root).includes('fast') && /is back/.test(n10Said(root)), 'undo: ' + JSON.stringify(fakes.setup.calls[1]));
       });
       const lone = uiFixture(); lone.setup.presets = ['normal'];
       await uiMount(lone, async root => { await n10Open(root); assert(!n10Q(root, '[data-preset-remove]') && n10Q(root, '[data-preset-new]'), 'Remove is offered for a lone preset'); });
@@ -12509,9 +12528,9 @@
         await pick('[data-preset-agent-model="reviewer"]', MODEL_SPECS[2]);
         uiType(root, '[data-preset-field="name"]', 'my-own'); await n10Click(root, '[data-preset-create]');
         assert(JSON.stringify(fakes.setup.calls) === JSON.stringify([{ api: 'setup', op: 'preset-add', name: 'my-own', models: { reviewer: MODEL_SPECS[2] } }]), 'asked ' + JSON.stringify(fakes.setup.calls));
-        assert(uiAll(root, '[data-preset]').map(item => item.dataset.preset).includes('my-own') && /Created my-own from scratch \(1 agent model set\)/.test(n10Said(root)), 'not created or not said: ' + n10Said(root));
+        assert(uiPresets(root).includes('my-own') && /Created my-own from scratch \(1 agent model set\)/.test(n10Said(root)), 'not created or not said: ' + n10Said(root));
         await n10Click(root, '[data-setup-undo]');
-        assert(fakes.setup.calls[1].op === 'preset-restore' && !uiAll(root, '[data-preset]').map(item => item.dataset.preset).includes('my-own'), 'the undo did not take it away');
+        assert(fakes.setup.calls[1].op === 'preset-restore' && !uiPresets(root).includes('my-own'), 'the undo did not take it away');
         await n10Click(root, '[data-preset-new]');
         await pick('[data-preset-default-model]', MODEL_SPECS[1]);
         assert(values() === ['impl-claude', 'reviewer', 'impl-openai'].map(name => name + '=' + MODEL_SPECS[1]).join() && document.activeElement === n10Q(root, '[data-preset-default-model]'), 'the default did not reach every agent: ' + values());
@@ -13375,6 +13394,125 @@
         assert(!problems.length, problems.join('; '));
       });
     }
+    // ==== design round: work and danger colours, compact run controls, figures, hosts bar, context arc ====
+    const dsRgb = value => (/rgba?\((\d+), (\d+), (\d+)/.exec(value) || []).slice(1, 4).map(Number);
+    const dsHue = ([r, g, b]) => { const hi = Math.max(r, g, b), lo = Math.min(r, g, b), d = hi - lo; if (!d) return -1; const h = hi === r ? ((g - b) / d + 6) % 6 : hi === g ? (b - r) / d + 2 : (r - g) / d + 4; return Math.round(h * 60); };
+    const dsLum = rgb => { const [r, g, b] = rgb.map(v => { const c = v / 255; return c <= .03928 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; }); return .2126 * r + .7152 * g + .0722 * b; };
+    const dsContrast = (a, b) => { const x = dsLum(a), y = dsLum(b); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+    const dsVar = (root, name) => { const probe = document.createElement('i'); probe.style.color = getComputedStyle(root).getPropertyValue(name).trim(); root.append(probe); const color = getComputedStyle(probe).color; probe.remove(); return dsRgb(color); };
+    await test('design 1: working is amber and danger is crimson, light and dark: far apart in hue, each 4.5:1 on the canvas, no green anywhere in the busy and flow colours', async () => {
+      for (const scheme of ['light', 'dark']) await using(trialRoster(), async root => {
+        const work = dsVar(root, '--ag-work'), danger = dsVar(root, '--ag-danger'), bg = dsVar(root, '--ag-bg'), paper = dsVar(root, '--ag-paper');
+        const wh = dsHue(work), dh = dsHue(danger), gap = Math.min(Math.abs(wh - dh), 360 - Math.abs(wh - dh));
+        assert(wh >= 28 && wh <= 45, scheme + ': working is not amber (hue ' + wh + ')');
+        assert(dh <= 8 || dh >= 350, scheme + ': danger is not crimson (hue ' + dh + ')');
+        assert(gap >= 24, scheme + ': working and danger are only ' + gap + ' degrees apart');
+        [[work, 'working'], [danger, 'danger']].forEach(([colour, what]) => { assert(dsContrast(colour, bg) >= 4.5 && dsContrast(colour, paper) >= 4.5, scheme + ': ' + what + ' is under 4.5:1 on the canvas or the panel'); });
+        ['--ag-busy-fill', '--ag-busy-stroke', '--ag-flow', '--ag-activity-glow', '--ag-work-label'].forEach(name => {
+          const colour = dsVar(root, name), h = dsHue(colour);
+          assert(!chatGreen('rgb(' + colour.join(', ') + ')') && !(h >= 70 && h <= 170), scheme + ': ' + name + ' is green');
+          if (name !== '--ag-activity-glow') assert(h >= 20 && h <= 45, scheme + ': ' + name + ' is not in the working colours (hue ' + h + ')');
+        });
+        const core = getComputedStyle(root.querySelector('.ag-agent:not([data-busy="0"]) .ag-core')).fill, filled = dsRgb(core);
+        assert(filled.length === 3 && Math.hypot(...filled.map((v, i) => v - danger[i])) > 60, scheme + ': a working circle (' + core + ') reads like danger');
+      }, { scheme });
+    });
+
+    const dsRun = async (width, run, data = uiFixture(), options = {}) => uiMount(data, async (root, fakes) => { await resizeTo(root, width, 800); await n10Open(root); await settled(); await run(root, fakes); }, options);
+    const dsSameRow = items => Math.max(...items.map(item => item.getBoundingClientRect().top)) - Math.min(...items.map(item => item.getBoundingClientRect().top)) < 9;
+    await test('design 2: Spend limit and Preset are one row each at 300, 360, 440 and 1100 px: the limit shows its figure and an Edit button (the box opens in place and closes after a change), the preset is a dropdown with + New, Use and Remove one pick away', async () => {
+      for (const width of [300, 360, 440, 1100]) await dsRun(width, async (root, fakes) => {
+        const limit = n10Q(root, '[data-run-section="limit"]'), preset = n10Q(root, '[data-run-section="preset"]'), edit = n10Q(root, '[data-limit-edit]');
+        assert(limit && preset && edit, width + ': a section or the Edit button is missing');
+        assert(dsSameRow([limit.querySelector('h3'), limit.querySelector('.ag-limit-line'), edit]), width + ': the limit name, figure and Edit are not on one row');
+        assert(/^\$7\.65 \/ \$50$/.test(limit.querySelector('.ag-limit-line').textContent) && edit.textContent === 'Edit' && edit.getAttribute('aria-expanded') === 'false' && !n10Q(root, '[data-setup-field="limit"]'), width + ': the limit is not a closed one-line summary');
+        assert(limit.querySelector('[data-spend-rate]') && limit.querySelector('[data-spend-split]'), width + ': the rate or the split was lost');
+        const select = n10Q(root, '[data-preset-select]'), add = n10Q(root, '[data-preset-new]');
+        assert(select && add && dsSameRow([preset.querySelector('h3'), select, add]) && !preset.querySelector('ul, [data-preset]'), width + ': the preset is not one row with a dropdown and + New');
+        assert(select.value === 'normal' && select.dataset.setupActive === 'normal' && uiPresets(root).join() === 'normal,ultra-fast,fast', width + ': the dropdown does not show the active preset');
+        assert(limit.getBoundingClientRect().height <= 72 && preset.getBoundingClientRect().height <= 50, width + ': the two sections are tall again (' + Math.round(limit.getBoundingClientRect().height) + ' and ' + Math.round(preset.getBoundingClientRect().height) + ' px)');
+        // Before: the running steps began 680 to 740 px down the panel; the figures, the limit and the preset now leave them near the top.
+        const scroll = n10Q(root, '.ag-detail-scroll'), working = n10Q(root, '[data-run-section="working"]');
+        assert(working && working.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop < 520, width + ': Working now starts far down the panel');
+        await n10Click(root, '[data-limit-edit]');
+        assert(n10Q(root, '[data-limit-edit]').getAttribute('aria-expanded') === 'true' && n10Q(root, '[data-setup-field="limit"]') && n10Q(root, '[data-setup-limit="set"]') && n10Q(root, '[data-setup-limit="off"]'), width + ': Edit did not open the box with Change and Remove limit');
+        await n10Click(root, '[data-limit-edit]'); assert(!n10Q(root, '[data-setup-field="limit"]'), width + ': Edit did not close the box');
+        n10Type(root, '[data-setup-field="limit"]', '60'); await n10Click(root, '[data-setup-limit="set"]');
+        assert(!n10Q(root, '[data-setup-field="limit"]') && /\/ \$60$/.test(n10Q(root, '.ag-limit-line').textContent) && n10Q(root, '[data-setup-undo]'), width + ': the box stays open after a change, or the figure did not change');
+        assert(n10Q(root, '[data-spend-split]'), width + ': the split went after a change');
+        n10Pick(root, 'fast'); await settled();
+        assert(n10Q(root, '[data-setup-use="fast"]') && n10Q(root, '[data-preset-remove="fast"]') && n10Q(root, '[data-preset-select]').value === 'fast', width + ': picking a preset does not offer Use and Remove');
+        await n10Click(root, '[data-setup-use="fast"]'); assert(n10Q(root, '[data-setup-confirm="preset"]') && !fakes.setup.calls.some(call => call.op === 'preset-switch'), width + ': Use did not ask first');
+        await n10Click(root, '[data-setup-cancel]'); await n10Click(root, '[data-preset-new]');
+        assert(n10Q(root, '[data-preset-form]') && !n10Q(root, '[data-preset-new]'), width + ': + New did not open the form');
+        const detail = n10Detail(root).getBoundingClientRect(); [...n10Detail(root).querySelectorAll('.ag-limit-head *, .ag-preset-head *, .ag-preset-pick *, .ag-preset-form *')].filter(item => item.getClientRects().length).forEach(item => { const r = item.getBoundingClientRect(); assert(r.left >= detail.left - 1 && r.right <= detail.right + 1, width + ': ' + item.className + ' is clipped sideways'); });
+      });
+    });
+
+    await test('design 3: the usage figures keep clear of the pane edge (the token arrow is not cut) at 300, 360, 440 and 1100 px, details closed and open', async () => {
+      const data = teleFixture(teleDays()); data.totals = { ...data.totals, tokens_in: 1250000, tokens_out: 82200 };
+      for (const width of [300, 360, 440, 1100]) for (const details of [false, true]) await using(data, async root => {
+        await resizeTo(root, width, 700); await settled();
+        if (details) { root.querySelector('.ag-run-button').click(); await settled(); await resizeTo(root, width, 700); }
+        const pane = root.querySelector('.ag-network').getBoundingClientRect(), chip = root.querySelector('.ag-usage'), box = chip.getBoundingClientRect();
+        assert(!chip.hidden && chip.getClientRects().length, width + ': no usage figures');
+        assert(pane.right - box.right >= 10 && box.left >= pane.left + 4, width + (details ? ' with details' : '') + ': the figures sit ' + Math.round(pane.right - box.right) + ' px from the pane edge');
+        assert(chip.scrollWidth <= chip.clientWidth + 1, width + ': the figures overflow their own box');
+        [...chip.children].filter(item => item.getClientRects().length).forEach(item => { const r = item.getBoundingClientRect(); assert(r.right <= box.right - 1 && r.left >= box.left, width + ': ' + item.className + ' is cut by the box'); });
+        const tokens = chip.querySelector('.ag-usage-tokens');
+        if (tokens && tokens.getClientRects().length) assert(/↓$/.test(tokens.textContent) && tokens.getBoundingClientRect().right <= pane.right - 8, width + ': the token arrow is too close to the edge');
+      });
+    });
+
+    await test('design 4: in Usage, By agent keeps the full names (orchestrator, impl-claude) at 340, 360, 440 and 1100 px; Health shows a two-part OpenCode and Claude bar from the harvest counts, in proportion, with no prose, and none without counts', async () => {
+      const make = hosts => { const data = teleFixture(teleDays(), { learning: sideLearning(sideHarvest({ daily: teleDays(), ...(hosts === undefined ? {} : { hosts }) })) }); data.agents.find(a => a.name === 'orchestrator').sessions = [{ id: 'o1', title: 'Chat', busy: false, model: 'Test model', cost: 5.2 }]; data.agents.find(a => a.name === 'impl-claude').sessions = [{ id: 'c1', title: 'Work', busy: false, model: 'Test model', cost: 2.1 }]; return data; };
+      for (const width of [340, 360, 440, 1100]) await using(make({ opencode: 702, claude: 3 }), async root => {
+        await resizeTo(root, width, 800); await settled(); root.querySelector('.ag-telemetry-toggle').click(); await settled();
+        const view = teleView(root), names = [...view.querySelectorAll('.ag-tele-agents .ag-spend-name')];
+        ['orchestrator', 'impl-claude'].forEach(name => { const item = names.find(row => row.textContent === name); assert(item, width + ': ' + name + ' has no row'); assert(item.scrollWidth <= item.clientWidth, width + ': ' + name + ' is shortened (' + item.scrollWidth + ' over ' + item.clientWidth + ')'); });
+        const hosts = view.querySelector('[data-tele="health"] [data-hosts]'); assert(hosts, width + ': no hosts bar in Health');
+        const [open, claude] = [...hosts.querySelectorAll('.ag-hosts-bar i')].map(item => item.getBoundingClientRect().width), key = [...hosts.querySelectorAll('[data-host-count]')].map(item => item.textContent).join(' · ');
+        assert(key === 'OpenCode 702 · Claude 3' && hosts.querySelector('.ag-hosts-bar').getAttribute('aria-label') === 'OpenCode 702, Claude 3', width + ': the hosts line reads "' + key + '"');
+        assert(claude >= 2.5 && open / claude > 20 && hosts.getBoundingClientRect().right <= n10Detail(root).getBoundingClientRect().right, width + ': the segments are not in proportion or the bar is clipped (' + open + ' / ' + claude + ')');
+        assert(hosts.querySelectorAll('p').length === 0 && getComputedStyle(hosts.querySelector('.ag-hosts-bar i[data-host="claude"]')).backgroundColor !== getComputedStyle(hosts.querySelector('.ag-hosts-bar i[data-host="opencode"]')).backgroundColor, width + ': prose or one colour in the bar');
+      });
+      for (const hosts of [undefined, { opencode: 0, claude: 0 }, 'x', []]) await using(make(hosts), async root => { root.querySelector('.ag-telemetry-toggle').click(); await settled(); assert(!teleView(root).querySelector('[data-hosts]') && teleView(root).querySelector('[data-tele="health"]'), 'a hosts bar shows for ' + JSON.stringify(hosts)); });
+      await using(make({ opencode: 12, claude: 0 }), async root => { root.querySelector('.ag-telemetry-toggle').click(); await settled(); const bars = [...teleView(root).querySelectorAll('[data-hosts] .ag-hosts-bar i')].filter(item => item.getClientRects().length); assert(bars.length === 1 && bars[0].dataset.host === 'opencode', 'a host with no sessions has a segment'); });
+    });
+
+    await test('design 5: the details panel keeps a keyboard outline (focus-visible) and shows none for a mouse click; the stylesheet no longer removes it for every focus', async () => {
+      await using(uiFixture(), async root => {
+        const rules = []; const walk = list => [...list].forEach(rule => { if (rule.selectorText) rules.push(rule); if (rule.cssRules) walk(rule.cssRules); });
+        [...document.styleSheets].forEach(sheet => { try { walk(sheet.cssRules); } catch (_) { /* a sheet of another origin */ } });
+        const detailRules = rules.filter(rule => /\.ag-detail:focus/.test(rule.selectorText));
+        assert(detailRules.some(rule => /:focus:not\(:focus-visible\)/.test(rule.selectorText) && rule.style.outlineStyle === 'none'), 'a mouse focus keeps the outline');
+        assert(!detailRules.some(rule => /\.ag-detail:focus$/.test(rule.selectorText.trim()) && rule.style.outlineStyle === 'none'), 'the outline is still removed for every focus');
+        const keyRule = detailRules.find(rule => /\.ag-detail:focus-visible$/.test(rule.selectorText.trim()));
+        assert(keyRule && /2px solid/.test(keyRule.style.outline || keyRule.style.cssText), 'no solid 2 px outline for the keyboard');
+        await n10Open(root); const detail = n10Detail(root); detail.focus(); await settled();
+        if (detail.matches(':focus-visible')) { const style = getComputedStyle(detail); assert(style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2, 'the focused panel shows no outline: ' + style.outline); }
+        const edge = dsVar(root, '--ag-edge'), paper = dsVar(root, '--ag-paper'); assert(dsContrast(edge, paper) >= 3, 'the outline colour is under 3:1 on the panel');
+      });
+    });
+
+    await test('design 6: the orchestrator wears a thin context arc outside its beads (only with a ceiling to measure against): its fill is context over the hard (else ask) line, quiet grey, amber near the ask line, red near the hard line; no other planet has it; nothing in the graph area is text', async () => {
+      const make = (context, ask = 150000, hard = 180000) => { const data = teleFixture(teleDays()); data.root = { agent: 'orchestrator', context, wear: { context, window: 200000, ...(ask ? { ask_at: ask } : {}), ...(hard ? { hard_at: hard } : {}), summaries: 0, turns: 10, history: [context] } }; return data; };
+      const arcOf = root => root.querySelector('.ag-hub .ag-hub-context');
+      for (const width of [300, 360, 440, 1100]) for (const [context, level, colour] of [[60000, 'ok', '--ag-muted'], [140000, 'ask', '--ag-work'], [175000, 'hard', '--ag-danger']]) await using(make(context), async root => {
+        await resizeTo(root, width, 700); await settled();
+        const arc = arcOf(root), fill = arc?.querySelector('.ag-ctx-fill'); assert(arc && arc.dataset.shown === 'true' && getComputedStyle(arc).display !== 'none', width + ' ' + level + ': no arc on the orchestrator');
+        const radius = Number(fill.getAttribute('r')), parts = fill.getAttribute('stroke-dasharray').split(' ').map(Number), share = parts[0] / (2 * Math.PI * radius);
+        assert(Math.abs(share - context / 180000) < .01 && arc.dataset.level === level, width + ' ' + level + ': the fill is ' + share.toFixed(3) + ' at level ' + arc.dataset.level);
+        assert(getComputedStyle(fill).stroke === 'rgb(' + dsVar(root, colour).join(', ') + ')', width + ' ' + level + ': the arc is not drawn in ' + colour + ' (' + getComputedStyle(fill).stroke + ')');
+        assert(radius > Number(root.querySelector('.ag-hub .ag-learn-track').getAttribute('r')) + 3 && radius > Number(root.querySelector('.ag-hub .ag-core').getAttribute('r')) + 20, width + ': the arc is not outside the beads');
+        assert([...root.querySelectorAll('.ag-agent:not(.ag-hub) .ag-hub-context')].every(item => getComputedStyle(item).display === 'none'), width + ': another planet wears the arc');
+        const vp = root.querySelector('.ag-viewport').getBoundingClientRect(), box = fill.getBoundingClientRect(); assert(box.width > 20 && box.left >= vp.left - 2 && box.right <= vp.right + 2 && box.top >= vp.top - 2 && box.bottom <= vp.bottom + 2, width + ' ' + level + ': the arc is clipped by the canvas');
+        assert(!arc.querySelector('text') && getComputedStyle(arc).pointerEvents === 'none', width + ': the arc has text or takes the pointer');
+        assert(getComputedStyle(root.querySelector('.ag-hub .ag-hub-progress')).display !== undefined && !arc.contains(root.querySelector('.ag-hub .ag-hub-progress')), width + ': the arc and the progress ring are mixed');
+      });
+      for (const [data, what] of [[make(60000, 0, 0), 'no ceiling'], [make(60000, 0, 180000), 'only the hard line'], [make(60000, 150000, 0), 'only the ask line']]) await using(data, async root => { const arc = arcOf(root); if (what === 'no ceiling') assert(arc.dataset.shown === 'false' && getComputedStyle(arc).display === 'none', 'an arc without a ceiling'); else assert(arc.dataset.shown === 'true' && Math.abs(parseFloat(arc.querySelector('.ag-ctx-fill').getAttribute('stroke-dasharray')) / (2 * Math.PI * Number(arc.querySelector('.ag-ctx-fill').getAttribute('r'))) - 60000 / (what === 'only the hard line' ? 180000 : 150000)) < .01, what + ': wrong fill'); });
+      await using(uiFixture(), async root => { assert(arcOf(root).dataset.shown === 'false', 'an arc without the wear fields'); });
+    });
     // ==== council round: end ====
 
     document.getElementById('results').textContent = results.join('\n') + '\nRESULT: ' + (results.every(r => r.startsWith('PASS ')) ? 'PASS' : 'FAIL') + ' (' + results.filter(r => r.startsWith('PASS ')).length + '/' + results.length + ')';

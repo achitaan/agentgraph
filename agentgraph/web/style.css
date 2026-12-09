@@ -5,10 +5,10 @@
   --ag-ink: #38322f;
   --ag-muted: #6d635d; /* 4.5:1 or better on the canvas, the paper and a hovered control (light) */
   --ag-line: #ded8d1;
-  --ag-work: #ac563d;
+  --ag-work: #9d5f12;
   --ag-loop: #857487;
   --ag-work-loop: #81728c;
-  --ag-danger: #b64f42;
+  --ag-danger: #b83a38;
   --ag-zone-files: #a38558;
   --ag-zone-terminal: #66709a;
   --ag-zone-search: #5f7d93;
@@ -21,7 +21,7 @@
   --ag-notice-bg: #f7e8df;
   --ag-notice-ink: #81553e;
   --ag-idle: #b4a69d;
-  --ag-activity-glow: #ac563d0d;
+  --ag-activity-glow: #9d5f120d;
   --ag-shadow: #38322f0c;
   --ag-panel-shadow: #38302b0a;
   --ag-edge: #9b8d84;
@@ -29,7 +29,7 @@
   --ag-membership: #b4a295;
   --ag-escalation: #b5a39a;
   --ag-feedback: #a48797;
-  --ag-flow: #b65e44;
+  --ag-flow: #a8681b;
   --ag-flow-feedback: #b76553;
   --ag-flow-supervision: #ac8b7c;
   --ag-arrow: #897b74;
@@ -49,15 +49,15 @@
   --ag-verify-stroke: #afa7b8;
   --ag-hover-fill: #ad8f7c08;
   --ag-hover-stroke: #b8a393;
-  --ag-busy-fill: #c27852;
-  --ag-busy-stroke: #ad5b3a;
+  --ag-busy-fill: #b07322;
+  --ag-busy-stroke: #8f5a10;
   --ag-busy-ink: #fff1e5;
-  --ag-busy-halo-fill: #c2785212;
-  --ag-busy-halo-stroke: #c2785240;
-  --ag-breathe-fill: #c2785206;
-  --ag-breathe-stroke: #c2785218;
+  --ag-busy-halo-fill: #b0732212;
+  --ag-busy-halo-stroke: #b0732240;
+  --ag-breathe-fill: #b0732206;
+  --ag-breathe-stroke: #b0732218;
   --ag-group-label: #9d8e85;
-  --ag-work-label: #965132;
+  --ag-work-label: #8a560f;
   --ag-hint: #8b7d74;
   --ag-control-border: #d6ccc2;
   --ag-control-bg: #fbf8f4;
@@ -101,10 +101,10 @@
   --ag-ink: #e8e0da;
   --ag-muted: #b0a39c;
   --ag-line: #443a35;
-  --ag-work: #dfa183;
+  --ag-work: #dca24e;
   --ag-loop: #b39bb8;
   --ag-work-loop: #b39bb8;
-  --ag-danger: #ed9583;
+  --ag-danger: #f27a72;
   --ag-zone-files: #cdb27c;
   --ag-zone-terminal: #a2abd6;
   --ag-zone-search: #9bbdd3;
@@ -117,7 +117,7 @@
   --ag-notice-bg: #39271f;
   --ag-notice-ink: #e7b395;
   --ag-idle: #8f8178;
-  --ag-activity-glow: #dfa18314;
+  --ag-activity-glow: #dca24e14;
   --ag-shadow: #00000070;
   --ag-panel-shadow: #00000080;
   --ag-edge: #98847a;
@@ -125,7 +125,7 @@
   --ag-membership: #9b8880;
   --ag-escalation: #b8a194;
   --ag-feedback: #b294ac;
-  --ag-flow: #d28a6b;
+  --ag-flow: #d7994a;
   --ag-flow-feedback: #d7a38b;
   --ag-flow-supervision: #b58f7e;
   --ag-arrow: #b49e92;
@@ -145,15 +145,15 @@
   --ag-verify-stroke: #a79aac;
   --ag-hover-fill: #ead9cd08;
   --ag-hover-stroke: #c8b2a3;
-  --ag-busy-fill: #c47e5b;
-  --ag-busy-stroke: #e7b293;
+  --ag-busy-fill: #b8782a;
+  --ag-busy-stroke: #e9bb6a;
   --ag-busy-ink: #fff1e5;
-  --ag-busy-halo-fill: #dfa18318;
-  --ag-busy-halo-stroke: #dfa18360;
-  --ag-breathe-fill: #dfa18308;
-  --ag-breathe-stroke: #dfa18330;
+  --ag-busy-halo-fill: #dca24e18;
+  --ag-busy-halo-stroke: #dca24e60;
+  --ag-breathe-fill: #dca24e08;
+  --ag-breathe-stroke: #dca24e30;
   --ag-group-label: #b0a099;
-  --ag-work-label: #dfa183;
+  --ag-work-label: #dca24e;
   --ag-hint: #aa9d96;
   --ag-control-border: #594a42;
   --ag-control-bg: #28211e;
@@ -1405,4 +1405,42 @@
 .agentgraph .ag-diff-count { font-weight: 700; }
 .agentgraph .ag-diff-count-add { color: var(--ag-ink); }
 .agentgraph .ag-diff-count-del { color: var(--ag-work); }
-.agentgraph .ag-detail:focus { outline: none; }
+.agentgraph .ag-detail:focus:not(:focus-visible) { outline: none; }
+.agentgraph .ag-detail:focus-visible { outline: 2px solid var(--ag-edge); outline-offset: -3px; }
+
+/* Run sidebar: the spend limit and the preset each take one row; the editors open in place. */
+.agentgraph .ag-limit-head, .agentgraph .ag-preset-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.agentgraph .ag-limit-head h3, .agentgraph .ag-preset-head h3 { flex: none; margin: 0; }
+.agentgraph .ag-limit-head .ag-limit-line { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.agentgraph .ag-limit-edit { flex: none; margin-left: auto; padding: 1px 8px; }
+.agentgraph .ag-limit-edit[aria-expanded="true"] { background: var(--ag-control-hover); border-color: var(--ag-control-hover-border); }
+.agentgraph .ag-run-section[data-run-section="limit"] .ag-limit-bar { height: 2px; margin: 4px 0 3px; }
+.agentgraph .ag-run-section[data-run-section="limit"] .ag-spend-facts { margin: 2px 0 0; }
+.agentgraph .ag-preset-select { flex: 1; min-width: 0; padding: 2px 6px; border: 1px solid var(--ag-control-border); border-radius: 6px; background: var(--ag-control-bg); color: var(--ag-ink); font: inherit; font-size: 11px; text-overflow: ellipsis; cursor: pointer; }
+.agentgraph .ag-preset-select:disabled { cursor: default; opacity: 1; color: var(--ag-ink); }
+.agentgraph .ag-preset-head .ag-pill-add { flex: none; }
+.agentgraph .ag-preset-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: 4px 0 0; padding: 3px 6px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-control-bg); font-size: 11px; }
+.agentgraph .ag-preset-pick .ag-setup-name { font-weight: 600; }
+.agentgraph .ag-preset-pick .ag-pill-group { margin: 0 0 0 auto; gap: 6px; }
+.agentgraph .ag-preset-pick[data-asking="true"] .ag-pill-group { margin-left: 0; }
+
+/* The orchestrator's context headroom: a thin outer arc, quiet until the context nears the ask line, then the hard line. */
+.agentgraph .ag-hub-context { display: none; pointer-events: none; }
+.agentgraph .ag-hub-context[data-shown="true"] { display: initial; }
+.agentgraph .ag-hub-context circle { fill: none; stroke-width: 1.6; stroke-linecap: round; pointer-events: none; }
+.agentgraph .ag-ctx-track { stroke: var(--ag-idle); opacity: .22; }
+.agentgraph .ag-ctx-fill { stroke: var(--ag-muted); opacity: .6; transition: stroke-dasharray .7s ease, stroke .35s ease; }
+.agentgraph .ag-hub-context[data-level="ask"] .ag-ctx-fill { stroke: var(--ag-work); opacity: .85; }
+.agentgraph .ag-hub-context[data-level="hard"] .ag-ctx-fill { stroke: var(--ag-danger); opacity: .95; stroke-width: 2; }
+@media (prefers-reduced-motion: reduce) { .agentgraph .ag-ctx-fill { transition: none; } }
+.agentgraph .ag-tele-agents .ag-spend-row { grid-template-columns: minmax(108px, 44%) minmax(0, 1fr) auto; }
+.agentgraph .ag-usage { right: 12px; }
+@container (max-width: 299px) { .agentgraph .ag-usage { right: 8px; } }
+.agentgraph .ag-hosts { margin: 2px 0 6px; }
+.agentgraph .ag-hosts-bar { display: flex; height: 6px; gap: 2px; border-radius: 3px; overflow: hidden; background: var(--ag-divider); }
+.agentgraph .ag-hosts-bar i { display: block; height: 100%; min-width: 3px; border-radius: 2px; }
+.agentgraph .ag-hosts-bar i[data-host="opencode"], .agentgraph .ag-hosts-key i[data-host="opencode"] { background: var(--ag-muted); }
+.agentgraph .ag-hosts-bar i[data-host="claude"], .agentgraph .ag-hosts-key i[data-host="claude"] { background: var(--ag-loop); }
+.agentgraph .ag-hosts-key { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 4px 0 0; color: var(--ag-muted); font-variant-numeric: tabular-nums; }
+.agentgraph .ag-hosts-key > span { display: inline-flex; align-items: center; gap: 5px; }
+.agentgraph .ag-hosts-key i { width: 7px; height: 7px; border-radius: 50%; }
