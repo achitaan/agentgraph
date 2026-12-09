@@ -6516,7 +6516,8 @@
       detailScroll.append(el('h2', 'ag-detail-title', 'Usage'));
       const learning = snapshot.learning && typeof snapshot.learning === 'object' ? snapshot.learning : null, harvest = learning && learning.harvest && typeof learning.harvest === 'object' && !Array.isArray(learning.harvest) ? learning.harvest : null;
       const days = safely(() => dailyOf(harvest), []);
-      const fromTotals = known(snapshot.totals?.cache_read) !== null && countOf(snapshot.totals?.cache_read) + countOf(snapshot.totals?.tokens_in) > 0 ? countOf(snapshot.totals.cache_read) / (countOf(snapshot.totals.cache_read) + countOf(snapshot.totals.tokens_in)) : null;
+      const cr = countOf(snapshot.totals?.cache_read), cw = countOf(snapshot.totals?.cache_write), ti = countOf(snapshot.totals?.tokens_in), cacheDenom = ti >= cr + cw ? ti : ti + cr + cw;
+      const fromTotals = known(snapshot.totals?.cache_read) !== null && cacheDenom > 0 ? cr / cacheDenom : null;
       const lastCache = [...days].reverse().find(day => day.cache !== null)?.cache ?? fromTotals;
       const rate = known(snapshot.spend?.rate);
       cells(detailScroll, [['Spent', cost(snapshot.totals?.cost)], ['Burn $/hr', rate === null ? '—' : cost(rate)], ['Cache %', lastCache === null ? '—' : percent(lastCache)], ['Sessions 14d', harvest ? String(countOf(harvest.total_14d)) : '—']]);
