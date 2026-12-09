@@ -420,7 +420,7 @@ class LiveTerminal(unittest.TestCase):
         self.assertEqual(run.stderr(), "")
 
     def test_keys_step_through_focused_frames_and_rows_erase_only_their_tail(self):
-        run = self.live("--no-color")
+        run = self.live("--no-color", "--ascii")  # ASCII frames: a row's bytes are its columns
 
         def draw(state):
             """The frame and plain rows the viewer must show for this state (the real view)."""
@@ -469,14 +469,14 @@ class LiveTerminal(unittest.TestCase):
         run.wait_frame()
         first = _last_frame_rows(bytes(run.out))
         self.assertEqual(max(first), 24)
-        self.assertTrue(33 < max(len(text) for text in first.values()) <= 80)
+        self.assertTrue(33 < max(len(text.decode("utf-8")) for text in first.values()) <= 80)
         mark = len(run.out)
         _set_size(run.master, 100, 30)
         run.signal(signal.SIGWINCH)
         run.wait_for(lambda: _full_frame(run.since(mark), 30, 100), "a full repaint at 100 x 30")
         rows = _last_frame_rows(run.since(mark))
         self.assertEqual(max(rows), 30)
-        self.assertTrue(80 < max(len(text) for text in rows.values()) <= 100)
+        self.assertTrue(80 < max(len(text.decode("utf-8")) for text in rows.values()) <= 100)
         self.assertNotIn(b"needs at least", run.out)
         run.key(b"q")
         self.assertEqual(run.wait_exit(), 0)
@@ -716,6 +716,9 @@ class LiveLoop(unittest.TestCase):
         clock = VirtualClock()
 
         class FakeTelemetry:
+            def __init__(self, **options):
+                self.options = options
+
             def after_read(self, snap, ok, note=""):
                 reads.append((ok, note))
 
@@ -758,6 +761,23 @@ class LiveLoop(unittest.TestCase):
         states = [call["state"] for call in calls]
         self.assertIn(ViewState(focus="tasks", jump=1), states)
         self.assertEqual(states[-1], ViewState(focus="tasks", scroll=13))
+
+    def test_enter_opens_the_drawer_and_esc_closes_it_first(self):
+        def on_frame(n, state, send):
+            if state == ViewState(focus="tasks"):
+                send(b"j\r")
+            elif state == ViewState(focus="tasks", scroll=1, inspect=True):
+                send(b"\x1b")
+            elif state == ViewState(focus="tasks", scroll=1) and n > 2:
+                send(b"q")
+            return ["x"] * 30
+
+        calls, _ = self.run_loop(on_frame, first_keys=b"2")
+        states = [call["state"] for call in calls]
+        self.assertIn(ViewState(focus="tasks", scroll=1, inspect=True), states)
+        self.assertEqual(states[-1], ViewState(focus="tasks", scroll=1))  # esc closed only the drawer
+        self.assertEqual(cli._apply_keys(ViewState(focus="agents"), ["enter", "backspace", "backspace"], page=10),
+                         (ViewState(), False))
 
     def test_quit_keys(self):
         for key in ("q", "Q", "ctrl-c"):
@@ -924,7 +944,7 @@ class Arguments(unittest.TestCase):
     def assertFocusedAndScrolled(self, export):
         """export(focus, scroll) -> list of frame rows. A focused panel is not the
         dashboard, and scrolling by 5 moves its rows up by 5."""
-        dashboard, top, scrolled = export("all", 0), export("loops", 0), export("loops", 5)
+        dashboard, top, scrolled = export("all", 0), export("events", 0), export("events", 5)
         self.assertEqual(len(dashboard), len(top))
         self.assertNotEqual(top, dashboard)
         self.assertNotEqual(scrolled, top)
@@ -936,11 +956,11 @@ class Arguments(unittest.TestCase):
     def test_once_exports_a_focused_scrolled_panel(self):
         def export(focus, scroll):
             result = _cli("--demo", "--once", "--focus", focus, "--scroll", str(scroll), "--no-color",
-                          "--width", "120", "--height", "40", "--at", AT)
+                          "--width", "120", "--height", "20", "--at", AT)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("\x1b", result.stdout)
             rows = result.stdout.splitlines()
-            self.assertEqual(len(rows), 40)
+            self.assertEqual(len(rows), 20)
             return rows
 
         self.assertFocusedAndScrolled(export)
@@ -950,7 +970,7 @@ class Arguments(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "frame.html"
                 result = _cli("--demo", "--html", str(path), "--focus", focus, "--scroll", str(scroll),
-                              "--width", "120", "--height", "40", "--at", AT)
+                              "--width", "120", "--height", "20", "--at", AT)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 page = path.read_text(encoding="utf-8")
             body = re.search(r"<pre>(.*)</pre>", page, re.S)  # the frame only, not the title
@@ -1082,13 +1102,30 @@ class Colour(unittest.TestCase):
             self.assertEqual(cli.main(["--demo", "--once", "--width", "80", "--height", "24", "--at", AT, *argv]), 0)
         return out.getvalue()
 
-    def test_no_color_env_and_flag_strip_every_escape(self):
+    def test_no_color_env_and_flag_strip_every_escape_but_keep_unicode(self):
         for argv, env in (((), {"NO_COLOR": "1"}), (("--no-color",), {"COLORTERM": "truecolor"})):
             with self.subTest(argv=argv, env=env):
                 text = self.once(*argv, env=env)
                 self.assertNotIn("\x1b", text)
-                self.assertTrue(_printable_ascii(text))
                 self.assertEqual(len(text.splitlines()), 24)
+                for glyph in ("╭", "─", "╮", "│", "╰", "╯", "◆", "✓", "…"):  # a UTF-8 terminal keeps the crisp frame
+                    self.assertIn(glyph, text)
+                for ugly in ("+-", "-+", "~"):
+                    self.assertNotIn(ugly, text)
+
+    def test_ascii_only_for_a_terminal_without_utf8_or_when_asked(self):
+        text = self.once("--no-color", "--ascii")
+        self.assertTrue(_printable_ascii(text))
+        self.assertIn("+-", text)
+        self.assertEqual(len(text.splitlines()), 24)
+        with mock.patch.object(TtyBuffer, "encoding", "ascii"):
+            for argv in ((), ("--no-color",)):
+                with self.subTest(argv=argv):
+                    text = self.once(*argv)
+                    self.assertTrue(_printable_ascii(text.replace("\x1b", "")), repr(text[:200]))
+                    self.assertNotIn("╭", text)
+        coloured = self.once(env={"COLORTERM": "truecolor"})
+        self.assertIn("╭", coloured)  # colour and Unicode together on a UTF-8 terminal
 
     def test_colour_depth_follows_the_terminal(self):
         self.assertIn("38;2;", self.once(env={"COLORTERM": "truecolor"}))
@@ -1106,10 +1143,13 @@ class Colour(unittest.TestCase):
         self.assertFalse(cli._wants_color(args, {"NO_COLOR": "1"}))
         self.assertTrue(cli._wants_color(args, {}))
         self.assertFalse(cli._wants_color(cli._arguments(["--no-color"]), {}))
-        self.assertTrue(cli._ascii_output(False, "utf-8"))
-        self.assertTrue(cli._ascii_output(True, "ascii"))
-        self.assertTrue(cli._ascii_output(True, "latin-1"))
-        self.assertFalse(cli._ascii_output(True, "UTF-8"))
+        for encoding in ("utf-8", "UTF-8", "utf8", "UTF_8"):
+            self.assertFalse(cli._ascii_output(encoding), encoding)  # --no-color has nothing to do with it
+        for encoding in ("ascii", "latin-1", "cp1252", None, ""):
+            self.assertTrue(cli._ascii_output(encoding), encoding)
+        self.assertTrue(cli._ascii_output("utf-8", forced=True))
+        self.assertTrue(cli._arguments(["--ascii"]).ascii)
+        self.assertFalse(cli._arguments([]).ascii)
         self.assertEqual(cli._render_extras(None, False), {})
         self.assertEqual(cli._render_extras({"a": 1}, True), {"telemetry": {"a": 1}, "ascii": True})
 
@@ -1140,7 +1180,7 @@ class Telemetry(unittest.TestCase):
                                                   "last_error": None, "source": "plugin", "db_ok": True}
 
         return cli._Telemetry(home=self.home, learning=learning, heartbeat=heartbeat,
-                              clock=lambda: self.mono[0], wall=lambda: self.wall[0])
+                              clock=lambda: self.mono[0], wall=lambda: self.wall[0], activity=lambda snap: {})
 
     def test_rollup_is_cached_by_interval_and_file_stat(self):
         tel = self.telemetry()
@@ -1191,15 +1231,100 @@ class Telemetry(unittest.TestCase):
 
     def test_missing_home_or_file_gives_no_harvest(self):
         tel = cli._Telemetry(home=self.home / "absent", learning=lambda: self.fail("read"),
-                             heartbeat=lambda home, now: {}, clock=lambda: self.mono[0], wall=lambda: self.wall[0])
+                             heartbeat=lambda home, now: {}, clock=lambda: self.mono[0], wall=lambda: self.wall[0],
+                             activity=lambda snap: {})
         tel.after_read(demo_snapshot(float(AT)), True)
         self.assertIsNone(tel.envelope()["harvest"])
+
+    def test_actions_are_kept_deduplicated_and_updated(self):
+        reads = [
+            {"ses_root": {"kind": "tool", "tool": "bash", "zone": "terminal", "target": "npm test", "status": "running",
+                          "time": 100.0, "recent": [{"tool": "read", "zone": "files", "target": "a.py", "status": "completed",
+                                                     "time": 90.0, "seconds": 0.2}]},
+             "ses_g": {"kind": "reasoning", "text": "thinking", "time": 95.0}},
+            {"ses_root": {"kind": "tool", "tool": "bash", "zone": "terminal", "target": "npm test", "status": "error",
+                          "time": 100.0, "recent": []},
+             "ses_g": {"kind": "tool", "tool": "edit", "zone": "files", "target": "b.py", "status": "running", "time": 110.0}},
+        ]
+        tel = cli._Telemetry(home=self.home, learning=lambda: {}, heartbeat=lambda home, now: {},
+                             clock=lambda: self.mono[0], wall=lambda: self.wall[0], activity=lambda snap: reads.pop(0))
+        snap = demo_snapshot(float(AT))
+        tel.after_read(snap, True)
+        self.assertEqual([(a["tool"], a["agent"]) for a in tel.envelope()["actions"]],
+                         [("read", "orchestrator"), ("bash", "orchestrator")])
+        tel.after_read(snap, True)
+        actions = tel.envelope()["actions"]
+        self.assertEqual([(a["tool"], a["status"]) for a in actions],
+                         [("read", "completed"), ("bash", "error"), ("edit", "running")])  # the same call, updated
+        self.assertEqual(actions[-1]["agent"], "impl-claude")
+        self.assertIn("ses_g", tel.envelope()["activity"])
+
+    def test_actions_are_capped_and_a_failing_reader_gives_none(self):
+        def many(snap):
+            return {"ses_root": {"kind": "tool", "tool": "read", "time": 1.0,
+                                 "recent": [{"tool": "read", "target": str(i), "time": float(i)} for i in range(300)]}}
+        tel = cli._Telemetry(home=self.home, learning=lambda: {}, heartbeat=lambda home, now: {},
+                             clock=lambda: self.mono[0], wall=lambda: self.wall[0], activity=many)
+        tel.after_read(demo_snapshot(float(AT)), True)
+        actions = tel.envelope()["actions"]
+        self.assertEqual(len(actions), cli.ACTIONS_KEPT)
+        self.assertEqual(actions[-1]["target"], "299")  # the newest are kept
+        broken = cli._Telemetry(home=self.home, learning=lambda: {}, heartbeat=lambda home, now: {},
+                                clock=lambda: self.mono[0], wall=lambda: self.wall[0], activity=lambda snap: 1 / 0)
+        broken.after_read(demo_snapshot(float(AT)), True)
+        self.assertEqual(broken.envelope()["actions"], [])
+
+    def test_the_diff_is_read_once_per_output_revision(self):
+        reads = []
+
+        def differ(task, node, artifact):
+            reads.append((task, node, artifact))
+            return {"has_diff": True, "lines": [{"kind": "add", "text": "x"}], "added": 1, "removed": 0}
+
+        tel = cli._Telemetry(home=self.home, learning=lambda: {}, heartbeat=lambda home, now: {},
+                             clock=lambda: self.mono[0], wall=lambda: self.wall[0], activity=lambda snap: {}, differ=differ)
+        reader = tel.envelope()["diff"]
+        for _ in range(20):  # twenty frames of an open drawer
+            self.assertTrue(reader("t", "n4", "limiter", 2)["has_diff"])
+        self.assertEqual(reads, [("t", "n4", "limiter")])
+        reader("t", "n4", "limiter", 3)  # a new revision is read again
+        self.assertEqual(len(reads), 2)
+        refused = cli._Telemetry(home=self.home, activity=lambda snap: {},
+                                 differ=lambda *a: (_ for _ in ()).throw(ValueError("no such \x1b[31m output")))
+        doc = refused.envelope()["diff"]("t", "n", "a", 2)
+        self.assertFalse(doc["has_diff"])
+        self.assertTrue(_printable_ascii(doc["error"]))
+
+    def test_inspect_frame_with_a_real_envelope(self):
+        from agentgraph.contract import Artifact
+        snap = demo_snapshot(float(AT))
+        node = next(n for n in snap.graphs[0].nodes if n.id == "n4")
+        node.artifacts = [Artifact("limiter", ".opencode/artifacts/add-rate-limit/n4/r2/limiter.md", 2)]
+        tel = cli._Telemetry(home=self.home, learning=lambda: {}, heartbeat=lambda home, now: {},
+                             clock=lambda: self.mono[0], wall=lambda: self.wall[0],
+                             activity=lambda snap: {"ses_d": {"kind": "tool", "tool": "edit", "zone": "files",
+                                                              "target": "src/limiter/bucket.py", "status": "running",
+                                                              "time": float(AT) - 4}},
+                             differ=lambda task, n, a: {"has_diff": True, "added": 1, "removed": 1,
+                                                        "lines": [{"kind": "del", "text": "old line"},
+                                                                  {"kind": "add", "text": "new line"}]})
+        tel.after_read(snap, True)
+        _, rows = cli._safe_frame(snap, 140, 50, "live", FOOTER_HINT, ViewState(focus="tasks", scroll=3, inspect=True),
+                                  False, tel.envelope(), False)
+        text = "\n".join(rows)
+        self.assertIn("Inspect n4", text)
+        self.assertIn("r1→r2", text)
+        self.assertIn("+ new line", text)
+        self.assertIn("- old line", text)
+        _, rows = cli._safe_frame(snap, 140, 50, "live", FOOTER_HINT, ViewState(focus="events"), False, tel.envelope(), False)
+        self.assertIn("src/limiter/bucket.py", "\n".join(rows))
 
     def test_harvest_states(self):
         self.assertIsNone(cli._harvest_view(None, None))
         self.assertEqual(cli._harvest_view({}, {"alive": False, "last_error": "db locked"})["state"], "error")
         self.assertEqual(cli._harvest_view({}, {"alive": False, "last_harvest": 5})["state"], "stale")
         self.assertIsNone(cli._harvest_view({}, {"alive": False, "last_harvest": None})["state"])  # never run: a dash
+        self.assertEqual(cli._harvest_view({"agents": {"a": {"total_cost": 1.0}}}, {})["agents"], {"a": {"total_cost": 1.0}})
 
     def test_usage_frame_from_a_real_envelope(self):
         tel = self.telemetry()
@@ -1207,9 +1332,10 @@ class Telemetry(unittest.TestCase):
         frame, rows = cli._safe_frame(demo_snapshot(float(AT)), 80, 24, "live", FOOTER_HINT, ViewState(focus="usage"),
                                       False, tel.envelope(), True)
         text = "\n".join(rows)
-        self.assertIn("OpenCode 5 . Claude 2", text)
-        self.assertIn("alive . 30s ago . plugin", text)
+        self.assertRegex(text, r"OpenCode 5 =+ 71% \. Claude 2")  # ASCII mode: the hosts bar is drawn with =
+        self.assertIn("Harvest  alive . 30s ago . plugin", text)
         self.assertTrue(rows[-1].endswith("q quit"))
+        self.assertTrue(all(ch < "\x7f" for row in rows for ch in row))
 
 
 if __name__ == "__main__":

@@ -14,10 +14,14 @@ When stdin is not a terminal, or stops working, no keys are read and the view
 keeps refreshing.
 
 Colour is truecolor when COLORTERM says so, else 256 or 16 colours; NO_COLOR or
---no-color gives plain ASCII. Live data also feeds an optional telemetry envelope
-(data age, loop health, harvest heartbeat, hosts and the 14-day series): the
-heartbeat is polled cheaply at each data read, the 14-day rollup at most every
-ROLLUP_SECONDS and only when sessions.jsonl changed.
+--no-color drops the colour but keeps the Unicode borders, glyphs and bars. The
+frame falls back to ASCII only for a terminal whose encoding is not UTF-8, or
+when --ascii asks for it. Live data also feeds an optional telemetry envelope
+(data age, loop health, harvest heartbeat, hosts, the 14-day series and the
+agents' recent tool actions, plus a read-only reader of an output's r(N-1) to
+r(N) diff): the heartbeat and the actions are polled at each data read, the
+14-day rollup at most every ROLLUP_SECONDS and only when sessions.jsonl changed,
+and a diff is read once, when the inspect drawer first shows it.
 
 --once into a pipe whose reader leaves early (`| head`) stops quietly with
 status 141 (128 + SIGPIPE, what a standard tool killed by SIGPIPE reports).
@@ -59,6 +63,8 @@ QUIT_KEYS = ("q", "Q", "ctrl-c")
 COMPLAINT_LIMIT = 500      # longest stderr line when stderr is not a terminal
 PIPE_CLOSED_STATUS = 128 + getattr(signal, "SIGPIPE", 13)  # 141, as for a tool killed by SIGPIPE
 ROLLUP_SECONDS = 30.0      # the 14-day harvest rollup and hosts are refreshed at most this often
+ACTIONS_KEPT = 200         # recent tool actions the telemetry keeps for the Stream tab and the inspect drawer
+DIFFS_KEPT = 32            # artifact diffs the telemetry keeps
 
 ENTER_SCREEN = "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J"  # alternate screen, hidden cursor, cleared
 LEAVE_SCREEN = "\x1b[0m\x1b[?25h\x1b[?1049l"        # plain style, cursor shown, main screen
@@ -135,11 +141,13 @@ def _arguments(argv=None):
     parser.add_argument("--focus", choices=PANELS, default="all",
                         help="panel to show full screen (live mode: the starting panel)")
     parser.add_argument("--scroll", type=_non_negative_int, default=0, metavar="N",
-                        help="first line shown in the focused panel")
+                        help="first line shown in the focused panel (agents, tasks, loops: the selected row)")
     parser.add_argument("--interval", type=float, default=1.0,
                         help="seconds between data reads in live mode (default 1.0)")
     parser.add_argument("--no-color", action="store_true",
-                        help="plain ASCII output without colour (also when NO_COLOR is set)")
+                        help="output without colour (also when NO_COLOR is set); borders and glyphs stay Unicode")
+    parser.add_argument("--ascii", action="store_true",
+                        help="ASCII borders and glyphs (also chosen when the terminal does not use UTF-8)")
     parser.add_argument("--at", type=_unix_time, metavar="UNIX_TIME",
                         help="draw as if the clock read this time, for reproducible frames")
     return parser.parse_args(argv)
@@ -185,9 +193,10 @@ def _wants_color(args, environ=None) -> bool:
     return not args.no_color and not environ.get("NO_COLOR")
 
 
-def _ascii_output(color: bool, encoding) -> bool:
-    """Sparklines use the ASCII ramp for plain output and for a terminal that does not speak UTF-8."""
-    return not color or "utf" not in str(encoding or "").lower().replace("-", "")
+def _ascii_output(encoding, forced: bool = False) -> bool:
+    """ASCII borders, glyphs and bars only when asked (--ascii) or when the terminal's encoding is not UTF-8.
+    Colour has nothing to do with it: --no-color and NO_COLOR keep the Unicode frame."""
+    return bool(forced) or "utf8" not in str(encoding or "").lower().replace("-", "").replace("_", "")
 
 
 def _render_extras(telemetry, ascii: bool) -> dict:
@@ -223,7 +232,8 @@ def _harvest_view(doc, beat) -> dict | None:
     return {"state": state, "age_seconds": beat.get("age_seconds", doc.get("age_seconds")),
             "source": beat.get("source", doc.get("source")), "last_error": error,
             "hosts": doc.get("hosts"), "daily": doc.get("daily"), "triggers": doc.get("triggers"),
-            "due_reasons": doc.get("due_reasons"), "total_14d": doc.get("total_14d"), "today": doc.get("today")}
+            "due_reasons": doc.get("due_reasons"), "total_14d": doc.get("total_14d"), "today": doc.get("today"),
+            "agents": doc.get("agents")}
 
 
 def _loop_health(snap, now: float):
@@ -247,12 +257,27 @@ def _loop_health(snap, now: float):
         return None
 
 
-class _Telemetry:
-    """Builds the envelope without slowing the 125 ms frame loop: the heartbeat (one small file) is read at each
-    data read, the 14-day rollup and hosts at most every ROLLUP_SECONDS and only when sessions.jsonl's
-    (mtime_ns, size) or the day changed. Data age counts from the last successful snapshot read, not the frame clock."""
+def _agent_of_sessions(snap) -> dict:
+    """Session id -> agent name for every session of a snapshot (the root's agent defaults to the orchestrator)."""
+    names = {}
+    root = getattr(snap, "root", None)
+    if root is not None and getattr(root, "id", None):
+        names[root.id] = getattr(root, "agent", "") or "orchestrator"
+    for item in getattr(snap, "sessions", None) or []:
+        if item is not None and getattr(item, "id", None):
+            names.setdefault(item.id, getattr(item, "agent", "") or "")
+    return names
 
-    def __init__(self, home=None, learning=None, heartbeat=None, clock=None, wall=None):
+
+class _Telemetry:
+    """Builds the envelope without slowing the 125 ms frame loop: the heartbeat (one small file) and the busy
+    sessions' current tool calls are read at each data read, the 14-day rollup and hosts at most every
+    ROLLUP_SECONDS and only when sessions.jsonl's (mtime_ns, size) or the day changed. Data age counts from the
+    last successful snapshot read, not the frame clock. The envelope's `diff` reads an output's r(N-1)->r(N) diff
+    (read only) the first time a frame asks for it and keeps it, so a frame never reads the same diff twice."""
+
+    def __init__(self, home=None, learning=None, heartbeat=None, clock=None, wall=None, activity=None,
+                 differ=None, graph_dir=None):
         self._home = home          # the ledger home; looked up lazily when None
         self._home_known = home is not None
         self._learning = learning  # () -> learning_document() (tests pass a fake)
@@ -267,6 +292,14 @@ class _Telemetry:
         self.loop = None
         self.last_ok = None        # wall time of the last successful snapshot read
         self.error = ""
+        self._activity = activity  # (snapshot) -> snapshot_json.live_activity(snapshot) (tests pass a fake)
+        self._differ = differ      # (task, node, artifact) -> outputs.diff_output document (tests pass a fake)
+        self._graph_dir = graph_dir
+        self.activity = {}         # session id -> what it is doing now
+        self.calls = {}            # (session, tool, time, target) -> one action record
+        self.actions = []          # the records, oldest first, at most ACTIONS_KEPT
+        self.diffs = {}            # (task, node, artifact, revision) -> diff document or None
+        self.diff_reads = 0
 
     def home(self):
         if not self._home_known:
@@ -326,6 +359,64 @@ class _Telemetry:
         except Exception:  # noqa: BLE001
             self.beat = None
 
+    def _poll_activity(self, snap) -> None:
+        """The busy sessions' current tool calls (and the hub's short trail), folded into the kept actions: a call
+        seen again updates its status, a new one is added, the oldest beyond ACTIONS_KEPT drop out."""
+        try:
+            if self._activity is not None:
+                found = self._activity(snap)
+            else:
+                from .snapshot_json import live_activity
+                found = live_activity(snap)
+        except Exception:  # noqa: BLE001 - no database or a locked one: no actions this read
+            found = {}
+        self.activity = found if isinstance(found, dict) else {}
+        agents = _agent_of_sessions(snap)
+        for sid, entry in self.activity.items():
+            if not isinstance(entry, dict):
+                continue
+            calls = []
+            if entry.get("kind") == "tool":
+                calls.append(entry)
+            calls += [call for call in entry.get("recent") or [] if isinstance(call, dict)]
+            for call in calls:
+                when = call.get("time")
+                if not isinstance(when, (int, float)) or isinstance(when, bool):
+                    continue
+                key = (sid, call.get("tool"), when, call.get("target"))
+                record = self.calls.get(key)
+                if record is None:
+                    record = self.calls[key] = {"time": float(when), "session": sid, "agent": agents.get(sid, ""),
+                                                "tool": call.get("tool") or "tool", "zone": call.get("zone") or "tools",
+                                                "target": call.get("target"), "status": call.get("status"),
+                                                "seconds": call.get("seconds")}
+                else:
+                    record["status"] = call.get("status") or record["status"]
+                    record["seconds"] = call.get("seconds") if call.get("seconds") is not None else record["seconds"]
+        if len(self.calls) > ACTIONS_KEPT:
+            for key in sorted(self.calls, key=lambda k: self.calls[k]["time"])[:len(self.calls) - ACTIONS_KEPT]:
+                del self.calls[key]
+        self.actions = sorted(self.calls.values(), key=lambda record: record["time"])
+
+    def diff(self, task, node, artifact, revision=None):
+        """The r(N-1)->r(N) diff document of one output, read once and kept; None when it cannot be read."""
+        key = (task, node, artifact, revision)
+        if key in self.diffs:
+            return self.diffs[key]
+        self.diff_reads += 1
+        try:
+            if self._differ is not None:
+                doc = self._differ(task, node, artifact)
+            else:
+                from .outputs import diff_output, graph_dirs
+                doc = diff_output(task, node, artifact, dirs=graph_dirs(self._graph_dir))
+        except Exception as exc:  # noqa: BLE001 - refused or unreadable: said once in the drawer
+            doc = {"has_diff": False, "error": _plain_text(f"diff not available: {exc}", 200)}
+        if len(self.diffs) >= DIFFS_KEPT:
+            self.diffs.clear()
+        self.diffs[key] = doc if isinstance(doc, dict) else None
+        return self.diffs[key]
+
     def after_read(self, snap, ok: bool, note: str = "") -> None:
         """Called once per data read (every --interval), never per frame."""
         if ok:
@@ -334,13 +425,17 @@ class _Telemetry:
         self._poll_heartbeat()
         self._refresh_rollup()
         self.loop = _loop_health(snap, self._wall()) if snap is not None else None
+        if snap is not None:
+            self._poll_activity(snap)
 
     def envelope(self) -> dict:
-        """The envelope for one frame: cheap, no file is read here."""
+        """The envelope for one frame: cheap, no file is read here (the diff reader runs only when a frame
+        inspects an output, and only once per output revision)."""
         age = None if self.last_ok is None else max(0.0, self._wall() - self.last_ok)
         return {"stale_seconds": age, "stale": bool(self.error) or (age is not None and age > STALE_AFTER),
                 "read_error": self.error or None, "loop": self.loop,
-                "harvest": _harvest_view(self.rollup, self.beat)}
+                "harvest": _harvest_view(self.rollup, self.beat),
+                "activity": self.activity, "actions": self.actions, "diff": self.diff}
 
 
 def _plain_text(text, width: int) -> str:
@@ -412,10 +507,10 @@ def _once_frame(args, color) -> int:
         width, height = _size(args)
         telemetry = None
         if source == "live" and not note:
-            tel = _Telemetry()
+            tel = _Telemetry(graph_dir=args.graph_dir)
             tel.after_read(snap, True)
             telemetry = tel.envelope()
-        ascii = _ascii_output(color, getattr(sys.stdout, "encoding", None))
+        ascii = _ascii_output(getattr(sys.stdout, "encoding", None), args.ascii)
         frame = render(_pinned(snap, args), width, height, source=source,
                        state=_initial_state(args), **_render_extras(telemetry, ascii))
         rows = frame.rows_ansi(color=color, depth=color_depth(os.environ)) if color else frame.rows_ansi(color=False)
@@ -821,8 +916,8 @@ def _loop(args, term) -> int:
     interval = max(0.1, args.interval)
     color = _wants_color(args)
     depth = color_depth(os.environ)
-    ascii = _ascii_output(color, getattr(term, "encoding", "utf-8"))
-    telemetry = None if args.demo else _Telemetry()
+    ascii = _ascii_output(getattr(term, "encoding", "utf-8"), args.ascii)
+    telemetry = None if args.demo else _Telemetry(graph_dir=args.graph_dir)
     state = _initial_state(args)
     snap, source, note = None, "demo", ""
     last_good = None
