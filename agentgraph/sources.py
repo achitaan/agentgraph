@@ -564,16 +564,78 @@ def has_session_part(conn: sqlite3.Connection) -> bool:
         return False
 
 
-def _read_sessions(db_path: Path, pick=None, wear=None) -> list[Session]:
+# --- stuck mid-stream: a busy session whose newest item stopped changing -----------------------------------------
+
+# A busy session whose newest item is a tool call still being written (`streaming`, `pending`) that has not changed for
+# STUCK_STREAMING_SECONDS, or one still `running` for STUCK_RUNNING_SECONDS, is hung mid-stream: OpenCode still calls it
+# busy, but nothing moves. A running command that prints nothing for minutes is normal, so it gets the longer wait.
+STUCK_STREAMING_SECONDS = 120
+STUCK_RUNNING_SECONDS = 900
+STUCK_CHECKED = 64  # busy sessions looked at per read, newest first (a crashed OpenCode can leave many marked busy)
+STUCK_ATTR = "stuck_since"  # set on a Session found stuck: unix seconds of its last change; absent otherwise
+_STUCK_WAIT = {"streaming": STUCK_STREAMING_SECONDS, "pending": STUCK_STREAMING_SECONDS, "running": STUCK_RUNNING_SECONDS}
+_NEWEST_PART = (
+    "SELECT p.type, json_extract(p.data, '$.state.status'), p.time_updated FROM session_part AS p "
+    "JOIN session_message AS m ON m.id = p.message_id "
+    "WHERE p.session_id = ? ORDER BY m.seq DESC, p.ordinal DESC LIMIT 1"
+)
+_NEWEST_MESSAGE = "SELECT MAX(time_updated) FROM session_message WHERE session_id = ?"
+
+
+def _epoch(value) -> float | None:
+    """Unix seconds from a database time in milliseconds or seconds; None when it is not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        return None
+    return value / 1000.0 if value > 1e11 else float(value)
+
+
+def stuck_since(conn: sqlite3.Connection, session_id: str, now: float) -> float | None:
+    """When a busy session stopped changing, if it is stuck mid-stream (see STUCK_STREAMING_SECONDS): its newest item
+    (by message, then position) is a tool call whose status is `streaming`, `pending` or `running`, and neither it nor
+    any message of the session changed for that status's wait. None otherwise, and for a database without
+    `session_part`."""
+    row = conn.execute(_NEWEST_PART, (session_id,)).fetchone()
+    if row is None or row[0] != "tool" or row[1] not in _STUCK_WAIT:
+        return None
+    changed = _epoch(row[2])
+    if changed is None:
+        return None
+    message = conn.execute(_NEWEST_MESSAGE, (session_id,)).fetchone()
+    newest = _epoch(message[0]) if message else None
+    last = max(changed, newest) if newest is not None else changed
+    return last if now - last >= _STUCK_WAIT[row[1]] else None
+
+
+def _mark_stuck(conn: sqlite3.Connection, sessions: list[Session], now: float | None) -> None:
+    """Set STUCK_ATTR on the busy sessions that are stuck mid-stream (`stuck_since`). Never raises."""
+    now = time.time() if now is None else now
+    try:
+        if not has_session_part(conn):
+            return
+        # A session waiting on a busy sub-agent (its `task` call stays `running` meanwhile) is not stuck: the child is
+        # looked at on its own.
+        waiting = {s.parent_id for s in sessions if s.busy and s.parent_id}
+        busy = sorted((s for s in sessions if s.busy and s.id not in waiting), key=lambda s: s.updated,
+                      reverse=True)[:STUCK_CHECKED]
+        for session in busy:
+            since = stuck_since(conn, session.id, now)
+            if since is not None:
+                setattr(session, STUCK_ATTR, min(since, now))
+    except Exception:  # noqa: BLE001 - an odd database only means no session is called stuck
+        pass
+
+
+def _read_sessions(db_path: Path, pick=None, wear=None, now: float | None = None) -> list[Session]:
     """`pick` chooses, from all sessions, the ones whose context is worth reading.
     `wear`, when given, is called with the connection and the first picked session
-    (the root) to attach its `wear`."""
+    (the root) to attach its `wear`. Busy sessions stuck mid-stream at `now` get STUCK_ATTR."""
     conn = _connect(db_path)
     try:
         present = {row[1] for row in conn.execute("PRAGMA table_info(session_v2)")}
         extra = "".join(f", {name}" for name in _CACHE_COLUMNS if name in present)
         rows = conn.execute(f"SELECT {_COLUMNS}{extra} FROM session_v2").fetchall()
         sessions = [_session(r) for r in rows]
+        _mark_stuck(conn, sessions, now)
         if pick is not None:
             chosen = pick(sessions)
             _fill_context(conn, chosen)

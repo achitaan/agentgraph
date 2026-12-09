@@ -4,6 +4,8 @@
 agent, model, preset, times, outcome, token and cost totals, tool and error counts, and a few delegation flags. It
 never stores message text, titles or folder paths (a folder becomes a 12-character hash). It never raises on a
 missing, locked or broken database: the problem goes into `harvest-heartbeat.json` and the run ends cleanly.
+Settled Claude Code transcripts (`~/.claude/projects/*/*.jsonl`, read only) become rows the same way, with
+`host: "claude"` and a `claude:` session id (OpenCode rows carry `host: "opencode"`); `--no-claude` skips them.
 
 Each session goes to the memory home of the preset whose (agent, model) it matches (`--home` sends all of them to
 one folder). The first run reads the last 14 days; later runs start a minute before the newest session kept. A
@@ -28,10 +30,10 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 try:  # also run as a script, outside the package
-    from . import osfs, sources
+    from . import claudecode, osfs, sources
     from .handedits import AGENT_NAME, _cutoff
 except ImportError:
-    from agentgraph import osfs, sources
+    from agentgraph import claudecode, osfs, sources
     from agentgraph.handedits import AGENT_NAME, _cutoff
 
 SESSIONS_FILE = "sessions.jsonl"
@@ -54,6 +56,14 @@ READ_LIMIT = 32 * 1024 * 1024
 LOCK_WAIT = 3.0          # seconds a run waits for another harvest's lock before leaving that home alone
 TIME_BUDGET = 60.0       # seconds of database reading per run; the rest waits for the next run
 DAY = 86400
+OPENCODE_HOST = "opencode"
+CLAUDE_HOST = "claude"
+CLAUDE_PREFIX = "claude:"  # a Claude Code row's session id: never the same as an OpenCode `ses_...` id
+CLAUDE_AGENT = "claude-code"
+CLAUDE_PRESET = "claude"
+CLAUDE_DELEGATION_TOOLS = ("Agent", "Task")
+CLAUDE_READ_LIMIT = 16 * 1024 * 1024  # bytes read from the start of one transcript
+CLAUDE_TAIL = 1024 * 1024  # ... and from its end, when it is longer (its newest running cost and how it ended)
 
 TOOL_ERROR_SESSIONS = 3
 CACHE_SESSIONS = 5
@@ -371,6 +381,7 @@ def _extract(conn: sqlite3.Connection, raw: dict, tables: set[str], tree: "_Tree
     return {
         "session_id": str(sid),
         "parent_id": None if raw["parent_id"] is None else str(raw["parent_id"]),
+        "host": OPENCODE_HOST,
         "is_root": is_root,
         "project_hash": hashlib.sha256(directory.encode("utf-8")).hexdigest()[:12] if isinstance(directory, str) and directory else "",
         "agent": agent,
@@ -446,6 +457,230 @@ class _Tree:
 def _settled(raw: dict, updated: float, now: float) -> bool:
     outcome = raw.get("idle_outcome")
     return (isinstance(outcome, str) and outcome != "") or updated <= now - IDLE_SETTLE_SECONDS
+
+
+# --- Claude Code transcripts -----------------------------------------------------
+#
+# `<claude config>/projects/<encoded folder>/<session uuid>.jsonl`, read only. A transcript settles when it has not
+# been written for IDLE_SETTLE_SECONDS; then its counters become one row like an OpenCode session's, with
+# `host: "claude"`. Nothing of its text is kept: no prompt, reply, tool input or output, title, session name or folder
+# (the encoded folder name becomes a 12-character hash). The row's `updated` is the file's modification time, so an
+# unchanged transcript is never read twice.
+
+
+def _claude_default() -> Path | None:
+    try:
+        return claudecode.config_dir()
+    except (RuntimeError, OSError, KeyError):  # no home folder to find it in
+        return None
+
+
+def _claude_files(claude_dir: Path | None, since: float, now: float) -> list[tuple[float, str, str, Path]]:
+    """(modification time, session uuid, project folder name, path) of each settled transcript changed since `since`.
+    A missing or unreadable folder gives none; a link (folder or file) is never followed."""
+    if claude_dir is None:
+        return []
+    projects = Path(claude_dir) / "projects"
+    found = []
+    try:
+        if not stat.S_ISDIR(os.lstat(projects).st_mode):
+            return []
+        with os.scandir(projects) as folders:
+            project_entries = [entry for entry in folders if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+    for project in project_entries:
+        try:
+            with os.scandir(project.path) as entries:
+                for entry in entries:
+                    uuid = entry.name[:-6] if entry.name.endswith(".jsonl") else ""
+                    if not claudecode.SESSION.fullmatch(uuid) or not entry.is_file(follow_symlinks=False):
+                        continue
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                    if since <= mtime <= now - IDLE_SETTLE_SECONDS:
+                        found.append((mtime, uuid, project.name, Path(entry.path)))
+        except OSError:
+            continue
+    return found
+
+
+def _claude_lines(path: Path) -> tuple[list[bytes], list[bytes]]:
+    """(the lines of the first CLAUDE_READ_LIMIT bytes, the lines of the last CLAUDE_TAIL bytes when the file is
+    longer). The file must be a regular file with no link followed; OSError otherwise."""
+    fd = osfs.open(path, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK | osfs.O_BINARY)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a regular file")
+        head = stream.read(CLAUDE_READ_LIMIT)
+        tail = b""
+        if info.st_size > CLAUDE_READ_LIMIT:
+            stream.seek(max(CLAUDE_READ_LIMIT, info.st_size - CLAUDE_TAIL))
+            tail = stream.read(CLAUDE_TAIL)
+    head_lines = head.splitlines()
+    if len(head) == CLAUDE_READ_LIMIT and head_lines:
+        head_lines.pop()  # cut in the middle of a line
+    tail_lines = tail.splitlines()[1:] if tail else []  # the first one starts in the middle
+    return head_lines, tail_lines
+
+
+def _rows(lines: list[bytes]):
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def _iso_seconds(value) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        from datetime import datetime, timezone
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        seconds = moment.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return seconds if math.isfinite(seconds) else None
+
+
+def _claude_cost(row: dict) -> float | None:
+    """A running total the transcript records (`cost-state` rows, or a result's `total_cost_usd`)."""
+    for key in ("totalCostUSD", "total_cost_usd"):
+        value = row.get(key)
+        if _number(value) and value >= 0:
+            return float(value)
+    return None
+
+
+def _claude_record(path: Path, uuid: str, folder: str, mtime: float, now: float) -> dict:
+    """One transcript's row (see the section's text). Raises on a file that cannot be read; the caller skips it."""
+    head, tail = _claude_lines(path)
+    updated = min(mtime, now)
+    created = None
+    sidechain = None
+    model = ""
+    usage_by_message: dict[str, dict] = {}
+    turns = user_turns = assistant_errors = tool_calls = boundaries = summaries = 0
+    names: dict[str, str] = {}
+    errors: Counter[str] = Counter()
+    streak = longest = 0
+    delegated = False
+    cost_sum, cost_total = 0.0, None
+    failed = False
+    for row in _rows(head):
+        kind = row.get("type")
+        if created is None:
+            created = _iso_seconds(row.get("timestamp"))
+        total = _claude_cost(row)
+        if total is not None:
+            cost_total = total
+        if _number(row.get("costUSD")) and row["costUSD"] > 0:
+            cost_sum += float(row["costUSD"])
+        if kind in ("user", "assistant") and sidechain is None:
+            sidechain = row.get("isSidechain") is True
+        message = row.get("message") if isinstance(row.get("message"), dict) else {}
+        content = message.get("content")
+        blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+        if kind == "assistant":
+            key = message.get("id") if isinstance(message.get("id"), str) else f"row-{turns}-{len(usage_by_message)}"
+            if key not in usage_by_message:
+                turns += 1
+            if isinstance(message.get("usage"), dict):
+                usage_by_message[key] = message["usage"]
+            else:
+                usage_by_message.setdefault(key, {})
+            picked = _plain_model(message.get("model"))
+            model = picked or model
+            error = row.get("isApiErrorMessage") is True or isinstance(row.get("error"), (dict, str))
+            assistant_errors += error
+            failed = error
+            for block in blocks:
+                if block.get("type") == "tool_use":
+                    tool_calls += 1
+                    name = _tool_name(block.get("name"))
+                    delegated = delegated or name in CLAUDE_DELEGATION_TOOLS
+                    if isinstance(block.get("id"), str):
+                        names[block["id"]] = name
+        elif kind == "user":
+            results = [block for block in blocks if block.get("type") == "tool_result"]
+            for block in results:
+                if block.get("is_error") is True:
+                    errors[names.get(block.get("tool_use_id"), "other")] += 1
+                    streak += 1
+                    longest = max(longest, streak)
+                else:
+                    streak = 0
+            if row.get("isCompactSummary") is True:
+                summaries += 1
+            elif not results and row.get("isMeta") is not True and (isinstance(content, str) or blocks):
+                user_turns += 1
+        elif kind == "system":
+            subtype = row.get("subtype") if isinstance(row.get("subtype"), str) else ""
+            if "compact" in subtype:
+                boundaries += 1
+            elif subtype == "api_error":
+                failed = True
+    for row in _rows(tail):  # a transcript longer than the read: its newest running total and how it ended
+        total = _claude_cost(row)
+        if total is not None:
+            cost_total = total
+        if row.get("type") == "assistant":
+            failed = row.get("isApiErrorMessage") is True or isinstance(row.get("error"), (dict, str))
+        elif row.get("type") == "system" and row.get("subtype") == "api_error":
+            failed = True
+    tokens = dict.fromkeys(_TOKEN_KEYS, 0)
+    peak = 0
+    for usage in usage_by_message.values():
+        fresh, read, write = (_int(usage.get(name)) for name in
+                              ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+        details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
+        tokens["input"] += fresh
+        tokens["output"] += _int(usage.get("output_tokens"))
+        tokens["reasoning"] += _int(details.get("thinking_tokens"))
+        tokens["cache_read"] += read
+        tokens["cache_write"] += write
+        peak = max(peak, fresh + read + write)
+    denominator = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
+    cost = max(cost_sum, cost_total or 0.0)
+    created = updated if created is None else min(created, updated)
+    return {
+        "session_id": CLAUDE_PREFIX + uuid,
+        "parent_id": None,
+        "host": CLAUDE_HOST,
+        "is_root": sidechain is not True,
+        "project_hash": hashlib.sha256(folder.encode("utf-8", "surrogateescape")).hexdigest()[:12] if folder else "",
+        "agent": CLAUDE_AGENT,
+        "model": model,
+        "preset": CLAUDE_PRESET,
+        "created": round(created, 3),
+        "updated": round(updated, 3),
+        "idle_outcome": "failed" if failed else "succeeded",
+        "turns": turns,
+        "user_turns": user_turns,
+        "cost": round(cost, 6) if math.isfinite(cost) else 0.0,
+        "tokens": tokens,
+        "cache_share": round(tokens["cache_read"] / denominator, 4) if denominator > 0 else None,
+        "peak_context": peak,
+        "compactions": max(boundaries, summaries),
+        "assistant_errors": assistant_errors,
+        "tool_calls": tool_calls,
+        "tool_errors": sum(errors.values()),
+        "tool_error_streak": longest,
+        "tool_error_by_tool": dict(sorted(errors.most_common(TOP_TOOLS))),
+        "summary_files": 0,
+        "summary_lines": 0,
+        "has_subagent": delegated,
+        "has_verifier": False,
+        "is_qa_only": tool_calls == 0,
+        "in_graph": False,
+        "over_solo": False,
+        "unverified_impl": False,
+    }
 
 
 # --- harvest -------------------------------------------------------------------
@@ -537,10 +772,14 @@ def _home_names(homes: list[Path]) -> dict[Path, str]:
 
 def harvest(home_override: Path | None = None, *, db_path: Path | None = None, now: float | None = None,
             backfill_days: float = WINDOW_DAYS, plugin_tick: bool = False, root: Path | None = None,
-            config_path: Path | None = None, graph_session_ids=None, time_budget: float = TIME_BUDGET) -> dict:
+            config_path: Path | None = None, graph_session_ids=None, time_budget: float = TIME_BUDGET,
+            claude_dir: Path | None = None, claude: bool = True) -> dict:
     """Read settled sessions into their homes' `sessions.jsonl` and write each home's heartbeat. Never raises for a
-    database problem: returns {"db_ok": False, "last_error": ...} and records it in the heartbeats."""
+    database problem: returns {"db_ok": False, "last_error": ...} and records it in the heartbeats. With `claude`
+    (the default), settled Claude Code transcripts under `claude_dir` (default: $CLAUDE_CONFIG_DIR, else ~/.claude)
+    are read too, into the override home or the active preset's; a missing folder is no error."""
     now = time.time() if now is None else float(now)
+    claude_root = (Path(claude_dir).expanduser() if claude_dir is not None else _claude_default()) if claude else None
     db_path = Path(db_path) if db_path is not None else sources.DB_PATH
     router = _Router(home_override, Path(root) if root is not None else ORCHESTRATION_ROOT, config_path)
     targets = router.targets()
@@ -559,8 +798,8 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
         if not Path(db_path).is_file():
             raise FileNotFoundError("OpenCode database not found")
         uri = Path(db_path).resolve().as_uri() + "?mode=ro"  # percent-encoded, strictly read-only
+        deadline = time.monotonic() + time_budget
         with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
-            deadline = time.monotonic() + time_budget
             conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10_000)
             tables = _tables(conn)
             if "session_v2" not in tables:
@@ -582,6 +821,15 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
                     candidates.append((updated, raw["id"], raw, preset, router.home(preset)))
                 except Exception:  # noqa: BLE001 - one odd row never stops the batch
                     result["skipped_errors"] += 1
+            # Claude Code transcripts join the same queue, oldest first, so a run cut short by its time budget leaves
+            # only newer work of either kind for the next run (the watermark stays right).
+            try:
+                transcripts = _claude_files(claude_root, since, now)
+            except Exception:  # noqa: BLE001 - Claude Code's folder never stops the OpenCode harvest
+                transcripts = []
+            for mtime, uuid, folder, path in transcripts:
+                candidates.append((min(mtime, now), CLAUDE_PREFIX + uuid,
+                                   {CLAUDE_HOST: (path, uuid, folder, mtime)}, CLAUDE_PRESET, router.active_home))
             candidates.sort(key=lambda item: (item[0], item[1]))
             for updated, sid, raw, preset, home in candidates:
                 home = home if home in counts else router.active_home
@@ -597,7 +845,11 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
                 if old is not None and round(updated, 3) <= old:
                     continue
                 try:
-                    record = _extract(conn, raw, tables, tree, now)
+                    if CLAUDE_HOST in raw:
+                        path, uuid, folder, mtime = raw[CLAUDE_HOST]
+                        record = _claude_record(path, uuid, folder, mtime, now)
+                    else:
+                        record = _extract(conn, raw, tables, tree, now)
                 except sqlite3.OperationalError as exc:
                     if "interrupt" in str(exc).lower():
                         result["partial"] = True
@@ -607,7 +859,7 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
                 except Exception:  # noqa: BLE001 - a corrupt row or JSON blob skips only this session
                     counts[home]["skipped_errors"] += 1
                     continue
-                record["preset"] = preset if AGENT_NAME.fullmatch(preset) else "unknown"
+                record["preset"] = preset if AGENT_NAME.fullmatch(preset) else "unknown"  # (CLAUDE_PRESET for Claude Code)
                 found[home].append(record)
                 counts[home]["updated" if old is not None else "added"] += 1
     except Exception as exc:  # noqa: BLE001 - missing, locked, corrupt or foreign database
@@ -842,8 +1094,10 @@ def session_signals(home: Path, now: float | None = None, improvements: list[dic
             "total_cost": round(sum(_num(row, "cost") for row in group), 4),
         }
 
+    hosts = Counter(CLAUDE_HOST if row.get("host") == CLAUDE_HOST else OPENCODE_HOST for row in window)
     return {
         "total_14d": len(window),
+        "hosts": {OPENCODE_HOST: hosts[OPENCODE_HOST], CLAUDE_HOST: hosts[CLAUDE_HOST]},
         "today": sum(_day(row["updated"]) == today for row in window),
         "qa_only_14d": sum(row.get("is_qa_only") is True for row in window),
         "in_graph_14d": sum(row.get("in_graph") is True for row in window),
@@ -927,6 +1181,9 @@ def format_status(report: dict) -> str:
         f"sessions: {report.get('total_14d', 0)} in {WINDOW_DAYS} days, {report.get('today', 0)} today, "
         f"{report.get('qa_only_14d', 0)} questions only, {report.get('in_graph_14d', 0)} in a task graph",
     ]
+    hosts = report.get("hosts") or {}
+    if hosts.get(CLAUDE_HOST):
+        lines.append(f"  hosts: OpenCode {hosts.get(OPENCODE_HOST, 0)}, Claude Code {hosts.get(CLAUDE_HOST, 0)}")
     triggers = report.get("triggers") or {}
     for name in ("tool_errors", "cache_compaction", "cost_outliers"):
         trigger = triggers.get(name) or {}
@@ -964,6 +1221,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--home", type=Path, help="put every session in this memory home (default: $AGENTGRAPH_HOME, "
                                                   "else each preset's memory folder)")
     parser.add_argument("--db", type=Path, help="the OpenCode database (read-only)")
+    parser.add_argument("--claude-dir", type=Path, metavar="PATH",
+                        help="the Claude Code folder whose projects/ transcripts are read too (read-only; default: "
+                             "$CLAUDE_CONFIG_DIR, else ~/.claude)")
+    parser.add_argument("--no-claude", action="store_true", help="read no Claude Code transcripts")
     parser.add_argument("--status", action="store_true", help="print the signals and the heartbeat; harvest nothing")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--quiet", action="store_true", help="print nothing after a harvest")
@@ -984,7 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, allow_nan=False) if args.json else format_status(report))
         return 0
     result = harvest(home, db_path=args.db, backfill_days=args.backfill_days, plugin_tick=args.plugin_tick,
-                     time_budget=args.time_budget)
+                     time_budget=args.time_budget, claude_dir=args.claude_dir, claude=not args.no_claude)
     if args.json:
         print(json.dumps(result, allow_nan=False))
     elif not args.quiet:

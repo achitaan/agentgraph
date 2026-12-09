@@ -64,7 +64,7 @@ class SnapshotDocumentTests(unittest.TestCase):
                 for node in graph["nodes"]:
                     self.assertKeys(node, "id type agent goal status depends_on scope done_when attempts tiers "
                                           "escalated baseline evidence outputs changed_paths failure_kind stalled "
-                                          "verdict session started finished busy liveness idle_since wave pattern feedback_to artifacts inputs")
+                                          "verdict session started finished busy liveness idle_since stuck_streaming wave pattern feedback_to artifacts inputs")
                 self.assertEqual([node["pattern"] for node in graph["nodes"]], [
                     "parallel", "parallel", "synthesize", "parallel", "parallel", "parallel", "parallel",
                     "synthesize", "evaluate", "chain", "chain",
@@ -896,7 +896,8 @@ class HarvestAndLoopHealthTests(unittest.TestCase):
                 json.dumps({"last_harvest": now - 30, "db_ok": True, "last_error": None, "last_plugin_tick": now - 30}), encoding="utf-8")
             harvest = snapshot_json.learning_document(root, root)["harvest"]
             self.assertEqual(set(harvest), set("alive last_harvest age_seconds last_error source db_ok today total_14d qa_only_14d "
-                                               "in_graph_14d due due_reasons triggers daily agents".split()))
+                                               "in_graph_14d hosts due due_reasons triggers daily agents".split()))
+            self.assertEqual(harvest["hosts"], {"opencode": 3, "claude": 0})
             self.assertEqual((harvest["alive"], harvest["db_ok"], harvest["source"], harvest["total_14d"], harvest["today"]),
                              (True, True, "plugin", 3, 3))
             self.assertTrue(harvest["due"])
@@ -948,6 +949,27 @@ class HarvestAndLoopHealthTests(unittest.TestCase):
         health = snapshot_json.snapshot_document(self.snapshot([quiet], [self.session("ses_a", False, updated=400.0)]), "live")["loop_health"]
         self.assertEqual((health["state"], health["quiet_nodes"]), ("stalled", 1))  # stalled wins over the running node
         self.assertIn("1 quiet node", health["summary"])
+
+    def test_a_running_node_whose_session_is_stuck_mid_stream_is_quiet_and_the_loop_stalled(self):
+        from agentgraph import sources
+        node = Node("a", "implement", "impl-openai", "goal", status="running", attempts=1, session="ses_a")
+        busy = self.session("ses_a", True)
+        document = snapshot_json.snapshot_document(self.snapshot([node], [busy]), "live")
+        item = document["graph"]["nodes"][0]
+        self.assertEqual((item["liveness"], item["idle_since"], item["stuck_streaming"]), ("live", None, False))
+        setattr(busy, sources.STUCK_ATTR, 700.0)
+        document = snapshot_json.snapshot_document(self.snapshot([node], [busy]), "live")
+        item = document["graph"]["nodes"][0]
+        self.assertEqual((item["liveness"], item["idle_since"], item["stuck_streaming"]), ("quiet", 700.0, True))
+        self.assertEqual((document["graph"]["liveness"]["live"], document["graph"]["liveness"]["quiet"]), (0, 1))
+        self.assertEqual((document["loop_health"]["state"], document["loop_health"]["quiet_nodes"]), ("stalled", 1))
+        # Only a running node with a busy session: a finished node, or a session that went idle, keeps its old answer.
+        for changed in (replace(node, status="passed"), replace(node, session="ses_b")):
+            item = snapshot_json.snapshot_document(self.snapshot([changed], [busy]), "live")["graph"]["nodes"][0]
+            self.assertFalse(item["stuck_streaming"])
+        busy.busy, busy.idle_since = False, 800.0
+        item = snapshot_json.snapshot_document(self.snapshot([node], [busy]), "live")["graph"]["nodes"][0]
+        self.assertEqual((item["liveness"], item["idle_since"], item["stuck_streaming"]), ("quiet", 800.0, False))
 
     def test_a_finished_graph_is_idle_and_the_helper_survives_odd_input(self):
         done = Node("a", "implement", "impl-openai", "goal", status="passed", attempts=1, session="ses_a")
@@ -1002,3 +1024,102 @@ class CacheTotalsTests(unittest.TestCase):
             self.assertEqual((totals["cache_read"], totals["cache_write"]), (150, 15))
             plain = snapshot_json.snapshot_document(snap, "live")["totals"]
             self.assertNotIn("cache_read", plain)  # the plain document keeps its exact keys
+
+
+class StuckStreamingTests(unittest.TestCase):
+    """sources.stuck_since and the read that marks busy sessions stuck mid-stream (a fixture database only)."""
+    NOW = 1_800_000_000.0
+
+    def setUp(self):
+        import sqlite3
+        import tempfile
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "opencode.db"
+        self.db = sqlite3.connect(self.path)
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, model TEXT, title TEXT, directory TEXT,
+              cost REAL, tokens_input INTEGER, tokens_output INTEGER, time_created INTEGER, time_updated INTEGER,
+              time_busy INTEGER, time_idle INTEGER);
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+              time_created INTEGER, time_updated INTEGER, data TEXT);
+            CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT,
+              time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal));
+        """)
+
+    def ms(self, ago):
+        return int((self.NOW - ago) * 1000)
+
+    def session(self, sid, busy=True, parent=None):
+        busy_at, idle_at = (self.ms(600), self.ms(900)) if busy else (self.ms(900), self.ms(600))
+        self.db.execute("INSERT INTO session_v2 VALUES (?, ?, 'impl-openai', NULL, 't', '', 0, 0, 0, ?, ?, ?, ?)",
+                        (sid, parent, self.ms(1000), self.ms(10), busy_at, idle_at))
+
+    def item(self, sid, seq, ordinal, kind, status, ago, message_ago=None):
+        mid = f"{sid}-m{seq}"
+        self.db.execute("INSERT OR IGNORE INTO session_message VALUES (?, ?, 'assistant', ?, 0, ?, '{}')",
+                        (mid, sid, seq, self.ms(ago if message_ago is None else message_ago)))
+        data = {"type": kind, "name": "write", "state": {"status": status, "input": {"content": "secret"}}}
+        self.db.execute("INSERT INTO session_part VALUES (?, ?, ?, ?, NULL, 0, ?, ?)",
+                        (mid, sid, ordinal, kind, self.ms(ago), json.dumps(data)))
+        self.db.commit()
+
+    def since(self, sid):
+        from agentgraph import sources
+        return sources.stuck_since(self.db, sid, self.NOW)
+
+    def test_a_tool_call_still_streaming_past_the_wait_is_stuck_since_its_last_change(self):
+        from agentgraph import sources
+        self.session("s")
+        self.item("s", 0, 0, "text", None, 400)
+        self.item("s", 1, 0, "tool", "completed", 350)
+        self.item("s", 1, 1, "tool", "streaming", 300)
+        self.assertAlmostEqual(self.since("s"), self.NOW - 300)
+        self.db.execute("UPDATE session_part SET time_updated = ? WHERE ordinal = 1", (self.ms(sources.STUCK_STREAMING_SECONDS - 5),))
+        self.assertIsNone(self.since("s"), "changed within the wait")
+
+    def test_the_status_decides_the_wait_and_a_finished_or_text_item_is_never_stuck(self):
+        from agentgraph import sources
+        for status, ago, stuck in (("pending", 200, True), ("running", 200, False),
+                                   ("running", sources.STUCK_RUNNING_SECONDS + 10, True), ("completed", 5000, False),
+                                   ("error", 5000, False)):
+            with self.subTest(status=status, ago=ago):
+                self.db.execute("DELETE FROM session_part")
+                self.db.execute("DELETE FROM session_message")
+                self.item("s", 0, 0, "tool", status, ago)
+                self.assertEqual(self.since("s") is not None, stuck)
+        self.db.execute("DELETE FROM session_part")
+        self.item("s", 0, 0, "tool", "streaming", 5000)
+        self.item("s", 1, 0, "text", None, 5000)
+        self.assertIsNone(self.since("s"), "the newest item is text")
+
+    def test_a_newer_message_counts_as_a_change(self):
+        self.item("s", 0, 0, "tool", "streaming", 300, message_ago=30)
+        self.assertIsNone(self.since("s"))
+
+    def test_the_read_marks_only_busy_sessions_not_waiting_on_a_busy_child(self):
+        from agentgraph import sources
+        for sid, busy, parent in (("stuck", True, None), ("idle", False, None), ("lead", True, None),
+                                  ("child", True, "lead")):
+            self.session(sid, busy, parent)
+            self.item(sid, 0, 0, "tool", "streaming" if sid != "lead" else "running", 5000)
+        sessions = {item.id: item for item in sources._read_sessions(self.path, now=self.NOW)}
+        marked = {sid for sid, item in sessions.items() if hasattr(item, sources.STUCK_ATTR)}
+        self.assertEqual(marked, {"stuck", "child"})
+        self.assertAlmostEqual(getattr(sessions["stuck"], sources.STUCK_ATTR), self.NOW - 5000)
+        self.assertTrue(sessions["stuck"].busy, "the session's own busy flag is left as the database says")
+        node = Node("a", "implement", "impl-openai", "goal", status="running", attempts=1, session="stuck")
+        graph = TaskGraph("x", "task", "goal", "running", 1, 2, nodes=[node])
+        document = snapshot_json.snapshot_document(Snapshot(self.NOW, graphs=[graph], known=sessions), "live")
+        item = document["graph"]["nodes"][0]
+        self.assertEqual((item["liveness"], item["stuck_streaming"]), ("quiet", True))
+        self.assertAlmostEqual(item["idle_since"], self.NOW - 5000)
+        self.assertEqual(document["loop_health"]["state"], "stalled")
+
+    def test_a_database_without_session_part_is_read_as_before(self):
+        from agentgraph import sources
+        self.db.execute("DROP TABLE session_part")
+        self.session("s")
+        self.db.commit()
+        sessions = sources._read_sessions(self.path, now=self.NOW)
+        self.assertEqual([(item.id, item.busy, hasattr(item, sources.STUCK_ATTR)) for item in sessions], [("s", True, False)])

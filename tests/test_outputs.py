@@ -985,6 +985,90 @@ class Review9HostileGraph(Base):
         self.assertTrue(undone["restored"])
 
 
+class RevisionDiff(Base):
+    """`diff_output`: revision N-1 to N of an output, as lines a view draws; read only, with a read's file checks."""
+
+    def diff(self, artifact="report"):
+        return outputs.diff_output("t1", "n1", artifact, dirs=[self.graphs])
+
+    def test_a_first_revision_has_no_diff(self):
+        before = self.state()
+        self.assertEqual(self.diff(), {"task": "t1", "node": "n1", "artifact": "report", "revision": 1,
+                                       "previous_revision": None, "has_diff": False, "lines": [], "added": 0,
+                                       "removed": 0, "truncated": False})
+        self.assertEqual(self.state(), before, "nothing is written")
+
+    def test_an_edit_shows_its_lines_and_counts_and_nothing_is_written(self):
+        self.write("line one\nline 2\nline three\n")
+        before = self.state()
+        answer = self.diff()
+        self.assertEqual(self.state(), before)
+        self.assertEqual((answer["revision"], answer["previous_revision"], answer["has_diff"]), (2, 1, True))
+        self.assertEqual((answer["added"], answer["removed"], answer["truncated"]), (2, 1, False))
+        self.assertEqual(answer["lines"], [
+            {"kind": "hunk", "text": "@@ -1,2 +1,3 @@"}, {"kind": "ctx", "text": "line one"},
+            {"kind": "del", "text": "line two"}, {"kind": "add", "text": "line 2"}, {"kind": "add", "text": "line three"}])
+
+    def test_an_earlier_revision_missing_from_disk_has_no_diff(self):
+        self.write()
+        (self.artifacts / "n1" / "r1" / "report.md").unlink()
+        answer = self.diff()
+        self.assertEqual((answer["revision"], answer["previous_revision"], answer["has_diff"], answer["lines"]),
+                         (2, None, False, []))
+
+    def test_a_long_diff_is_cut_at_the_cap_and_still_counted(self):
+        many = "".join(f"row {index}\n" for index in range(outputs.DIFF_SHOWN + 50))
+        self.write(many)
+        answer = self.diff()
+        self.assertTrue(answer["truncated"])
+        self.assertEqual(len(answer["lines"]), outputs.DIFF_SHOWN)
+        self.assertEqual((answer["added"], answer["removed"]), (outputs.DIFF_SHOWN + 50, 2))
+
+    @needs_symlinks
+    def test_an_earlier_revision_reached_through_a_link_is_refused(self):
+        self.write()
+        outside = self.root / "outside.md"
+        outside.write_text("secret\n", encoding="utf-8", newline="\n")
+        (self.artifacts / "n1" / "r1" / "report.md").unlink()
+        os.symlink(outside, self.artifacts / "n1" / "r1" / "report.md")
+        with self.assertRaisesRegex(outputs.OutputError, "revision 1 cannot be compared here"):
+            self.diff()
+        (self.artifacts / "n1" / "r1" / "report.md").unlink()
+        (self.artifacts / "n1").rename(self.artifacts / "n1-real")
+        os.symlink(self.artifacts / "n1-real", self.artifacts / "n1")
+        with self.assertRaisesRegex(outputs.OutputError, "cannot be compared here"):
+            self.diff()
+
+    def test_an_earlier_revision_that_is_not_text_or_too_large_is_refused(self):
+        self.write()
+        earlier = self.artifacts / "n1" / "r1" / "report.md"
+        for data, reason in ((b"\xff\xfe", "not UTF-8"), (b"x" * (outputs.TEXT_LIMIT + 1), "larger than")):
+            with self.subTest(reason=reason):
+                earlier.write_bytes(data)
+                with self.assertRaisesRegex(outputs.OutputError, reason):
+                    self.diff()
+
+    def test_unknown_step_or_output_is_refused(self):
+        with self.assertRaisesRegex(outputs.OutputError, "no output"):
+            self.diff("nothing")
+
+    def test_the_command_and_the_endpoint_give_the_diff(self):
+        self.write("line one\nline 2\n")
+        expected = self.diff()
+        code, answer = Surfaces.command(self, "diff", "t1", "n1", "report", "--dir", str(self.graphs), "--json")
+        self.assertEqual((code, answer), (0, expected))
+        env = bare_env(PATH=os.environ.get("PATH", "/usr/bin:/bin"), PYTHONIOENCODING="utf-8", **home_env(self.root))
+        done = subprocess.run([*LAUNCHER, "output", "diff", "t1", "n1", "report", "--dir", str(self.graphs)], env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(done.stdout.splitlines(), ["--- revision 1", "+++ revision 2", "@@ -1,2 +1,2 @@",
+                                                    " line one", "-line two", "+line 2"])
+        post = Surfaces.endpoint(self)
+        status, answer = post({"op": "diff", "task": "t1", "node": "n1", "artifact": "report"})
+        self.assertEqual((status, answer), (200, expected))
+        status, answer = post({"op": "diff", "task": "t1", "node": "n1", "artifact": "report", "text": "x"})
+        self.assertEqual(status, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

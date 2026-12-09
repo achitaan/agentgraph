@@ -33,7 +33,7 @@ _SKILLFILE_PATH = "/api/skillfile"
 _SKILLFILE_BODY_LIMIT = 12 * 200_000 + 16384  # a skill's text of 200000 characters as escaped JSON
 _TEAM_PATH = "/api/structure/team"
 _TEAM_BODY_LIMIT = 32768  # as a flow: an instruction of 2000 characters
-_OUTPUT_PATH = "/api/output"  # a step's output: read, write (undoable), restore (agentgraph.outputs)
+_OUTPUT_PATH = "/api/output"  # a step's output: read, diff, write (undoable), restore (agentgraph.outputs)
 _OUTPUT_BODY_LIMIT = 12 * outputs.TEXT_LIMIT + 16384  # an output's text as escaped JSON
 _SETUP_PATH = "/api/setup"  # the default preset and saved setups: switch, save, restore, undo, remove (agentgraph.setups)
 _SETUP_BODY_LIMIT = 4096
@@ -526,14 +526,15 @@ def make_server(
             self._answer(run, structure.StructureError)
 
         def _output(self):
-            # Read a step's output, save a new text as its next revision (its readers become stale; undoable), or
-            # undo that from its record (agentgraph.outputs).
+            # Read a step's output or its diff from the revision before, save a new text as its next revision (its
+            # readers become stale; undoable), or undo that from its record (agentgraph.outputs).
             request = self._request("outputs", _OUTPUT_BODY_LIMIT, {
                 "read": ({"op", "task", "node", "artifact"}, {"op", "task", "node", "artifact"}, {}),
+                "diff": ({"op", "task", "node", "artifact"}, {"op", "task", "node", "artifact"}, {}),
                 "write": ({"op", "task", "node", "artifact", "text"}, {"op", "task", "node", "artifact", "text"}, {},
                           EXPECT),
                 "restore": ({"op", "record"}, {"op", "record"}, {})},
-                '{"op": "read", "task", "node", "artifact"}, {"op": "write", "task", "node", "artifact", "text"} '
+                '{"op": "read" | "diff", "task", "node", "artifact"}, {"op": "write", "task", "node", "artifact", "text"} '
                 '(with an optional "expect": rev) or {"op": "restore", "record"}')
             if request is None:
                 return
@@ -548,6 +549,8 @@ def make_server(
                     return outputs.restore_output(request["record"], backups=paths["backups"], home=home, dirs=dirs)
                 if request["op"] == "read":
                     return outputs.read_output(request["task"], request["node"], request["artifact"], dirs=dirs)
+                if request["op"] == "diff":  # read only: revision N-1 to N of the output, as lines
+                    return outputs.diff_output(request["task"], request["node"], request["artifact"], dirs=dirs)
                 return outputs.write_output(request["task"], request["node"], request["artifact"], request["text"],
                                             dirs=dirs, home=home, backups=paths["backups"],
                                             expect=request.get("expect"))

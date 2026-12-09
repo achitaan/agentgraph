@@ -1,4 +1,4 @@
-"""A step's outputs, opened and edited by hand: `agentgraph output read|write|restore`.
+"""A step's outputs, opened and edited by hand: `agentgraph output read|write|restore|diff`.
 
 A node of a task graph lists `artifacts` ({id, path, revision}, files under `.opencode/artifacts/<task>/`); another
 node reads one by naming it in `inputs`. In the user's words a node is a step and an artifact is its output.
@@ -8,6 +8,8 @@ node reads one by naming it in `inputs`. In the user's words a node is a step an
   a missing file, not text, larger than TEXT_LIMIT, outside the task's artifacts folder or reached through a link.
   No content.
 - **Read.** `read_output` gives an output's text and `rev`.
+- **Diff.** `diff_output` gives the unified diff from revision N-1 (kept beside revision N) to revision N, as
+  lines a view can draw; read only.
 - **Write.** `write_output` takes the new text and an optional `expect`; a stale one changes nothing
   (agentfiles.StaleError: 409 with the current `rev`). Otherwise, as one undoable step: the text is written as the
   output's next revision, `r<N+1>` beside `r<N>` (the earlier file is never rewritten, as GRAPH_FORMAT.md asks), the
@@ -62,6 +64,7 @@ EDIT_LOG_READ = 8 * 1024 * 1024  # the most of the edit log `check` reads (its n
 ANNOTATE_LIMIT = 400  # outputs read for one snapshot; the rest are shown without a rev
 SEEN_LIMIT = 2 * ANNOTATE_LIMIT  # outputs whose rev the snapshot remembers (by file identity), newest kept
 DIFF_LINES = 200  # the most lines (each side) counted by a diff; above it the lines are counted as a multiset
+DIFF_SHOWN = 400  # the most lines `diff_output` lists (hunk headers, context, additions and removals)
 MAX_EVENTS = 2000  # contract.GRAPH_LIMITS["events"]
 RECORD_LIMIT = 8 * 1024 * 1024
 RECORD_PATH = re.compile(r"\d{4}-\d{2}-\d{2}-outputs/edit-[0-9a-f]{12}/record\.json")
@@ -1008,6 +1011,68 @@ def read_output(task, node_id, artifact_id, *, dirs) -> dict:
             "text": found["data"].decode("utf-8"), "editable": True}
 
 
+def _previous_parts(node: dict, artifact: dict, parts: list[str]) -> list[str]:
+    """Where revision N-1 is kept, below the task folder: the inverse of `_next_parts` (`<folder>/r<N-1>/<rest>`
+    for an output kept as `<folder>/r<N>/<rest>`, else `<node>/r<N-1>/<file name>`)."""
+    revision = artifact["revision"] - 1
+    if len(parts) >= 3 and parts[1] == f"r{artifact['revision']}":
+        return [parts[0], f"r{revision}", *parts[2:]]
+    return [str(node.get("id")), f"r{revision}", parts[-1]]
+
+
+def _diff_text(found: dict, what: str) -> str:
+    """The text `_inspect` read, refused with its reason when there is none or it is not text."""
+    data = found["data"]
+    problem = text_problem(data) if data is not None else None
+    if data is None or problem is not None:
+        why = f"the file is {problem}" if problem is not None else found["why"] or "unknown reason"
+        raise OutputError(f"{what} cannot be compared here: {why}")
+    return data.decode("utf-8")
+
+
+def diff_output(task, node_id, artifact_id, *, dirs) -> dict:
+    """The unified diff from an output's revision N-1 to its revision N (read only; nothing is written):
+    {"task", "node", "artifact", "revision", "previous_revision", "has_diff", "lines": [{"kind": "hunk" | "ctx" |
+    "add" | "del", "text"}], "added", "removed", "truncated"}. Revision N-1 is read from beside revision N with the
+    same checks as a read (inside the task's artifacts folder, never through a link, one name, text of at most
+    TEXT_LIMIT). A first revision, or an earlier one that is not on disk, has no diff. At most DIFF_SHOWN lines are
+    listed (`truncated` then); `added` and `removed` count the whole diff."""
+    graph_path = find_graph(task, dirs)
+    project = project_of(graph_path)
+    with _GraphFolder(graph_path.parent) as folder:
+        raw = _parse(_read_graph(folder, graph_path.name), graph_path.name)
+        node, artifact = _locate(raw, node_id, artifact_id)
+        revision = artifact["revision"]
+        found = _inspect(project, task, node, artifact)
+        current = _diff_text(found, _what(node_id, artifact_id))
+        previous = None
+        if revision > 1 and found["parts"] is not None:
+            parts = _previous_parts(node, artifact, found["parts"])
+            earlier = {"path": "/".join([".opencode", "artifacts", task, *parts]), "revision": revision - 1}
+            before = _inspect(project, task, node, earlier)
+            if before["data"] is not None or before["why"] != "the file is missing":
+                previous = _diff_text(before, f"{_what(node_id, artifact_id)} revision {revision - 1}")
+    answer = {"task": task, "node": node_id, "artifact": artifact_id, "revision": revision,
+              "previous_revision": None, "has_diff": False, "lines": [], "added": 0, "removed": 0, "truncated": False}
+    if previous is None:
+        return answer
+    lines, added, removed = [], 0, 0
+    kinds = {"+": "add", "-": "del", " ": "ctx"}
+    diff = difflib.unified_diff(previous.splitlines(), current.splitlines(), lineterm="", n=3)
+    for index, line in enumerate(diff):
+        if index < 2:
+            continue  # the two file headers (`---`, `+++`): a diff that is not empty always starts with them
+        kind = "hunk" if line.startswith("@@") else kinds.get(line[:1], "ctx")
+        added += kind == "add"
+        removed += kind == "del"
+        if len(lines) < DIFF_SHOWN:
+            lines.append({"kind": kind, "text": line if kind == "hunk" else line[1:]})
+        else:
+            answer["truncated"] = True
+    return {**answer, "previous_revision": revision - 1, "has_diff": True, "lines": lines, "added": added,
+            "removed": removed}
+
+
 def write_output(task, node_id, artifact_id, text, *, dirs, home, backups, expect=None, now=None) -> dict:
     """Save `text` as the output's next revision (see the module's description). Returns {"task", "node",
     "artifact", "changed", "output", "rev", "stale", "message", "record"?}: `stale` lists the steps that read an
@@ -1376,8 +1441,9 @@ def main(argv: list[str] | None = None) -> int:
     read = actions.add_parser("read", help="print the text of TASK's step NODE's output ARTIFACT")
     write = actions.add_parser("write", help="save a new text as the output's next revision (undoable)")
     restore = actions.add_parser("restore", help="undo an edit from the record it returned")
+    diff = actions.add_parser("diff", help="print what revision N of the output changed from revision N-1 (read only)")
     restore.add_argument("record", metavar="RECORD")
-    for sub in (read, write, restore):
+    for sub in (read, write, restore, diff):
         if sub is not restore:
             sub.add_argument("task", metavar="TASK")
             sub.add_argument("node", metavar="NODE")
@@ -1393,12 +1459,14 @@ def main(argv: list[str] | None = None) -> int:
                          "$AGENTGRAPH_HOME, else the active preset's memory folder)")
         sub.add_argument("--backups", type=Path, metavar="DIR", help="where undo records go (default: "
                          "~/.config/opencode/backups)")
-    for sub in (read, write, restore):
+    for sub in (read, write, restore, diff):
         sub.add_argument("--json", action="store_true", help="print the answer as JSON")
     args = parser.parse_args(argv)
     try:
         if args.action == "read":
             result = read_output(args.task, args.node, args.artifact, dirs=graph_dirs(args.dir, args.start))
+        elif args.action == "diff":
+            result = diff_output(args.task, args.node, args.artifact, dirs=graph_dirs(args.dir, args.start))
         elif args.action == "write":
             text = _read_text(args.text_file)
             result = write_output(args.task, args.node, args.artifact, text, dirs=graph_dirs(args.dir, args.start),
@@ -1421,6 +1489,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "read":
         sys.stdout.write(result["text"])
         print(f"rev {result['rev']}, revision {result['revision']}, {result['path']}", file=sys.stderr)
+        return 0
+    if args.action == "diff":
+        if not result["has_diff"]:
+            print(f"revision {result['revision']}: no earlier revision to compare with")
+            return 0
+        marks = {"hunk": "", "ctx": " ", "add": "+", "del": "-"}
+        print(f"--- revision {result['previous_revision']}\n+++ revision {result['revision']}")
+        for line in result["lines"]:
+            print(marks[line["kind"]] + line["text"])
+        print(f"{result['added']} added, {result['removed']} removed" + (" (list cut short)" if result["truncated"] else ""),
+              file=sys.stderr)
         return 0
     print(result["message"])
     if result.get("record"):

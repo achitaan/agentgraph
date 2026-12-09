@@ -281,8 +281,9 @@ function snapshotIpc(pluginId) {
           input: Schema.Struct({ op: Schema.String, id: Schema.String, lead: Schema.String, members: Schema.String, text: Schema.String, expect }),
           output: Schema.String,
         },
-        // Read a step's output, save a new text as its next revision (the steps that read the old one become stale;
-        // one undoable step), or undo that. Input: op ("read", "write" or "restore"), directory (the session's: the
+        // Read a step's output or its diff from the revision before (read only), save a new text as its next revision
+        // (the steps that read the old one become stale; one undoable step), or undo that. Input: op ("read", "diff",
+        // "write" or "restore"), directory (the session's: the
         // task graph is found from it as the snapshot finds it, and an undo is taken back only for a graph found so),
         // task, node and artifact (the output; "" for restore), record (restore only) and text (write only, on
         // stdin); "" when not given. Output: JSON
@@ -874,7 +875,7 @@ function createTeamRunner(deps) {
   return { team: serialRunner(deps, checked, "The groups command", accept, "The demo cannot change the structure.") };
 }
 
-// Main process: `python3 -P -m agentgraph.outputs output read|write|restore ... --json` without a shell; the new text
+// Main process: `python3 -P -m agentgraph.outputs output read|diff|write|restore ... --json` without a shell; the new text
 // goes on stdin (`--text-file -`), the session's folder as `--from DIR` (the graph is found from it, as the snapshot
 // finds it from its working folder).
 function createOutputRunner(deps) {
@@ -884,7 +885,7 @@ function createOutputRunner(deps) {
     if (!isPlainObject(input) || !KEYS.every((key) => typeof input[key] === "string")) return fail("Bad output request.");
     const { op, directory, task, node, artifact, record, text } = input;
     const base = ["-P", "-m", "agentgraph.outputs", "output"];
-    if (op !== "read" && op !== "write" && op !== "restore") return fail("Bad output request.");
+    if (op !== "read" && op !== "diff" && op !== "write" && op !== "restore") return fail("Bad output request.");
     if (!directory || directory.length > 4096 || directory.includes("\0") || !deps.path.isAbsolute(directory))
       return fail("The session has no usable directory.");
     const from = ["--from", deps.path.resolve(directory)];
@@ -896,9 +897,9 @@ function createOutputRunner(deps) {
     if (record) return fail("Bad output request.");
     if (![task, node, artifact].every((name) => OUTPUT_NAME.test(name))) return fail("The output needs its task, step and name.");
     const where = [task, node, artifact].concat(from);
-    if (op === "read") {
+    if (op === "read" || op === "diff") { // diff: read only, revision N-1 to N of the output as lines
       if (text) return fail("Bad output request.");
-      return { args: base.concat(["read"], where, ["--json"]), stdin: "" };
+      return { args: base.concat([op], where, ["--json"]), stdin: "" };
     }
     if (text.includes("\0")) return fail(OUTPUT_NUL);
     if (new TextEncoder().encode(text).length > OUTPUT_TEXT_MAX_BYTES)
@@ -1672,11 +1673,12 @@ function renderPanel(ctx, solid, props) {
     return askMain("team", input, "groups", (doc) => Array.isArray(doc.teams));
   };
   // A step's output takes the requests of the loopback endpoint (/api/output): {op: "read", task, node, artifact},
-  // {op: "write", task, node, artifact, text, expect?} and {op: "restore", record}; the session's folder goes with
+  // {op: "diff", task, node, artifact} (read only: revision N-1 to N as lines), {op: "write", task, node, artifact,
+  // text, expect?} and {op: "restore", record}; the session's folder goes with
   // them, so main finds the task graph the snapshot showed.
   const output = async (request) => {
     if (!alive) throw new Error("The panel is closed.");
-    if (!isPlainObject(request) || !["read", "write", "restore"].includes(request.op)) throw new Error("Bad output request.");
+    if (!isPlainObject(request) || !["read", "diff", "write", "restore"].includes(request.op)) throw new Error("Bad output request.");
     const input = { op: request.op, directory: "", task: "", node: "", artifact: "", record: "", text: "" };
     // The session's folder goes with every op: main finds the task graph from it, and takes an undo back only for a
     // graph found so.

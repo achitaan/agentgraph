@@ -14,7 +14,7 @@ from pathlib import Path
 from . import contract, implloops, names, paths
 from .contract import Agent, Session, Snapshot, TaskGraph
 from .demo import demo_activity, demo_loop_reads, demo_snapshot
-from .sources import CONFIG_DIR, ORCHESTRATION_GRAPH_DIR, build_snapshot, top_level_session
+from .sources import CONFIG_DIR, ORCHESTRATION_GRAPH_DIR, STUCK_ATTR, build_snapshot, top_level_session
 
 
 def _json_safe(value):
@@ -80,6 +80,15 @@ def _graph_document(graph: TaskGraph, busy_ids: set[str], handoffs: set[tuple[st
     # What the database confirms per node (never stored in the graph): live, quiet, orphan, unreported or None.
     # `known` is every session of the database; None when it could not be read.
     liveness = contract.graph_liveness(graph, known)
+    # A running node whose busy session is stuck mid-stream (sources.stuck_since: its newest tool call stopped changing)
+    # is quiet since that change, not live: OpenCode still calls the session busy, but nothing moves.
+    stuck = set()
+    for node in graph.nodes:
+        session = known.get(node.session) if known is not None and isinstance(node.session, str) else None
+        since = getattr(session, STUCK_ATTR, None) if session is not None and session.busy else None
+        if node.status == "running" and liveness[node.id][0] == "live" and isinstance(since, (int, float)):
+            liveness[node.id] = ("quiet", float(since))
+            stuck.add(node.id)
     counts = {kind: sum(state == kind for state, _ in liveness.values()) for kind in contract.LIVENESS}
     layers = contract.waves(graph)
     wave_by_id = {node.id: i for i, layer in enumerate(layers) for node in layer}
@@ -96,6 +105,7 @@ def _graph_document(graph: TaskGraph, busy_ids: set[str], handoffs: set[tuple[st
                if key != "base" and not (key in contract.RUN_FIELDS and value in ("", None))},  # `base` is the ledger's (cases)
             "busy": contract.node_busy(node, busy_ids) or liveness[node.id][0] == "live",  # one rule: live is busy
             "liveness": liveness[node.id][0], "idle_since": liveness[node.id][1],
+            "stuck_streaming": node.id in stuck,
             "wave": wave_by_id[node.id], "escalated": bool(transitions),
             "inputs": [{"from": entry.from_node, "artifact": entry.artifact, "revision": entry.revision,
                         "stale": (node.id, entry.from_node, entry.artifact, entry.revision) in stale}
@@ -757,6 +767,7 @@ def _harvest_document(sess: dict | None) -> dict | None:
         "last_error": hb.get("last_error"), "source": str(hb.get("source") or "none"), "db_ok": bool(hb.get("db_ok")),
         "today": int(sess.get("today", 0)), "total_14d": int(sess.get("total_14d", 0)),
         "qa_only_14d": int(sess.get("qa_only_14d", 0)), "in_graph_14d": int(sess.get("in_graph_14d", 0)),
+        "hosts": {name: int((sess.get("hosts") or {}).get(name) or 0) for name in ("opencode", "claude")},
         "due": bool(sess.get("due")), "due_reasons": list(sess.get("due_reasons") or []),
         "triggers": sess.get("triggers") or {}, "daily": list(sess.get("daily") or []),
         "agents": dict(list((sess.get("agents") or {}).items())[:20]),

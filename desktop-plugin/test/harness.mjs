@@ -1873,6 +1873,7 @@ case "$*" in
   *" --expect 0000000000000000 "*) printf '{"error": "step n1\\x27s output report changed since you opened it; reload and try again", "rev": "${current}"}\\n';;
   *" no-such-output "*) printf '{"error": "step n1 has no output"}\\n';;
   *" restore "*) printf '{"task": "t1", "node": "n1", "artifact": "report", "restored": true, "rev": "${current}"}\\n';;
+  *" diff "*) printf '{"task": "t1", "node": "n1", "artifact": "report", "revision": 2, "previous_revision": 1, "has_diff": true, "lines": [{"kind": "hunk", "text": "@@ -1 +1 @@"}, {"kind": "del", "text": "a"}, {"kind": "add", "text": "b"}], "added": 1, "removed": 1, "truncated": false}\\n';;
   *) printf '{"task": "t1", "node": "n1", "artifact": "report", "rev": "${current}", "text": "x"}\\n';;
 esac
 `, { mode: 0o700 });
@@ -1898,6 +1899,14 @@ esac
   assert.equal(read.text, "x");
   assert.deepEqual(log[0].args, base.concat(["read", "t1", "n1", "report", "--from", ORCHESTRATION, "--json"]));
   assert.equal(log[0].cwd, ORCHESTRATION);
+
+  // A revision diff is read only: `diff TASK NODE ARTIFACT --from DIR --json`, no rev, no stdin; the lines come back as is.
+  log.length = 0;
+  const diff = await output({ op: "diff", ...where });
+  assert.deepEqual([diff.has_diff, diff.previous_revision, diff.revision, diff.added, diff.removed], [true, 1, 2, 1, 1]);
+  assert.deepEqual(Array.from(diff.lines, (line) => line.kind), ["hunk", "del", "add"]);
+  assert.deepEqual(log[0].args, base.concat(["diff", "t1", "n1", "report", "--from", ORCHESTRATION, "--json"]));
+  assert.equal(log[0].stdin, "");
 
   log.length = 0;
   const rev = "0123456789abcdef";
@@ -1938,6 +1947,8 @@ esac
   // Refused before main: a rev on a read or an undo, a malformed rev, a name holding a space or starting with "-".
   for (const request of [
     { op: "read", ...where, expect: rev },
+    { op: "diff", ...where, expect: rev },
+    { op: "diff", task: "t1", node: "-n1", artifact: "report" },
     { op: "restore", record, expect: rev },
     { op: "write", ...where, text: "x", expect: "ABCDEF0123456789" },
     { op: "write", ...where, text: "x", expect: "" },
@@ -1961,6 +1972,9 @@ esac
     { ...blank, op: "read", directory: "relative", task: "t1", node: "n1", artifact: "report" },
     { ...blank, op: "read", directory: ORCHESTRATION, task: "--help", node: "n1", artifact: "report" },
     { ...blank, op: "read", directory: ORCHESTRATION, task: "t1", node: "n1", artifact: "report", expect: rev },
+    { ...blank, op: "diff", directory: ORCHESTRATION, task: "t1", node: "n1", artifact: "report", expect: rev },
+    { ...blank, op: "diff", directory: ORCHESTRATION, task: "t1", node: "n1", artifact: "report", text: "x" },
+    { ...blank, op: "diff", directory: "relative", task: "t1", node: "n1", artifact: "report" },
     { ...blank, op: "write", directory: ORCHESTRATION, task: "t1", node: "n1", artifact: "report", text: "a".repeat(256 * 1024 + 1) },
     { ...blank, op: "restore", record: "-x" },
     { ...blank, op: "restore", record, task: "t1" },

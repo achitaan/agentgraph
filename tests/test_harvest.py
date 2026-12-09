@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -141,12 +142,13 @@ class ExtractionTests(Base):
         self.assertTrue(result["db_ok"])
         row = self.rows()["root"]
         self.assertEqual(set(row), {
-            "session_id", "parent_id", "is_root", "project_hash", "agent", "model", "preset", "created", "updated",
+            "session_id", "parent_id", "host", "is_root", "project_hash", "agent", "model", "preset", "created", "updated",
             "idle_outcome", "turns", "user_turns", "cost", "tokens", "cache_share", "peak_context", "compactions",
             "assistant_errors", "tool_calls", "tool_errors", "tool_error_streak", "tool_error_by_tool",
             "summary_files", "summary_lines", "has_subagent", "has_verifier", "is_qa_only", "in_graph", "over_solo",
             "unverified_impl"})
         self.assertEqual(row["parent_id"], None)
+        self.assertEqual(row["host"], "opencode")
         self.assertTrue(row["is_root"])
         self.assertEqual(len(row["project_hash"]), 12)
         self.assertEqual(row["agent"], "orchestrator")
@@ -571,8 +573,9 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(report["heartbeat"], {"alive": False, "last_harvest": None, "age_seconds": None,
                                                "last_error": None, "source": "none", "db_ok": False})
         self.assertEqual(len(report["daily"]), 14)
-        self.assertEqual(set(report), {"total_14d", "today", "qa_only_14d", "in_graph_14d", "heartbeat", "due",
+        self.assertEqual(set(report), {"total_14d", "today", "qa_only_14d", "in_graph_14d", "hosts", "heartbeat", "due",
                                        "due_reasons", "triggers", "daily", "agents"})
+        self.assertEqual(report["hosts"], {"opencode": 0, "claude": 0})
         self.assertEqual(harvest.signal_lines(report), [])
 
     def test_tool_errors_trigger_and_silencing(self):
@@ -791,6 +794,238 @@ class BudgetAndRetentionTests(Base):
         self.assertEqual(harvest.RETENTION_DAYS, 90)
 
 
+UUID = "0123abcd-0000-4000-8000-00000000000{}"
+SECRET_FOLDER = "-srv-example-user-secret-project"
+SECRET_NAME = "payroll-fix-session"
+
+
+def iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(ts))
+
+
+def transcript(start=NOW - 7200, error_last=False):
+    """A Claude Code transcript's rows: prompts, a streamed reply split over two rows, tool calls and results (two
+    errors in a row, then a success), a compaction, a running cost and a session name."""
+    usage = {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 90,
+             "output_tokens_details": {"thinking_tokens": 5}}
+    rows = [
+        {"type": "agent-name", "agentName": SECRET_NAME, "sessionId": "x"},
+        {"type": "user", "isSidechain": False, "cwd": SECRET_DIR, "timestamp": iso(start),
+         "message": {"role": "user", "content": SECRET_TEXT}},
+        {"type": "assistant", "timestamp": iso(start + 10), "cwd": SECRET_DIR,
+         "message": {"id": "msg_1", "model": "claude-opus-x", "usage": usage,
+                     "content": [{"type": "text", "text": SECRET_TEXT}]}},
+        {"type": "assistant", "timestamp": iso(start + 11),
+         "message": {"id": "msg_1", "model": "claude-opus-x", "usage": usage,
+                     "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": SECRET_TEXT}}]}},
+        {"type": "user", "timestamp": iso(start + 12), "toolUseResult": SECRET_TEXT,
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": SECRET_TEXT}]}},
+        {"type": "assistant", "timestamp": iso(start + 13),
+         "message": {"id": "msg_2", "model": "claude-opus-x", "usage": {**usage, "cache_read_input_tokens": 2000},
+                     "content": [{"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": SECRET_DIR}}]}},
+        {"type": "user", "timestamp": iso(start + 14),
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": SECRET_TEXT}]}},
+        {"type": "assistant", "timestamp": iso(start + 15),
+         "message": {"id": "msg_3", "model": "claude-opus-x", "usage": usage,
+                     "content": [{"type": "tool_use", "id": "t3", "name": "Task", "input": {"prompt": SECRET_TEXT}}]}},
+        {"type": "user", "timestamp": iso(start + 16),
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "t3", "content": SECRET_TEXT}]}},
+        {"type": "system", "subtype": "compact_boundary", "timestamp": iso(start + 17), "content": SECRET_TEXT},
+        {"type": "user", "isCompactSummary": True, "timestamp": iso(start + 18),
+         "message": {"content": [{"type": "text", "text": SECRET_TEXT}]}},
+        {"type": "user", "timestamp": iso(start + 19), "message": {"content": [{"type": "text", "text": SECRET_TEXT}]}},
+        {"type": "user", "isMeta": True, "timestamp": iso(start + 20), "message": {"content": SECRET_TEXT}},
+        {"type": "cost-state", "totalCostUSD": 1.5},
+        {"type": "custom-title", "customTitle": SECRET_TITLE},
+    ]
+    if error_last:
+        rows.append({"type": "assistant", "isApiErrorMessage": True, "timestamp": iso(start + 30),
+                     "message": {"id": "msg_err", "model": "<synthetic>", "content": [{"type": "text", "text": SECRET_TEXT}]}})
+    return rows
+
+
+class ClaudeCodeTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.claude = self.tmp / "claude"
+        self.projects = self.claude / "projects"
+        self.projects.mkdir(parents=True)
+
+    def put(self, index=0, rows=None, mtime=NOW - 3600, folder=SECRET_FOLDER, raw=None):
+        path = self.projects / folder / f"{UUID.format(index)}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw if raw is not None else
+                         "".join(json.dumps(item) + "\n" for item in (transcript() if rows is None else rows)).encode())
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def claude_rows(self):
+        return {sid: item for sid, item in self.rows().items() if sid.startswith("claude:")}
+
+    def test_a_settled_transcript_becomes_a_row_of_counters_only(self):
+        self.db.session("ses_open", updated=NOW - 5000)
+        self.put()
+        result = self.run_harvest(claude_dir=self.claude)
+        self.assertTrue(result["db_ok"])
+        rows = self.rows()
+        self.assertEqual(rows["ses_open"]["host"], "opencode")
+        item = rows["claude:" + UUID.format(0)]
+        self.assertEqual(set(item), set(rows["ses_open"]))
+        self.assertEqual((item["host"], item["agent"], item["preset"], item["model"]),
+                         ("claude", "claude-code", "claude", "claude-opus-x"))
+        self.assertEqual((item["is_root"], item["parent_id"], item["idle_outcome"]), (True, None, "succeeded"))
+        self.assertEqual(item["project_hash"], __import__("hashlib").sha256(SECRET_FOLDER.encode()).hexdigest()[:12])
+        self.assertEqual((item["created"], item["updated"]), (NOW - 7200, NOW - 3600))
+        self.assertEqual((item["turns"], item["user_turns"], item["compactions"]), (3, 2, 1))
+        self.assertEqual(item["tokens"], {"input": 30, "output": 60, "reasoning": 15, "cache_read": 3800,
+                                          "cache_write": 270})
+        self.assertEqual(item["cache_share"], round(3800 / 4100, 4))
+        self.assertEqual(item["peak_context"], 2100)
+        self.assertEqual(item["cost"], 1.5)
+        self.assertEqual((item["tool_calls"], item["tool_errors"], item["tool_error_streak"]), (3, 2, 2))
+        self.assertEqual(item["tool_error_by_tool"], {"Bash": 1, "Edit": 1})
+        self.assertEqual((item["has_subagent"], item["has_verifier"], item["is_qa_only"]), (True, False, False))
+        self.assertEqual((item["summary_files"], item["summary_lines"], item["over_solo"], item["unverified_impl"]),
+                         (0, 0, False, False))
+        self.assertEqual(result["homes"]["home"]["added"], 2)
+        for name in (harvest.SESSIONS_FILE, harvest.HEARTBEAT_FILE):
+            text = (self.home / name).read_text()
+            for secret in (SECRET_TITLE, SECRET_DIR, SECRET_TEXT, SECRET_FOLDER, SECRET_NAME, "secret", "payroll",
+                           "example-user", "/srv", str(self.tmp)):
+                self.assertNotIn(secret, text, name)
+
+    def test_only_settled_recent_plain_transcripts_are_read(self):
+        self.put(0, mtime=NOW - 30)  # still being written
+        self.put(1, mtime=NOW - 20 * DAY)  # older than the first run's window
+        self.put(2, folder="other")  # read
+        (self.projects / "other" / "notes.jsonl").write_text("{}\n")  # not a session's name
+        (self.projects / "other" / "notes.jsonl").touch()
+        linked = False
+        if hasattr(os, "symlink"):
+            outside = self.tmp / "outside"
+            outside.mkdir()
+            target = outside / f"{UUID.format(3)}.jsonl"
+            target.write_text("".join(json.dumps(item) + "\n" for item in transcript()))
+            os.utime(target, (NOW - 3600, NOW - 3600))
+            try:
+                os.symlink(target, self.projects / "other" / f"{UUID.format(4)}.jsonl")  # a linked transcript
+                os.symlink(outside, self.projects / "linked", target_is_directory=True)  # a linked project folder
+                linked = True
+            except OSError:
+                pass
+        self.run_harvest(claude_dir=self.claude)
+        self.assertEqual(set(self.claude_rows()), {"claude:" + UUID.format(2)})
+        if linked:  # the linked transcript is read once it is a plain file in a plain folder
+            os.rename(outside, self.projects / "plain")
+            found = {uuid for _, uuid, _, _ in harvest._claude_files(self.claude, 0, NOW)}
+            self.assertEqual(found, {UUID.format(1), UUID.format(2), UUID.format(3)})  # 1: old, but `since` is 0 here
+
+
+    def test_one_broken_transcript_never_stops_the_others(self):
+        self.put(0, raw=b"\xff\xfe not json\n[1, 2]\n" + json.dumps(transcript()[1]).encode() + b"\n{\"type\": \"assi")
+        self.put(1)
+        result = self.run_harvest(claude_dir=self.claude)
+        rows = self.claude_rows()
+        self.assertEqual(set(rows), {"claude:" + UUID.format(0), "claude:" + UUID.format(1)})
+        self.assertEqual((rows["claude:" + UUID.format(0)]["user_turns"], rows["claude:" + UUID.format(0)]["tool_calls"]), (1, 0))
+        self.assertTrue(rows["claude:" + UUID.format(0)]["is_qa_only"])
+        self.assertEqual(result["skipped_errors"], 0)
+        real = harvest._claude_record
+        calls = []
+
+        def flaky(path, *args):
+            calls.append(path)
+            if len(calls) == 1:
+                raise ValueError("broken")
+            return real(path, *args)
+        self.put(2, mtime=NOW - 1000)
+        self.put(3, mtime=NOW - 900)
+        with unittest.mock.patch.object(harvest, "_claude_record", flaky):
+            result = self.run_harvest(claude_dir=self.claude)
+        self.assertTrue(result["db_ok"])
+        self.assertEqual(result["skipped_errors"], 1)
+        self.assertEqual(len([sid for sid in self.claude_rows() if sid.endswith(("2", "3"))]), 1)
+
+    def test_a_missing_folder_is_no_error_and_no_claude_skips_it(self):
+        self.db.session("ses_open")
+        result = self.run_harvest(claude_dir=self.tmp / "not-installed")
+        self.assertEqual((result["db_ok"], result["last_error"]), (True, None))
+        self.assertTrue(self.beat()["db_ok"])
+        self.put()
+        self.run_harvest(claude_dir=self.claude, claude=False, now=NOW + 10)
+        self.assertEqual(self.claude_rows(), {})
+        self.run_harvest(claude_dir=self.claude, now=NOW + 20)
+        self.assertEqual(len(self.claude_rows()), 1)
+
+    def test_the_default_folder_is_claude_config_dir(self):
+        self.put()
+        with unittest.mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.claude)}):
+            self.run_harvest()
+        self.assertEqual(len(self.claude_rows()), 1)
+
+    def test_an_unchanged_transcript_is_not_read_again_and_a_resumed_one_replaces_its_row(self):
+        path = self.put()
+        self.run_harvest(claude_dir=self.claude)
+        result = self.run_harvest(claude_dir=self.claude, now=NOW + 60)
+        self.assertEqual((result["added"], result["updated"]), (0, 0))
+        path.write_text("".join(json.dumps(item) + "\n" for item in transcript(error_last=True)))
+        os.utime(path, (NOW + 100, NOW + 100))
+        result = self.run_harvest(claude_dir=self.claude, now=NOW + 1000)
+        self.assertEqual((result["added"], result["updated"]), (0, 1))
+        item = self.claude_rows()["claude:" + UUID.format(0)]
+        self.assertEqual((item["idle_outcome"], item["assistant_errors"], item["updated"]), ("failed", 1, NOW + 100))
+
+    def test_a_sidechain_transcript_is_not_a_root(self):
+        rows = transcript()
+        rows[1] = {**rows[1], "isSidechain": True}
+        self.put(rows=rows)
+        self.run_harvest(claude_dir=self.claude)
+        self.assertFalse(self.claude_rows()["claude:" + UUID.format(0)]["is_root"])
+
+    def test_a_long_transcript_is_read_in_part_and_its_end_gives_cost_and_outcome(self):
+        rows = transcript() + [{"type": "user", "message": {"content": "x" * 400}} for _ in range(20)]
+        rows += [{"type": "cost-state", "totalCostUSD": 9.25}, transcript(error_last=True)[-1]]
+        self.put(rows=rows)
+        with unittest.mock.patch.object(harvest, "CLAUDE_READ_LIMIT", 6000), \
+                unittest.mock.patch.object(harvest, "CLAUDE_TAIL", 1500):
+            self.run_harvest(claude_dir=self.claude)
+        item = self.claude_rows()["claude:" + UUID.format(0)]
+        self.assertEqual((item["cost"], item["idle_outcome"]), (9.25, "failed"))
+        self.assertLess(item["user_turns"], 22)
+
+    def test_a_time_budget_cut_keeps_the_queue_in_time_order(self):
+        self.db.session("ses_new", updated=NOW - 600)
+        self.put(0, mtime=NOW - 5000)
+        clock = {"now": 0.0}
+        real = harvest._claude_record
+
+        def slow(*args):  # the budget runs out while the older transcript is read
+            clock["now"] = 1e9
+            return real(*args)
+        with unittest.mock.patch.object(harvest.time, "monotonic", lambda: clock["now"]), \
+                unittest.mock.patch.object(harvest, "_claude_record", slow):
+            result = self.run_harvest(claude_dir=self.claude, time_budget=1.0)
+        self.assertTrue(result["partial"])
+        self.assertEqual(set(self.rows()), {"claude:" + UUID.format(0)}, "the older of the two kinds came first")
+        self.run_harvest(claude_dir=self.claude, now=NOW + 10)
+        self.assertEqual(set(self.rows()), {"ses_new", "claude:" + UUID.format(0)})
+
+    def test_claude_rows_count_in_the_triggers_daily_series_and_hosts(self):
+        rows = [row(f"claude:{i}", "claude-code", NOW - (i + 1) * 3600, host="claude", tool_error_streak=3,
+                    tool_errors=3, tool_error_by_tool={"Bash": 3}) for i in range(3)]
+        rows.append(row("ses_a", "orchestrator", NOW - 7200, host="opencode"))
+        rows.append(row("ses_old_style", "orchestrator", NOW - 7200))  # written before rows had a host
+        (self.home).mkdir(parents=True, exist_ok=True)
+        (self.home / harvest.SESSIONS_FILE).write_text("".join(json.dumps(item) + "\n" for item in rows))
+        report = harvest.session_signals(self.home, NOW)
+        self.assertEqual(report["hosts"], {"opencode": 2, "claude": 3})
+        self.assertEqual((report["triggers"]["tool_errors"]["top_agent"], report["triggers"]["tool_errors"]["due"],
+                          report["triggers"]["tool_errors"]["top_tool"]), ("claude-code", True, "Bash"))
+        self.assertEqual(report["daily"][-1]["sessions"], 5)
+        self.assertEqual(report["agents"]["claude-code"]["sessions"], 3)
+        self.assertIn("hosts: OpenCode 2, Claude Code 3", harvest.format_status(report))
+
+
 class CommandTests(Base):
     def main(self, *args):
         out = io.StringIO()
@@ -846,6 +1081,14 @@ class CommandTests(Base):
                         contextlib.redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
                     harvest.main(["--home", str(self.home), "--time-budget", bad])
                 self.assertEqual(stop.exception.code, 2)
+
+    def test_claude_options_are_passed_on(self):
+        from unittest.mock import patch
+        with patch.object(harvest, "harvest", return_value={"db_ok": True, "homes": {}, "last_error": None}) as run:
+            self.main("--home", str(self.home), "--quiet")
+            self.assertEqual((run.call_args.kwargs["claude_dir"], run.call_args.kwargs["claude"]), (None, True))
+            self.main("--home", str(self.home), "--quiet", "--claude-dir", str(self.tmp / "c"), "--no-claude")
+            self.assertEqual((run.call_args.kwargs["claude_dir"], run.call_args.kwargs["claude"]), (self.tmp / "c", False))
 
     def test_launcher_routes_harvest(self):
         from agentgraph import cli
