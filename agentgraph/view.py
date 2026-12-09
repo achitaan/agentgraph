@@ -663,7 +663,7 @@ def _node(raw, index: int) -> _N:
               finished=_time_or_none(getattr(raw, "finished", None)),
               session=_s(getattr(raw, "session", "")),
               started=_time_or_none(getattr(raw, "started", None)),
-              feedback_to=[_s(t) for t in _seq(getattr(raw, "feedback_to", None))],
+              feedback_to=[t for t in (_s(x) for x in _seq(getattr(raw, "feedback_to", None))) if t],
               artifacts=[(_s(getattr(a, "id", "")), _s(getattr(a, "path", "")), _int(getattr(a, "revision", 1), 1))
                          for a in _seq(getattr(raw, "artifacts", None)) if a is not None])
 
@@ -922,8 +922,10 @@ class _Ctx:
     lag: dict = None         # node id -> seconds a ready pending step has waited
     trouble: list = None     # nodes for `!`: blocked, then failed or stalled, then quiet, orphan or stuck
     held: int | None = None  # unique steps that are blocked or held up; None without a graph
+    memo: dict = None        # values derived once per frame (the checker index, loop tags, the Graph tab's layout)
 
     def __post_init__(self):
+        self.memo = {} if self.memo is None else self.memo
         self.telemetry = self.telemetry if isinstance(self.telemetry, dict) else {}
         self.blocks = {} if self.blocks is None else self.blocks
         self.lag = {} if self.lag is None else self.lag
@@ -1649,11 +1651,38 @@ def _footer_row(c: Canvas, ctx: _Ctx, y: int) -> None:
 # --- rows with a selection bar ---------------------------------------------------------------
 
 
-def _draw_rows(c: Canvas, x: int, y: int, w: int, rows: list, selected=None, bg: Color = PANEL, tints=None) -> None:
+def _split_segments(segs, at: int):
+    """(head, tail): the segments before and from column `at`."""
+    head, tail, used = [], [], 0
+    for seg in segs:
+        text = _s(seg[0])
+        if used >= at:
+            tail.append(seg)
+        elif used + len(text) <= at:
+            head.append(seg)
+        else:
+            head.append((text[: at - used],) + tuple(seg[1:]))
+            tail.append((text[at - used:],) + tuple(seg[1:]))
+        used += len(text)
+    return head, tail
+
+
+def _draw_rows(c: Canvas, x: int, y: int, w: int, rows: list, selected=None, bg: Color = PANEL, tints=None,
+               offsets=None) -> None:
     """Rows of segments from (x, y). The selected row gets a warm background and a ┃ accent bar; `tints`
-    gives a row its own background (a failing step, a working one)."""
+    gives a row its own background (a failing step, a working one). `offsets` gives the column where a row's
+    highlight starts (a branch beside the hub card): the bar takes the cell before it and the rest is lit."""
     for i, segs in enumerate(rows):
         yy = y + i
+        offset = offsets[i] if offsets is not None and i < len(offsets) else 0
+        if selected is not None and i == selected and offset > 0:
+            segs = _clip_segments(segs, w - 2)
+            head, tail = _split_segments(segs, offset)
+            _draw_segments(c, x + 2, yy, head, bg)
+            c.fill(x + 1 + offset, yy, w - 1 - offset, 1, SELECT, content=True)
+            c.put(x + 1 + offset, yy, "┃", WORK, SELECT, True)
+            _draw_segments(c, x + 2 + offset, yy, tail, SELECT)
+            continue
         if selected is not None and i == selected:
             c.fill(x, yy, w, 1, SELECT, content=True)
             c.put(x, yy, "┃", WORK, SELECT, True)
@@ -1859,8 +1888,13 @@ def _stream_items(ctx: _Ctx) -> list:
     return [items[i] for i in order]
 
 
-def _stream_row(item: dict, width: int):
-    who_w, what_w = (14 if width >= 70 else (12 if width >= 40 else 10)), (11 if width >= 54 else 10)
+def _stream_row(item: dict, width: int, card: bool = False):
+    """One stream row. The Overview's narrow card (`card`) gives the agent two more columns below 54 and the
+    event one less, so a name stays whole; the Stream tab keeps its own columns."""
+    if card:
+        who_w, what_w = (14 if width >= 70 else (12 if width >= 40 else 10)), (11 if width >= 54 else 10)
+    else:
+        who_w, what_w = (14 if width >= 70 else (12 if width >= 54 else 10)), 11
     segs = [(_fit(_when(item["time"]), 8), FAINT), ("  ", MUTED)] if width >= 48 else []
     segs += [(item["icon"], item["icon_colour"], True), (" ", MUTED),
             (_fit(item["who"], who_w), INK if item["action"] else MUTED, item["action"]), ("  ", MUTED),
@@ -2051,7 +2085,7 @@ def _inspect_target(ctx: _Ctx, focus: str):
     else the first trouble or active step, else the hub."""
     sel = _int(ctx.state.scroll)
     if focus == "graph":
-        items = _graph_layout(ctx, 80)[2]
+        items = _graph_items(ctx)
         return items[min(sel, len(items) - 1)] if items else (None, None)
     if focus == "agents":
         roster = _roster_list(ctx)
@@ -2108,19 +2142,24 @@ def _tick(ctx: _Ctx) -> int:
 @dataclass
 class _Br:
     """One branch of the live tree: an agent, its state, the active agents its busy sessions started (drawn
-    one level below it) and every child session of its busy sessions (a council's seats)."""
+    one level below it on the Overview), every child session of its busy sessions (a council's seats) and, in
+    the Graph tab, the active agent whose busy session started it (`via`)."""
     agent: _A
     state: str
     kids: list
     seats: list
+    via: str = ""
 
 
 def _live_tree(ctx: _Ctx, full: bool = False):
-    """(branches, idle, quiet). The working, stuck and quiet agents hang from the hub; an agent that a busy
-    session of another active agent started (`parent_id`) hangs under that agent, one level deep (a deeper
-    chain or a cycle stays at the top). `idle` is every other agent, in display order. Without an active agent
-    `quiet` is True and, unless `full`, the branches are the agents of the most urgent or newest graph steps
-    (else the first configured agents), so the graph never stands empty."""
+    """(branches, idle, quiet). On the Overview the working, stuck and quiet agents hang from the hub, active
+    first; an agent that a busy session of another active agent started (`parent_id`) hangs under that agent, one
+    level deep (a deeper chain or a cycle stays at the top). `idle` is every other agent, in display order.
+    Without an active agent `quiet` is True and the branches are the agents of the most urgent or newest graph
+    steps (else the first configured agents), so the graph never stands empty.
+
+    `full` (the Graph tab) gives every agent its own branch in the stable roster order of the Agents tab, so an
+    agent that starts or stops never moves a row or the selection; a started agent names its parent in `via`."""
     hub = ctx.hub
     owner: dict = {}
     for a in [hub] + list(ctx.agents):
@@ -2140,18 +2179,23 @@ def _live_tree(ctx: _Ctx, full: bool = False):
             if p is not hub and p.name != a.name and p.name in names and ps.busy:
                 parent_of[a.name] = p.name
                 break
+    def seats_of(a):
+        busy_ids = {s.id for s in a.sessions if s.busy}
+        return [s for s in ctx.sessions if not s.root and s.parent_id in busy_ids] if busy_ids else []
+
+    if full:
+        branches = [_Br(a, states[a.name], [], seats_of(a), parent_of.get(a.name, "")) for a in ctx.agents]
+        return branches, [], not active
     top = [a for a in active if a.name not in parent_of or parent_of[a.name] in parent_of]
     top_names = {a.name for a in top}
     branches = []
     for a in top:
         kids = [_Br(k, states[k.name], [], []) for k in active
                 if parent_of.get(k.name) == a.name and k.name not in top_names]
-        busy_ids = {s.id for s in a.sessions if s.busy}
-        seats = [s for s in ctx.sessions if not s.root and s.parent_id in busy_ids] if busy_ids else []
-        branches.append(_Br(a, states[a.name], kids, seats))
+        branches.append(_Br(a, states[a.name], kids, seats_of(a)))
     idle = [a for a in ordered if states.get(a.name) == "idle"]
     quiet = not branches
-    if quiet and not full:
+    if quiet:
         picks: list = []
         by_name = {a.name: a for a in ctx.agents}
         g = ctx.graph
@@ -2209,19 +2253,47 @@ def _live_activity(ctx: _Ctx, a: _A, state: str):
     return "○ idle", FAINT, False
 
 
+def _checkers(ctx: _Ctx) -> dict:
+    """Step id -> the first check that sends its findings back to it (`feedback_to`), built once per frame."""
+    index = ctx.memo.get("checkers")
+    if index is None:
+        index = {}
+        for m in (ctx.graph.flat if ctx.graph is not None else []):
+            for target in m.feedback_to or []:
+                if target != m.id:
+                    index.setdefault(target, m)
+        ctx.memo["checkers"] = index
+    return index
+
+
+def _open_steps(ctx: _Ctx) -> dict:
+    """Agent name -> its open steps (running, failed, returned, blocked or stalled), in wave order; once per frame."""
+    found = ctx.memo.get("open_steps")
+    if found is None:
+        found = {}
+        for n in (ctx.graph.flat if ctx.graph is not None else []):
+            if n.status != "passed" and (n.status in ("running", "failed", "returned", "blocked") or n.stalled):
+                found.setdefault(n.agent, []).append(n)
+        ctx.memo["open_steps"] = found
+    return found
+
+
 def _loop_tag(ctx: _Ctx, a: _A) -> list:
     """The work/check tag of the agent's most urgent open step, as variants from the longest to the shortest
     ([] for none): `n6 r5 ↺ STALLED`, `n7 r1 ⇄ reviewer` (a check whose findings come back to it, `feedback_to`)
-    or `r3 ↺` (tried more than once)."""
-    g = ctx.graph
-    if g is None:
-        return []
-    steps = [n for n in g.flat if n.agent == a.name and n.status != "passed"
-             and (n.status in ("running", "failed", "returned", "blocked") or n.stalled)]
+    or `r3 ↺` (tried more than once). Computed once per agent and frame."""
+    key = ("loop", a.name)
+    if key not in ctx.memo:
+        ctx.memo[key] = _loop_variants(ctx, a)
+    return ctx.memo[key]
+
+
+def _loop_variants(ctx: _Ctx, a: _A) -> list:
+    steps = _open_steps(ctx).get(a.name)
     if not steps:
         return []
     n = min(steps, key=_loop_rank)
-    checker = next((m for m in g.flat if m is not n and n.id in (m.feedback_to or [])), None)
+    checker = _checkers(ctx).get(n.id)
     if not n.attempts and checker is None and not n.stalled:
         return []
     tries = [(f"r{n.attempts}", _try_colour(n), n.attempts > 1)] if n.attempts else []
@@ -2241,30 +2313,46 @@ def _loop_tag(ctx: _Ctx, a: _A) -> list:
     return [v for v in variants if v]
 
 
+_SEAT_GLYPHS = 12  # at most this many seats are drawn one glyph each
+
+
 def _seat_segs(br: _Br):
-    """(activity text, colour, cluster segments): a crisp seat cluster, `● 3/9 seats` and `[✳✳✳ ⬡⬡⬡ ✦✦✦]`, the
-    busy seats in amber and the idle ones faint, grouped by provider."""
+    """(activity text, colour, cluster variants): the seat count, `● 3/9 seats`, and the cluster from the richest
+    to the shortest, so a big council still shows: one glyph a seat `[✳✳✳ ⬡⬡⬡ ✦✦✦]` (busy seats amber, idle ones
+    faint, grouped by provider; up to 12 seats), the count of each provider `[✳×12 ⬡×9 ✦×3]`, `[24 seats]`, `[24]`."""
     busy = sum(1 for s in br.seats if s.busy)
     groups: dict = {}
     for s in br.seats:
         groups.setdefault(provider_glyph(s.model)[0], []).append(s)
-    segs = [("[", RULE)]
-    for i, glyph in enumerate(g for g in _GLYPH_ORDER if g in groups):
-        if i:
-            segs.append((" ", MUTED))
-        for s in sorted(groups[glyph], key=lambda s: not s.busy):
-            segs.append((glyph, WORK if s.busy else FAINT, s.busy))
-    segs.append(("]", RULE))
-    return f"{'●' if busy else '○'} {busy}/{len(br.seats)} seats", (WORK if busy else MUTED), segs
+    order = [g for g in _GLYPH_ORDER if g in groups]
+    variants = []
+    if len(br.seats) <= _SEAT_GLYPHS:
+        segs = [("[", RULE)]
+        for i, glyph in enumerate(order):
+            if i:
+                segs.append((" ", MUTED))
+            for s in sorted(groups[glyph], key=lambda s: not s.busy):
+                segs.append((glyph, WORK if s.busy else FAINT, s.busy))
+        variants.append(segs + [("]", RULE)])
+    counts = [("[", RULE)]
+    for i, glyph in enumerate(order):
+        lit = any(s.busy for s in groups[glyph])
+        counts += ([(" ", MUTED)] if i else []) + [(f"{glyph}×{len(groups[glyph])}", WORK if lit else FAINT, lit)]
+    variants += [counts + [("]", RULE)], [(f"[{len(br.seats)} seats]", MUTED)], [(f"[{len(br.seats)}]", MUTED)]]
+    return f"{'●' if busy else '○'} {busy}/{len(br.seats)} seats", (WORK if busy else MUTED), variants
 
 
 def _clusters(br: _Br, kid_rows: bool) -> bool:
-    """Seats are drawn as a cluster for a council, for more than three of them, or when there is no room for rows."""
+    """Seats are drawn as a cluster for a council, for more than three busy ones (finished child sessions never
+    count), or on the Overview when there is no room for rows (`kid_rows` False). The cluster is a summary: in
+    the Graph tab every seat and child agent still has its own row."""
     if not br.seats:
         return False
-    if not kid_rows or len(br.seats) > 3:
+    if sum(1 for s in br.seats if s.busy) > 3:
         return True
-    return group_of(br.agent.name) == "council" or any(group_of(s.agent) == "council" for s in br.seats)
+    if group_of(br.agent.name) == "council" or any(group_of(s.agent) == "council" for s in br.seats):
+        return True
+    return not kid_rows
 
 
 def _hub_card(ctx: _Ctx, hw: int) -> list:
@@ -2324,20 +2412,22 @@ def _edge(ctx: _Ctx, trunk: str, state: str, index: int, kid: bool = False) -> l
     return segs + [("▸", colour if state != "idle" else FAINT, state == "working"), (" ", MUTED)]
 
 
-def _tree_lines(ctx: _Ctx, width: int, branches: list, *, card: bool, kid_rows: bool, extra=(),
-                cap: int | None = None, labels: bool = False) -> list:
-    """Rows of (segments, agent or None) for the hub and its branches, each at most `width` wide. `card` draws
-    the hub as a card with a bus into the trunk, else the hub is one row above the trunk. `kid_rows` draws the
-    agents a branch started as rows under it, else as a seat cluster. `extra` are more agents drawn as quiet
-    branches after the active ones (the Graph tab's idle agents, with their group when `labels`). `cap` limits the
-    rows: the branches that do not fit become one `+N more` row."""
+def _tree_lines(ctx: _Ctx, width: int, branches: list, *, card: bool, kid_rows: bool, cap: int | None = None,
+                labels: bool = False, hub: bool = True) -> list:
+    """Rows of (segments, agent or None, select column) for the hub and its branches, each at most `width` wide.
+    `card` draws the hub as a card with a bus into the trunk, else the hub is one row above the trunk; without a
+    `hub` (no root session and none configured) that row is a muted note and nothing is selectable on it.
+    `kid_rows` draws the agents a branch started as rows under it (the Overview), else only the seat cluster.
+    `labels` adds the group of an idle agent and the `↳ via parent` of a started one (the Graph tab). `cap`
+    limits the rows: the branches that do not fit become one `+N more` row. The select column is where a
+    selected row's highlight starts: a branch beside the hub card highlights only the branch."""
+    card = card and hub
     entries = []  # (branch, depth, cluster)
     for br in branches:
         cluster = _clusters(br, kid_rows)
         entries.append((br, 0, cluster))
         if kid_rows and not cluster:
             entries += [(kid, 1, False) for kid in br.kids]
-    entries += [(_Br(a, "idle", [], []), 0, False) for a in extra]
     hw = 24 if width >= 86 else 20
     left = hw + 5 if card else 0
     more = 0
@@ -2349,28 +2439,26 @@ def _tree_lines(ctx: _Ctx, width: int, branches: list, *, card: bool, kid_rows: 
                 keep -= 1  # never split a branch from its last kid row: drop the kids with it
             more = sum(1 for e in entries[keep:] if e[1] == 0) or len(entries) - keep
             entries = entries[:keep]
-    acts = []
+    acts, tags = [], []
     for br, depth, cluster in entries:
         if cluster:
-            text, colour, _ = _seat_segs(br)
+            text, colour, variants = _seat_segs(br)
             acts.append((text, colour, br.state == "working"))
         else:
+            variants = []
             acts.append(_live_activity(ctx, br.agent, br.state))
+        tags.append(_branch_tags(ctx, br, variants, labels))
     models = [short_model(br.agent.model, br.agent.effort) if br.agent.model else "—" for br, _, _ in entries]
     name_w = min(18, max([6] + [len(br.agent.name) + 3 * depth for br, depth, _ in entries]))
     model_w = min(18, max([4] + [len(m) for m in models]))
     act_max = min(28, max([6] + [len(a[0]) for a in acts]))
     act_w = act_max
     avail = width - left - 5
-    tag_w = 0  # room kept for the shortest useful tag of any branch, so the loop tags are not starved
-    for br, depth, cluster in entries:
-        tags = [_seat_segs(br)[2]] if cluster else []
-        loop = _loop_tag(ctx, br.agent)
-        tags += [loop[1] if len(loop) > 1 else loop[0]] if loop else []
-        if labels and br.state == "idle" and not loop:
-            tags.append([(GROUP_TITLES.get(br.agent.group, br.agent.group).lower(), FAINT)])
-        if tags:
-            tag_w = max(tag_w, min(20, _width(min(tags, key=_width))) + 2 + 3 * depth)
+    tag_w = 0  # room kept for the smallest useful tag any branch shows, so the tags are not starved
+    for (br, depth, _), pieces in zip(entries, tags):
+        useful = [reserve for _, reserve in pieces]
+        if useful:
+            tag_w = max(tag_w, min(20, min(useful)) + 2 + 3 * depth)
 
     def need() -> int:
         return 2 + name_w + (2 + model_w if model_w else 0) + (2 + act_w if act_w else 0) + tag_w
@@ -2404,7 +2492,10 @@ def _tree_lines(ctx: _Ctx, width: int, branches: list, *, card: bool, kid_rows: 
             segs += hub_rows[r] if r < 4 else [(" " * hw, MUTED)]
             segs += _bus(ctx, busy) if r == 1 else [("     ", MUTED)]
         elif r == 0:
-            rows.append((_hub_line(ctx, width), ctx.hub))
+            if hub:
+                rows.append((_hub_line(ctx, width), ctx.hub, 0))
+            else:
+                rows.append(([("◌ ", FAINT), (_short("no hub session", max(1, width - 2)), FAINT)], None, 0))
             continue
         j = r - 1
         item = ctx.hub if r == 0 else None
@@ -2421,8 +2512,8 @@ def _tree_lines(ctx: _Ctx, width: int, branches: list, *, card: bool, kid_rows: 
                 later_kid = j + 1 < len(entries) and entries[j + 1][1] == 1
                 segs += [("│" if later_top else " ", RULE), ("   ", MUTED)]
                 segs += _edge(ctx, "├" if later_kid else "╰", br.state, j, kid=True)
-            segs += _branch_content(ctx, br, depth, cluster, acts[j], models[j], name_w, model_w, act_w,
-                                    avail - 3 * depth, labels)
+            segs += _branch_content(br, depth, acts[j], models[j], name_w, model_w, act_w, avail - 3 * depth,
+                                    tags[j])
             item = br.agent
         elif more and j == len(entries):
             trunk = "─" if card and j == 0 else "╰"
@@ -2431,14 +2522,32 @@ def _tree_lines(ctx: _Ctx, width: int, branches: list, *, card: bool, kid_rows: 
             segs.append((note if len(note) <= avail else _short(f"+{more} more", avail), FAINT))
         elif r == 1 and card and not entries:
             segs.append((" " + _short("no agents seen yet", max(1, avail + 4)), FAINT))
-        rows.append((segs, item))
+        rows.append((segs, item, left if r and item is not None else 0))
     return rows
 
 
-def _branch_content(ctx: _Ctx, br: _Br, depth: int, cluster: bool, act, model: str, name_w: int, model_w: int,
-                    act_w: int, room: int, labels: bool) -> list:
-    """The columns of one branch: provider glyph, name, model, activity, then whichever tags fit whole (the seat
-    cluster, the work/check tag, or the group of an idle agent)."""
+def _branch_tags(ctx: _Ctx, br: _Br, cluster: list, labels: bool) -> list:
+    """The tags of one branch, most important first, as (variants from the longest to the shortest, the width
+    worth keeping room for): the seat cluster (its shortest, `[24]`), `↳ via parent` (Graph tab), the work/check
+    tag (without its step id: `r5 ↺ STALLED`), or the group of an idle agent (Graph tab)."""
+    a = br.agent
+    pieces = [(cluster, _width(cluster[-1]))] if cluster else []
+    if labels and br.via:
+        via = [[("↳ via ", FAINT), (br.via, MUTED)], [("↳ ", FAINT), (br.via, MUTED)]]
+        pieces.append((via, _width(via[-1])))
+    loop = _loop_tag(ctx, a)
+    if loop:
+        pieces.append((loop, _width(loop[min(1, len(loop) - 1)])))
+    if labels and br.state == "idle" and not loop:
+        label = [[(GROUP_TITLES.get(a.group, a.group).lower(), FAINT)]]
+        pieces.append((label, _width(label[0])))
+    return pieces
+
+
+def _branch_content(br: _Br, depth: int, act, model: str, name_w: int, model_w: int, act_w: int, room: int,
+                    pieces: list) -> list:
+    """The columns of one branch: provider glyph, name, model, activity, then the richest variant of each tag
+    that fits whole (`_branch_tags`)."""
     a = br.agent
     idle = br.state == "idle"
     glyph, gcolour = provider_glyph(a.model)
@@ -2446,22 +2555,22 @@ def _branch_content(ctx: _Ctx, br: _Br, depth: int, cluster: bool, act, model: s
                                                    not idle)]
     if model_w:
         segs += [("  ", MUTED), (_fit(model, model_w), FAINT if idle else MUTED)]
+    slack, at = 0, None  # the activity column's padding on this row, given up when no tag fits otherwise
     if act_w:
-        segs += [("  ", MUTED), (_fit(act[0], act_w), act[1], act[2])]
+        text = _short(act[0], act_w)
+        segs += [("  ", MUTED), (text.ljust(act_w), act[1], act[2])]
+        slack, at = act_w - len(text), len(segs) - 1
     used = _width(segs)
-    pieces = []
-    if cluster:
-        pieces.append([_seat_segs(br)[2]])
-    loop = _loop_tag(ctx, a)
-    pieces.append(loop)
-    if labels and idle and not loop:
-        pieces.append([[(GROUP_TITLES.get(a.group, a.group).lower(), FAINT)]])
-    for variants in pieces:
-        for variant in variants:
-            if used + 2 + _width(variant) <= room:
-                segs += [("  ", MUTED)] + variant
-                used += 2 + _width(variant)
-                break
+    for variants, _ in pieces:
+        fits = next((v for v in variants if used + 2 + _width(v) <= room), None)
+        if fits is None and slack:
+            fits = next((v for v in variants if used - slack + 2 + _width(v) <= room), None)
+            if fits is not None:  # the tags start right after the activity text on this row
+                segs[at] = (segs[at][0][: act_w - slack],) + tuple(segs[at][1:])
+                used, slack = used - slack, 0
+        if fits is not None:
+            segs += [("  ", MUTED)] + fits
+            used += 2 + _width(fits)
     return segs
 
 
@@ -2557,8 +2666,9 @@ def _flow_lines(ctx: _Ctx, width: int, max_lines: int) -> list:
     label, indent = [("Flow", WORK, True), ("  ", MUTED)], [("      ", MUTED)]
 
     def layout(toks):
+        """(rows, placed): the rows when every token fits, else None and how many fit before the first that does not."""
         lines, cur, used = [], list(label), 6
-        for lead, body, _ in toks:
+        for placed, (lead, body, _) in enumerate(toks):
             size = _width(lead) + _width(body)
             if used + size <= width:
                 cur += lead + body
@@ -2568,22 +2678,26 @@ def _flow_lines(ctx: _Ctx, width: int, max_lines: int) -> list:
                 lead = lead[1:]
             size = _width(lead) + _width(body)
             if len(lines) + 1 >= max_lines or 6 + size > width:
-                return None
+                return None, placed
             lines.append(cur)
             cur, used = indent + lead + body, 6 + size
         lines.append(cur)
-        return lines
+        return lines, len(toks)
 
     for fold in (False, True):
-        out = layout(tokens(fold))
+        out, placed = layout(tokens(fold))
         if out:
             return out
-    toks, hidden = tokens(True), 0
-    while toks:
-        hidden += toks.pop()[2]
-        out = layout(toks + [([(" ", MUTED)], [(f"+{hidden} more", FAINT)], 0)])
+    # One pass found how many tokens fit; step back only as far as the `+N more` token needs.
+    toks = tokens(True)
+    counts = [t[2] for t in toks]
+    hidden = sum(counts[placed:])
+    for keep in range(placed, -1, -1):
+        out, _ = layout(toks[:keep] + [([(" ", MUTED)] if keep else [], [(f"+{hidden} more", FAINT)], 0)])
         if out:
             return out
+        if keep:
+            hidden += counts[keep - 1]
     return [label + [(_short(f"{g.passed}/{len(g.flat)} passed", width - 6), MUTED)]]
 
 
@@ -2601,13 +2715,13 @@ def _hero_rows(ctx: _Ctx, width: int, max_rows: int, card: bool) -> list:
         flow = _flow_lines(ctx, width, flow_n)
         extra = tray if with_tray else []
         if len(tree) + len(extra) + len(flow) <= max_rows:
-            return [segs for segs, _ in tree] + extra + flow
+            return [row[0] for row in tree] + extra + flow
     flow = _flow_lines(ctx, width, 1) if max_rows >= (5 if card else 3) else []
     cap = max_rows - len(flow)
     if card and cap < 4:
         card = False
     tree = _tree_lines(ctx, width, branches, card=card, kid_rows=False, cap=cap)
-    return [segs for segs, _ in tree][:cap] + flow
+    return [row[0] for row in tree][:cap] + flow
 
 
 def _card_live_graph(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int, rows: list) -> None:
@@ -2703,35 +2817,46 @@ def _dag_rows(ctx: _Ctx, width: int) -> list:
     return rows
 
 
-def _graph_layout(ctx: _Ctx, width: int):
-    """(rows, marks, items) of the Graph tab at `width`: every row, the row of each selectable item, and the
-    items (("agent", agent) or ("task", node)) in order: the hub, the branches and their child agents, the idle
-    agents, then every step of the task graph."""
-    rows, marks, items = [], [], []
+def _graph_items(ctx: _Ctx) -> list:
+    """The Graph tab's selectable items; the same at every width, so a frame's layout gives them."""
+    items = ctx.memo.get("graph_items")
+    return items if items is not None else _graph_layout(ctx, 80)[2]
 
-    def add(segs, item=None):
+
+def _graph_layout(ctx: _Ctx, width: int):
+    """(rows, marks, items, offsets) of the Graph tab at `width`: every row, the row of each selectable item, the
+    items (("agent", agent) or ("task", node)) and the column where each row's highlight starts. The order is
+    stable while agents start and stop: the hub (when there is one), every agent in the Agents tab's roster
+    order, then every step in wave order. Built once per frame and width."""
+    key = ("graph_layout", width)
+    if key in ctx.memo:
+        return ctx.memo[key]
+    rows, marks, items, offsets = [], [], [], []
+
+    def add(segs, item=None, offset=0):
         rows.append(segs)
+        offsets.append(offset)
         if item is not None:
             marks.append(len(rows) - 1)
             items.append(item)
 
-    branches, idle, quiet = _live_tree(ctx, full=True)
+    branches, _idle, _quiet = _live_tree(ctx, full=True)
     running = sum(1 for br in branches if br.state == "working")
     head = _section("Live agents · delegation tree", width)
     add(head + [(f"  {running} working" if running else "  all idle", WORK if running else FAINT)]
         if _width(head) + 14 <= width else head)
     card = width >= 64
-    for segs, agent in _tree_lines(ctx, width, branches, card=card, kid_rows=True, extra=idle, labels=True):
-        add(segs, ("agent", agent) if agent is not None else None)
-    ladder = _ladder_rows(ctx, width)
-    if ladder:
-        rows.append([])
-        rows.extend(ladder)
-    rows.append([])
+    for segs, agent, offset in _tree_lines(ctx, width, branches, card=card, kid_rows=True, labels=True,
+                                           hub=_has_hub(ctx)):
+        add(segs, ("agent", agent) if agent is not None else None, offset)
+    for segs in ([[]] + _ladder_rows(ctx, width) if _ladder_rows(ctx, width) else []) + [[]]:
+        add(segs)
     add(_section("Task dependency DAG", width))
     for segs, node in _dag_rows(ctx, width):
         add(segs, ("task", node) if node is not None else None)
-    return rows, marks, items
+    ctx.memo[key] = (rows, marks, items, offsets)
+    ctx.memo["graph_items"] = items
+    return ctx.memo[key]
 
 
 def _graph_screen(c: Canvas, ctx: _Ctx) -> None:
@@ -2743,14 +2868,14 @@ def _graph_screen(c: Canvas, ctx: _Ctx) -> None:
     inspect = ctx.state.inspect
     capacity = max(1, h - 2)
     if inspect and width < 100:
-        items = _graph_layout(ctx, 80)[2]
+        items = _graph_items(ctx)
         c.last_line = max(0, len(items) - 1)
         c.page = max(1, h - 3)
         c.scroll = min(_int(ctx.state.scroll), c.last_line)
         _draw_inspect(c, ctx, 0, top, width, h, "graph")
         return
     lw = width if not inspect else max(56, (width * 11) // 20)
-    rows, marks, items = _graph_layout(ctx, lw - 6)
+    rows, marks, items, offsets = _graph_layout(ctx, lw - 6)
     count = len(items)
     selected = min(_int(ctx.state.scroll), max(0, count - 1))
     sel_row = marks[selected] if items else None
@@ -2764,7 +2889,7 @@ def _graph_screen(c: Canvas, ctx: _Ctx) -> None:
           foot=f"{selected + 1}/{count}" if count else "")
     c.region(1, top + 1, lw - 2, h - 2)
     _draw_rows(c, 1, top + 1, lw - 2, rows[first: first + capacity],
-               (sel_row - first) if sel_row is not None else None)
+               (sel_row - first) if sel_row is not None else None, offsets=offsets[first: first + capacity])
     c.region(0, 0, c.width, c.height)
     if inspect:
         _draw_inspect(c, ctx, lw, top, width - lw, h, "graph")
@@ -2808,43 +2933,6 @@ def _card_tasks(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int, mark=None)
     c.region(0, 0, c.width, c.height)
 
 
-def _card_agents(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int) -> None:
-    roster = _overview_agents(ctx)
-    busy = sum(1 for a in roster if a.busy)
-    c.box(x, y, w, h, "Agents", WORK, PANEL, right=f"{busy} busy · {len(roster)}", edge=RULE)
-    c.region(x + 1, y + 1, w - 2, h - 2)
-    capacity, inner = h - 2, w - 4
-    if not roster:
-        _empty_state(c, x + 2, y + 1, inner, "No roster available", "No configured agents, sessions or graph agents.")
-    else:
-        shown = roster if len(roster) <= capacity else roster[: max(0, capacity - 1)]
-        cols = _agent_cols(shown, inner - 2)
-        rows = [_agent_row(ctx, a, cols) for a in shown]
-        _draw_rows(c, x + 1, y + 1, w - 2, rows)
-        if len(shown) < len(roster):
-            idle = len(roster) - len(shown)
-            c.put(x + 3, y + 1 + len(shown), _short(f"+{idle} more · 1 lists them all", inner - 2), FAINT, PANEL)
-    c.region(0, 0, c.width, c.height)
-
-
-def _card_loops(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int) -> None:
-    g = ctx.graph
-    loops = g.loops if g is not None else []
-    c.box(x, y, w, h, "Loops", WARN, PANEL, right=f"{len(loops)} in the loop" if loops else "", edge=RULE)
-    c.region(x + 1, y + 1, w - 2, h - 2)
-    capacity, inner = h - 2, w - 4
-    if not loops:
-        _empty_state(c, x + 2, y + 1, inner, "No loops running")
-    else:
-        id_w = max(4, min(10, max(len(n.id) for n in loops)))
-        shown = loops if len(loops) <= capacity else loops[: max(0, capacity - 1)]
-        _draw_rows(c, x + 1, y + 1, w - 2, [_loop_row(ctx, n, id_w, inner - 2) for n in shown])
-        if len(shown) < len(loops):
-            c.put(x + 3, y + 1 + len(shown), _short(f"+{len(loops) - len(shown)} more · 3 lists them all", inner - 2),
-                  FAINT, PANEL)
-    c.region(0, 0, c.width, c.height)
-
-
 def _card_stream(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int) -> None:
     items = _stream_items(ctx)
     c.box(x, y, w, h, "Live Stream", WORK, PANEL, right=f"{len(items)} items · 4 opens" if items else "", edge=RULE)
@@ -2852,7 +2940,7 @@ def _card_stream(c: Canvas, ctx: _Ctx, x: int, y: int, w: int, h: int) -> None:
     if not items:
         _empty_state(c, x + 2, y + 1, w - 4, "No actions or graph events yet")
     else:
-        _draw_rows(c, x + 1, y + 1, w - 2, [_stream_row(item, w - 6) for item in items[: h - 2]])
+        _draw_rows(c, x + 1, y + 1, w - 2, [_stream_row(item, w - 6, card=True) for item in items[: h - 2]])
     c.region(0, 0, c.width, c.height)
 
 

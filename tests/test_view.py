@@ -164,6 +164,43 @@ def nested_snapshot():
     return Snapshot(now=NOW, roster=roster, root=root, sessions=sessions, graphs=[graph], known=known)
 
 
+def delegation_snapshot(flip=False, seats=3):
+    """impl-claude's busy session has four finished child sessions and one running verifier; a council has `seats`
+    seats, all busy. `flip` makes explorer busy and oracle idle, with the same roster and graph."""
+    def sess(sid, agent, model, busy, parent, title="t"):
+        return Session(id=sid, parent_id=parent, agent=agent, title=title, model=model, effort="high", busy=busy,
+                       created=NOW - 500, updated=NOW - 5)
+
+    models = ("Claude Fable 5.2", "GPT-6.2 Astra", "Gemini 4 Carbon")
+    root = sess("s-root", "orchestrator", "Claude Fable 5.2", True, None, "Ship the parser")
+    sessions = [sess("s-impl", "impl-claude", "Claude Opus 5.5", True, "s-root", "Build the parser"),
+                *[sess(f"s-old{i}", "explorer", "Claude Haiku 5.5", False, "s-impl") for i in range(4)],
+                sess("s-ver", "verifier", "GPT-6.2 Astra", True, "s-impl", "verify: Build the parser"),
+                sess("s-council", "council", "Claude Sonnet 5.5", True, "s-root"),
+                *[sess(f"s-seat{i}", ("councillor-fable", "councillor-astra", "councillor-carbon")[i % 3],
+                       models[i % 3], True, "s-council") for i in range(seats)],
+                sess("s-oracle", "oracle", "GPT-6.2 Astra", not flip, "s-root", "Choose the grammar"),
+                sess("s-exp", "explorer", "Claude Haiku 5.5", flip, "s-root", "Map the tokens")]
+    roster = [Agent(name=n, model=m, effort="high", group=g) for n, m, g in (
+        ("orchestrator", "Claude Fable 5.2", "hub"), ("explorer", "Claude Haiku 5.5", "understand"),
+        ("oracle", "GPT-6.2 Astra", "decide"), ("council", "Claude Sonnet 5.5", "council"),
+        ("councillor-fable", "Claude Fable 5.2", "council"), ("councillor-astra", "GPT-6.2 Astra", "council"),
+        ("councillor-carbon", "Gemini 4 Carbon", "council"), ("impl-claude", "Claude Opus 5.5", "build"),
+        ("verifier", "GPT-6.2 Astra", "verify"))]
+    nodes = [Node(id="w1", type="implement", agent="impl-claude", goal="Build the parser", status="running",
+                  attempts=2, session="s-impl"),
+             Node(id="c1", type="gate", agent="verifier", goal="Check the parser", status="running", attempts=3,
+                  session="s-ver", depends_on=["w1"], feedback_to=["", None, "w1"])]
+    graph = TaskGraph(path="g.json", task="parser", goal="g", status="running", created=NOW - 900, updated=NOW - 10,
+                      nodes=nodes)
+    known = {s.id: s for s in [root] + sessions}
+    return Snapshot(now=NOW, roster=roster, root=root, sessions=sessions, graphs=[graph], known=known)
+
+
+DELEGATION_ACTIVITY = {"s-ver": {"kind": "tool", "tool": "read", "target": "tests/test_parser.py", "zone": "files",
+                                 "status": "running"}}
+
+
 # What the busy demo sessions do now, as the CLI's telemetry `activity` carries it (chatfeed.busy_activities).
 ACTIVITY = {"ses_g": {"kind": "tool", "tool": "shell", "target": "python3 -m unittest tests.test_middleware",
                       "zone": "terminal", "status": "running"},
@@ -445,7 +482,8 @@ class Chrome(unittest.TestCase):
             return original(segs, width)
 
         snaps = {"demo": demo_with_revision(), "trouble": trouble_snapshot(), "design": design_snapshot(),
-                 "nested": nested_snapshot(), "empty": Snapshot(now=NOW, root=None, sessions=[], graphs=[])}
+                 "nested": nested_snapshot(), "delegation": delegation_snapshot(seats=24),
+                 "empty": Snapshot(now=NOW, root=None, sessions=[], graphs=[])}
         states = ([ViewState(focus=p) for p in PANELS] + [ViewState(help=True), ViewState(focus="tasks", jump=2)]
                   + [ViewState(focus=p, scroll=s, inspect=True) for p in ("all", "agents", "tasks", "loops", "graph")
                      for s in (0, 3)] + [ViewState(focus="graph", scroll=s) for s in (5, 20)])
@@ -603,7 +641,7 @@ class LiveGraph(unittest.TestCase):
         for scroll in (0, claude, n4, len(items) - 1, 99):
             canvas = view.render(demo_snapshot(AT), 110, 24, state=ViewState(focus="graph", scroll=scroll))
             text = text_of(canvas)
-            selected = [line for line in text.splitlines() if line.startswith("│┃")]
+            selected = selected_lines(text)
             self.assertEqual(len(selected), 1, text)
             self.assertEqual(canvas.scroll, min(scroll, len(items) - 1))
             kind, item = items[canvas.scroll]
@@ -635,6 +673,150 @@ class LiveGraph(unittest.TestCase):
                     for colour in (cell.fg, cell.bg):
                         self.assertGreaterEqual(colour[0], colour[1], colour)
                         self.assertGreaterEqual(colour[0], colour[2], colour)
+
+
+def selected_lines(text):
+    """The selected rows: the ┃ bar opens the row, or (a branch beside the hub card) stands just before its trunk."""
+    return [line for line in text.splitlines() if line.startswith("│┃") or re.search(r"┃[┬├╰─]", line)]
+
+
+def graph_items(snap):
+    return view._graph_layout(view._context(snap, "", "", ViewState(focus="graph")), 80)[2]
+
+
+def item_key(item):
+    kind, thing = item
+    return kind, (thing.name if kind == "agent" else thing.id)
+
+
+class GraphReview(unittest.TestCase):
+    """The review of the live graph: no agent hides behind a cluster, a stable order, big councils, no placeholder hub."""
+
+    def graph(self, snap, state, width=140, height=50, telemetry=None, ascii=False):
+        canvas = view.render(snap, width, height, source="live", hint=FOOTER_HINT, state=state,
+                             telemetry={"activity": DELEGATION_ACTIVITY} if telemetry is None else telemetry,
+                             ascii=ascii)
+        return canvas, (ascii_text(canvas) if ascii else text_of(canvas))
+
+    def test_every_running_child_has_its_own_selectable_row_in_the_graph_tab(self):
+        snap = delegation_snapshot()
+        _, text = self.graph(snap, ViewState(focus="graph"))
+        verifier = line_with(text, "⬡ verifier")
+        self.assertIn("● read test_parser.py", verifier)  # its live activity
+        self.assertIn("r3 ↺", verifier)  # its loop tag
+        self.assertIn("↳ via impl-claude", verifier)  # who started it
+        for seat in ("councillor-fable", "councillor-astra", "councillor-carbon"):
+            self.assertRegex(text, r"[├╰┬─][─●]{2}▸ . " + seat, seat)  # every seat has its own row
+        self.assertRegex(line_with(text, "✳ council "), r"● 3/3 seats\s+\[✳ ⬡ ✦\]")  # and the council its summary
+        items = graph_items(snap)
+        index = [item_key(i) for i in items].index(("agent", "verifier"))
+        for width in (140, 80):
+            with self.subTest(width=width):
+                _, drawer = self.graph(snap, ViewState(focus="graph", scroll=index, inspect=True), width=width)
+                self.assertIn("Inspect verifier", drawer)
+        # the Overview hero still nests it under its parent: one busy child is not a cluster
+        _, hero = self.graph(snap, ViewState(), width=110, height=36)
+        claude = line_with(hero, "✳ impl-claude")
+        kid = hero.splitlines()[hero.splitlines().index(claude) + 1]
+        self.assertRegex(kid, r"[│ ]   ╰[─●]▸ ⬡ verifier\s+.*● read test_parser\.py")
+
+    def test_graph_order_is_stable_when_agents_change_state(self):
+        before, after = delegation_snapshot(), delegation_snapshot(flip=True)
+        self.assertEqual(view._agent_state(view._context(before, "", "", ViewState()),
+                                           view._context(before, "", "", ViewState()).groups["understand"][0])[0], "idle")
+        keys = [item_key(i) for i in graph_items(before)]
+        self.assertEqual(keys, [item_key(i) for i in graph_items(after)])
+        roster = [a.name for a in view._roster_list(view._context(before, "", "", ViewState()))]
+        self.assertEqual([name for kind, name in keys if kind == "agent"], roster)  # the Agents tab's own order
+        self.assertEqual([name for kind, name in keys if kind == "task"], ["w1", "c1"])
+        for index in range(len(keys)):
+            for snap in (before, after):
+                canvas, text = self.graph(snap, ViewState(focus="graph", scroll=index), height=40)
+                self.assertEqual(canvas.scroll, index)
+                selected = selected_lines(text)
+                self.assertEqual(len(selected), 1, (index, text))
+                kind, name = keys[index]
+                self.assertIn(name if kind == "agent" else f" {name} ", selected[0])
+
+    def test_a_shared_card_row_highlights_only_the_branch(self):
+        canvas = view.render(delegation_snapshot(), 110, 36, state=ViewState(focus="graph", scroll=1))
+        text = text_of(canvas)
+        row = next(i for i, line in enumerate(text.splitlines()) if "Fable 5.2 · hi" in line and "┃" in line)
+        line = text.splitlines()[row]
+        card = line.index("Fable 5.2")
+        trunk = re.search(r"┃[┬─]", line).start()
+        self.assertGreater(trunk, card)
+        self.assertNotEqual(canvas.rows[row][card].bg, view.SELECT)  # the hub card is not highlighted
+        self.assertEqual(canvas.rows[row][trunk + 3].bg, view.SELECT)  # the branch is
+        self.assertEqual(canvas.rows[row][trunk].ch, "┃")
+
+    def test_a_24_seat_council_never_vanishes(self):
+        original = view._clip_segments
+        cut = []
+
+        def spy(segs, width):
+            text = "".join(view._s(seg[0]) for seg in segs)
+            if len(text) > width and text[width:].strip():
+                cut.append((width, text))
+            return original(segs, width)
+
+        snap = delegation_snapshot(seats=24)
+        with mock.patch.object(view, "_clip_segments", spy):
+            for width in (80, 110):
+                for state in (ViewState(), ViewState(focus="graph")):
+                    with self.subTest(width=width, state=state):
+                        _, text = self.graph(snap, state, width=width, height=40)
+                        council = line_with(text, "✳ council ")
+                        self.assertIn("● 24/24 seats", council)
+                        self.assertRegex(council, r"\[(✳×8 ⬡×8 ✦×8|24 seats|24)\]")
+                        _, plain = self.graph(snap, state, width=width, height=40, ascii=True)
+                        self.assertTrue(all(ch < "\x7f" for ch in plain))
+                        self.assertRegex(line_with(plain, "* council "), r"\[(\*x8 ox8 \+x8|24 seats|24)\]")
+        self.assertEqual(cut, [])
+        wide = line_with(self.graph(snap, ViewState(), width=140, height=40)[1], "✳ council ")
+        self.assertIn("[✳×8 ⬡×8 ✦×8]", wide)
+
+    def test_no_placeholder_hub_without_one(self):
+        roster = [Agent(name="explorer", model="Claude Haiku 5.5", effort="high", group="understand"),
+                  Agent(name="impl-claude", model="Claude Opus 5.5", effort="high", group="build")]
+        snap = Snapshot(now=NOW, roster=roster, root=None, sessions=[], graphs=[])
+        items = graph_items(snap)
+        self.assertEqual([item_key(i) for i in items], [("agent", "explorer"), ("agent", "impl-claude")])
+        _, text = self.graph(snap, ViewState(focus="graph", scroll=0, inspect=True), width=140)
+        self.assertIn("Inspect explorer", text)
+        self.assertNotIn("✳ orchestrator", text)
+        self.assertIn("◌ no hub session", text)
+        self.assertNotIn("┏", text)
+
+    def test_one_layout_per_frame_and_one_checker_scan(self):
+        calls = []
+        original = view._dag_rows
+
+        def counting(ctx, width):
+            calls.append(width)
+            return original(ctx, width)
+
+        with mock.patch.object(view, "_dag_rows", counting):
+            for width in (140, 80):
+                calls.clear()
+                view.render(demo_snapshot(AT), width, 40, state=ViewState(focus="graph", scroll=20, inspect=True))
+                self.assertEqual(len(calls), 1, (width, calls))
+
+    def test_feedback_to_drops_empty_targets(self):
+        ctx = view._context(delegation_snapshot(), "", "", ViewState())
+        self.assertEqual(ctx.graph.by_id["c1"].feedback_to, ["w1"])
+
+    def test_the_stream_tab_keeps_its_columns_and_the_dead_cards_are_gone(self):
+        item = {"time": None, "icon": "✎", "icon_colour": view.WORK, "who": "impl-claude", "what": "dispatched",
+                "what_colour": view.WORK, "note": "src/middleware/headers.ts", "action": True}
+        for width, who, what in ((44, 10, 11), (60, 12, 11), (80, 14, 11)):
+            with self.subTest(width=width):
+                segs = view._stream_row(item, width)
+                texts = [view._seg(seg)[0] for seg in segs]
+                start = 2 if width < 48 else 4
+                self.assertEqual((len(texts[start]), len(texts[start + 2])), (who, what))
+        self.assertFalse(hasattr(view, "_card_agents"))
+        self.assertFalse(hasattr(view, "_card_loops"))
 
 
 class Usage(unittest.TestCase):
