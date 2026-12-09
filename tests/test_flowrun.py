@@ -305,7 +305,7 @@ class Command(Scratch):
                     structure.set_flow_command(flow["id"], True, self.root, commands_dir=self.commands)
                 self.assertEqual(self.state(), before)
         self.assertEqual(flowcommands.toolkit_commands(),
-                         {"agent-skills", "flow", "flows", "graph-check", "learn", "note", "spend"})
+                         {"agent-skills", "flow", "flows", "graph-check", "learn", "note", "quiz", "spend"})
 
     def test_a_name_taken_by_another_paths_command_is_refused(self):
         self.add_loop(name="check-loop", command=True)
