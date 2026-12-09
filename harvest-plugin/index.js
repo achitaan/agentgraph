@@ -8,6 +8,7 @@
 // It cannot get stuck: a failed or ended event stream is subscribed again after a capped, doubling pause; a keepalive timer asks for a run
 // every keepaliveMs even when no event ever comes; every run ends by exit, error or timeout, so the single-flight lock is always released,
 // and failures are only counted (state().consecutiveFailures), never a reason to stop.
+// On native Windows (or with options.python) it runs `python -P -m agentgraph.cli harvest ...` instead of the sh script bin/agentgraph.
 // Off switch: AGENTGRAPH_HARVEST=off (or 0, false), or options.enabled = false. See README.md.
 "use strict";
 const fs = require("node:fs");
@@ -64,6 +65,26 @@ function binPath(options) {
   return path.join(os.homedir(), ".config", "opencode", "orchestration", "bin", "agentgraph");
 }
 
+// is the command explicitly chosen (an absolute options.bin or $AGENTGRAPH_BIN)? Then it is run as it is on POSIX, even when options.python is set
+function customBin(options) {
+  return (typeof options.bin === "string" && path.isAbsolute(options.bin)) || !!(process.env.AGENTGRAPH_BIN && path.isAbsolute(process.env.AGENTGRAPH_BIN));
+}
+
+// Native Windows has no `sh`, so bin/agentgraph (a /bin/sh script) cannot be run there. The same command is `python -P -m agentgraph.cli`
+// with the folder above bin/ as PYTHONPATH (what bin\agentgraph.cmd does). Python: options.python, else `py -3`, then `python` (3.11 or newer);
+// each prints its real sys.executable, so a kill ends Python itself and the Windows Store stub (which prints nothing) is passed over.
+const PYTHON_PROBE = "import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)";
+function probePython(execFileSync) {
+  for (const [file, lead] of [["py", ["-3"]], ["python", []]]) {
+    try {
+      const out = String(execFileSync(file, [...lead, "-c", PYTHON_PROBE], { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }));
+      const line = out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop();
+      if (line) return line;
+    } catch { /* try the next one */ }
+  }
+  return null;
+}
+
 function noop(reason) {
   const dispose = () => {};
   dispose.trigger = () => {};
@@ -89,11 +110,40 @@ module.exports = {
       const reconnectBase = Math.max(1, ms(options.reconnectBaseMs, DEFAULTS.reconnectBaseMs));
       const reconnectMax = Math.max(reconnectBase, ms(options.reconnectMaxMs, DEFAULTS.reconnectMaxMs));
       const spawn = typeof options.spawn === "function" ? options.spawn : cp.spawn;
+      const platform = typeof options.platform === "string" && options.platform ? options.platform : process.platform;
+      const explicitPython = typeof options.python === "string" && options.python.trim() ? options.python.trim() : null;
+      const execFileSync = typeof options.execFileSync === "function" ? options.execFileSync : cp.execFileSync;
+      const resolvePython = typeof options.resolvePython === "function" ? options.resolvePython : () => probePython(execFileSync);
       const args = ["harvest", "--quiet", "--plugin-tick", "--time-budget", String(budgetFor(timeoutMs, options.timeBudgetSec))];
       if (typeof options.home === "string" && options.home) args.push("--home", options.home);
       if (typeof options.db === "string" && options.db) args.push("--db", options.db);
 
       let disposed = false, running = false, pending = false, spawns = 0, lastFinish = -Infinity, failures = 0, reconnects = 0;
+      // the Python found by the probe is remembered, so the (blocking) lookup is not repeated on every run; a failed lookup is retried after 10 minutes
+      let foundPython, pythonFailedAt = -Infinity;
+      const pythonExe = () => {
+        if (explicitPython) return explicitPython;
+        if (foundPython) return foundPython;
+        if (Date.now() - pythonFailedAt < 600000) return null;
+        let got = null;
+        try { got = resolvePython(); } catch { /* no Python */ }
+        if (typeof got === "string" && got.trim()) return (foundPython = got.trim());
+        pythonFailedAt = Date.now();
+        return null;
+      };
+      // what to start: the agentgraph command itself on POSIX, `python -P -m agentgraph.cli` on Windows (or when options.python is set and no command is chosen); null skips the run silently
+      function launch() {
+        const bin = binPath(options);
+        if (platform !== "win32" && !(explicitPython && !customBin(options))) {
+          fs.accessSync(bin, fs.constants.X_OK);
+          return { cmd: bin, argv: args, env: process.env };
+        }
+        fs.accessSync(bin, fs.constants.F_OK);   // the checkout is there (the extensionless script is only a marker on Windows: it is never started)
+        const py = pythonExe();
+        if (!py) return null;
+        return { cmd: py, argv: ["-P", "-m", "agentgraph.cli", ...args], env: { ...process.env, PYTHONPATH: path.dirname(path.dirname(bin)), PYTHONIOENCODING: "utf-8" } };
+      }
+
       let child = null, timer = null, startTimer = null, guard = null, keepTimer = null, reconnectTimer = null, wakeReconnect = null;
       const unref = (t) => { try { if (t && t.unref) t.unref(); } catch { /* ignore */ } return t; };
       const killChild = () => { try { if (child && typeof child.kill === "function") child.kill("SIGKILL"); } catch { /* already gone */ } };
@@ -113,8 +163,9 @@ module.exports = {
       function run() {
         try {
           if (disposed || running) return;
-          const bin = binPath(options);
-          try { fs.accessSync(bin, fs.constants.X_OK); } catch { return; }   // no usable command: skip silently
+          let target = null;
+          try { target = launch(); } catch { /* no usable command */ }
+          if (!target) return;   // no usable command or Python: skip silently
           running = true;
           spawns++;
           let finished = false;
@@ -131,7 +182,7 @@ module.exports = {
           };
           let c;
           try {
-            c = spawn(bin, args, { stdio: "ignore", env: process.env, detached: false, windowsHide: true });
+            c = spawn(target.cmd, target.argv, { stdio: "ignore", env: target.env, detached: false, windowsHide: true });
           } catch { finish(false); return; }
           child = c;
           if (!c || typeof c.on !== "function") { finish(false); return; }

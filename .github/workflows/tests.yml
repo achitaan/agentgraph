@@ -76,6 +76,10 @@ jobs:
         if: ${{ always() && !matrix.no-sh }}
         run: node rollover-plugin/test.js
 
+      - name: Harvest plugin tests
+        if: ${{ always() && !matrix.no-sh }}
+        run: node harvest-plugin/test.js
+
       - name: Output caps plugin tests
         if: ${{ always() && !matrix.no-sh }}
         run: node output-caps-plugin/test.js
