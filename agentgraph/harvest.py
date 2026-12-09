@@ -696,29 +696,38 @@ def session_signals(home: Path, now: float | None = None, improvements: list[dic
     tool_errors = {"count": top_count, "threshold": TOOL_ERROR_SESSIONS, "due": top_count >= TOOL_ERROR_SESSIONS,
                    "top_agent": top_agent, "top_tool": _top(tools)[0]}
 
-    # 2. cache and compaction
+    # 2. cache and compaction (skip low-cache alerts for models/agents that never use prompt caching)
     baseline: dict[str, float | None] = {}
+    caching_agents: set[str] = set()
+    for row in window + earlier:
+        toks = row.get("tokens") if isinstance(row.get("tokens"), dict) else {}
+        if (_num(toks, "cache_read") > 0 or _num(toks, "cache_write") > 0
+                or (_number(row.get("cache_share")) and row["cache_share"] > 0)):
+            caching_agents.add(agent_of(row))
     for agent in {agent_of(row) for row in active}:
         baseline[agent] = _median([row["cache_share"] for row in earlier if agent_of(row) == agent
                                    and _number(row.get("cache_share"))])
 
     def cache_bad(row: dict) -> bool:
         share = row.get("cache_share") if _number(row.get("cache_share")) else None
-        base = baseline.get(agent_of(row))
+        agent = agent_of(row)
+        base = baseline.get(agent)
+        uses_cache = agent in caching_agents
         return (_num(row, "compactions") >= 2
-                or (share is not None and share < CACHE_LOW and _ctx_tokens(row) >= CACHE_MIN_TOKENS)
-                or (share is not None and base is not None and base - share >= CACHE_DROP))
+                or (uses_cache and share is not None and share < CACHE_LOW and _ctx_tokens(row) >= CACHE_MIN_TOKENS)
+                or (uses_cache and share is not None and base is not None and base - share >= CACHE_DROP))
 
     caching = Counter(agent_of(row) for row in active if cache_bad(row))
     cache_agent, cache_count = _top(caching)
     shares = [row["cache_share"] for row in work if _number(row.get("cache_share"))
+              and agent_of(row) in caching_agents
               and (cache_agent is None or agent_of(row) == cache_agent)]
     median_share = _median(shares)
     cache_compaction = {"count": cache_count, "threshold": CACHE_SESSIONS, "due": cache_count >= CACHE_SESSIONS,
                         "top_agent": cache_agent,
                         "median_cache_share": None if median_share is None else round(median_share, 4)}
 
-    # 3. cost outliers, every agent with enough sessions
+    # 3. cost outliers, every agent with enough sessions (ignore $0 baselines so free/empty rows don't make 3*0=0)
     outliers: Counter[str] = Counter()
     groups: dict[str, list[dict]] = {}
     for row in window:
@@ -726,13 +735,17 @@ def session_signals(home: Path, now: float | None = None, improvements: list[dic
     for agent, group in groups.items():
         if len(group) < COST_MIN_SESSIONS:
             continue
-        median_cost = _median([_num(row, "cost") for row in group]) or 0.0
-        median_cpt = _median([_num(row, "cost") / row["turns"] for row in group
+        paid = [row for row in group if _num(row, "cost") > 0]
+        if len(paid) < COST_MIN_SESSIONS:
+            continue
+        median_cost = _median([_num(row, "cost") for row in paid]) or 0.0
+        median_cpt = _median([_num(row, "cost") / row["turns"] for row in paid
                               if _number(row.get("turns")) and row["turns"] > 0]) or 0.0
         for row in group:
             cost, turns = _num(row, "cost"), _num(row, "turns")
-            if live(row) and cost >= COST_FLOOR and (cost >= 3 * median_cost
-                                                     or (turns > 0 and cost / turns >= 3 * median_cpt)):
+            cost_hit = median_cost > 0 and cost >= 3 * median_cost
+            cpt_hit = median_cpt > 0 and turns > 0 and cost / turns >= 3 * median_cpt
+            if live(row) and cost >= COST_FLOOR and (cost_hit or cpt_hit):
                 outliers[agent] += 1
     total_outliers = sum(outliers.values())
     cost_outliers = {"count": total_outliers, "threshold": COST_OUTLIERS, "due": total_outliers >= COST_OUTLIERS,

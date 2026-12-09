@@ -588,6 +588,22 @@ class SignalTests(unittest.TestCase):
         self.write(rows)
         self.assertEqual(harvest.session_signals(self.home, NOW)["triggers"]["cost_outliers"]["count"], 3)
 
+    def test_non_caching_agent_does_not_trigger_low_cache_alert(self):
+        # An agent whose sessions never use prompt caching (0 cache_read & 0 cache_write) shouldn't trip low-cache alerts
+        rows = [row(f"nc{i}", "nocache", NOW - (i + 1) * 3600, cache_share=0.0,
+                    tokens={"input": 20000, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0})
+                for i in range(6)]
+        self.write(rows)
+        trigger = harvest.session_signals(self.home, NOW)["triggers"]["cache_compaction"]
+        self.assertEqual((trigger["count"], trigger["due"]), (0, False))
+
+    def test_zero_cost_baseline_does_not_make_all_paid_sessions_outliers(self):
+        rows = [row(f"z{i}", "local", NOW - (i + 1) * 3600, cost=0.0, turns=2) for i in range(6)]
+        rows += [row(f"p{i}", "local", NOW - (i + 10) * 3600, cost=1.5, turns=2) for i in range(3)]
+        self.write(rows)
+        trigger = harvest.session_signals(self.home, NOW)["triggers"]["cost_outliers"]
+        self.assertEqual((trigger["count"], trigger["due"]), (0, False))
+
     def test_delegation(self):
         rows = [row(f"s{i}", "orchestrator", NOW - (i + 1) * 3600, over_solo=True) for i in range(3)]
         rows.append(row("qa", over_solo=True, is_qa_only=True))
