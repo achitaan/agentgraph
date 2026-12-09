@@ -1,6 +1,6 @@
 # Orchestration slash commands
 
-Global command files live in `~/.config/opencode/commands/`; the toolkit's copies are in `orchestration/commands/`. `install.sh` (on Windows `install.cmd`) and `sync.sh` copy only the seven commands on the shared toolkit allowlist. `sync.sh` is the maintainer's copy tool: optional and Unix-only. On native Windows each command calls `bin\\agentgraph.cmd` in place of `bin/agentgraph` (the command files say how for PowerShell, cmd and Git Bash). Neither deletes commands or copies personal commands. Both back up replaced command files and refuse symlink paths. `sh sync.sh --commands-and-learning` limits sync to the toolkit commands and the two improvement skills. `/learn` does not run full sync: it mirrors only the exact approved changes.
+Global command files live in `~/.config/opencode/commands/`; the toolkit's copies are in `orchestration/commands/`. `install.sh` (on Windows `install.cmd`) and `sync.sh` copy only the eight commands on the shared toolkit allowlist. `sync.sh` is the maintainer's copy tool: optional and Unix-only. On native Windows each command calls `bin\\agentgraph.cmd` in place of `bin/agentgraph` (the command files say how for PowerShell, cmd and Git Bash). Neither deletes commands or copies personal commands. Both back up replaced command files and refuse symlink paths. `sh sync.sh --commands-and-learning` limits sync to the toolkit commands and the two improvement skills. `/learn` does not run full sync: it mirrors only the exact approved changes.
 
 | Command | What it does | Call behind it |
 |---|---|---|
@@ -16,7 +16,7 @@ Global command files live in `~/.config/opencode/commands/`; the toolkit's copie
 | *(no command file)* | Compare two sets of bench rows: per-measure verdicts (better, worse, same or too few runs to say), and an optional HTML card. | `agentgraph bench card LABEL_A LABEL_B [--suite NAME] [--html FILE]` |
 | *(no command file)* | Print a grouped, 80-column guide to every command (Live Views, Task Graphs, Self-Learning & Telemetry, Config & Tools); a topic prints one group with examples and an unknown topic exits 2. Reads no database or config. | `agentgraph help [views\|graphs\|learning\|config]` |
 | `/graph-check [task]` | Validate this project's graphs and report unfinished work. | `agentgraph check [--task NAME]` |
-| `/quiz [target]` | Quiz you, one question at a time, on how this repo's architecture works: no target covers recent changes or the core, `diff` the current diff, a path or topic that code or concern. Eight to ten grounded questions in four tiers, then a scorecard and reading list. Read-only. | none (loads the `architecture-quiz` skill; works without it) |
+| `/quiz [target]` | Quiz you, one question at a time, on how this repo's architecture works: no target covers recent changes or the core, `diff` for the current diff, a path for that code, or a topic for that concern. Eight to ten grounded questions in four tiers, then a scorecard and reading list. Read-only. | none (loads the `architecture-quiz` skill; works without it) |
 
 Human-readable `agentgraph status --task T` and `agentgraph harvest --status` draw progress and trigger meters: block characters on a UTF-8 terminal, `#`/`.` elsewhere; colour only on a terminal and never when `NO_COLOR` is set. Their `--json` output is unchanged.
 
