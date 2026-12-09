@@ -31,9 +31,11 @@ from pathlib import Path
 
 try:  # also run as a script, outside the package
     from . import claudecode, osfs, sources
+    from .helpcli import DIM, HOT, OK, bar, paint, use_color, use_unicode
     from .handedits import AGENT_NAME, _cutoff
 except ImportError:
     from agentgraph import claudecode, osfs, sources
+    from agentgraph.helpcli import DIM, HOT, OK, bar, paint, use_color, use_unicode
     from agentgraph.handedits import AGENT_NAME, _cutoff
 
 SESSIONS_FILE = "sessions.jsonl"
@@ -1170,7 +1172,9 @@ def signal_lines(report: dict) -> list[str]:
     return lines
 
 
-def format_status(report: dict) -> str:
+def format_status(report: dict, *, unicode: bool = False, color: bool = False) -> str:
+    """The `--status` text: a header, the session counts, and one aligned meter per trigger. Counters only: no
+    paths, titles or text. `unicode` draws the meters with block characters (else ASCII); `color` adds ANSI."""
     beat = report.get("heartbeat") or {}
     state = "alive" if beat.get("alive") else ("never run" if beat.get("last_harvest") is None else "stale")
     if beat.get("last_error"):
@@ -1185,17 +1189,23 @@ def format_status(report: dict) -> str:
     if hosts.get(CLAUDE_HOST):
         lines.append(f"  hosts: OpenCode {hosts.get(OPENCODE_HOST, 0)}, Claude Code {hosts.get(CLAUDE_HOST, 0)}")
     triggers = report.get("triggers") or {}
+    rows = []  # (name, count, threshold, detail, due)
     for name in ("tool_errors", "cache_compaction", "cost_outliers"):
         trigger = triggers.get(name) or {}
-        top = f", top {trigger['top_agent']}" if trigger.get("top_agent") else ""
-        lines.append(f"  {name}: {trigger.get('count', 0)}/{trigger.get('threshold')}{top}"
-                     + (" DUE" if trigger.get("due") else ""))
+        rows.append((name, trigger.get("count", 0), trigger.get("threshold"),
+                     f"top {trigger['top_agent']}" if trigger.get("top_agent") else "", bool(trigger.get("due"))))
     delegation = triggers.get("delegation") or {}
-    lines.append(f"  delegation: over_solo {delegation.get('over_solo', 0)}, unverified_impl "
-                 f"{delegation.get('unverified_impl', 0)} /{delegation.get('threshold')}"
-                 + (" DUE" if delegation.get("due") else ""))
-    due = signal_lines(report)
-    lines += due if due else ["sessions: nothing due"]
+    over, unverified = delegation.get("over_solo", 0), delegation.get("unverified_impl", 0)
+    rows.append(("delegation", max(over, unverified), delegation.get("threshold"),
+                 f"over_solo {over}, unverified_impl {unverified}", bool(delegation.get("due"))))
+    ratio = max((len(f"{count}/{limit}") for _, count, limit, _, _ in rows), default=0)
+    for name, count, limit, detail, due in rows:
+        meter = bar(count if _number(count) else 0, limit if _number(limit) else 0, 10, unicode)
+        meter = paint(meter, HOT if due else OK if count else DIM, color)
+        flag = paint("DUE", HOT, color) if due else "   "
+        lines.append(f"  {name:<16}  {meter}  {f'{count}/{limit}':<{ratio}}  {flag}  {detail}".rstrip())
+    due_lines = signal_lines(report)
+    lines += due_lines if due_lines else ["sessions: nothing due"]
     return "\n".join(lines)
 
 
@@ -1242,7 +1252,10 @@ def main(argv: list[str] | None = None) -> int:
         home = Path(os.environ["AGENTGRAPH_HOME"])
     if args.status:
         report = status_report(home)
-        print(json.dumps(report, allow_nan=False) if args.json else format_status(report))
+        if args.json:
+            print(json.dumps(report, allow_nan=False))
+        else:
+            print(format_status(report, unicode=use_unicode(), color=use_color()))
         return 0
     result = harvest(home, db_path=args.db, backfill_days=args.backfill_days, plugin_tick=args.plugin_tick,
                      time_budget=args.time_budget, claude_dir=args.claude_dir, claude=not args.no_claude)

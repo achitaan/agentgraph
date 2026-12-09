@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import check, contract
 from .contract import Node, TaskGraph
+from .helpcli import DIM, HOT, OK, WARM, bar, paint, use_color, use_unicode
 from .sources import DB_PATH, _read_checked, find_graph_dir, graph_files, graph_from_raw
 
 STALL_ATTEMPTS = 3
@@ -117,13 +118,21 @@ def _age(seconds: float | None) -> str:
     return f"{int(seconds)}s"
 
 
-def render(doc: dict) -> str:
-    """Plain text, short: one line per kind of thing."""
+_LIVENESS_PAINT = {"live": OK, "quiet": WARM, "orphan": HOT}
+
+
+def render(doc: dict, *, unicode: bool = False, color: bool = False) -> str:
+    """Plain text, short: a header with a progress bar, then one line per kind of thing. `unicode` draws the bar
+    with block characters (else ASCII); `color` adds ANSI. The words of every line are the same either way."""
     progress = doc["progress"]
-    lines = [f"{doc['task']}  revision {doc['revision']}  {doc['status']}  {progress['passed']}/{progress['total']} passed"]
+    done, total = progress["passed"], progress["total"]
+    meter = paint(bar(done, total, 10, unicode), OK if total and done >= total else WARM, color)
+    lines = [f"{paint(doc['task'], '1', color)}  {doc['status']}  {meter} {done}/{total} passed"
+             + paint(f"  rev {doc['revision']}", DIM, color)]
     result = doc["check"]
     if result is not None:
-        lines.append("check: " + ("OK" if result["ok"] else f"PROBLEMS ({len(result['problems'])})")
+        verdict = "OK" if result["ok"] else f"PROBLEMS ({len(result['problems'])})"
+        lines.append("check: " + paint(verdict, OK if result["ok"] else HOT, color)
                      + (f"  {result['problems'][0]}" if result["problems"] else ""))
     if not doc["database"]:
         lines.append("database: unreadable, liveness unknown")
@@ -134,7 +143,7 @@ def render(doc: dict) -> str:
             label = item["liveness"] or "unknown"
             if item["idle_seconds"] is not None:
                 label += f" {_age(item['idle_seconds'])}"
-            parts.append(f"{item['id']} {label}")
+            parts.append(f"{item['id']} " + paint(label, _LIVENESS_PAINT.get(item["liveness"], DIM), color))
         lines.append("running: " + ", ".join(parts))
     else:
         lines.append("running: none")
@@ -173,7 +182,7 @@ def main(argv: list[str] | None = None, now: float | None = None) -> int:
     sessions, _ = _read_checked(args.db or DB_PATH)
     known = {item.id: item for item in sessions} if sessions is not None else None
     doc = build_status(graph, known, now=now, check_result=check_summary(args.task, graph_dir))
-    print(json.dumps(doc, indent=2) if args.json else render(doc))
+    print(json.dumps(doc, indent=2) if args.json else render(doc, unicode=use_unicode(), color=use_color()))
     return 0
 
 

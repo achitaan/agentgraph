@@ -50,6 +50,7 @@
 #                                   (--home DIR, --db PATH, --json, --quiet, --backfill-days N, --plugin-tick)
 #   agentgraph mcp                  the commands as MCP tools on stdio, for any host that speaks MCP (agentgraph/mcpserver.py)
 #   agentgraph claude export        the roster and rules as Claude Code agents and a skill (--to DIR, --check; agentgraph/claudeexport.py)
+#   agentgraph help [views|graphs|learning|config]   a grouped guide to the commands (agentgraph/helpcli.py)
 #   agentgraph bench scratch-config --to DIR   a fixed-task bench on a scratch copy of the config (bench run|probe|report|scenarios|plain-config|suite|card)
 # -P: do not put the current directory on the import path, so a project that
 # has its own "agentgraph" package cannot shadow this tool.
@@ -156,6 +157,9 @@ case "$1" in
   claude)
     shift
     run_python -P -m agentgraph.claudeexport "$@" ;;
+  help)
+    shift
+    run_python -P -m agentgraph.helpcli "$@" ;;
   *)
     run_python -P -m agentgraph "$@" ;;
 esac

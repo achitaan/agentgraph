@@ -4,6 +4,7 @@ Every database here is a small fixture built in a temporary folder; nothing read
 import io
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -1027,6 +1028,45 @@ class ClaudeCodeTests(Base):
         self.assertEqual(report["daily"][-1]["sessions"], 5)
         self.assertEqual(report["agents"]["claude-code"]["sessions"], 3)
         self.assertIn("hosts: OpenCode 2, Claude Code 3", harvest.format_status(report))
+
+
+class StatusLayoutTests(unittest.TestCase):
+    REPORT = {
+        "heartbeat": {"alive": True, "age_seconds": 30, "source": "plugin", "last_harvest": 1, "db_ok": True},
+        "total_14d": 12, "today": 2, "qa_only_14d": 1, "in_graph_14d": 3,
+        "triggers": {
+            "tool_errors": {"count": 3, "threshold": 3, "due": True, "top_agent": "impl-claude"},
+            "cache_compaction": {"count": 1, "threshold": 5, "due": False},
+            "cost_outliers": {"count": 0, "threshold": 3, "due": False},
+            "delegation": {"over_solo": 1, "unverified_impl": 2, "threshold": 4, "due": False},
+        },
+    }
+
+    def test_ascii_meters_are_aligned_and_never_empty_when_counted(self):
+        text = harvest.format_status(self.REPORT)
+        self.assertNotIn("\x1b", text)
+        rows = {line.split()[0]: line for line in text.splitlines() if line.startswith("  ") and "/" in line}
+        self.assertEqual(set(rows), {"tool_errors", "cache_compaction", "cost_outliers", "delegation"})
+        self.assertIn("##########  3/3  DUE  top impl-claude", rows["tool_errors"])
+        self.assertIn("##........  1/5", rows["cache_compaction"])
+        self.assertIn("..........  0/3", rows["cost_outliers"])
+        self.assertIn("#####.....  2/4", rows["delegation"])
+        self.assertIn("over_solo 1, unverified_impl 2", rows["delegation"])
+        self.assertEqual(len({line.index("/") for line in rows.values()}), 1)  # one column of ratios
+
+    def test_unicode_and_colour_are_opt_in_and_keep_the_words(self):
+        fancy = harvest.format_status(self.REPORT, unicode=True)
+        self.assertIn("██████████  3/3  DUE", fancy)
+        self.assertNotIn("\x1b", fancy)
+        coloured = harvest.format_status(self.REPORT, unicode=True, color=True)
+        self.assertIn("\x1b[", coloured)
+        self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", coloured), fancy)
+
+    def test_a_sparse_report_still_formats(self):
+        text = harvest.format_status({})
+        self.assertIn("harvest: never run", text)
+        self.assertIn("delegation", text)
+        self.assertIn("nothing due", text)
 
 
 class CommandTests(Base):

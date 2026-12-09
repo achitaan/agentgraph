@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 
-from agentgraph import cli, installcli, installer
+from agentgraph import cli, helpcli, installcli, installer
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -91,6 +91,78 @@ class LauncherTableTests(unittest.TestCase):
         bad = subprocess.run([sys.executable, "-P", "-m", "agentgraph.cli", "check", "--no-such-flag"],
                              capture_output=True, text=True, env=env, cwd=tempfile.gettempdir(), timeout=60)
         self.assertNotEqual(bad.returncode, 0)
+
+
+class HelpCommandTests(unittest.TestCase):
+    def run_help(self, *args, environ=None):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = helpcli.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_help_is_routed_by_both_launchers(self):
+        table, _default, _home = parse_launcher()
+        self.assertEqual(table["help"], ("agentgraph.helpcli", True, ()))
+        self.assertEqual(cli.resolve(["help", "learning"]), ("agentgraph.helpcli", ["learning"]))
+
+    def test_the_guide_groups_every_command_in_80_columns(self):
+        code, text, err = self.run_help()
+        self.assertEqual((code, err), (0, ""))
+        for title in ("Live Views", "Task Graphs", "Self-Learning & Telemetry", "Config & Tools"):
+            self.assertIn(title, text)
+        self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
+        self.assertNotIn("\x1b", text)  # a captured stream is not a terminal
+        listed = {name for _title, rows, _examples in helpcli.GROUPS.values() for name, _ in rows}
+        table, _default, _home = parse_launcher()
+        self.assertEqual(set(table) - listed, {"structure", "improved", "help"})  # aliases and the guide itself
+
+    def test_a_topic_prints_one_group_with_examples(self):
+        for topic, title, example in (("views", "Live Views", "agentgraph serve"),
+                                      ("graphs", "Task Graphs", "agentgraph status --task"),
+                                      ("learning", "Self-Learning & Telemetry", "agentgraph harvest --status"),
+                                      ("config", "Config & Tools", "agentgraph preset show")):
+            with self.subTest(topic=topic):
+                code, text, _ = self.run_help(topic)
+                self.assertEqual(code, 0)
+                self.assertIn(title, text)
+                self.assertIn(example, text)
+                self.assertNotIn("Config & Tools" if topic != "config" else "Live Views", text)
+        self.assertIn("Task Graphs", self.run_help("status")[1])  # a command name finds its group
+
+    def test_an_unknown_topic_exits_2_with_a_hint(self):
+        code, out, err = self.run_help("nope")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("unknown topic", err)
+        self.assertIn("views", err)
+        self.assertEqual(self.run_help("views", "extra")[0], 2)
+
+    def test_colour_needs_a_terminal_and_no_no_color(self):
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+        self.assertTrue(helpcli.use_color(Tty(), {}))
+        self.assertFalse(helpcli.use_color(Tty(), {"NO_COLOR": "1"}))
+        self.assertFalse(helpcli.use_color(io.StringIO(), {}))
+        self.assertIn("\x1b[", helpcli.render(None, color=True))
+        self.assertNotIn("\x1b", helpcli.render("views", color=False))
+
+    def test_bars_are_unicode_on_utf8_and_ascii_otherwise(self):
+        self.assertEqual(helpcli.bar(5, 10), "#####.....")
+        self.assertEqual(helpcli.bar(5, 10, unicode=True), "█████░░░░░")
+        self.assertEqual(helpcli.bar(1, 100), "#.........")  # started is never empty
+        self.assertEqual(helpcli.bar(99, 100), "#########.")  # unfinished is never full
+        self.assertEqual(helpcli.bar(0, 0), "..........")
+        self.assertEqual(helpcli.bar(9, 3), "##########")
+        utf8 = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        self.assertTrue(helpcli.use_unicode(utf8))
+        self.assertFalse(helpcli.use_unicode(io.StringIO()))
+
+    def test_running_the_launcher_prints_the_guide(self):
+        env = dict(os.environ, PYTHONPATH=str(ROOT))
+        done = subprocess.run([sys.executable, "-P", "-m", "agentgraph.cli", "help", "learning"],
+                              capture_output=True, text=True, env=env, cwd=tempfile.gettempdir(), timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("harvest", done.stdout)
 
 
 @unittest.skipIf(os.name == "nt", "compares with the sh launcher")

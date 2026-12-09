@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -118,6 +119,29 @@ class StatusTests(unittest.TestCase):
         self.assertIn("quiet 1m", text)  # idle 90 seconds
         self.assertIn("orphan", text)
         self.assertIn("stall candidates: loopy", text)
+
+    def test_header_has_a_progress_bar_and_keeps_json_plain(self):
+        _, text, _ = self.run_status()  # a captured stream is not a terminal: ASCII bar, no colour
+        first = text.splitlines()[0]
+        self.assertTrue(first.startswith("fixture  running  ##........ 2/13 passed"), first)
+        self.assertNotIn("\x1b", text)
+        doc = self.document()
+        self.assertEqual(doc["progress"], {"passed": 2, "total": 13})
+        self.assertNotIn("#", json.dumps(doc["progress"]))
+
+    def test_render_draws_unicode_bars_and_colour_only_when_asked(self):
+        doc = self.document()
+        fancy = status.render(doc, unicode=True)
+        self.assertIn("██░░░░░░░░ 2/13 passed", fancy.splitlines()[0])
+        self.assertNotIn("\x1b", fancy)
+        coloured = status.render(doc, unicode=True, color=True)
+        self.assertIn("\x1b[", coloured)
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", coloured)
+        self.assertEqual(plain, fancy)  # same words with or without colour
+        done = dict(doc, progress={"passed": 4, "total": 4})
+        self.assertIn("██████████ 4/4 passed", status.render(done, unicode=True))
+        empty = dict(doc, progress={"passed": 0, "total": 0})
+        self.assertIn("░░░░░░░░░░ 0/0 passed", status.render(empty, unicode=True))
 
     def test_unreadable_database_leaves_liveness_unknown_not_orphan(self):
         self.db.unlink()
