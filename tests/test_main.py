@@ -834,11 +834,12 @@ class LiveLoop(unittest.TestCase):
 
     def test_s_asks_in_the_background_and_the_reply_reaches_the_drawer(self):
         release, questions, shown = threading.Event(), [], []
+        fake_key = "AKIA" + "Q7" * 8  # a synthetic AWS-style key, built here so no key-shaped literal is in the file
 
         def fake_ask(question, main):
             questions.append((question, main))
             release.wait(5)
-            return "n6 is stuck on the same test.\nSee /srv/build/project/src/x.py, password=hunter2hunter2"
+            return f"n6 is stuck on the same test.\nSee /srv/build/project/src/x.py, key {fake_key}"
 
         class FakeTelemetry:
             def __init__(self, **options):
@@ -887,7 +888,9 @@ class LiveLoop(unittest.TestCase):
         self.assertEqual((side["target"], side["status"]), ("agent orchestrator", "ready"))
         self.assertIn("n6 is stuck on the same test.", side["text"])
         self.assertNotIn("/srv/build", side["text"])
-        self.assertNotIn("hunter2", side["text"])
+        self.assertNotIn(fake_key, side["text"])
+        self.assertNotIn("Q7Q7", side["text"])
+        self.assertIn("key [masked]", side["text"])  # mask_secrets replaced the key, it did not just drop the line
         self.assertTrue(calls[-1]["state"].inspect)
 
 
