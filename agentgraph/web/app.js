@@ -9,7 +9,7 @@
   const RING_GAP = 124, RING_MIN = 82, RING_MIN_NARROW = 66, RING_MS = 240;
   // Out of the canvas counts against a place, but less than running into a circle or a name (n103).
   const RING_OUT = .25;
-  const DETAIL_WIDTH = 340; // the details panel beside a wide graph (style.css: .ag-details-open .ag-network margin)
+  const DETAIL_WIDTH = 340; // the details panel's default width beside a wide graph (style.css: --ag-detail-width); the user can drag it wider
   const READABLE_FULL = 11 / 12; // agent names are 12 px: the automatic view never shows them under 11 px; it pans instead
   // ...down to a panel 360 px wide. Narrower than that the whole picture shrinks with the panel (names 11 px at 360, about
   // 6 px at 200): the floor follows the width, never under half size.
@@ -91,6 +91,8 @@
     tasks: [['path', { d: 'm2.5 3.8 1.2 1.2 2.1-2.3M2.5 9.3l1.2 1.2 2.1-2.3M8 4.2h4M8 9.7h4' }]],
     tools: [['path', { d: 'M7 1.5 12 4.3v5.4L7 12.5 2 9.7V4.3z' }], ['path', { d: 'M2 4.3 7 7.1l5-2.8M7 7.1v5.4' }]],
     replying: [['path', { d: 'M2 3h10v7H6.6L4 12.5V10H2z' }], ['path', { d: 'M4.5 5.5h5M4.5 7.5h3' }]],
+    // a planet busy with no zone to name (no activity from the back end yet): a loop arrow, "at work"
+    working: [['path', { d: 'M11.5 7a4.5 4.5 0 1 1-1.4-3.3' }], ['path', { d: 'M11.6 1.6v2.8H8.8' }]],
   };
   // The verb of a tool; a tool not listed gets its zone's verb and its own name beside it.
   const LIVE_VERBS = { webfetch: 'fetching', shell: 'running', bash: 'running', execute: 'running', read: 'reading', write: 'writing', edit: 'editing', multiedit: 'editing', patch: 'editing', apply_patch: 'editing', grep: 'searching', glob: 'searching', websearch: 'searching', codesearch: 'searching', question: 'asking', skill: 'loading', subagent: 'starting', task: 'starting' };
@@ -365,6 +367,39 @@
     return section;
   }
   // live-activity:end
+  // ---- A planet's model, as a symbol (no words): the family of its model picks one small mark for the centre of its circle ----
+  // claude: six rays · openai: a hexagon with a triangle in it · gemini: a four-point star · anything else: a ring and a dot.
+  function modelProvider(model) {
+    const name = typeof model === 'string' ? model.toLowerCase() : '';
+    if (!name) return 'other';
+    if (/claude|opus|sonnet|haiku|fable|anthropic/.test(name)) return 'claude';
+    if (/gpt|openai|codex/.test(name) || /(^|[^a-z0-9])(sol|astra|luna|o[134])(?![a-z])/.test(name)) return 'openai';
+    if (/gemini|google|neon|carbon|flash|hydrogen/.test(name)) return 'gemini';
+    return 'other';
+  }
+  // The model an agent runs: its own, else the one of the session working, else of its newest session.
+  function modelOfAgent(agent) {
+    if (typeof agent?.model === 'string' && agent.model) return agent.model;
+    const sessions = (Array.isArray(agent?.sessions) ? agent.sessions : []).filter(session => session && typeof session.model === 'string' && session.model);
+    return (sessions.find(session => session.busy) || sessions[0])?.model || '';
+  }
+  // The mark's half-size by its circle, as the zone mark's is (never more than half of a small seat's disc).
+  const modelMarkR = r => Math.max(2.2, Math.min(zoneMarkSize(r) / 2, (Number(r) || 0) * .55));
+  function modelGlyph(provider, R) {
+    const group = svg('g', { class: 'ag-model-glyph', 'aria-hidden': 'true' });
+    const at = (i, radius) => { const a = (i * 60 - 90) * Math.PI / 180; return (radius * Math.cos(a)).toFixed(2) + ' ' + (radius * Math.sin(a)).toFixed(2); };
+    if (provider === 'claude') group.append(svg('path', { d: [0, 1, 2, 3, 4, 5].map(i => 'M' + at(i, R * .3) + 'L' + at(i, R)).join('') }));
+    else if (provider === 'openai') {
+      group.append(svg('path', { d: [0, 1, 2, 3, 4, 5].map(i => (i ? 'L' : 'M') + at(i, R)).join('') + 'Z' }), svg('path', { d: 'M' + at(0, R) + 'L' + at(2, R) + 'L' + at(4, R) + 'Z' }));
+    } else if (provider === 'gemini') group.append(svg('path', { class: 'g', d: 'M0 ' + -R + ' Q0 0 ' + R + ' 0 Q0 0 0 ' + R + ' Q0 0 ' + -R + ' 0 Q0 0 0 ' + -R + ' Z' }));
+    else group.append(svg('circle', { r: (R * .9).toFixed(2) }), svg('circle', { class: 'f', r: (R * .3).toFixed(2) }));
+    return group;
+  }
+  function modelMarkOf(provider, R, className) {
+    const mark = svg('g', { class: className, 'aria-hidden': 'true', 'data-provider': provider });
+    mark.append(modelGlyph(provider, R)); return mark;
+  }
+  // ---- end model marks ----
   // What the database confirms about a step (WEB_API.md `nodes[].liveness`), against the status the graph reports. Only
   // `live`, or no liveness at all (an older snapshot), reads as working; the others say what they are, in plain words.
   const unconfirmed = node => node?.status === 'running' && (node.liveness === 'quiet' || node.liveness === 'orphan');
@@ -469,6 +504,9 @@
     const moves = loadMoves();
     // The details sheet's height in a narrow pane (n103 item 7): the user's share of the pane (null: the default),
     // kept for the page and, where storage works, across reloads; clamped to the pane whenever it is used.
+    // The side panel's width on a wide pane: dragged from its left edge (or with the arrow keys), kept in the page's storage.
+    const DETAIL_KEY = 'agentgraph.detailWidth', DETAIL_MIN = 260, DETAIL_STEP = 24;
+    let detailPx = loadDetailWidth(), detailDrag = null;
     const SHEET_KEY = POSITIONS_KEY + '.sheet', SHEET_MIN = 120, SHEET_GRAPH = 100, SHEET_FIGURES = 28;
     let sheetShare = loadSheetShare(), sheetDrag = null;
     // Presses since the last drag that moved something: a double-click counts only when its two clicks were clean.
@@ -604,10 +642,18 @@
     // Lines and a polyline only: the view's own checks keep every path in the picture for a loop's edge.
     mcpIcon.append(svg('line', { x1: 6, y1: 2, x2: 6, y2: 5 }), svg('line', { x1: 10, y1: 2, x2: 10, y2: 5 }), svg('polyline', { points: '4.5,5 11.5,5 11.5,8 10.4,10.3 8,11.2 5.6,10.3 4.5,8 4.5,5' }), svg('line', { x1: 8, y1: 11.2, x2: 8, y2: 14.5 }));
     mcpButton.append(mcpIcon);
+    // The usage button, beside the others: a few bars with a line over them (no words); it opens the usage and telemetry details.
+    const telemetryButton = el('button', 'ag-control ag-telemetry-toggle');
+    telemetryButton.type = 'button'; telemetryButton.hidden = true; telemetryButton.setAttribute('aria-label', 'Usage & telemetry'); telemetryButton.title = 'Usage & telemetry';
+    telemetryButton.setAttribute('aria-pressed', 'false'); telemetryButton.dataset.active = 'false';
+    const telemetryIcon = svg('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true', focusable: 'false' });
+    // Lines and a polyline only, as the plug's: the view's own checks keep every path in the picture for a loop's edge.
+    telemetryIcon.append(svg('line', { x1: 3, y1: 14, x2: 3, y2: 10 }), svg('line', { x1: 7, y1: 14, x2: 7, y2: 7 }), svg('line', { x1: 11, y1: 14, x2: 11, y2: 9 }), svg('polyline', { points: '1.8,6.4 5,4.2 8.4,5.4 14,1.8' }));
+    telemetryButton.append(telemetryIcon);
     const mcpPanel = el('div', 'ag-mcp-panel');
     mcpPanel.hidden = true; mcpPanel.tabIndex = -1; mcpPanel.setAttribute('role', 'region'); mcpPanel.setAttribute('aria-label', 'MCP servers');
     mcpButton.setAttribute('aria-controls', 'ag-mcp-panel-' + uid); mcpPanel.id = 'ag-mcp-panel-' + uid;
-    controls.append(plus, fit, mcpButton, runDetails);
+    controls.append(plus, fit, telemetryButton, mcpButton, runDetails);
     const status = el('div', 'ag-status');
     const attention = el('button', 'ag-attention');
     attention.type = 'button'; attention.hidden = true; attention.setAttribute('aria-label', 'Needs attention');
@@ -655,7 +701,11 @@
     // The sheet's grab handle (narrow panes only): dragging it or its arrow keys resize the sheet, nothing else.
     const sheetHandle = el('div', 'ag-sheet-handle');
     sheetHandle.tabIndex = 0; sheetHandle.setAttribute('role', 'separator'); sheetHandle.setAttribute('aria-orientation', 'horizontal'); sheetHandle.setAttribute('aria-label', 'Details height');
-    detail.append(sheetHandle, detailHeader, detailScroll); root.append(notice, network, detail);
+    // The side panel's grab handle (wide panes only): a drag on its left edge, or Arrow keys, set the panel's width.
+    const widthHandle = el('div', 'ag-width-handle');
+    widthHandle.tabIndex = 0; widthHandle.setAttribute('role', 'separator'); widthHandle.setAttribute('aria-orientation', 'vertical'); widthHandle.setAttribute('aria-label', 'Sidebar width');
+    widthHandle.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End'); widthHandle.title = 'Drag to resize · double-click to reset';
+    detail.append(widthHandle, sheetHandle, detailHeader, detailScroll); root.append(notice, network, detail);
 
     function renderActivity() {
       const working = snapshot ? visibleAgents.filter(agent => agent.busy > 0).length : 0;
@@ -1251,7 +1301,7 @@
       let half = Infinity, halfY = Infinity;
       // A narrow one as its fit shows it with the details open: as small as names stay readable (n114: the fit counts the
       // loops, so it zooms out that far for them), keeping 2 px each side and 8 px top and bottom.
-      (canvas.wide ? [canvas.width, canvas.width + DETAIL_WIDTH] : [canvas.width]).forEach(w => {
+      (canvas.wide ? [canvas.width, canvas.width + detailWidth()] : [canvas.width]).forEach(w => {
         const side = canvas.wide ? EDGE : 2, top = canvas.wide ? EDGE + 44 : 8;
         const s = canvas.wide ? clamp(Math.min((w - 2 * side) / across, (canvas.height - 2 * top) / high), READABLE, 1.3) : READABLE;
         // Less the room the view keeps round each circle and name when it brings one into view (extentOf).
@@ -1467,7 +1517,26 @@
       captured.forEach(id => { if (viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id); });
       viewport.dataset.dragging = 'false';
     }
+    function loadDetailWidth() {
+      try { const width = Number(JSON.parse(positionStore()?.getItem('agentgraph.detailWidth') || 'null')); return Number.isFinite(width) && width > 0 ? width : null; } catch (_) { return null; }
+    }
+    // The widest the panel goes: up to 760 px, always leaving the graph 180 px (never under the 420 px a roomy pane allows).
+    function detailMax() { return Math.max(420, Math.min(760, root.clientWidth - 180)); }
+    function detailWidth() { return clamp(detailPx === null ? DETAIL_WIDTH : detailPx, DETAIL_MIN, detailMax()); }
+    function paintDetailWidth() {
+      if (root.classList.contains('ag-compact')) { root.style.removeProperty('--ag-detail-width'); return; }
+      const width = detailWidth();
+      root.style.setProperty('--ag-detail-width', width + 'px');
+      widthHandle.setAttribute('aria-valuemin', String(DETAIL_MIN)); widthHandle.setAttribute('aria-valuemax', String(detailMax())); widthHandle.setAttribute('aria-valuenow', String(Math.round(width)));
+    }
+    function setDetailWidth(width, keep) {
+      detailPx = width === null ? null : clamp(width, DETAIL_MIN, detailMax());
+      paintDetailWidth(); scheduleResize();
+      if (!keep) return;
+      try { if (detailPx === null) positionStore()?.removeItem(DETAIL_KEY); else positionStore()?.setItem(DETAIL_KEY, JSON.stringify(Math.round(detailPx))); } catch (_) { /* no storage: kept for the page */ }
+    }
     function updateDetailSpace() {
+      paintDetailWidth();
       if (root.classList.contains('ag-compact') && !detail.hidden) {
         const height = sheetHeight(), { min, max } = sheetStops(), pane = root.clientHeight || 1;
         root.style.setProperty('--ag-sheet-height', height + 'px');
@@ -1609,10 +1678,10 @@
       const sheetOpen = compact && root.classList.contains('ag-details-open'), sheetHigh = Math.max(0, Math.min(root.clientHeight * .4, root.clientHeight - 112));
       const full = viewport.clientHeight + (sheetOpen ? (parseFloat(getComputedStyle(root).getPropertyValue('--ag-sheet-height')) || 0) + 28 : 0);
       const canvasHeight = Math.max(1, Math.round(compact ? full - sheetHigh - 28 : viewport.clientHeight));
-      // Wide: the oval is shaped for the canvas the details panel (DETAIL_WIDTH) leaves, open or not, so opening it
+      // Wide: the oval is shaped for the canvas the details panel (detailWidth()) leaves, open or not, so opening it
       // never re-lays out the agents and they still fit at a readable size beside it.
       // A canvas the details leave taller than wide (n103: 760 px) gets a taller oval, chosen below once its size is known.
-      const open = (rect.width - DETAIL_WIDTH) / rect.height, tall = open < 1;
+      const open = (rect.width - detailWidth()) / rect.height, tall = open < 1;
       const aspect = Math.round(clamp(open, 1, 1.3) * 20) / 20;
       const byAgent = new Map(agents.map(a => [a.name, a])), orbit = satellites(byAgent), rings = loopRings(byAgent, orbit);
       const isSeat = a => { const lead = a.parent && a.parent !== a.name && a.parent !== hubName && byAgent.get(a.parent); return !!lead && !(lead.parent && byAgent.has(lead.parent)); };
@@ -1712,7 +1781,7 @@
           // Of the ovals from tall to round, the one the open canvas shows largest (names either side, the seats above
           // and the names below, the figures on top), while the closed canvas, as high and wider, still fits it at a
           // readable size.
-          const across = rect.width - DETAIL_WIDTH - 2 * EDGE, high = rect.height - 2 * EDGE;
+          const across = rect.width - detailWidth() - 2 * EDGE, high = rect.height - 2 * EDGE;
           let best = -Infinity;
           for (let step = 0; step <= 12; step++) {
             const a = .4 + step * .05, value = oval(a), w = 2 * a * value + 110, h = 2 * value + depth + 60;
@@ -1804,7 +1873,7 @@
       settle();
       const placed = new Map(bodies.map(body => [body.name, body]));
       // Full loops: their moving agents go onto an even circle, in path order, in free space (placeRings); nothing else moves.
-      if (rings.length) placeRings(rings, placed, targets, placedByUser, compact ? { width: rect.width, height: canvasHeight } : { width: rect.width - DETAIL_WIDTH, height: rect.height, wide: true });
+      if (rings.length) placeRings(rings, placed, targets, placedByUser, compact ? { width: rect.width, height: canvasHeight } : { width: rect.width - detailWidth(), height: rect.height, wide: true });
       const before = new Map(Array.from(positions, ([name, point]) => [name, { x: point.x, y: point.y }]));
       // What this layout moved: agents new to the picture, and those going onto, off or along a loop's circle (`steady`
       // when nothing else moved: then the camera stays where it is, see settleCamera).
@@ -1920,6 +1989,8 @@
           }
           item.senateSeat = extra;
           const agent = shownAgents.get(extra.agent), session = senateSessions(agent)[extra.slot] || null, name = agent ? fullName(agent) : extra.agent;
+          // (every further session's seat is at work: its centre shows the "at work" glyph)
+          if (!item.querySelector(':scope > .ag-zone-mark')) { const mark = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': 'working' }); mark.append(liveGlyph('working', zoneMarkSize(senate.r), true)); item.querySelector('.ag-spark').after(mark); }
           const said = name + (session?.title ? ' · ' + text(session.title) : '');
           item.dataset.seatSession = session?.id || ''; item.dataset.group = agent?.group || 'council';
           item.querySelector('title').textContent = said; item.setAttribute('aria-label', said + ', working');
@@ -1948,6 +2019,8 @@
         const k = r / senate.r;
         item.querySelector('.ag-core').setAttribute('r', r.toFixed(2));
         item.querySelector('.ag-spark').setAttribute('r', (seatSpark(senate.r) * k).toFixed(2));
+        const seatMark = item.querySelector(':scope > .ag-zone-mark');
+        if (seatMark) { if (Math.abs(k - 1) > .005) seatMark.setAttribute('transform', 'scale(' + k.toFixed(3) + ')'); else seatMark.removeAttribute('transform'); }
         item.querySelector('.ag-halo').setAttribute('r', (in3d ? Math.max(seatHalo(r), MOON_PICK / ((camera.scale || 1) * s)) : seatHalo(r)).toFixed(2));
       });
     }
@@ -2315,13 +2388,27 @@
         const zoneMark = node.querySelector(':scope > .ag-zone-mark');
         if (!live || !isHub) { shownLive?.remove(); }  // (the hub's chip is kept, or replaced below, never removed and left out)
         if (!live) delete node.dataset.zone;
-        if (!live || isHub) zoneMark?.remove();
+        // A smaller planet at work always shows one crisp glyph in its centre: the tool's zone, else "at work" (never a plain dot).
+        // Idle, it shows its model's symbol there instead (data-mark says which is drawn).
+        const markZone = isHub || !busy ? '' : live ? live.zone : 'working';
+        if (!markZone) zoneMark?.remove();
         else {
-          node.dataset.zone = live.zone;
-          if (!zoneMark || zoneMark.dataset.zone !== live.zone || zoneMark.dataset.r !== String(p.r)) {
-            const next = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': live.zone, 'data-r': String(p.r) });
-            const glyph = liveGlyph(live.zone, zoneMarkSize(p.r), true); next.append(glyph);
+          if (live) node.dataset.zone = live.zone;
+          if (!zoneMark || zoneMark.dataset.zone !== markZone || zoneMark.dataset.r !== String(p.r)) {
+            const next = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': markZone, 'data-r': String(p.r) });
+            const glyph = liveGlyph(markZone, zoneMarkSize(p.r), true); next.append(glyph);
             if (zoneMark) zoneMark.replaceWith(next); else node.querySelector('.ag-spark').after(next);
+          }
+        }
+        node.dataset.mark = isHub ? '' : markZone ? 'zone' : 'model';
+        if (isHub) delete node.dataset.mark;
+        let modelMark = node.querySelector(':scope > .ag-model-mark');
+        if (isHub) modelMark?.remove();
+        else {
+          const provider = modelProvider(modelOfAgent(agent));
+          if (!modelMark || modelMark.dataset.provider !== provider || modelMark.dataset.r !== String(p.r)) {
+            const next = modelMarkOf(provider, modelMarkR(p.r), 'ag-model-mark'); next.dataset.r = String(p.r);
+            if (modelMark) modelMark.replaceWith(next); else node.querySelector('.ag-spark').after(next);
           }
         }
         if (live && isHub) {
@@ -2899,7 +2986,7 @@
       const selecting = !!selected && ['agent', 'work-loop'].includes(selected.type);
       const chosenFlow = selected?.type === 'flow' ? selected.key : '';
       if (pickedFlow && !routeById(pickedFlow)) pickedFlow = '';
-      routeLayer.dataset.selecting = String(!!selected && !['run', 'learning'].includes(selected.type));
+      routeLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry'].includes(selected.type));
       routeViews.forEach((view, id) => {
         const marked = chosenFlow === id || pickedFlow === id;
         view.group.dataset.selected = String(marked); view.group.setAttribute('aria-pressed', String(marked));
@@ -2910,7 +2997,7 @@
         const related = selecting && (pair.edge.from === selected.key || pair.edge.to === selected.key);
         pair.line.dataset.related = String(!!related); pair.flow.dataset.related = String(!!related);
       });
-      loopLayer.dataset.selecting = String(!!selected && !['run', 'learning'].includes(selected.type));
+      loopLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry'].includes(selected.type));
       loopViews.forEach((view, id) => {
         const related = selected?.type === 'loop' ? selected.key === id : selecting && [view.loop.worker, view.loop.evaluator].includes(selected.key);
         view.group.dataset.related = String(!!related);
@@ -2941,17 +3028,17 @@
       if (!(type === 'agent' && teamDraft?.lead === key)) teamDraft = null;
       if (agent && agent.team !== activeTeam) switchTeam(agent.team);
       selected = { type, key }; selectedOrigin = origin || selectedOrigin; highlightedStep = step || '';
-      if (step) openSteps.add(step);
+      if (step) { openSteps.add(step); openFolds.add('steps'); }
       if (detail.hidden) rememberClosedView();
       detailSignature = ''; detail.hidden = false; root.classList.add('ag-details-open'); renderDetail(); chatSync(); updateEdges(); scheduleResize();
-      reveal();
+      reveal(); telemetryPaint();
       close.focus({ preventScroll: true });
       if (step) Array.from(detailScroll.querySelectorAll('[data-step]')).find(row => row.dataset.step === step)?.scrollIntoView({ block: 'nearest' });
     }
     function closeDetails() {
       failedDraft = null; agentTexts.clear();
       if (draft && !draft.pending) { draft = null; drawDraft(); }
-      selected = null; highlightedStep = ''; pickedSession = null; detail.hidden = true; root.classList.remove('ag-details-open'); detailSignature = ''; chatSync(); updateEdges(); scheduleResize();
+      selected = null; highlightedStep = ''; pickedSession = null; detail.hidden = true; root.classList.remove('ag-details-open'); detailSignature = ''; telemetryPaint(); chatSync(); updateEdges(); scheduleResize();
       if (selectedOrigin && selectedOrigin.isConnected) selectedOrigin.focus({ preventScroll: true });
       else viewport.focus({ preventScroll: true });
     }
@@ -3849,6 +3936,8 @@
       if (row.open) build();
       parent.append(row);
     }
+    // An empty block is one short row: its name on the left, a quiet None on the right (data-empty; style.css).
+    function runNone(block) { block.dataset.empty = 'true'; block.append(el('p', 'ag-run-empty', 'None')); }
     function runSection(label, key) {
       const item = section(detailScroll, label);
       item.classList.add('ag-run-section'); item.dataset.runSection = key;
@@ -4444,8 +4533,9 @@
     }
     function renderSavedBlock() {
       const setup = setupOf(); if (!setup) return;
-      const block = runSection('Saved setups', 'setups');
       const saved = (Array.isArray(setup.saved) ? setup.saved : []).filter(item => item && typeof item.name === 'string' && item.name).slice(0, LIST_LIMIT);
+      // Tucked in a fold like Models and Files, with how many are kept on its heading; a press inside it keeps it open.
+      runFold('Saved setups', 'setups', saved.length, block => {
       const list = el('ul', 'ag-setup-list'); block.append(list);
       saved.forEach(item => {
         const row = el('li', 'ag-setup-row ag-saved-row'); row.dataset.savedSetup = item.name; const damaged = item.damaged === true || (typeof item.damaged === 'string' && item.damaged !== ''); row.dataset.damaged = String(damaged);
@@ -4504,6 +4594,7 @@
         actions.append(buttons); field.append(actions); block.append(field);
       }
       setupSaid(block, 'saved');
+      });
     }
     // The blocks, below the totals of the run details. Not drawn without the snapshot's field or the host's action.
     function renderSetupPlace() { renderModeBlock(); renderLimitBlock(); renderPresetBlock(); renderModelsFold(); renderFilesFold(); renderSavedBlock(); }
@@ -4553,6 +4644,8 @@
       const needle = files.filter.trim().toLowerCase(), shown = needle ? found.entries.filter(entry => filesMatch(rootName, entry, needle, depth)) : found.entries;
       if (!shown.length) { if (!depth) { const note = el('p', 'ag-file-note', 'No matching files'); note.dataset.filesNone = ''; parent.append(note); } return; }
       shown.forEach(entry => {
+        // Each entry is an item holding its row and, when it is an open folder, its branch: the item draws the connector to its row.
+        const item = el('div', 'ag-file-item');
         const row = el('button', 'ag-file-row'); row.type = 'button'; row.title = entry.path;
         if (entry.kind === 'dir') {
           const key = rootName + ':' + entry.path, open = files.open.has(key), deep = depth >= FILES_DEPTH;
@@ -4563,15 +4656,16 @@
             if (files.open.has(key)) files.open.delete(key); else files.open.add(key);
             filesDraw(() => [...detailScroll.querySelectorAll('[data-file-dir]')].find(item => item.dataset.fileDir === entry.path));
           });
-          parent.append(row);
-          if (open && !deep) { const children = el('div', 'ag-file-children'); children.setAttribute('role', 'group'); children.setAttribute('aria-label', entry.name); filesTree(children, rootName, entry.path, depth + 1); parent.append(children); }
+          item.append(row);
+          if (open && !deep) { const children = el('div', 'ag-file-children'); children.setAttribute('role', 'group'); children.setAttribute('aria-label', entry.name); filesTree(children, rootName, entry.path, depth + 1); item.append(children); }
         } else {
           row.classList.add('ag-file-leaf'); row.dataset.fileOpen = entry.path;
           row.append(el('span', 'ag-file-chev', ''), el('span', 'ag-file-name', entry.name));
           const size = fileSize(entry.size); if (size) row.append(el('span', 'ag-file-size', size));
           row.addEventListener('click', () => filesRead(rootName, entry.path));
-          parent.append(row);
+          item.append(row);
         }
+        parent.append(item);
       });
     }
     const FILES_KEYS = ['fileDir', 'fileOpen', 'filesRoot', 'filesRefresh', 'fileBack', 'fileCopy', 'filesFilterClear'];
@@ -6206,6 +6300,279 @@
       return item;
     }
     // ---- end blocks ----
+    // ---- liveness: is each loop still turning? Two readouts at the top of the run details, from the snapshot's own fields ----
+    // The agent loops (snapshot.loop_health, worked out from the graph and the implementer loops when an older snapshot lacks it)
+    // and the self-learning loop (snapshot.learning.harvest, the session harvest's heartbeat).
+    const spanWords = seconds => seconds < 5 ? 'just now' : seconds < 90 ? Math.round(seconds) + 's' : seconds < 5400 ? Math.round(seconds / 60) + 'm' : seconds < 129600 ? Math.round(seconds / 3600) + 'h' : Math.round(seconds / 86400) + 'd';
+    const agoWords = seconds => seconds < 5 ? 'just now' : spanWords(seconds) + ' ago';
+    const countOf = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.floor(Number(value)) : 0;
+    function ageOfStamp(stamp, age) {
+      if (Number.isFinite(Number(stamp)) && stamp !== null && Number(stamp) > 0) return Math.max(0, Date.now() / 1000 - Number(stamp));
+      return Number.isFinite(Number(age)) && age !== null ? Math.max(0, Number(age)) : null;
+    }
+    function loopHealthOf(graph) {
+      const given = snapshot?.loop_health;
+      if (given && typeof given === 'object') {
+        return { state: ['active', 'stalled', 'idle'].includes(given.state) ? given.state : 'idle', active: countOf(given.active_loops), stalled: countOf(given.stalled_loops), quiet: countOf(given.quiet_nodes), round: countOf(given.max_round), age: ageOfStamp(given.last_activity, given.age_seconds), summary: typeof given.summary === 'string' ? given.summary : '' };
+      }
+      const work = canvasWorkLoops(), review = canvasLoops(), impl = implRings();
+      const live = work.filter(loop => loop.active ?? loop.state === 'working').length + review.filter(loop => loop.active ?? ['working', 'checking'].includes(loop.state)).length + impl.filter(loop => loop.state === 'working').length;
+      const stuck = work.filter(loop => loop.state === 'stuck').length + impl.filter(loop => loop.state === 'stuck').length;
+      const quiet = (graph?.nodes || []).filter(unconfirmed).length;
+      const round = [...work, ...review, ...impl].reduce((top, loop) => Math.max(top, countOf(loop?.rounds)), 0);
+      const times = (graph?.events || []).map(event => Number(event.time)).filter(time => Number.isFinite(time) && time > 0);
+      return { state: stuck || quiet ? 'stalled' : live ? 'active' : 'idle', active: live, stalled: stuck, quiet, round, age: times.length ? ageOfStamp(times.reduce((a, b) => Math.max(a, b), 0)) : null, summary: '' };
+    }
+    function loopReadout(graph) {
+      const h = loopHealthOf(graph), when = h.age === null ? '' : h.state === 'stalled' ? spanWords(h.age) + ' quiet' : agoWords(h.age);
+      const parts = h.state === 'stalled' ? ['Stalled', h.stalled ? h.stalled + ' stuck' : '', h.quiet ? h.quiet + (h.quiet === 1 ? ' quiet step' : ' quiet steps') : '', when]
+        : h.state === 'active' ? [h.active + ' active', h.round ? 'round ' + h.round : '', when] : ['Idle', h.active + ' active', h.round && when ? 'round ' + h.round : '', when];
+      return { state: h.state, text: parts.filter(Boolean).join(' · '), title: h.summary };
+    }
+    const TRIGGERS = [['errors', 'tool_errors', 'count'], ['cache', 'cache_compaction', 'count'], ['cost', 'cost_outliers', 'count'], ['solo', 'delegation', 'over_solo']];
+    function triggerLine(harvest) {
+      const triggers = harvest.triggers && typeof harvest.triggers === 'object' ? harvest.triggers : {};
+      return TRIGGERS.filter(([, key]) => triggers[key] && typeof triggers[key] === 'object').map(([label, key, field]) => label + ' ' + countOf(triggers[key][field]) + '/' + countOf(triggers[key].threshold)).join(' · ');
+    }
+    // A harvest error as one short line: a string as it is, an object by its message, anything else as "unknown error"; cut to 120 characters.
+    function errorNote(value) {
+      if (value === null || value === undefined || value === false || value === '') return '';
+      const raw = typeof value === 'string' ? value : typeof value?.message === 'string' ? value.message : value === true || typeof value === 'object' || typeof value === 'number' ? 'unknown error' : String(value);
+      const one = raw.replace(/\s+/g, ' ').trim();
+      return one ? (one.length > 120 ? one.slice(0, 119) + '…' : one) : '';
+    }
+    // The heartbeat's state is worked out from the snapshot every time it is drawn: an error shows red while `last_error` is set, and the
+    // line goes back to Live the moment it clears with the harvest alive.
+    function harvestReadout() {
+      const learning = snapshot?.learning, harvest = learning && typeof learning === 'object' ? learning.harvest : null;
+      if (!harvest || typeof harvest !== 'object' || Array.isArray(harvest)) return { state: 'unknown', text: learning ? 'No heartbeat reported' : 'Not reporting', sub: '', title: '' };
+      const age = ageOfStamp(harvest.last_harvest, harvest.age_seconds), total = countOf(harvest.total_14d), sessions = total + (total === 1 ? ' session' : ' sessions');
+      const failed = errorNote(harvest.last_error), alive = harvest.alive === true;
+      const state = failed ? 'error' : !alive ? 'stale' : harvest.due === true ? 'due' : 'live';
+      const parts = state === 'error' ? ['Error', age === null ? 'no harvest yet' : 'last harvest ' + agoWords(age), sessions + ' (14d)']
+        : state === 'stale' ? ['Stale', age === null ? 'no recent harvest' : 'last harvest ' + agoWords(age), sessions + ' (14d)']
+        : state === 'due' ? ['Change due', sessions, age === null ? '' : agoWords(age)] : ['Live', sessions + ' (14d)', age === null ? '' : agoWords(age)];
+      const reasons = Array.isArray(harvest.due_reasons) ? harvest.due_reasons.filter(item => typeof item === 'string' && item).join(', ') : '';
+      return { state, text: parts.filter(Boolean).join(' · '), sub: failed ? 'last error: ' + failed : triggerLine(harvest), title: [reasons && 'Due: ' + reasons, failed && 'Last error: ' + failed].filter(Boolean).join('\n') };
+    }
+    // Nothing here may stop the run details from drawing: a readout that cannot be worked out says so quietly.
+    function safely(work, fallback) { try { return work(); } catch (_) { return fallback; } }
+    const LOOPS_FALLBACK = { state: 'unknown', text: 'Not available', title: '' }, HARVEST_FALLBACK = { state: 'unknown', text: 'Not available', sub: '', title: '' };
+    function renderLiveness(graph) {
+      const card = el('div', 'ag-beat'); card.dataset.beat = ''; card.setAttribute('role', 'group'); card.setAttribute('aria-label', 'Loop liveness');
+      const rows = [['loops', 'Agent loops', safely(() => loopReadout(graph), LOOPS_FALLBACK), 'Show the loops'], ['learning', 'Self-learning', safely(harvestReadout, HARVEST_FALLBACK), 'Open the learning details']];
+      rows.forEach(([key, label, info, hint]) => {
+        const row = el('button', 'ag-beat-row'); row.type = 'button'; row.dataset.beatRow = key; row.dataset.state = info.state;
+        const text = el('span', 'ag-beat-text', info.text); text.dataset.beatText = '';
+        const copy = el('span', 'ag-beat-copy'); copy.append(el('span', 'ag-beat-label', label), text);
+        if (info.sub) { const sub = el('span', 'ag-beat-sub', info.sub); sub.title = info.sub; copy.append(sub); }
+        row.append(el('span', 'ag-beat-dot'), copy);
+        row.title = [hint, info.title].filter(Boolean).join('\n'); row.setAttribute('aria-label', label + ': ' + info.text + (info.sub ? '. ' + info.sub : ''));
+        card.append(row);
+      });
+      detailScroll.append(card);
+      liveSchedule();
+    }
+    // The ages say how long ago, so they are redrawn every 15 s while the card is shown (no new snapshot is needed to see a loop go quiet).
+    let liveTimer = null;
+    function liveSchedule() {
+      if (liveTimer !== null) return;
+      liveTimer = later(() => {
+        liveTimer = null;
+        if (!snapshot || detail.hidden || selected?.type !== 'run' || !detailScroll.querySelector('[data-beat]')) return;
+        const loopsRow = detailScroll.querySelector('[data-beat-row="loops"]'), learnRow = detailScroll.querySelector('[data-beat-row="learning"]');
+        const a = safely(() => loopReadout(snapshot.graph), LOOPS_FALLBACK), b = safely(harvestReadout, HARVEST_FALLBACK);
+        [[loopsRow, a], [learnRow, b]].forEach(([row, info]) => {
+          if (!row) return;
+          row.dataset.state = info.state;
+          const copy = row.querySelector('.ag-beat-copy'), textNode = row.querySelector('[data-beat-text]');
+          if (textNode && textNode.textContent !== info.text) textNode.textContent = info.text;
+          let sub = row.querySelector('.ag-beat-sub');
+          if (info.sub) { if (!sub) { sub = el('span', 'ag-beat-sub'); copy?.append(sub); } if (sub.textContent !== info.sub) { sub.textContent = info.sub; sub.title = info.sub; } }
+          else sub?.remove();
+          row.setAttribute('aria-label', (row.dataset.beatRow === 'loops' ? 'Agent loops' : 'Self-learning') + ': ' + info.text + (info.sub ? '. ' + info.sub : ''));
+        });
+        liveSchedule();
+      }, 15000);
+    }
+    // The session harvest's heartbeat, in the Learning details: whether it is alive and where it reads from, how many sessions it
+    // has seen, each trigger's count against its threshold, and the agents it has seen most of.
+    function renderHarvestDetail(learning) {
+      const block = section(detailScroll, 'Session harvest & heartbeat'); block.classList.add('ag-harvest'); block.dataset.harvest = '';
+      // Malformed fields never reach renderDetail(): the section keeps its heading and says it cannot be shown.
+      try { renderHarvestBody(block, learning); } catch (_) { block.replaceChildren(el('h3', '', 'Session harvest & heartbeat'), el('p', 'ag-run-empty', 'The heartbeat could not be shown')); }
+    }
+    function renderHarvestBody(block, learning) {
+      const harvest = learning?.harvest;
+      if (!harvest || typeof harvest !== 'object' || Array.isArray(harvest)) { block.append(el('p', 'ag-run-empty', 'No heartbeat reported yet')); return; }
+      const info = harvestReadout(), age = ageOfStamp(harvest.last_harvest, harvest.age_seconds);
+      const head = el('p', 'ag-harvest-state', info.text); head.dataset.state = info.state; block.append(head);
+      const source = harvest.source === 'plugin' ? 'plugin' : harvest.source === 'cli' ? 'cli' : 'none';
+      cells(block, [['Alive', harvest.alive === true ? 'yes' : 'no'], ['Source', source], ['Last harvest', age === null ? '—' : agoWords(age)], ['Today', String(countOf(harvest.today))], ['Last 14 days', String(countOf(harvest.total_14d))], ['In the graph', String(countOf(harvest.in_graph_14d))]]);
+      const failed = errorNote(harvest.last_error);
+      if (failed) { const bad = el('p', 'ag-harvest-error', 'Last error: ' + failed); bad.setAttribute('role', 'status'); bad.title = failed; block.append(bad); }
+      const triggers = harvest.triggers && typeof harvest.triggers === 'object' ? harvest.triggers : {};
+      const meters = el('div', 'ag-meters');
+      [['Tool errors', 'tool_errors', 'count', 'top_agent'], ['Cache and compaction', 'cache_compaction', 'count', 'top_agent'], ['Cost outliers', 'cost_outliers', 'count', 'top_agent'], ['Delegation', 'delegation', 'over_solo', '']].forEach(([label, key, field, who]) => {
+        const trigger = triggers[key]; if (!trigger || typeof trigger !== 'object') return;
+        const count = countOf(trigger[field]), limit = countOf(trigger.threshold);
+        const row = el('div', 'ag-meter'); row.dataset.trigger = key; row.dataset.due = String(!!trigger.due);
+        const bar = el('span', 'ag-meter-bar'), fill = el('i'); fill.style.width = (limit ? Math.min(100, count / limit * 100) : count ? 100 : 0) + '%'; bar.append(fill);
+        bar.setAttribute('role', 'meter'); bar.setAttribute('aria-label', label); bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', String(limit)); bar.setAttribute('aria-valuenow', String(count));
+        const note = [who && typeof trigger[who] === 'string' ? trigger[who] : '', key === 'tool_errors' && typeof trigger.top_tool === 'string' ? trigger.top_tool : '', key === 'delegation' && countOf(trigger.unverified_impl) ? countOf(trigger.unverified_impl) + ' unverified' : ''].filter(Boolean).map(text).join(' · ');
+        row.append(el('span', 'ag-meter-label', label), bar, el('span', 'ag-meter-count', count + '/' + limit));
+        if (note) row.append(el('span', 'ag-meter-note', note));
+        meters.append(row);
+      });
+      if (meters.childNodes.length) block.append(meters);
+      const agents = harvest.agents && typeof harvest.agents === 'object' ? Object.entries(harvest.agents).filter(([, item]) => item && typeof item === 'object').sort((a, b) => countOf(b[1].sessions) - countOf(a[1].sessions)) : [];
+      if (agents.length) {
+        const list = el('div', 'ag-harvest-agents');
+        appendList(list, agents, ([name, item]) => {
+          const row = el('div', 'ag-harvest-agent'); row.dataset.agent = name;
+          const facts = [countOf(item.sessions) + (countOf(item.sessions) === 1 ? ' session' : ' sessions'), countOf(item.tool_error_sessions) ? countOf(item.tool_error_sessions) + ' with errors' : '', countOf(item.failed_sessions) ? countOf(item.failed_sessions) + ' failed' : '', countOf(item.compactions) ? countOf(item.compactions) + ' compactions' : '', Number.isFinite(Number(item.avg_cache_share)) && item.avg_cache_share !== null ? 'cache ' + Math.round(Number(item.avg_cache_share) * 100) + '%' : '', Number(item.total_cost) > 0 ? cost(Number(item.total_cost)) : ''].filter(Boolean);
+          row.append(el('span', 'ag-harvest-name', text(name)), el('span', 'ag-harvest-facts', facts.join(' · '))); list.append(row);
+        });
+        block.append(el('h4', 'ag-harvest-sub', 'Agents seen'), list);
+      }
+    }
+    // ---- end liveness ----
+    // ---- usage & telemetry (the usage button in the dock): charts and figures, almost no words ----
+    let telemetryMetric = 'spend';
+    const TELE_METRICS = [['spend', 'Spend'], ['sessions', 'Sessions'], ['cache', 'Cache %']];
+    const known = value => { const n = Number(value); return value !== null && value !== undefined && value !== '' && value !== false && Number.isFinite(n) ? n : null; };
+    const percent = value => Math.round(value * 100) + '%';
+    // The last 14 days of the harvest, whatever came: entries that are not objects are left out, a figure that is not a number is 0
+    // (a cache share that is missing stays unknown).
+    function dailyOf(harvest) {
+      const list = harvest && typeof harvest === 'object' && Array.isArray(harvest.daily) ? harvest.daily : [];
+      return list.filter(item => item && typeof item === 'object' && !Array.isArray(item)).slice(-14).map(item => {
+        const share = known(item.cache_share);
+        return { day: text(item.day).replace(/[^0-9A-Za-z-]/g, '').slice(0, 10), sessions: countOf(item.sessions), cost: Math.max(0, known(item.cost) ?? 0), tokens: countOf(item.tokens), cache: share === null ? null : Math.min(1, Math.max(0, share > 1 ? share / 100 : share)), errors: countOf(item.errors) };
+      });
+    }
+    const dot = (x, y, className) => svg('line', { class: className, x1: x.toFixed(2), y1: y.toFixed(2), x2: (x + .01).toFixed(2), y2: y.toFixed(2) });
+    function teleChart(days) {
+      const metric = telemetryMetric, W = 280, H = 84;
+      const value = day => metric === 'spend' ? day.cost : metric === 'sessions' ? day.sessions : day.cache ?? 0;
+      const top = metric === 'cache' ? 1 : days.reduce((most, day) => Math.max(most, value(day)), metric === 'spend' ? .01 : 1);
+      const format = amountOf => metric === 'spend' ? cost(amountOf) : metric === 'sessions' ? String(Math.round(amountOf)) : percent(amountOf);
+      const chart = svg('svg', { class: 'ag-tele-chart', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Last 14 days: ' + TELE_METRICS.find(item => item[0] === metric)[1] });
+      chart.append(svg('line', { class: 'ag-tele-grid', x1: 0, y1: H - .5, x2: W, y2: H - .5 }), svg('line', { class: 'ag-tele-grid', x1: 0, y1: .5, x2: W, y2: .5 }));
+      const step = W / days.length, at = (i) => (i + .5) * step, up = day => Math.max(0, value(day)) / top * (H - 6);
+      if (metric === 'cache') {
+        const points = days.map((day, i) => day.cache === null ? null : [at(i), H - 3 - up(day)]).filter(Boolean);
+        if (points.length > 1) chart.append(svg('polyline', { class: 'ag-tele-line', points: points.map(point => point[0].toFixed(1) + ',' + point[1].toFixed(1)).join(' ') }));
+        points.forEach(point => chart.append(dot(point[0], point[1], 'ag-tele-dot')));
+      } else days.forEach((day, i) => { const high = value(day) > 0 ? Math.max(1.5, up(day)) : 0; if (high) chart.append(svg('line', { class: 'ag-tele-bar', x1: at(i).toFixed(2), y1: H, x2: at(i).toFixed(2), y2: (H - high).toFixed(2), 'stroke-width': (step * .62).toFixed(2) })); });
+      days.forEach((day, i) => {
+        const hit = svg('line', { class: 'ag-tele-hit', x1: at(i).toFixed(2), y1: 0, x2: at(i).toFixed(2), y2: H, 'stroke-width': step.toFixed(2) });
+        hit.append(svg('title', {}, [day.day, cost(day.cost), day.sessions + (day.sessions === 1 ? ' session' : ' sessions'), day.cache === null ? '' : percent(day.cache) + ' cache'].filter(Boolean).join(' · ')));
+        chart.append(hit);
+      });
+      const plot = el('div', 'ag-tele-plot'), axis = el('div', 'ag-tele-axis'), edge = day => day ? day.day.slice(-5) : '';
+      axis.append(el('span', '', format(top)), el('span', '', format(0)));
+      const dates = el('div', 'ag-tele-dates'); dates.append(el('span', '', edge(days[0])), el('span', '', edge(days[days.length - 1])));
+      plot.append(axis, chart, el('span'), dates);
+      return plot;
+    }
+    // Without a history: this session's tokens in and out as one bar, and its cost.
+    function teleNow(box) {
+      const sent = countOf(snapshot.totals?.tokens_in), got = countOf(snapshot.totals?.tokens_out), all = sent + got;
+      if (all) { const bar = el('div', 'ag-tele-stack'); const a = el('i'), b = el('i'); a.style.width = (sent / all * 100) + '%'; b.style.width = (got / all * 100) + '%'; bar.append(a, b); bar.title = amount(sent) + ' in · ' + amount(got) + ' out · ' + cost(snapshot.totals?.cost); box.append(bar); }
+      box.append(el('p', 'ag-tele-note', 'No 14d history yet'));
+    }
+    function teleContext(box) {
+      const info = wearOf(snapshot.root);
+      if (!info) { const used = countOf(snapshot.root?.context); box.append(el('div', 'ag-tele-read', used ? 'ctx ' + amount(used) : 'ctx —')); return; }
+      const wear = info.wear, positive = amountOf => known(amountOf) > 0 ? Number(amountOf) : 0;
+      const history = (Array.isArray(wear.history) ? wear.history : []).map(Number).filter(Number.isFinite).slice(-60);
+      const ask = positive(wear.ask_at) || (info.toNext ? info.limit : 0), hard = positive(wear.hard_at);
+      const W = 280, H = 52, top = Math.max(1, info.context, hard, ask, info.limit, ...history.slice(-60));
+      const y = amountOf => H - 3 - Math.max(0, amountOf) / top * (H - 6);
+      const chart = svg('svg', { class: 'ag-tele-chart ag-tele-ctx', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Context over the session' });
+      if (ask) chart.append(svg('line', { class: 'ag-tele-ceil', x1: 0, y1: y(ask).toFixed(1), x2: W, y2: y(ask).toFixed(1) }));
+      if (hard) chart.append(svg('line', { class: 'ag-tele-ceil ag-tele-hard', x1: 0, y1: y(hard).toFixed(1), x2: W, y2: y(hard).toFixed(1) }));
+      const points = history.map((amountOf, i) => [history.length > 1 ? i / (history.length - 1) * (W - 6) + 3 : W / 2, y(amountOf)]);
+      if (points.length > 1) chart.append(svg('polyline', { class: 'ag-tele-line', points: points.map(point => point[0].toFixed(1) + ',' + point[1].toFixed(1)).join(' ') }));
+      if (points.length) chart.append(dot(points[points.length - 1][0], points[points.length - 1][1], 'ag-tele-dot'));
+      const read = el('div', 'ag-tele-read'); read.append(el('span', '', amount(info.context) + ' / ' + amount(hard || ask || info.limit)), el('span', '', info.summaries ? '↺ ' + info.summaries : ''));
+      read.title = 'context now / ceiling' + (info.summaries ? ' · summarized ' + plural(info.summaries, 'time', 'times') : '');
+      box.append(chart, read);
+    }
+    function teleSplit(box) {
+      const given = snapshot.spend && typeof snapshot.spend === 'object' ? snapshot.spend : {}, hub = hubName ? agentsByName.get(hubName) : null;
+      let chat = known(given.chat), workers = known(given.workers);
+      if (chat === null && workers === null) { chat = hub ? usageOf(hub.sessions || []).cost : 0; workers = Math.max(0, (known(snapshot.totals?.cost) ?? 0) - chat); }
+      chat = Math.max(0, chat ?? 0); workers = Math.max(0, workers ?? 0);
+      const all = chat + workers, bar = el('div', 'ag-tele-split'), a = el('i'), b = el('i');
+      a.style.width = all ? chat / all * 100 + '%' : '0%'; b.style.width = all ? workers / all * 100 + '%' : '0%'; bar.append(a, b);
+      const figures = el('div', 'ag-tele-figures'), one = (label, amountOf, className) => { const item = el('span'); item.append(el('i', className), el('span', '', label + ' ' + cost(amountOf))); return item; };
+      figures.append(one('Chat', chat, 'ag-tele-chat'), one('Workers', workers, 'ag-tele-workers'));
+      box.append(bar, figures);
+    }
+    function renderTelemetry() {
+      eyebrow.textContent = '';
+      detailScroll.append(el('h2', 'ag-detail-title', 'Usage'));
+      const learning = snapshot.learning && typeof snapshot.learning === 'object' ? snapshot.learning : null, harvest = learning && learning.harvest && typeof learning.harvest === 'object' && !Array.isArray(learning.harvest) ? learning.harvest : null;
+      const days = safely(() => dailyOf(harvest), []);
+      const fromTotals = known(snapshot.totals?.cache_read) !== null && countOf(snapshot.totals?.cache_read) + countOf(snapshot.totals?.tokens_in) > 0 ? countOf(snapshot.totals.cache_read) / (countOf(snapshot.totals.cache_read) + countOf(snapshot.totals.tokens_in)) : null;
+      const lastCache = [...days].reverse().find(day => day.cache !== null)?.cache ?? fromTotals;
+      const rate = known(snapshot.spend?.rate);
+      cells(detailScroll, [['Spent', cost(snapshot.totals?.cost)], ['Burn $/hr', rate === null ? '—' : cost(rate)], ['Cache %', lastCache === null ? '—' : percent(lastCache)], ['Sessions 14d', harvest ? String(countOf(harvest.total_14d)) : '—']]);
+      detailScroll.lastElementChild.classList.add('ag-tele-kpi');
+      // The 14 days.
+      const chart = el('section', 'ag-detail-section ag-tele'); chart.dataset.tele = 'days';
+      const head = el('div', 'ag-tele-head'), pills = el('div', 'ag-tele-pills'); pills.setAttribute('role', 'group'); pills.setAttribute('aria-label', 'Chart');
+      TELE_METRICS.forEach(([key, label]) => {
+        const pill = el('button', 'ag-tele-pill', label); pill.type = 'button'; pill.dataset.teleMetric = key; pill.setAttribute('aria-pressed', String(telemetryMetric === key));
+        pill.addEventListener('click', () => { telemetryMetric = key; forceDetail(); detailScroll.querySelector('[data-tele-metric="' + key + '"]')?.focus({ preventScroll: true }); });
+        pills.append(pill);
+      });
+      head.append(el('h3', '', '14 days'), pills); chart.append(head);
+      if (days.length) safely(() => { chart.append(teleChart(days)); return 0; }, 0); else teleNow(chart);
+      if (days.length && !chart.querySelector('.ag-tele-chart')) teleNow(chart);
+      detailScroll.append(chart);
+      const context = el('section', 'ag-detail-section ag-tele'); context.dataset.tele = 'context'; context.append(el('h3', '', 'Context'));
+      safely(() => teleContext(context), 0); detailScroll.append(context);
+      const split = el('section', 'ag-detail-section ag-tele'); split.dataset.tele = 'spend'; split.append(el('h3', '', 'Spend'));
+      safely(() => teleSplit(split), 0);
+      const totals = snapshot.totals || {}, root0 = snapshot.root || {}, cacheOf = key => known(totals[key]) ?? known(root0[key]);
+      const figure = amountOf => amountOf === null ? '—' : amount(amountOf);
+      cells(split, [['Input', figure(known(totals.tokens_in))], ['Output', figure(known(totals.tokens_out))], ['Cache read', figure(cacheOf('cache_read'))], ['Cache write', figure(cacheOf('cache_write'))]]);
+      detailScroll.append(split);
+      const agentsBox = el('section', 'ag-detail-section ag-tele ag-tele-agents'); agentsBox.dataset.tele = 'agents'; agentsBox.append(el('h3', '', 'By agent'));
+      const spenders = safely(() => visibleAgents.map(agent => ({ name: agent.name, used: usageOf(agent.sessions || []) })).filter(item => item.used.cost > 0).sort((a, b) => b.used.cost - a.used.cost).slice(0, 8), []);
+      const most = spenders[0]?.used.cost || 1, byAgent = harvest && harvest.agents && typeof harvest.agents === 'object' ? harvest.agents : {};
+      if (!spenders.length) agentsBox.append(el('p', 'ag-run-empty', '—'));
+      spenders.forEach(item => {
+        const row = el('button', 'ag-spend-row'); row.type = 'button'; row.dataset.flowPeer = item.name;
+        const bar = el('span', 'ag-spend-bar'), fill = el('i'); fill.style.width = Math.max(2, item.used.cost / most * 100) + '%'; bar.append(fill);
+        const share = known(byAgent[item.name]?.avg_cache_share), turns = countOf(byAgent[item.name]?.sessions);
+        const tail = [cost(item.used.cost), share === null ? '' : percent(Math.min(1, Math.max(0, share > 1 ? share / 100 : share)))].filter(Boolean).join(' · ');
+        row.title = item.name + ' · ' + tail + (turns ? ' · ' + turns + ' sessions' : '');
+        row.append(el('span', 'ag-spend-name', item.name), bar, el('span', 'ag-spend-cost', tail)); agentsBox.append(row);
+      });
+      detailScroll.append(agentsBox);
+      // Health: the harvest's four triggers as one-line meters, the heartbeat and the loops.
+      const health = el('section', 'ag-detail-section ag-tele'); health.dataset.tele = 'health'; health.append(el('h3', '', 'Health'));
+      safely(() => {
+        const triggers = harvest && harvest.triggers && typeof harvest.triggers === 'object' ? harvest.triggers : {}, meters = el('div', 'ag-meters');
+        [['Tool errors', 'tool_errors', 'count'], ['Cache/compact', 'cache_compaction', 'count'], ['Cost outliers', 'cost_outliers', 'count'], ['Delegation', 'delegation', 'over_solo']].forEach(([label, key, field]) => {
+          const trigger = triggers[key]; if (!trigger || typeof trigger !== 'object') return;
+          const count = countOf(trigger[field]), limit = countOf(trigger.threshold), row = el('div', 'ag-meter'); row.dataset.trigger = key; row.dataset.due = String(trigger.due === true);
+          const bar = el('span', 'ag-meter-bar'), fill = el('i'); fill.style.width = (limit ? Math.min(100, count / limit * 100) : count ? 100 : 0) + '%'; bar.append(fill);
+          row.append(el('span', 'ag-meter-label', label), bar, el('span', 'ag-meter-count', count + '/' + limit)); meters.append(row);
+        });
+        if (meters.childNodes.length) health.append(meters);
+        const beat = harvestReadout(), source = harvest && (harvest.source === 'plugin' || harvest.source === 'cli') ? harvest.source : '', age = harvest ? ageOfStamp(harvest.last_harvest, harvest.age_seconds) : null;
+        const loopsNow = loopHealthOf(snapshot.graph);
+        cells(health, [['Heartbeat', harvest ? [source, age === null ? '' : spanWords(age)].filter(Boolean).join(' · ') || beat.state : '—'], ['Loops', loopsNow.active + ' active' + (loopsNow.stalled || loopsNow.quiet ? ' · ' + (loopsNow.stalled + loopsNow.quiet) + ' stuck' : '')]]);
+        const line = health.querySelector('.ag-stats'); if (line) line.dataset.state = beat.state;
+      }, 0);
+      detailScroll.append(health);
+    }
+    // ---- end usage & telemetry ----
     function renderRunDetail(graph) {
       eyebrow.textContent = '';
       detailScroll.append(el('h2', 'ag-detail-title ag-run-title', 'Run'));
@@ -6216,6 +6583,7 @@
         choice.value = activeTeam; field.append(el('span', '', 'Team'), choice); detailScroll.append(field);
       }
       stats(detailScroll, { cost: snapshot.totals?.cost, sent: snapshot.totals?.tokens_in, received: snapshot.totals?.tokens_out, context: snapshot.root?.context || 0 });
+      renderLiveness(graph);
       renderSetupPlace(); // n10: the spend limit, the preset and the saved setups
       const wearInfo = wearOf(snapshot.root);
       if (wearInfo) renderWearDetail(wearInfo);
@@ -6238,7 +6606,7 @@
         const busy = graph.nodes.filter(node => node.busy), busyAgents = new Set(busy.map(node => nodeOwners.get(node.id) || node.agent));
         const live = busy.map(node => ({ title: nodeOwners.get(node.id) || node.agent, detail: node.goal, meta: node.id, step: node.id }));
         visibleAgents.filter(agent => agent.busy && !busyAgents.has(agent.name)).forEach(agent => live.push({ title: agent.name, meta: 'Working' }));
-        if (!live.length) running.append(el('p', 'ag-run-empty', 'None'));
+        if (!live.length) runNone(running);
         appendList(running, live, item => runRow(running, item));
 
         const attention = runSection('Needs attention', 'attention');
@@ -6247,14 +6615,14 @@
         const issues = trouble.map(node => ({ title: nodeOwners.get(node.id) || node.agent, detail: node.goal, meta: node.stalled ? 'Stuck' : node.verdict === 'refuted' ? 'Sent back' : state(node.status), step: node.id }));
         canvasLoops().filter(loop => loop.state === 'sent_back' && !loop.pairs.some(pair => troubleIDs.has(pair[1]))).forEach(loop => issues.push({ title: loop.worker, detail: loop.evaluator, meta: 'Sent back · ' + loop.rounds, review: loop.id }));
         canvasWorkLoops().filter(loop => loop.state === 'stuck' && !loop.nodes.some(id => troubleIDs.has(id))).forEach(loop => issues.push({ title: loop.agent, detail: 'Work loop', meta: 'Stuck · ' + loop.rounds, work: loop.agent }));
-        if (!issues.length) attention.append(el('p', 'ag-run-empty', 'None'));
+        if (!issues.length) runNone(attention);
         else { const key = el('p', 'ag-run-empty ag-attention-key', '“! ' + attentionAgents().size + '” above the graph · a red dot on each'); key.title = 'A step failed, is blocked or stuck, or work was sent back.'; attention.append(key); }
         appendList(attention, issues, item => runRow(attention, item));
 
         const spend = runSection('Spend', 'spend');
         const spenders = visibleAgents.map(agent => ({ name: agent.name, used: usageOf(agent.sessions) })).filter(item => item.used.cost > 0).sort((a, b) => b.used.cost - a.used.cost);
         const most = spenders[0]?.used.cost || 1;
-        if (!spenders.length) spend.append(el('p', 'ag-run-empty', 'None'));
+        if (!spenders.length) runNone(spend);
         appendList(spend, spenders, item => {
           const row = el('button', 'ag-spend-row'); row.type = 'button'; row.dataset.flowPeer = item.name;
           const bar = el('span', 'ag-spend-bar'), fill = el('i'); fill.style.width = Math.max(2, item.used.cost / most * 100) + '%'; bar.append(fill);
@@ -6263,29 +6631,32 @@
 
         const circuits = runSection('Loops', 'loops');
         const loopItems = [...canvasWorkLoops().map(loop => ({ title: loop.agent, detail: 'Work · ' + named(WORK_LOOP_STATES, loop.state), meta: loop.rounds + (loop.rounds === 1 ? ' round' : ' rounds'), work: loop.agent, active: loop.active })), ...canvasLoops().map(loop => ({ title: loop.worker + ' ↔ ' + loop.evaluator, detail: 'Review · ' + named(LOOP_STATES, loop.state), meta: loop.rounds + (loop.rounds === 1 ? ' round' : ' rounds'), review: loop.id, active: loop.active }))].sort((a, b) => Number(b.active) - Number(a.active));
-        if (!loopItems.length) circuits.append(el('p', 'ag-run-empty', 'None'));
+        if (!loopItems.length) runNone(circuits);
         appendList(circuits, loopItems, item => runRow(circuits, item));
 
         const objectives = runSection('Objectives', 'objectives'), list = el('ul', 'ag-objectives'); objectives.append(list);
-        if (!graph.objectives.length) objectives.append(el('p', 'ag-run-empty', 'None'));
+        if (!graph.objectives.length) runNone(objectives);
         appendList(objectives, graph.objectives, objective => {
           const item = el('li', 'ag-objective'); item.dataset.complete = String(!!objective.delivered);
           item.setAttribute('aria-label', (objective.delivered ? 'Complete: ' : 'Not complete: ') + objective.text);
           item.append(el('span', 'ag-objective-mark', objective.delivered ? '✓' : '○'), el('span', '', objective.text)); list.append(item);
         });
 
-        const steps = runSection('Steps', 'steps');
         const states = ['In progress', 'Reported running', 'Ready for review', 'Needs attention', 'Waiting', 'Passed'];
         const groupOf = node => unconfirmed(node) ? states[1] : node.status === 'running' ? states[0] : node.status === 'returned' ? states[2] : ['failed', 'blocked'].includes(node.status) ? states[3] : node.status === 'passed' ? states[5] : states[4];
         const ordered = [...graph.nodes].sort((a, b) => states.indexOf(groupOf(a)) - states.indexOf(groupOf(b)));
         const highlighted = ordered.findIndex(node => node.id === highlightedStep);
         if (highlighted >= LIST_LIMIT) ordered.unshift(...ordered.splice(highlighted, 1));
-        const groups = new Map();
-        if (!ordered.length) steps.append(el('p', 'ag-run-empty', 'None'));
-        appendList(steps, ordered, node => {
-          const key = groupOf(node);
-          if (!groups.has(key)) { const group = el('div', 'ag-step-group'); group.dataset.state = key; const heading = el('h4', '', key); heading.append(el('span', '', String(graph.nodes.filter(n => groupOf(n) === key).length))); group.append(heading); steps.append(group); groups.set(key, group); }
-          stepRow(groups.get(key), node, true);
+        // (A step picked on the graph opens the list in select(), once; shut by hand it stays shut, the heading still saying how far the run is.)
+        const working = graph.nodes.filter(node => groupOf(node) === states[0]).length;
+        runFold('Steps', 'steps', (working ? working + ' active · ' : '') + graph.progress.passed + '/' + graph.progress.total, steps => {
+          const groups = new Map();
+          if (!ordered.length) steps.append(el('p', 'ag-run-empty', 'None'));
+          appendList(steps, ordered, node => {
+            const key = groupOf(node);
+            if (!groups.has(key)) { const group = el('div', 'ag-step-group'); group.dataset.state = key; const heading = el('h4', '', key); heading.append(el('span', '', String(graph.nodes.filter(n => groupOf(n) === key).length))); group.append(heading); steps.append(group); groups.set(key, group); }
+            stepRow(groups.get(key), node, true);
+          });
         });
       }
       const catalogue = snapshot.skills || [];
@@ -7043,6 +7414,13 @@
         return;
       }
       const node = sideNode();
+      // Its model as a symbol on the ball, as the planets have (the mark is drawn over the ball and under the name).
+      const provider = modelProvider(info.model);
+      if (node.querySelector(':scope > .ag-model-mark')?.dataset.provider !== provider) {
+        node.querySelector(':scope > .ag-model-mark')?.remove();
+        node.querySelector('.ag-side-sphere').after(modelMarkOf(provider, SIDE_R * .45, 'ag-model-mark'));
+      }
+      if (!node.querySelector(':scope > .ag-zone-mark')) { const at = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': 'working' }); at.append(liveGlyph('working', SIDE_R * .9, true)); node.querySelector('.ag-side-sphere').after(at); }
       node.dataset.busy = info.busy ? '1' : '0'; node.dataset.selected = String(selected?.type === 'sidechat'); node.setAttribute('aria-pressed', String(selected?.type === 'sidechat'));
       const reach = (Number(hub.r) || 29) + SIDE_GAP, a = side.angle, in3d = !!(orbit.shown && orbit.view);
       let x = hub.x + reach * Math.cos(a), y = hub.y + reach * Math.sin(a), scale = 1, depth = 1, z = 0, e = 0;
@@ -7185,6 +7563,7 @@
         if (learning) {
           const line = el('p', 'ag-detail-intro ag-learning-line', learningLine(learning)); line.dataset.due = String(!!learning.due); detailScroll.append(line);
           cells(detailScroll, [['Notes', text(learning.total)], ['New', text(learning.pending)], ['Applied', text(learning.improvements)], ['Runs', text(learning.runs)]]);
+          renderHarvestDetail(learning);
           const rate = side => learning.trend?.[side]?.first_pass_rate == null ? '—' : Math.round(learning.trend[side].first_pass_rate * 100) + '%';
           const rounds = side => learning.trend?.[side]?.mean_attempts == null ? '—' : Number(learning.trend[side].mean_attempts).toFixed(1);
           if (learning.trend) cells(section(detailScroll, 'Since the last change'), [['First pass', rate('before') + ' → ' + rate('after')], ['Rounds', rounds('before') + ' → ' + rounds('after')]]);
@@ -7220,6 +7599,7 @@
       } else if (selected.type === 'new-agent') renderNewAgent();
       else if (selected.type === 'new-skill') renderNewSkill(selected.key);
       else if (selected.type === 'skill') renderSkill(selected.key);
+      else if (selected.type === 'telemetry') renderTelemetry();
       else if (selected.type === 'work-loop') {
         eyebrow.textContent = 'Loop';
         detailScroll.append(el('h2', 'ag-detail-title', workLoop ? workLoop.agent : 'Unavailable'));
@@ -8275,6 +8655,7 @@
     function orbitStore(value) { if (orbit.fixed) return null; try { const store = positionStore(); if (store) { if (value === undefined) return store.getItem(ORBIT_KEY); store.setItem(ORBIT_KEY, value); } } catch (_) { /* no storage (the Desktop panel may have none) */ } return null; }
     function orbitMark() {
       root.dataset.agView = orbit.want;
+      orbitDockPlace(); // (the dock follows the controls' width at once: the usage button waits out 3D in a narrow pane)
       orbitButton.setAttribute('aria-pressed', String(orbit.want === '3d'));
       // What the camera is doing, for tests and hosts (no text in the graph area): the blend (0 flat, 1 3D), the angle,
       // the frames drawn and the mean time of the last ones, in ms.
@@ -8734,8 +9115,10 @@
       node.querySelector(':scope > .ag-ping')?.setAttribute('r', r);
       node.querySelector(':scope > .ag-halo')?.setAttribute('r', Math.max(p.seat ? seatHalo(r) : r + 8, MOON_PICK / ((camera.scale || 1) * d.s)).toFixed(2));
       node.querySelector(':scope > .ag-spark')?.setAttribute('r', ((p.seat ? seatSpark(was) : 4) * k).toFixed(2));
-      const zoneMark = node.querySelector(':scope > .ag-zone-mark');
-      if (zoneMark) { if (Math.abs(k - 1) > .005) zoneMark.setAttribute('transform', 'scale(' + k.toFixed(3) + ')'); else zoneMark.removeAttribute('transform'); }
+      for (const kept of [':scope > .ag-zone-mark', ':scope > .ag-model-mark']) {
+        const item = node.querySelector(kept);
+        if (item) { if (Math.abs(k - 1) > .005) item.setAttribute('transform', 'scale(' + k.toFixed(3) + ')'); else item.removeAttribute('transform'); }
+      }
       const mark = node.querySelector(':scope > .ag-alert'); if (mark) { mark.setAttribute('cx', -r * .72); mark.setAttribute('cy', -r * .72); }
       const badge = node.querySelector(':scope > .ag-busy-count'), corner = (r + 10) * Math.SQRT1_2;
       if (badge) { badge.setAttribute('x', corner); badge.setAttribute('y', -corner); }
@@ -9189,12 +9572,53 @@
       if (next === null) return;
       event.preventDefault(); event.stopPropagation(); setSheet(next, true);
     });
+    // The width handle: a drag on it only resizes the panel (it never pans, picks or closes); Arrow keys step 24 px (Left
+    // widens, Right narrows), Home and End go to the narrowest and widest, a double click to the default.
+    listen(widthHandle, 'pointerdown', event => {
+      event.stopPropagation();
+      if (event.button !== 0 || root.classList.contains('ag-compact')) return;
+      event.preventDefault(); widthHandle.focus({ preventScroll: true });
+      try { widthHandle.setPointerCapture(event.pointerId); } catch (_) { /* a synthetic pointer */ }
+      detailDrag = { id: event.pointerId, x: event.clientX, from: detailWidth() }; widthHandle.dataset.dragging = 'true'; root.dataset.agResizing = 'true';
+    });
+    listen(widthHandle, 'pointermove', event => {
+      event.stopPropagation();
+      if (!detailDrag || event.pointerId !== detailDrag.id) return;
+      event.preventDefault(); setDetailWidth(detailDrag.from + detailDrag.x - event.clientX, false);
+    });
+    const endWidthDrag = event => {
+      event.stopPropagation();
+      if (!detailDrag || event.pointerId !== detailDrag.id) return;
+      detailDrag = null; widthHandle.dataset.dragging = 'false'; delete root.dataset.agResizing; setDetailWidth(detailWidth(), true);
+    };
+    listen(widthHandle, 'pointerup', endWidthDrag); listen(widthHandle, 'pointercancel', endWidthDrag);
+    listen(widthHandle, 'click', event => event.stopPropagation());
+    listen(widthHandle, 'dblclick', event => { event.stopPropagation(); if (!root.classList.contains('ag-compact')) setDetailWidth(null, true); });
+    listen(widthHandle, 'keydown', event => {
+      if (root.classList.contains('ag-compact') || event.altKey || event.ctrlKey || event.metaKey) return;
+      const now = detailWidth(), steps = { ArrowLeft: DETAIL_STEP, ArrowRight: -DETAIL_STEP };
+      const next = event.key in steps ? now + steps[event.key] : event.key === 'Home' ? DETAIL_MIN : event.key === 'End' ? detailMax() : null;
+      if (next === null) return;
+      event.preventDefault(); event.stopPropagation(); setDetailWidth(next, true);
+    });
+    // The usage button opens the usage view and shuts the details when pressed again; it shows pressed while that view is open.
+    function telemetryPaint() {
+      const open = selected?.type === 'telemetry' && !detail.hidden;
+      telemetryButton.setAttribute('aria-pressed', String(open)); telemetryButton.dataset.active = String(open);
+    }
+    listen(telemetryButton, 'click', () => { if (selected?.type === 'telemetry' && !detail.hidden) closeDetails(); else select('telemetry', '', telemetryButton); });
     listen(runDetails, 'click', () => select('run', '', runDetails));
     listen(usage, 'click', () => select('run', '', usage));
     listen(modePill, 'click', () => { select('run', '', modePill); detailScroll.querySelector('[data-run-section="mode"]')?.scrollIntoView({ block: 'start' }); });
     listen(attention, 'click', () => { select('run', '', attention); detailScroll.querySelector('[data-run-section="attention"]')?.scrollIntoView({ block: 'start' }); });
     listen(detailScroll, 'change', event => { if (event.target.matches('[data-run-team]')) switchTeam(event.target.value); });
     listen(detailScroll, 'click', event => {
+      const liveLink = event.target.closest('[data-beat-row]');
+      if (liveLink) {
+        if (liveLink.dataset.beatRow === 'learning') select('learning', '', liveLink);
+        else detailScroll.querySelector('[data-run-section="loops"]')?.scrollIntoView({ block: 'start' });
+        return;
+      }
       const stepLink = event.target.closest('[data-run-step]');
       if (stepLink) { const node = stepsById.get(stepLink.dataset.runStep), owner = node && nodeOwners.get(node.id); if (node) select(owner ? 'agent' : 'run', owner || '', nodes.get(owner) || runDetails, node.id); return; }
       const reviewLink = event.target.closest('[data-run-review]');
@@ -9623,7 +10047,11 @@
     function render(data) {
       const previousTeam = activeTeam;
       snapshot = { ...data, agents: prepareRoster(data) };
-      const stamp = JSON.stringify([data.agents, data.graph, data.warnings, data.totals, data.escalation, data.root?.wear, data.structure, data.skill_warnings, data.skills, data.roster, data.mcp, data.sidechat, data.spend, data.setup]);
+      // The liveness fields count as a change (a cleared harvest error must redraw the details), but not their ages, which move with every poll.
+      const plain = value => value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+      const beat = plain(data.loop_health) ? { ...data.loop_health, age_seconds: 0 } : data.loop_health;
+      const learned = plain(data.learning) ? { ...data.learning, harvest: plain(data.learning.harvest) ? { ...data.learning.harvest, age_seconds: 0 } : data.learning.harvest } : data.learning;
+      const stamp = JSON.stringify([data.agents, data.graph, data.warnings, data.totals, data.escalation, data.root?.wear, data.structure, data.skill_warnings, data.skills, data.roster, data.mcp, data.sidechat, data.spend, data.setup, beat, learned, data.implementer_loops]);
       if (stamp !== renderStamp) { renderStamp = stamp; renderRevision++; }
       // The host's answer stands for an agent's skills only until a snapshot shows the same list.
       skillOverride.forEach((list, name) => { const agent = (data.agents || []).find(item => item?.name === name); if (!agent || JSON.stringify(agent.skills) === JSON.stringify(list)) skillOverride.delete(name); });
@@ -9633,6 +10061,7 @@
       if (activeTeam !== previousTeam) { rememberTeam(previousTeam); restoreTeam(activeTeam); }
       if (trail.some(name => !shownAgents.has(name))) dropTrail();
       const graph = data.graph;
+      telemetryButton.hidden = false;
       runDetails.dataset.notices = String(data.warnings.length + (graph ? graph.problems.length : 0) > 0 || !!data.learning?.due);
       renderActivity(); updatePlus(); updateMcp();
       orbitRuns();
@@ -9778,11 +10207,11 @@
       visibleAgents = []; hubName = ''; openSteps.clear(); openFolds.clear(); teamViews.clear(); positions.clear(); nodes.clear(); lines.clear(); loopViews.clear(); workLoopViews.clear();
       agentsByName.clear(); stepsByAgent.clear(); stepsById.clear(); nodeOwners.clear(); shownAgents.clear();
       nodeLayer.replaceChildren(); spokeLayer.replaceChildren(); escalationLayer.replaceChildren(); flowLayer.replaceChildren(); loopLayer.replaceChildren(); routeLayer.replaceChildren(); teamLayer.replaceChildren(); trailLayer.replaceChildren();
-      detailScroll.replaceChildren(); detail.hidden = true; root.classList.remove('ag-details-open'); chat.choice.clear(); chat.drafts.clear(); chatSync();
+      detailScroll.replaceChildren(); detail.hidden = true; root.classList.remove('ag-details-open'); telemetryPaint(); chat.choice.clear(); chat.drafts.clear(); chatSync();
       root.style.removeProperty('--ag-sheet-height');
       delete root.dataset.team; root.dataset.state = 'loading';
       notice.hidden = true; notice.textContent = ''; notice.title = '';
-      activity.hidden = true; activity.textContent = ''; attention.hidden = true; statusNoteTimer++; statusNote.hidden = true; statusNote.textContent = ''; usage.hidden = true; delete runDetails.dataset.notices;
+      activity.hidden = true; activity.textContent = ''; attention.hidden = true; statusNoteTimer++; statusNote.hidden = true; statusNote.textContent = ''; usage.hidden = true; telemetryButton.hidden = true; delete runDetails.dataset.notices;
       showEmpty();
       Object.assign(camera, { x: 0, y: 0, scale: 1, initialized: false, touched: false, width: 0, height: 0 }); transform();
       return refresh();
@@ -9794,7 +10223,7 @@
       if (!alive) return;
       alive = false; generation++; stopLayout(); if (resizeFrame !== null) cancelAnimationFrame(resizeFrame); clearInterval(timer); timers.forEach(clearTimeout); timers.clear(); ceilings.forEach(id => clock.clearTimeout(id)); ceilings.clear(); resize.disconnect(); schemeObserver.disconnect(); cleanups.forEach(fn => fn());
       pointers.forEach((_, id) => { if (viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id); });
-      pointers.clear(); teamViews.clear(); root.replaceChildren(); root.classList.remove('agentgraph', 'ag-compact', 'ag-canvas-compact', 'ag-details-open'); root.style.removeProperty('--ag-sheet-height'); root.style.removeProperty('--ag-header-height'); delete root.dataset.state; delete root.dataset.team; delete root.dataset.agScheme; delete root.dataset.agSchemeSource; delete root.dataset.agMotion; delete root.dataset.agFlows; delete root.dataset.agTrail;
+      pointers.clear(); teamViews.clear(); root.replaceChildren(); root.classList.remove('agentgraph', 'ag-compact', 'ag-canvas-compact', 'ag-details-open'); root.style.removeProperty('--ag-sheet-height'); root.style.removeProperty('--ag-detail-width'); root.style.removeProperty('--ag-header-height'); delete root.dataset.state; delete root.dataset.team; delete root.dataset.agScheme; delete root.dataset.agSchemeSource; delete root.dataset.agMotion; delete root.dataset.agFlows; delete root.dataset.agTrail;
     } };
   }
   window.AgentGraph = { mount, placeLabels, placeChip, labelOrder };
