@@ -13155,7 +13155,7 @@
         data.graph.nodes = [
           step('q', 'impl-openai', { session: 's1', busy: true, liveness: 'quiet', idle_since: NOW - 200 }),
           step('o', 'impl-claude', { liveness: 'orphan', busy: true }),
-          step('s', 'impl-hard', { stuck_streaming: true, busy: true }),
+          step('s', 'impl-hard', { liveness: 'quiet', stuck_streaming: true, busy: true }),
           step('v', 'reviewer', { liveness: 'live', busy: true })
         ];
         data.agents.forEach(item => { if (['impl-claude', 'impl-hard', 'reviewer'].includes(item.name)) item.busy = 1; });
@@ -13334,7 +13334,7 @@
           root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
           assert(!root.querySelector('.ag-detail .ag-output-diff'), 'a second press did not hide the diff');
           mode = 'same'; root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
-          assert(/No difference between r1 and r2/.test(root.querySelector('.ag-detail .ag-output-diff')?.textContent) && !root.querySelector('.ag-detail .ag-diff'), 'an empty diff is not said plainly');
+          assert(/Revision r1 is not on disk\./.test(root.querySelector('.ag-detail .ag-output-diff')?.textContent) && !root.querySelector('.ag-detail .ag-diff'), 'a missing earlier revision is not said plainly');
           root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
           mode = 'empty'; root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
           assert(/^No difference between revisions\.$/.test(root.querySelector('.ag-detail .ag-output-diff')?.textContent) && !root.querySelector('.ag-detail .ag-diff'), 'a diff with no lines does not say so: ' + root.querySelector('.ag-detail .ag-output-diff')?.textContent);

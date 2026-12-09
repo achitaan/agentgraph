@@ -102,6 +102,9 @@ class Base(unittest.TestCase):
         self.db = Fixture(self.tmp / "opencode.db")
         self.home = self.tmp / "home"
         self.config = self.tmp / "missing-config.json"
+        claude_patch = unittest.mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.tmp / "no-claude")})
+        claude_patch.start()
+        self.addCleanup(claude_patch.stop)
 
     def _cleanup(self):
         self.db.close()

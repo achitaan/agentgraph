@@ -770,8 +770,8 @@ var AGENTGRAPH_ASSETS = (function () {
     function quietOf(node) {
       if (!node || node.status !== 'running') return null;
       if (node.liveness === 'orphan') return { liveness: 'orphan', words: 'No session' };
-      if (node.liveness === 'quiet') return { liveness: 'quiet', words: 'Quiet' };
       if (node.stuck_streaming === true) return { liveness: 'quiet', words: 'Stuck streaming' };
+      if (node.liveness === 'quiet') return { liveness: 'quiet', words: 'Quiet' };
       return null;
     }
     // The quiet look of each planet (an orphan outranks quiet): agent name -> 'quiet' | 'orphan'.
@@ -3814,7 +3814,7 @@ var AGENTGRAPH_ASSETS = (function () {
         const reply = view.reply, added = countOf(reply.added), removed = countOf(reply.removed), head = el('p', 'ag-diff-head');
         const from = reply.previous_revision != null ? 'r' + text(reply.previous_revision) : '', to = reply.revision != null ? 'r' + text(reply.revision) : '';
         const shownLines = (Array.isArray(reply.lines) ? reply.lines : []).filter(line => line && typeof line === 'object');
-        if (reply.has_diff === false) item.append(el('p', 'ag-form-reason ag-diff-same', 'No difference' + (from && to ? ' between ' + from + ' and ' + to : '') + '.'));
+        if (reply.has_diff === false) item.append(el('p', 'ag-form-reason ag-diff-same', from ? 'Revision ' + from + ' is not on disk.' : 'Earlier revision is not on disk.'));
         else if (!shownLines.length) item.append(el('p', 'ag-form-reason ag-diff-same', 'No difference between revisions.'));
         else {
           head.append(el('span', 'ag-diff-revs', from && to ? from + ' → ' + to : 'Changes'), el('span', 'ag-diff-count ag-diff-count-add', '+' + added), el('span', 'ag-diff-count ag-diff-count-del', '−' + removed));
