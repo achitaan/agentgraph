@@ -405,8 +405,11 @@
   }
   function modelMarkOf(provider, R, className) {
     const mark = svg('g', { class: className, 'aria-hidden': 'true', 'data-provider': provider });
-    mark.append(modelGlyph(provider, R)); return mark;
+    mark.append(markPlate(R * 2), modelGlyph(provider, R)); return mark;
   }
+  // A backplate behind a centred symbol (3D only: the style sheet shows it there), so the symbol stays sharp over the
+  // sphere's highlight and shade. `size` is the symbol's whole width.
+  function markPlate(size) { return svg('circle', { class: 'ag-mark-plate', r: (size * .58).toFixed(2) }); }
   // ---- end model marks ----
   // What the database confirms about a step (WEB_API.md `nodes[].liveness`), against the status the graph reports. Only
   // `live`, or no liveness at all (an older snapshot), reads as working; the others say what they are, in plain words.
@@ -616,7 +619,8 @@
     // one warmer for the working sun (colours from the style sheet).
     ['rest', 'fire'].forEach(kind => {
       const shade = svg('radialGradient', { id: uid + '-ball-' + kind, cx: .4, cy: .36, fx: .3, fy: .26, r: .72 });
-      [[0, 'light', .9], [.3, 'light', .3], [.62, 'light', 0], [.78, 'dark', .12], [1, 'dark', .42]].forEach(([at, tone, alpha]) => shade.append(svg('stop', { offset: at, class: 'ag-ball-' + tone + (kind === 'fire' && tone === 'light' ? ' ag-ball-fire' : ''), 'stop-opacity': alpha })));
+      // (the working sun's core is warmer and brighter, .95 fading out by .64, with a soft shadow ring after it)
+      (kind === 'fire' ? [[0, 'light', .95], [.32, 'light', .34], [.64, 'light', 0], [.8, 'dark', .1], [1, 'dark', .34]] : [[0, 'light', .9], [.3, 'light', .3], [.62, 'light', 0], [.78, 'dark', .12], [1, 'dark', .42]]).forEach(([at, tone, alpha]) => shade.append(svg('stop', { offset: at, class: 'ag-ball-' + tone + (kind === 'fire' && tone === 'light' ? ' ag-ball-fire' : ''), 'stop-opacity': alpha })));
       defs.append(shade);
     });
     // The side chat's moon (n8) is drawn in a layer of its own: it is not an agent, so it is never among the nodes.
@@ -2052,7 +2056,7 @@
           item.senateSeat = extra;
           const agent = shownAgents.get(extra.agent), session = senateSessions(agent)[extra.slot] || null, name = agent ? fullName(agent) : extra.agent;
           // (every further session's seat is at work: its centre shows the "at work" glyph)
-          if (!item.querySelector(':scope > .ag-zone-mark')) { const mark = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': 'working' }); mark.append(liveGlyph('working', zoneMarkSize(senate.r), true)); item.querySelector('.ag-spark').after(mark); }
+          if (!item.querySelector(':scope > .ag-zone-mark')) { const mark = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': 'working' }); mark.append(markPlate(zoneMarkSize(senate.r)), liveGlyph('working', zoneMarkSize(senate.r), true)); item.querySelector('.ag-spark').after(mark); }
           const said = name + (session?.title ? ' · ' + text(session.title) : '');
           item.dataset.seatSession = session?.id || ''; item.dataset.group = agent?.group || 'council';
           item.querySelector('title').textContent = said; item.setAttribute('aria-label', said + ', working');
@@ -2460,7 +2464,7 @@
           if (live) node.dataset.zone = live.zone;
           if (!zoneMark || zoneMark.dataset.zone !== markZone || zoneMark.dataset.r !== String(p.r)) {
             const next = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': markZone, 'data-r': String(p.r) });
-            const glyph = liveGlyph(markZone, zoneMarkSize(p.r), true); next.append(glyph);
+            const glyph = liveGlyph(markZone, zoneMarkSize(p.r), true); next.append(markPlate(zoneMarkSize(p.r)), glyph);
             if (zoneMark) zoneMark.replaceWith(next); else node.querySelector('.ag-spark').after(next);
           }
         }
@@ -7659,7 +7663,7 @@
         node.querySelector(':scope > .ag-model-mark')?.remove();
         node.querySelector('.ag-side-sphere').after(modelMarkOf(provider, SIDE_R * .45, 'ag-model-mark'));
       }
-      if (!node.querySelector(':scope > .ag-zone-mark')) { const at = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': 'working' }); at.append(liveGlyph('working', SIDE_R * .9, true)); node.querySelector('.ag-side-sphere').after(at); }
+      if (!node.querySelector(':scope > .ag-zone-mark')) { const at = svg('g', { class: 'ag-zone-mark', 'aria-hidden': 'true', 'data-zone': 'working' }); at.append(markPlate(SIDE_R * .9), liveGlyph('working', SIDE_R * .9, true)); node.querySelector('.ag-side-sphere').after(at); }
       node.dataset.busy = info.busy ? '1' : '0'; node.dataset.selected = String(selected?.type === 'sidechat'); node.setAttribute('aria-pressed', String(selected?.type === 'sidechat'));
       const reach = (Number(hub.r) || 29) + SIDE_GAP, a = side.angle, in3d = !!(orbit.shown && orbit.view);
       let x = hub.x + reach * Math.cos(a), y = hub.y + reach * Math.sin(a), scale = 1, depth = 1, z = 0, e = 0;
@@ -7686,8 +7690,9 @@
       sphere.style.display = lit ? '' : 'none'; mix.style.display = lit ? '' : 'none';
       if (lit) {
         const toward = Math.atan2(hub.y - y, hub.x - x) * 180 / Math.PI + 135;
-        sphere.setAttribute('transform', 'rotate(' + toward.toFixed(1) + ')'); sphere.style.opacity = e.toFixed(3);
-        mix.style.opacity = (info.busy ? 0 : e * Math.min(orbitMix(depth), SIDE_MIX_MAX)).toFixed(3); // (a small ball paled by depth as a planet is, but it keeps its shading)
+        const paled = info.busy ? 0 : e * Math.min(orbitMix(depth), SIDE_MIX_MAX);
+        sphere.setAttribute('transform', 'rotate(' + toward.toFixed(1) + ')'); sphere.style.opacity = (e * (1 - paled)).toFixed(3);
+        mix.style.opacity = paled.toFixed(3); // (a small ball paled by depth as a planet is, but it keeps its shading)
       }
       // The ball is drawn over every planet (near) or under every one (far), so that is its depth for the names.
       side.pose = { x, y, scale, z: in3d ? (depth >= 0 ? 1e3 : -1e3) : z };
@@ -8714,7 +8719,7 @@
     // wrapping rows), the depth mix (continuous in depth, not six steps) and the streak (a line, not characters).
     const ORBIT_TURN_MS = 40000, ORBIT_CHANGE_MS = 700, ORBIT_ELEVATION = .5, ORBIT_ELEVATION_NARROW = 1.05, ORBIT_STRETCH_MAX = 2.4, ORBIT_PERSPECTIVE = 4, ORBIT_RESUME_MS = 3000, ORBIT_POLISH_MS = 400, ORBIT_SKY_RATE = 1 / 3;
     const SKY_SEED = 0x5ca1ab1e, SKY_DENSITY = 9000, SKY_FIELD_MAX = 400, SKY_RUNS_MAX = 200, SKY_MARGIN = .25, SKY_STREAK_MS = 900, SKY_STREAK_GAP = 700, SKY_STREAKS_MAX = 8;
-    const ORBIT_INCLINATIONS = [.9, -1.05, .7, -.8, 1.15, -.6, 1, -.9], ORBIT_DEPTH_MIX = [.72, .6, .45, .3, .15, 0];
+    const ORBIT_INCLINATIONS = [.9, -1.05, .7, -.8, 1.15, -.6, 1, -.9], ORBIT_MIX_CAP = .5, ORBIT_DEPTH_MIX = [1, .8333, .625, .4167, .2083, 0].map(share => share * ORBIT_MIX_CAP);
     const ORBIT_LOW = 0, ORBIT_HIGH = Math.PI / 2, ORBIT_TURN_PX = .008, ORBIT_TILT_PX = .006, ORBIT_KEY_TURN = Math.PI / 12, ORBIT_KEY_TILT = Math.PI / 24;
     const ORBIT_KEY = POSITIONS_KEY + ':view';
     const ORBIT_LOOK_SAID = '3D is for looking: press D to change things in 2D.';
@@ -8761,10 +8766,15 @@
       if (!sky.defs) {
         // The sun's glow and a sphere's light (highlight towards the upper left, turned towards the sun by each agent).
         sky.defs = svg('defs');
-        const sun = svg('radialGradient', { id: uid + '-sun' }), sphere = svg('radialGradient', { id: uid + '-sphere', fx: .3, fy: .3 });
-        [[0, .34], [.45, .14], [1, 0]].forEach(([at, alpha]) => sun.append(svg('stop', { class: 'ag-sky-stop-sun', offset: at, 'stop-opacity': alpha })));
-        [['light', 0, .5], ['light', .45, 0], ['dark', .78, .06], ['dark', 1, .26]].forEach(([tone, at, alpha]) => sphere.append(svg('stop', { class: 'ag-sky-stop-' + tone, offset: at, 'stop-opacity': alpha })));
-        sky.defs.append(sun, sphere); orbitSkyBox.insertBefore(sky.defs, orbitSky);
+        // The sun's corona (warm, the working colour), a sphere's stylised terminator (sunlit upper left, warm shade lower right;
+        // the colours are the style sheet's), one symmetric rim for every planet (never turned) and a calm atmosphere ring.
+        const sun = svg('radialGradient', { id: uid + '-sun' }), sphere = svg('radialGradient', { id: uid + '-sphere', cx: .38, cy: .38, fx: .25, fy: .24, r: .82 });
+        const rim = svg('linearGradient', { id: uid + '-rim', x1: 0, y1: 0, x2: 0, y2: 1 }), air = svg('radialGradient', { id: uid + '-air' });
+        [[0, .46], [.28, .3], [.62, .12], [1, 0]].forEach(([at, alpha]) => sun.append(svg('stop', { class: 'ag-sky-stop-sun', offset: at, 'stop-opacity': alpha })));
+        [['hi', 0, .72], ['mid', .22, .32], ['lo', .43, 0], ['sh1', .56, .04], ['sh2', .72, .18], ['sh3', 1, .48]].forEach(([tone, at, alpha]) => sphere.append(svg('stop', { class: 'ag-sky-stop-' + tone, offset: at, 'stop-opacity': alpha })));
+        [0, .5, 1].forEach(at => rim.append(svg('stop', { class: 'ag-sky-stop-rim', offset: at, 'stop-opacity': at === .5 ? .5 : 1 })));
+        [[0, .8], [.7, 1], [1, 0]].forEach(([at, alpha]) => air.append(svg('stop', { class: 'ag-sky-stop-sun', offset: at, 'stop-opacity': alpha })));
+        sky.defs.append(sun, sphere, rim, air); orbitSkyBox.insertBefore(sky.defs, orbitSky);
       }
       sky.tile = svg('g', { class: 'ag-sky-tile' });
       const count = clamp(Math.round(V * H * (1 + 2 * SKY_MARGIN) / SKY_DENSITY), 1, SKY_FIELD_MAX);
@@ -8834,7 +8844,7 @@
       sky.timers.forEach(id => { clearTimeout(id); timers.delete(id); }); sky.timers.clear();
       orbitSky.replaceChildren(); orbitSky.removeAttribute('transform'); orbitSkyBox.style.opacity = '';
       sky.defs?.remove(); Object.assign(sky, { size: '', tile: null, streaks: null, defs: null, next: 0, tx: 0 });
-      nodeLayer.querySelectorAll('.ag-sun-glow, .ag-sphere, .ag-depth-mix').forEach(item => item.remove());
+      nodeLayer.querySelectorAll('.ag-sun-glow, .ag-sphere, .ag-depth-mix, .ag-rim, .ag-atmos').forEach(item => item.remove());
       flareLayer.querySelectorAll('.ag-flare-glow').forEach(item => { item.style.opacity = ''; });
     }
     // Each snapshot (render's hook): the finished runs per path; the ones new since the last snapshot of this source
@@ -8847,8 +8857,10 @@
       sky.runs = { generation, counts, ids: new Set((snapshot?.structure?.flows || []).map(flow => flow?.id)) };
       if (sky.tile) skyRunStars(orbit.shown && orbit.want === '3d' ? fresh : []);
     }
-    // The sun's glow and the planets' light (orbitNode's part, 3D only).
-    function orbitLight(node, name) {
+    // The sun's glow and the planets' light (orbitNode's part, 3D only). A planet's layers, in paint order: the core, the depth's
+    // muted mix, the light and shade (paler as the mix grows, so a far planet dims but keeps its form), the symmetric rim,
+    // then its symbols; a busy planet has a calm atmosphere behind the core. Each is made once and only moved when out of place.
+    function orbitLight(node, name, mix = 0) {
       const core = node.querySelector(':scope > .ag-core');
       if (!core) return;
       const fade = orbit.k < .999 ? orbit.k.toFixed(3) : '', r = Number(core.getAttribute('r')) || 0;
@@ -8862,10 +8874,20 @@
         return;
       }
       let shade = node.querySelector(':scope > .ag-sphere');
-      if (!shade) { shade = svg('circle', { class: 'ag-sphere', fill: 'url(#' + uid + '-sphere)' }); core.after(shade); }
+      if (!shade) shade = svg('circle', { class: 'ag-sphere', fill: 'url(#' + uid + '-sphere)' });
+      let rim = node.querySelector(':scope > .ag-rim');
+      if (!rim) rim = svg('circle', { class: 'ag-rim', fill: 'none', stroke: 'url(#' + uid + '-rim)', 'stroke-width': .8 });
+      let air = node.querySelector(':scope > .ag-atmos');
+      if (!air) air = svg('circle', { class: 'ag-atmos', fill: 'url(#' + uid + '-air)' });
+      const mixer = node.querySelector(':scope > .ag-depth-mix') || core;
+      if (mixer.nextElementSibling !== shade) mixer.after(shade);
+      if (shade.nextElementSibling !== rim) shade.after(rim);
+      if (core.previousElementSibling !== air) core.before(air);
       const p = positions.get(name), sun = positions.get(hubName);
       const toward = p && sun && (Math.abs(sun.x - p.x) > .01 || Math.abs(sun.y - p.y) > .01) ? Math.atan2(sun.y - p.y, sun.x - p.x) * 180 / Math.PI + 135 : 0;
-      shade.setAttribute('r', r); shade.setAttribute('transform', 'rotate(' + toward.toFixed(1) + ')'); shade.style.opacity = fade;
+      shade.setAttribute('r', r); shade.setAttribute('transform', 'rotate(' + toward.toFixed(1) + ')'); shade.style.opacity = (orbit.k * (1 - clamp(mix, 0, 1))).toFixed(3);
+      rim.setAttribute('r', Math.max(0, r - .5).toFixed(2)); rim.style.strokeOpacity = fade;
+      air.setAttribute('r', (r * 1.4).toFixed(2)); air.style.opacity = (orbit.k * .22).toFixed(3);
     }
     const orbitButton = el('button', 'ag-control ag-orbit-toggle');
     orbitButton.type = 'button'; orbitButton.setAttribute('aria-label', '3D view'); orbitButton.title = '3D view (D)';
@@ -8901,6 +8923,9 @@
       root.dataset.agBlend = orbit.k === 0 || orbit.k === 1 ? String(orbit.k) : orbit.k.toFixed(3); root.dataset.agTurn = orbit.turn.toFixed(4); root.dataset.agElevation = orbit.elevation.toFixed(4);
       root.dataset.agFrames = String(orbit.frames); root.dataset.agMoon = orbit.moon.toFixed(4);
       root.dataset.agFrameMs = orbit.frameMs.length ? (orbit.frameMs.reduce((t, v) => t + v, 0) / orbit.frameMs.length).toFixed(2) : '';
+      // The 95th percentile of the same frames (worked out every eighth frame, not each one).
+      if (orbit.frameMs.length && orbit.frames % 8 === 0) root.dataset.agFrameP95 = [...orbit.frameMs].sort((x, y) => x - y)[Math.min(orbit.frameMs.length - 1, Math.floor(orbit.frameMs.length * .95))].toFixed(2);
+      const blend3d = orbit.k.toFixed(3); if (root.style.getPropertyValue('--ag-3d') !== blend3d) root.style.setProperty('--ag-3d', blend3d);
     }
     const orbitSmooth = t => t * t * (3 - 2 * t);
     // The figure, from the 2D places: one ring per group (its node line through the middle of its agents, as the
@@ -9336,13 +9361,15 @@
       if (label?.hasAttribute('transform') && label.dataset.flat !== '1') label.removeAttribute('transform'); // (labelsPlace puts every name where it is free)
       if (!d) { if (node.style.opacity) node.style.opacity = ''; return ''; }
       const core = node.querySelector(':scope > .ag-core');
+      let mix = 0;
       if (core && name !== hubName) {
         let mixer = node.querySelector(':scope > .ag-depth-mix');
-        if (!mixer) { mixer = svg('circle', { class: 'ag-depth-mix' }); core.after(mixer); }
-        const mix = node.dataset.busy && node.dataset.busy !== '0' ? 0 : d.mix;
+        if (!mixer) mixer = svg('circle', { class: 'ag-depth-mix' });
+        if (core.nextElementSibling !== mixer) core.after(mixer); // (paint order: core, mixer, light and shade, rim, symbols)
+        mix = node.dataset.busy && node.dataset.busy !== '0' ? 0 : d.mix;
         mixer.setAttribute('r', core.getAttribute('r')); mixer.style.opacity = mix.toFixed(3);
       }
-      orbitLight(node, name);
+      orbitLight(node, name, mix);
       return d.s > 1.0005 ? ' scale(' + d.s.toFixed(4) + ')' : '';
     }
     // A moon's disc and what scales with it (its ring, halo, inner dot, count and alert marks) at the radius it has now
@@ -9366,7 +9393,7 @@
     // Without depth (back in 2D) the order is the one 2D had (orbit.dom), any agent added meanwhile after it.
     function orbitOrder(byDepth) {
       const list = [...nodes].filter(([, node]) => node.parentNode === nodeLayer), was = new Map((orbit.dom || []).map((node, i) => [node, i]));
-      if (byDepth) list.sort((a, b) => (orbit.depth.get(a[0])?.z ?? 0) - (orbit.depth.get(b[0])?.z ?? 0));
+      if (byDepth) list.sort((a, b) => ((orbit.depth.get(a[0])?.z ?? 0) - (orbit.depth.get(b[0])?.z ?? 0)) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); // (equal depths: by name, so the order never depends on how the agents arrived)
       else list.sort((a, b) => (was.get(a[1]) ?? Infinity) - (was.get(b[1]) ?? Infinity));
       const order = list.map(([name]) => name).join('\n');
       if (order === orbit.order) return;

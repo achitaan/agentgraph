@@ -6763,7 +6763,7 @@
           const nodes = [...root.querySelectorAll('.ag-nodes > [data-agent]')], scaleOf = node => node.querySelector('.ag-core').getCTM().a / root.querySelector('.ag-drawing > g').getCTM().a;
           const scales = nodes.map(scaleOf), resting = nodes.filter(node => node.dataset.busy === '0' && node.dataset.agent !== 'orchestrator'), mixes = resting.map(node => Number(node.querySelector(':scope > .ag-depth-mix')?.style.opacity ?? -1));
           assert(Math.max(...scales) / Math.min(...scales) > 1.12, 'no depth by size: ' + scales.map(s => s.toFixed(2)).join());
-          assert(mixes.every(m => m >= 0 && m <= .72 + 1e-3) && Math.max(...mixes) - Math.min(...mixes) > .2 && mixes.every((m, i) => i === 0 || m <= mixes[i - 1] + 1e-3), 'no depth by the muted mix (the terminal\'s DEPTH_MIX, farther more muted): ' + mixes.map(m => m.toFixed(2)).join());
+          assert(mixes.every(m => m >= 0 && m <= .5 + 1e-3) && Math.max(...mixes) - Math.min(...mixes) > .2 && mixes.every((m, i) => i === 0 || m <= mixes[i - 1] + 1e-3), 'no depth by the muted mix (the terminal\'s DEPTH_MIX, farther more muted): ' + mixes.map(m => m.toFixed(2)).join());
           assert(scales.every((s, i) => i === 0 || s >= scales[i - 1] - 1e-3), 'a farther agent is drawn over a nearer one: ' + nodes.map((node, i) => node.dataset.agent + ' ' + scales[i].toFixed(3)).join(', '));
           const labels = [...root.querySelectorAll('.ag-drawing .ag-agent-name')];
           assert(labels.every(label => { const m = label.getScreenCTM(); return Math.abs(m.b) < 1e-6 && Math.abs(m.c) < 1e-6 && m.a > 0 && m.d > 0; }), 'a name is not upright');
@@ -12807,9 +12807,9 @@
           const node = nodeOf(root, 'impl-openai'), mark = node.querySelector(':scope > .ag-zone-mark');
           if (!mark || mark.dataset.zone !== zoneName || !mark.querySelector('path, circle, rect, ellipse')) { problems.push(zoneName + ': no glyph'); continue; }
           const glyph = markBox(mark), core = markBox(node.querySelector('.ag-core'));
-          sizes.add(mark.firstElementChild.getAttribute('transform'));
+          sizes.add(mark.querySelector('.ag-live-glyph').getAttribute('transform'));
           if (!inside(glyph, core, 1)) problems.push(zoneName + ': the glyph is outside its planet');
-          const style = getComputedStyle(mark.firstElementChild);
+          const style = getComputedStyle(mark.querySelector('.ag-live-glyph'));
           if (parseFloat(style.strokeWidth) !== 1.2) problems.push(zoneName + ': stroke ' + style.strokeWidth);
         }
         if (sizes.size > 1) problems.push('glyph sizes differ by zone: ' + [...sizes]);
@@ -13512,6 +13512,127 @@
       });
       for (const [data, what] of [[make(60000, 0, 0), 'no ceiling'], [make(60000, 0, 180000), 'only the hard line'], [make(60000, 150000, 0), 'only the ask line']]) await using(data, async root => { const arc = arcOf(root); if (what === 'no ceiling') assert(arc.dataset.shown === 'false' && getComputedStyle(arc).display === 'none', 'an arc without a ceiling'); else assert(arc.dataset.shown === 'true' && Math.abs(parseFloat(arc.querySelector('.ag-ctx-fill').getAttribute('stroke-dasharray')) / (2 * Math.PI * Number(arc.querySelector('.ag-ctx-fill').getAttribute('r'))) - 60000 / (what === 'only the hard line' ? 180000 : 150000)) < .01, what + ': wrong fill'); });
       await using(uiFixture(), async root => { assert(arcOf(root).dataset.shown === 'false', 'an arc without the wear fields'); });
+    });
+    // ==== 3D planet craft: paint order, terminator, rim, atmosphere, sun, rings, glyph plates ====
+    const tcUntil = async (condition, ms = 4000) => { const end = performance.now() + ms; while (!condition() && performance.now() < end) await sleep(15); return condition(); };
+    const tc3d = root => root.dataset.agView === '3d' && root.dataset.agBlend === '1';
+    async function tcMount(width, scheme, run, shape) {
+      const data = trialRoster(); data.agents.find(item => item.name === 'reviewer').busy = 1; data.agents.find(item => item.name === 'reviewer').sessions = [{ id: 's9', title: 'Review', busy: true, model: 'claude-sonnet', cost: 1 }];
+      data.agents.find(item => item.name === 'impl-claude').model = 'claude-opus'; data.agents.find(item => item.name === 'designer').model = 'gemini-pro'; data.agents.find(item => item.name === 'explorer').model = 'gpt-5';
+      if (shape) shape(data);
+      await using(data, async (root, app) => {
+        await resizeTo(root, width, 700); await settled();
+        viewportOf(root).focus(); press(viewportOf(root), 'd'); assert(await tcUntil(() => tc3d(root)), 'did not reach 3D at ' + width); await settled();
+        await run(root, app);
+      }, { scheme, motion: 'none' });
+    }
+    const tcPlanets = root => [...root.querySelectorAll('.ag-nodes > [data-agent]')].filter(node => node.dataset.agent !== 'orchestrator');
+    const tcOrder = node => [...node.children].map(child => child.getAttribute('class') || child.tagName);
+    const tcHex = hex => 'rgb(' + [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(', ') + ')';
+    await test('3d craft 1: a planet paints core, mixer, light and shade, rim, then its symbols (so a far planet keeps its shading), the shade is paler as the mix grows, nothing is built again per frame, and 2D has none of it', async () => {
+      for (const scheme of ['light', 'dark']) for (const width of [300, 360, 440, 1100]) await tcMount(width, scheme, async root => {
+        const planets = tcPlanets(root), ids = () => [...root.querySelectorAll('.ag-sphere, .ag-rim, .ag-depth-mix, .ag-atmos')];
+        assert(planets.length >= 10, 'few planets');
+        planets.forEach(node => {
+          const order = tcOrder(node), at = name => order.findIndex(item => item.split(' ').includes(name));
+          assert(at('ag-core') >= 0 && at('ag-core') < at('ag-depth-mix') && at('ag-depth-mix') < at('ag-sphere') && at('ag-sphere') < at('ag-rim'), node.dataset.agent + ': the layers are out of order: ' + order.join(' > '));
+          ['ag-model-mark', 'ag-zone-mark'].forEach(mark => { if (at(mark) >= 0) assert(at('ag-rim') < at(mark), node.dataset.agent + ': the rim is painted over the ' + mark); });
+          const mixer = node.querySelector(':scope > .ag-depth-mix'), shade = node.querySelector(':scope > .ag-sphere');
+          assert(Math.abs(Number(shade.style.opacity) - (1 - Number(mixer.style.opacity))) < .006, node.dataset.agent + ': the shade is ' + shade.style.opacity + ' over a mix of ' + mixer.style.opacity);
+        });
+        const before = ids(); press(viewportOf(root), 'ArrowLeft'); await settled(); press(viewportOf(root), 'ArrowRight'); await settled();
+        const after = ids(); assert(before.length === after.length && before.every((item, i) => item === after[i]), scheme + ' ' + width + ': a layer was made again on a new frame');
+        planets.forEach(node => { const order = tcOrder(node); assert(order.indexOf('ag-depth-mix') < order.indexOf('ag-sphere') && order.indexOf('ag-sphere') < order.indexOf('ag-rim'), node.dataset.agent + ': the order changed after a frame'); });
+        assert(!root.querySelector('filter, mask') && [...root.querySelectorAll('.ag-sphere, .ag-rim, .ag-atmos, .ag-mark-plate, .ag-sun-glow')].every(item => getComputedStyle(item).filter === 'none'), 'a filter or a mask is used');
+        press(viewportOf(root), 'd'); assert(await tcUntil(() => root.dataset.agView === '2d' && root.dataset.agBlend === '0'), 'did not return to 2D'); await settled();
+        assert(!root.querySelector('.ag-sphere, .ag-rim, .ag-atmos, .ag-depth-mix'), 'something of the 3D planets is left in 2D');
+      });
+    });
+
+    await test('3d craft 2: the terminator, the rim and the sun are retuned: the sphere light is cx .38 cy .38 fx .25 fy .24 r .82 with the warm stops, one symmetric rim (never turned, .8 px; .38 busy, .18 idle, .10 quiet), the sun is the amber corona 2.4 times the core', async () => {
+      for (const scheme of ['light', 'dark']) await tcMount(900, scheme, async root => {
+        const defs = id => root.querySelector('[id$="-' + id + '"]');
+        const sphere = defs('sphere'), stops = [...sphere.querySelectorAll('stop')];
+        assert(['cx', 'cy', 'fx', 'fy', 'r'].map(name => Number(sphere.getAttribute(name))).join() === '.38,.38,.25,.24,.82'.split(',').map(Number).join(), scheme + ': the sphere geometry is ' + ['cx', 'cy', 'fx', 'fy', 'r'].map(name => sphere.getAttribute(name)).join());
+        const want = [[0, '#fff2e6', .72], [.22, '#ffe3cb', .32], [.43, '#f2bc98', 0], [.56, '#7b4840', .04], [.72, '#3c2928', .18], [1, '#21191b', .48]];
+        assert(stops.length === 6 && want.every(([at, hex, alpha], i) => Number(stops[i].getAttribute('offset')) === at && Number(stops[i].getAttribute('stop-opacity')) === alpha && getComputedStyle(stops[i]).stopColor === tcHex(hex)), scheme + ': the sphere stops are ' + stops.map(stop => stop.getAttribute('offset') + '/' + stop.getAttribute('stop-opacity') + ' ' + getComputedStyle(stop).stopColor).join(' | '));
+        assert(!want.some(([, hex]) => chatGreen(tcHex(hex))), 'a green sphere stop');
+        const sun = [...defs('sun').querySelectorAll('stop')], work = dsVar(root, '--ag-work');
+        assert(sun.map(stop => stop.getAttribute('offset') + '/' + stop.getAttribute('stop-opacity')).join() === '0/0.46,0.28/0.3,0.62/0.12,1/0' && sun.every(stop => getComputedStyle(stop).stopColor === 'rgb(' + work.join(', ') + ')') && dsHue(work) >= 28 && dsHue(work) <= 45, scheme + ': the corona is not the amber working colour');
+        const hub = nodeOf(root, 'orchestrator'), glow = hub.querySelector(':scope > .ag-sun-glow'), core = hub.querySelector(':scope > .ag-core');
+        assert(glow && Math.abs(Number(glow.getAttribute('r')) / Number(core.getAttribute('r')) - 2.4) < .02 && glow.getAttribute('fill').endsWith('-sun)'), scheme + ': the corona is not 2.4 times the core');
+        const fire = [...defs('ball-fire').querySelectorAll('stop')]; assert(Number(fire[0].getAttribute('stop-opacity')) === .95 && Number(fire.at(-1).getAttribute('stop-opacity')) <= .42 && fire.some(stop => /ag-ball-dark/.test(stop.getAttribute('class'))), scheme + ': the warm fire core is not .95 with a soft shadow ring');
+        assert(root.querySelectorAll('[id$="-rim"]').length === 1 && defs('rim').querySelectorAll('stop').length === 3, scheme + ': not one shared rim gradient');
+        const rimOf = name => nodeOf(root, name).querySelector(':scope > .ag-rim'), busy = rimOf('impl-openai'), idle = rimOf('impl-hard'), quiet = nodeOf(root, 'verifier');
+        assert(busy && idle && !hub.querySelector(':scope > .ag-rim'), scheme + ': a rim is missing, or the sun has one');
+        [busy, idle].forEach(rim => assert(!rim.hasAttribute('transform') && rim.getAttribute('stroke').endsWith('-rim)') && getComputedStyle(rim).strokeWidth === '0.8px' && Number(rim.getAttribute('r')) < Number(rim.parentNode.querySelector('.ag-core').getAttribute('r')), scheme + ': the rim is turned, not the shared one, not .8 px, or outside the core'));
+        assert(Number(getComputedStyle(busy).opacity) === .38 && Number(getComputedStyle(idle).opacity) === .18, scheme + ': the rim opacities are ' + getComputedStyle(busy).opacity + ' busy and ' + getComputedStyle(idle).opacity + ' idle');
+        quiet.dataset.liveness = 'quiet'; assert(Number(getComputedStyle(quiet.querySelector(':scope > .ag-rim')).opacity) === .1, scheme + ': a quiet rim is not .10'); delete quiet.dataset.liveness;
+        assert(tcPlanets(root).every(node => node.querySelector(':scope > .ag-sphere').hasAttribute('transform')), 'the light is not turned toward the sun');
+      });
+    });
+
+    await test('3d craft 3: a busy planet has a calm static atmosphere behind its core (about 1.4 times the core, .22, no filter), only at 440 px and wider, never on an idle or quiet planet, and it never takes the pointer', async () => {
+      for (const scheme of ['light', 'dark']) for (const width of [300, 360, 440, 1100]) await tcMount(width, scheme, async root => {
+        const air = name => nodeOf(root, name).querySelector(':scope > .ag-atmos'), busy = air('impl-openai'), core = nodeOf(root, 'impl-openai').querySelector(':scope > .ag-core');
+        assert(busy && Math.abs(Number(busy.getAttribute('r')) / Number(core.getAttribute('r')) - 1.4) < .02 && Math.abs(Number(busy.style.opacity) - .22) < .006 && busy.getAttribute('fill').endsWith('-air)'), width + ': the atmosphere is not 1.4 times the core at .22');
+        assert(busy.nextElementSibling === core && getComputedStyle(busy).pointerEvents === 'none', width + ': the atmosphere is not directly behind the core, or takes the pointer');
+        const shown = item => getComputedStyle(item).display !== 'none';
+        assert(shown(busy) === (width >= 440), width + ': the atmosphere ' + (shown(busy) ? 'shows' : 'is hidden') + ' at this width');
+        assert(!shown(air('impl-hard')), width + ': an idle planet has an atmosphere');
+        const quiet = nodeOf(root, 'impl-openai'); quiet.dataset.liveness = 'quiet'; assert(!shown(busy), width + ': a quiet planet has an atmosphere'); delete quiet.dataset.liveness;
+        assert(!nodeOf(root, 'orchestrator').querySelector(':scope > .ag-atmos'), 'the sun has an atmosphere');
+      });
+    });
+
+    await test('3d craft 4: the symbols stay sharp on a backplate (about .58 of their size, .82 opaque, the planet\'s own tone, 3D only), are never depth-faded, idle ink is the muted one with 4.5:1 on its plate (busy ink 3:1), at 300, 360, 440 and 1100 px, light and dark', async () => {
+      for (const scheme of ['light', 'dark']) for (const width of [300, 360, 440, 1100]) await tcMount(width, scheme, async root => {
+        const marks = [...root.querySelectorAll('.ag-nodes > [data-agent]:not(.ag-hub) > :is(.ag-model-mark, .ag-zone-mark)')].filter(mark => getComputedStyle(mark).display !== 'none');
+        assert(marks.length >= 8 && marks.some(mark => mark.matches('.ag-zone-mark')) && marks.some(mark => mark.matches('.ag-model-mark')), width + ': too few symbols (' + marks.length + ')');
+        const lum = c => dsLum(c);
+        marks.forEach(mark => {
+          const plate = mark.firstElementChild, node = mark.parentNode, busy = node.dataset.busy !== '0', glyph = mark.querySelector('.ag-model-glyph, .ag-live-glyph');
+          assert(plate && plate.matches('.ag-mark-plate') && getComputedStyle(plate).display !== 'none' && Math.abs(Number(getComputedStyle(plate).opacity) - .82) < .01, node.dataset.agent + ': no plate at .82 behind its symbol at ' + width);
+          const box = glyph.getBoundingClientRect(), disc = plate.getBoundingClientRect(), size = Math.max(box.width, box.height);
+          assert(disc.width > 0 && disc.width / 2 >= size * .4 && disc.width / 2 <= size * 1.05 && Math.abs(disc.left + disc.width / 2 - (box.left + box.width / 2)) < 1.5, node.dataset.agent + ': the plate is the wrong size or off-centre (' + disc.width.toFixed(1) + ' for a symbol of ' + size.toFixed(1) + ')');
+          for (let item = mark; item && item !== root; item = item.parentNode) assert(!item.style || item.style.opacity === '' || Number(item.style.opacity) === 1, node.dataset.agent + ': a symbol is faded by depth (' + item.className + ')');
+          assert(getComputedStyle(mark).opacity === '1', 'a symbol has an opacity of its own');
+          const plateTone = dsRgb(getComputedStyle(plate).fill), ink = dsRgb(getComputedStyle(glyph.querySelector('path, circle, line, polyline, .f') || glyph).stroke === 'none' ? getComputedStyle(glyph.querySelector('.f, .g, path')).fill : getComputedStyle(glyph.querySelector('path, circle, line, polyline')).stroke);
+          if (plateTone.length === 3 && ink.length === 3) {
+            const need = busy ? 3 : 4.5; assert(dsContrast(ink, plateTone) >= need, node.dataset.agent + ' (' + (busy ? 'busy' : 'idle') + ') ' + scheme + ' ' + width + ': the symbol is ' + dsContrast(ink, plateTone).toFixed(2) + ':1 on its plate');
+            if (!busy) assert(ink.join() === dsVar(root, '--ag-muted').join(), node.dataset.agent + ': idle ink is not the muted one');
+          }
+        });
+        press(viewportOf(root), 'd'); assert(await tcUntil(() => root.dataset.agView === '2d' && root.dataset.agBlend === '0'), 'no 2D'); await settled();
+        assert([...root.querySelectorAll('.ag-mark-plate')].every(plate => getComputedStyle(plate).display === 'none'), 'a plate shows in 2D');
+      });
+    });
+
+    await test('3d craft 5: the rings are two paths a group (near .38, far about .115 and dashed 2 4) under the planets; the depth wash is capped at .50 and still deepens with distance; equal depths are ordered by name, whatever order the agents came in', async () => {
+      const seen = [];
+      for (const reversed of [false, true]) await tcMount(900, 'dark', async root => {
+        const rings = [...root.querySelectorAll('.ag-orbit-ring')], groups = new Set(rings.map(ring => ring.dataset.group));
+        assert(rings.length === groups.size * 2 && groups.size >= 5 && [...groups].every(group => rings.filter(ring => ring.dataset.group === group).map(ring => ring.dataset.side).sort().join() === 'far,near'), 'not exactly two paths a group: ' + rings.length + ' for ' + groups.size);
+        const near = rings.find(ring => ring.dataset.side === 'near'), far = rings.find(ring => ring.dataset.side === 'far');
+        assert(Number(getComputedStyle(near).opacity) === .38 && Math.abs(Number(getComputedStyle(far).opacity) - .115) < .006 && /^2(px)?,? 4(px)?$/.test(getComputedStyle(far).strokeDasharray) && getComputedStyle(near).strokeDasharray === 'none', 'ring looks: ' + getComputedStyle(near).opacity + ' near, ' + getComputedStyle(far).opacity + ' far, dash ' + getComputedStyle(far).strokeDasharray);
+        assert(rings[0].closest('.ag-orbits').compareDocumentPosition(root.querySelector('.ag-nodes')) & Node.DOCUMENT_POSITION_FOLLOWING, 'the rings are painted over the planets');
+        const resting = tcPlanets(root).filter(node => node.dataset.busy === '0'), mixes = resting.map(node => Number(node.querySelector(':scope > .ag-depth-mix').style.opacity));
+        assert(mixes.every(mix => mix >= 0 && mix <= .5 + 1e-3) && Math.max(...mixes) >= .3 && Math.max(...mixes) - Math.min(...mixes) > .2, 'the depth wash is ' + mixes.map(mix => mix.toFixed(2)).join());
+        const names = [...root.querySelectorAll('.ag-nodes > [data-agent]')].map(node => node.dataset.agent), scaleOf = node => (/scale\(([\d.]+)\)/.exec(node.getAttribute('transform')) || [0, '1'])[1];
+        const nodes = [...root.querySelectorAll('.ag-nodes > [data-agent]')];
+        nodes.forEach((node, i) => { if (i && scaleOf(node) === scaleOf(nodes[i - 1])) assert(nodes[i - 1].dataset.agent < node.dataset.agent, 'equal depths are not by name: ' + nodes[i - 1].dataset.agent + ' before ' + node.dataset.agent); });
+        seen.push(names.join());
+      }, data => { if (reversed) data.agents.reverse(); });
+      assert(seen[1] === seen[0], 'the order depends on how the agents came: ' + seen.join(' / '));
+    });
+
+    await test('3d craft 6: a 3D frame is cheap: the 95th percentile of the last frames is at most 16.7 ms while turning', async () => {
+      await tcMount(900, 'dark', async root => {
+        for (let i = 0; i < 40; i++) { press(viewportOf(root), i % 2 ? 'ArrowLeft' : 'ArrowRight'); await new Promise(resolve => requestAnimationFrame(resolve)); }
+        const p95 = Number(root.dataset.agFrameP95), mean = Number(root.dataset.agFrameMs);
+        window.n3dFrames = { mean, p95 };
+        assert(p95 > 0 && p95 <= 16.7 && mean > 0 && mean <= p95 + 1e-6, 'frame times: mean ' + mean + ' ms, p95 ' + p95 + ' ms');
+      });
     });
     // ==== council round: end ====
 

@@ -308,8 +308,8 @@
 .agentgraph .ag-mcp-panel .ag-mcp-row:last-child { border-bottom: 0; }
 .agentgraph.ag-details-open.ag-compact .ag-mcp-toggle, .agentgraph.ag-details-open.ag-compact .ag-mcp-panel { display: none; }
 .agentgraph .ag-orbits { pointer-events: none; }
-.agentgraph .ag-orbit-ring { fill: none; stroke: var(--ag-edge); stroke-width: 1; vector-effect: non-scaling-stroke; opacity: .42; }
-.agentgraph .ag-orbit-ring[data-side="far"] { opacity: .17; }
+.agentgraph .ag-orbit-ring { fill: none; stroke: var(--ag-edge); stroke-width: 1; vector-effect: non-scaling-stroke; opacity: .38; }
+.agentgraph .ag-orbit-ring[data-side="far"] { opacity: .115; stroke-dasharray: 2 4; }
 .agentgraph .ag-orbit-note { color: var(--ag-muted); font-size: 11px; }
 /* A line bent round an agent is a <path>: never filled (it showed as a grey wedge in 2D too, and far more in 3D). */
 .agentgraph path.ag-edge, .agentgraph path.ag-flow { fill: none; }
@@ -320,8 +320,8 @@
 /* The sky (3D only). Dark: warm white specks; light: a star chart in ink. Run stars and streaks warmer, the sun's
    glow the working colour. Specks are at most .3 opaque, run stars .4 (a name over one keeps 4.5:1 or better, and the
    names' halo covers them anyway). */
-.agentgraph { --ag-sky-star: var(--ag-muted); --ag-sky-run: var(--ag-work); --ag-sun-glow: var(--ag-work); --ag-sphere-light: #fffdf9; --ag-sphere-dark: #38322f; }
-.agentgraph[data-ag-scheme="dark"] { --ag-sky-star: var(--ag-ink); --ag-sphere-light: #fff4ea; --ag-sphere-dark: #000000; }
+.agentgraph { --ag-sky-star: var(--ag-muted); --ag-sky-run: var(--ag-work); --ag-sun-glow: var(--ag-work); --ag-sphere-hi: #fff2e6; --ag-sphere-mid: #ffe3cb; --ag-sphere-lo: #f2bc98; --ag-sphere-sh1: #7b4840; --ag-sphere-sh2: #3c2928; --ag-sphere-sh3: #21191b; --ag-rim: #fff8f0; }
+.agentgraph[data-ag-scheme="dark"] { --ag-sky-star: var(--ag-ink); --ag-rim: #fff2e6; }
 .agentgraph .ag-sky-star { fill: var(--ag-sky-star); stroke: none; }
 .agentgraph .ag-sky-star[data-size="faint"] { opacity: .16; }
 .agentgraph .ag-sky-star[data-size="dim"] { opacity: .22; }
@@ -330,11 +330,34 @@
 .agentgraph .ag-sky-run[data-pending="true"] { visibility: hidden; }
 .agentgraph .ag-sky-streak { fill: none; stroke: var(--ag-sky-run); stroke-width: 1.4; stroke-linecap: round; opacity: 0; }
 .agentgraph .ag-sky-stop-sun { stop-color: var(--ag-sun-glow); }
-.agentgraph .ag-sky-stop-light { stop-color: var(--ag-sphere-light); }
-.agentgraph .ag-sky-stop-dark { stop-color: var(--ag-sphere-dark); }
-.agentgraph .ag-sun-glow, .agentgraph .ag-sphere { pointer-events: none; }
+.agentgraph .ag-sky-stop-hi { stop-color: var(--ag-sphere-hi); }
+.agentgraph .ag-sky-stop-mid { stop-color: var(--ag-sphere-mid); }
+.agentgraph .ag-sky-stop-lo { stop-color: var(--ag-sphere-lo); }
+.agentgraph .ag-sky-stop-sh1 { stop-color: var(--ag-sphere-sh1); }
+.agentgraph .ag-sky-stop-sh2 { stop-color: var(--ag-sphere-sh2); }
+.agentgraph .ag-sky-stop-sh3 { stop-color: var(--ag-sphere-sh3); }
+.agentgraph .ag-sky-stop-rim { stop-color: var(--ag-rim); }
+.agentgraph .ag-sun-glow, .agentgraph .ag-sphere, .agentgraph .ag-rim, .agentgraph .ag-atmos { pointer-events: none; }
 /* 3D depth (the terminal's DEPTH_MIX): an agent's colour mixed toward the muted one, farther more. */
 .agentgraph .ag-depth-mix { fill: var(--ag-muted); stroke: none; pointer-events: none; }
+/* The planet's rim: one thin symmetric line, brighter at work, dimmer idle, faintest when quiet. A busy planet has a calm static
+   atmosphere (no filter) behind its core, only in a pane wide enough for it and never on a quiet one. */
+.agentgraph .ag-rim { opacity: .18; stroke-width: .8px; }
+.agentgraph .ag-agent:not([data-busy="0"]) .ag-rim { opacity: .38; }
+.agentgraph .ag-agent[data-liveness] .ag-rim { opacity: .1; }
+.agentgraph .ag-atmos { display: none; }
+.agentgraph[data-ag-view="3d"] .ag-agent:not([data-busy="0"]):not([data-liveness]) .ag-atmos { display: initial; }
+@container (max-width: 439px) { .agentgraph .ag-atmos { display: none !important; } }
+/* A symbol in the middle of a 3D planet sits on a backplate of the planet's own tone, never faded by depth; idle ink is the muted one. */
+.agentgraph .ag-mark-plate { display: none; fill: var(--node-fill, var(--ag-node-fill)); stroke: none; opacity: calc(.82 * var(--ag-3d, 0)); pointer-events: none; }
+.agentgraph[data-ag-view="3d"] .ag-mark-plate { display: initial; }
+.agentgraph .ag-agent:not([data-busy="0"]) .ag-mark-plate, .agentgraph .ag-sidemoon[data-busy="1"] .ag-mark-plate, .agentgraph .ag-seat-extra .ag-mark-plate { fill: var(--ag-busy-fill); }
+.agentgraph .ag-sidemoon .ag-mark-plate { fill: var(--ag-node-fill); }
+.agentgraph .ag-sidemoon[data-busy="1"] .ag-mark-plate { fill: var(--ag-busy-fill); }
+.agentgraph[data-ag-view="3d"] .ag-agent[data-busy="0"]:not(.ag-seat-extra) .ag-model-glyph { stroke: var(--ag-muted); }
+.agentgraph[data-ag-view="3d"] .ag-agent[data-busy="0"]:not(.ag-seat-extra) .ag-model-glyph :is(.f, .g) { fill: var(--ag-muted); }
+.agentgraph[data-ag-view="3d"] .ag-sidemoon:not([data-busy="1"]) .ag-model-glyph { stroke: var(--ag-muted); }
+.agentgraph[data-ag-view="3d"] .ag-sidemoon:not([data-busy="1"]) .ag-model-glyph :is(.f, .g) { fill: var(--ag-muted); }
 .agentgraph[data-ag-motion="full"] .ag-hub:not([data-busy="0"]) .ag-sun-glow { animation: ag-sun-swell 2.4s ease-in-out infinite alternate; transform-box: fill-box; transform-origin: center; }
 @keyframes ag-sun-swell { from { transform: scale(1); } to { transform: scale(1.22); } }
 @media (prefers-reduced-motion: reduce) { .agentgraph .ag-sun-glow { animation: none !important; } }
