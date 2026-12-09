@@ -482,9 +482,32 @@ class ResilienceTests(Base):
         os.symlink(target, self.home / harvest.SESSIONS_FILE)
         self.db.session("s")
         result = self.run_harvest()
-        self.assertIn("error", result["homes"][str(self.home)])
+        self.assertIn("error", result["homes"][self.home.name])
         self.assertEqual(target.read_text(), "keep me\n")
         self.assertTrue((self.home / harvest.SESSIONS_FILE).is_symlink())
+
+    def test_result_names_homes_by_folder_name_never_by_path(self):
+        self.db.session("s")
+        result = self.run_harvest()
+        self.assertEqual(list(result["homes"]), [self.home.name])
+        self.assertNotIn(str(self.tmp), json.dumps(result))
+        # two homes with one folder name are told apart by their parent's name
+        names = harvest._home_names([self.tmp / "a" / "memory", self.tmp / "b" / "memory", self.tmp / "c" / "other"])
+        self.assertEqual(sorted(names.values()), ["a/memory", "b/memory", "other"])
+
+    def test_an_oversized_sessions_file_is_never_rewritten(self):
+        self.db.session("s")
+        self.run_harvest()
+        before = (self.home / harvest.SESSIONS_FILE).read_bytes()
+        self.db.session("t", updated=NOW - 1800)
+        original = harvest.READ_LIMIT
+        harvest.READ_LIMIT = len(before) - 1
+        try:
+            result = self.run_harvest()
+        finally:
+            harvest.READ_LIMIT = original
+        self.assertIn("larger than", result["homes"][self.home.name]["error"])
+        self.assertEqual((self.home / harvest.SESSIONS_FILE).read_bytes(), before)
 
 
 def row(sid, agent="orchestrator", updated=NOW - 3600, **fields):
@@ -596,6 +619,27 @@ class SignalTests(unittest.TestCase):
         self.write(rows)
         trigger = harvest.session_signals(self.home, NOW)["triggers"]["cache_compaction"]
         self.assertEqual((trigger["count"], trigger["due"]), (0, False))
+
+    def test_a_mostly_non_caching_agent_with_a_stray_cache_hit_is_not_a_low_cache_alert(self):
+        plain = {"input": 20000, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        for hits in (1, 2):
+            rows = [row(f"nc{i}", "councillor-flash", NOW - (i + 1) * 3600, cache_share=0.0, tokens=plain)
+                    for i in range(8 - hits)]
+            rows += [row(f"hit{i}", "councillor-flash", NOW - (i + 20) * 3600, cache_share=0.1,
+                         tokens={**plain, "cache_read": 2000}) for i in range(hits)]
+            self.write(rows)
+            trigger = harvest.session_signals(self.home, NOW)["triggers"]["cache_compaction"]
+            self.assertEqual((trigger["count"], trigger["due"]), (0, False), hits)
+        # compactions still count for every agent, caching or not
+        rows = [row(f"c{i}", "councillor-flash", NOW - (i + 1) * 3600, cache_share=0.0, tokens=plain, compactions=2)
+                for i in range(5)]
+        self.write(rows)
+        self.assertTrue(harvest.session_signals(self.home, NOW)["triggers"]["cache_compaction"]["due"])
+        # an agent that caches in at least half of its sessions is still checked for a low share
+        rows = [row(f"l{i}", "oracle", NOW - (i + 1) * 3600, cache_share=0.2,
+                    tokens={**plain, "cache_read": 5000}) for i in range(5)]
+        self.write(rows)
+        self.assertTrue(harvest.session_signals(self.home, NOW)["triggers"]["cache_compaction"]["due"])
 
     def test_zero_cost_baseline_does_not_make_all_paid_sessions_outliers(self):
         rows = [row(f"z{i}", "local", NOW - (i + 1) * 3600, cost=0.0, turns=2) for i in range(6)]

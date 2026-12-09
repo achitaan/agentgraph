@@ -170,6 +170,12 @@ def _locked(home: Path, wait: float = LOCK_WAIT):
 
 
 def _write_rows(home: Path, rows: list[dict]) -> None:
+    try:
+        size = os.lstat(home / SESSIONS_FILE).st_size
+    except OSError:
+        size = 0
+    if size > READ_LIMIT:  # rows past the read limit were never loaded; rewriting would silently drop them
+        raise OSError(f"{SESSIONS_FILE} is larger than {READ_LIMIT // (1024 * 1024)} MiB; left as it is")
     rows = sorted(rows, key=lambda row: (row["updated"], row["session_id"]))
     data = "".join(json.dumps(row, allow_nan=False, sort_keys=True) + "\n" for row in rows).encode("utf-8")
     _write_atomic(home / SESSIONS_FILE, data)
@@ -505,6 +511,12 @@ def _record_error(homes: list[Path], error: str) -> None:
             pass
 
 
+def _home_names(homes: list[Path]) -> dict[Path, str]:
+    """Each home's folder name for the result (never an absolute path); `parent/name` only where two share a name."""
+    names = Counter(home.name for home in homes)
+    return {home: home.name if names[home.name] == 1 else f"{home.parent.name}/{home.name}" for home in homes}
+
+
 def harvest(home_override: Path | None = None, *, db_path: Path | None = None, now: float | None = None,
             backfill_days: float = WINDOW_DAYS, plugin_tick: bool = False, root: Path | None = None,
             config_path: Path | None = None, graph_session_ids=None, time_budget: float = TIME_BUDGET) -> dict:
@@ -586,6 +598,7 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
         result.update(db_ok=False, last_error=error[:200])
         return result
 
+    names = _home_names(list(counts))
     for home in counts:
         try:
             home.mkdir(parents=True, exist_ok=True)
@@ -606,9 +619,9 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
                 if changed:
                     _write_rows(home, list(rows.values()))
                 _write_heartbeat(home, _beat(_read_json(home / HEARTBEAT_FILE), now, plugin_tick, counts[home], len(rows)))
-            result["homes"][str(home)] = {**counts[home], "total_sessions": len(rows)}
+            result["homes"][names[home]] = {**counts[home], "total_sessions": len(rows)}
         except (OSError, ValueError) as exc:
-            result["homes"][str(home)] = {**counts[home], "error": str(exc)[:200]}
+            result["homes"][names[home]] = {**counts[home], "error": str(exc)[:200]}
             result["last_error"] = str(exc)[:200]
         for key in ("scanned", "added", "updated", "skipped_errors"):
             result[key] += counts[home][key]
@@ -698,12 +711,16 @@ def session_signals(home: Path, now: float | None = None, improvements: list[dic
 
     # 2. cache and compaction (skip low-cache alerts for models/agents that never use prompt caching)
     baseline: dict[str, float | None] = {}
-    caching_agents: set[str] = set()
+    # An agent uses prompt caching when at least half of its sessions show cache use (one stray hit proves nothing).
+    seen: Counter[str] = Counter()
+    cached: Counter[str] = Counter()
     for row in window + earlier:
         toks = row.get("tokens") if isinstance(row.get("tokens"), dict) else {}
+        seen[agent_of(row)] += 1
         if (_num(toks, "cache_read") > 0 or _num(toks, "cache_write") > 0
                 or (_number(row.get("cache_share")) and row["cache_share"] > 0)):
-            caching_agents.add(agent_of(row))
+            cached[agent_of(row)] += 1
+    caching_agents = {agent for agent, count in cached.items() if count * 2 >= seen[agent]}
     for agent in {agent_of(row) for row in active}:
         baseline[agent] = _median([row["cache_share"] for row in earlier if agent_of(row) == agent
                                    and _number(row.get("cache_share"))])

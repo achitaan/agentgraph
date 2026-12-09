@@ -1147,19 +1147,24 @@ def _print_sessions(report: dict) -> None:
 
 
 def _catch_up(home: Path, args, db: Path | None) -> None:
-    """A fast, best-effort harvest of new sessions into the memory home, run by `record` and `signals` (never inside
-    `signals()`, so library callers stay isolated). It needs a readable database: `db` when the command named one, else
-    the default one, but a command with an explicit --home and no database named is left alone (`agentgraph harvest
-    --home` fills such a folder). A missing or locked database, or any error, is ignored."""
+    """A fast, best-effort harvest of new sessions, run by `record` and `signals` (never inside `signals()`, so library
+    callers stay isolated). It needs a readable database: `db` when the command named one, else the default one, but a
+    command with an explicit home (`--home` or $AGENTGRAPH_HOME) and no database named is left alone. An explicit home
+    receives every session; otherwise each session goes to its own preset's folder beside the ledger's, as
+    `agentgraph harvest` does. A missing or locked database, or any error, is ignored."""
     explicit = db is not None
     if getattr(args, "no_harvest", False) or not Path(home).is_dir():
         return
-    if not explicit and getattr(args, "home", None) is not None:
+    chosen = getattr(args, "home", None) is not None or bool(os.environ.get("AGENTGRAPH_HOME"))
+    if not explicit and chosen:
         return
     path = Path(db) if explicit else Path(sources.DB_PATH)
     try:
         if path.is_file():
-            harvest.harvest(home_override=home, db_path=path, time_budget=CATCH_UP_SECONDS)
+            if chosen:
+                harvest.harvest(home_override=home, db_path=path, time_budget=CATCH_UP_SECONDS)
+            else:
+                harvest.harvest(db_path=path, root=Path(home).parent, time_budget=CATCH_UP_SECONDS)
     except Exception:  # noqa: BLE001  a missing or locked database must not stop the ledger
         pass
 

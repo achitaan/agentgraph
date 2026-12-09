@@ -1308,6 +1308,34 @@ class HarvestedSessionTests(unittest.TestCase):
                 self.write_graph("first")
                 self.assertEqual(self.cli("record", "--dir", str(self.directory), "--db", str(db))[0], 0)
 
+    def test_catch_up_without_a_home_keeps_each_session_in_its_own_preset_folder(self):
+        import time
+        from tests.test_harvest import Fixture
+        root = self.project / "orch"
+        for name in ("memory", "memory-fast", "memory-normal"):
+            (root / name).mkdir(parents=True)
+        config = self.project / "cfg"
+        config.mkdir()
+        (config / "oh-my-opencode-slim.json").write_text(json.dumps({"preset": "normal", "presets": {
+            "fast": {"orchestrator": {"model": "openai/fast-model"}},
+            "normal": {"orchestrator": {"model": "anthropic/big"}}}}), encoding="utf-8")
+        db = Fixture(self.project / "real.db")
+        self.addCleanup(db.close)
+        recent = time.time() - 3600
+        db.session("f", model="openai/fast-model", updated=recent)
+        db.session("n", model="anthropic/big", updated=recent)
+        output = io.StringIO()
+        env = {key: value for key, value in os.environ.items() if key != "AGENTGRAPH_HOME"}
+        with (patch.dict(os.environ, env, clear=True), patch.object(ledger.sources, "CONFIG_DIR", config),
+              patch.object(ledger.outputs, "edit_home", return_value=root / "memory-normal"),
+              patch.object(ledger.cost, "SETTINGS_LOG", self.project / "cost-settings.jsonl"),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(ledger.main(["signals", "--no-cost", "--db", str(db.path)]), 0)
+        def kept(name):
+            path = root / name / "sessions.jsonl"
+            return {json.loads(line)["session_id"] for line in path.read_text(encoding="utf-8").splitlines()} if path.exists() else set()
+        self.assertEqual((kept("memory-fast"), kept("memory-normal"), kept("memory")), ({"f"}, {"n"}, set()))
+
     def test_record_prints_the_harvested_sessions_that_are_due(self):
         self.plant_sessions()
         self.write_graph("first")
