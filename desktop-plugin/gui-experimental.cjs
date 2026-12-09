@@ -4932,10 +4932,7 @@ var AGENTGRAPH_ASSETS = (function () {
             view.copied = ok; copy.textContent = ok ? 'Copied' : 'Copy failed';
             later(() => { view.copied = false; if (copy.isConnected) copy.textContent = 'Copy path'; }, 1600);
           };
-          let writing = null;
-          try { writing = navigator.clipboard?.writeText?.(view.path); } catch (error) { writing = null; }
-          if (!writing || typeof writing.then !== 'function') { done(false); return; }
-          writing.then(() => done(true), () => done(false));
+          copyText(view.path).then(done, () => done(false));
         });
         head.append(back, copy, meta); parts.push(head);
         if (view.loading) parts.push(el('p', 'ag-file-note', 'Loading…'));
@@ -10356,7 +10353,7 @@ var AGENTGRAPH_ASSETS = (function () {
         rows.push(line + (used < idle.length ? (used ? ' · ' : '') + '+' + (idle.length - used) + ' more' : ''));
       }
       rows.push(...asciiFlow(graph));
-      return rows.join('\n');
+      return rows.join('\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
     }
     function copyLegacy(value) {
       const holder = document.activeElement, box = document.createElement('textarea');
@@ -10528,6 +10525,7 @@ var AGENTGRAPH_ASSETS = (function () {
       if (key === 'Home' || key === 'End') { if (palette.shown.length && event.target !== paletteInput) { event.preventDefault(); palette.at = key === 'Home' ? 0 : palette.shown.length - 1; paletteMark(); } return; }
       if (key === 'Enter' && !event.isComposing) { event.preventDefault(); event.stopPropagation(); paletteRun(); return; }
       if (key === 'Tab') { event.preventDefault(); paletteInput.focus({ preventScroll: true }); return; }
+      if (paletteKey(event)) { event.preventDefault(); event.stopPropagation(); paletteClose(true); return; }
       event.stopPropagation();
     });
     listen(paletteList, 'click', event => { const item = event.target.closest('.ag-palette-item'); if (item) paletteRun(Number(item.dataset.paletteIndex)); });
