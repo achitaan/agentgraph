@@ -13,7 +13,7 @@ change is followed by:
     agentgraph claude export --check               # exit 1 when the shipped copy is out of date
     agentgraph claude export --preset fast         # another preset of the same file
 
-Three slash commands that need nothing of OpenCode's are ported too (`/agentgraph:flow`, `/agentgraph:flows`, `/agentgraph:graph-check`),
+Four slash commands that need nothing of OpenCode's are ported too (`/agentgraph:flow`, `/agentgraph:flows`, `/agentgraph:graph-check`, `/agentgraph:quiz`),
 and the plugin manifest's `agents` list is kept equal to the exported agent files.
 
 What changes on the way:
@@ -42,7 +42,7 @@ PROMPTS = REPO / "config" / "oh-my-opencode-slim"
 STRUCTURE = REPO / "structure"
 COMMANDS = REPO / "commands"
 MANIFEST = REPO / ".claude-plugin" / "plugin.json"
-PORTED_COMMANDS = ("flow", "flows", "graph-check")  # the slash commands that need nothing of OpenCode's (no preset, no session database)
+PORTED_COMMANDS = ("flow", "flows", "graph-check", "quiz")  # the slash commands that need nothing of OpenCode's (no preset, no session database)
 PLUGIN = REPO / "claude"
 PLUGIN_NAME = "agentgraph"
 # Agents that the unattended loop and block runners refuse to run on Claude Code (`claudecode.refuse_agents`): a council's seats

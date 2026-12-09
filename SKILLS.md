@@ -27,3 +27,7 @@ The reason for every choice is in [skills/AUDIT.md](skills/AUDIT.md). In short: 
 ## Skills reworded for OpenCode
 
 `skills/` holds every skill as installed. Twelve were reworded for OpenCode, and [skills/OPENCODE-CHANGES.md](skills/OPENCODE-CHANGES.md) lists every replacement: host wording (Codex) became OpenCode or neutral, model tier names became roles, and instructions to start other agents became "a worker reports the need, the orchestrator dispatches". Third-party notices are in `skills/THIRD-PARTY-NOTICES.md` and `skills/licenses/`.
+
+## Skills loaded by a slash command
+
+`architecture-quiz` is loaded by [`/quiz [target]`](COMMANDS.md) (see [skills/architecture-quiz/SKILL.md](skills/architecture-quiz/SKILL.md)): a read-only, adaptive 8-10 question quiz on how a repository's architecture works, grounded in `file:line` facts, ending in a scorecard and a reading list. It is not in any agent's list above; the command carries the same workflow inline, so it also works where the skill is not installed (Claude Code's `/agentgraph:quiz`).
