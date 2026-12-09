@@ -7660,7 +7660,7 @@
           // Fields first, then the buttons that act here, then those that open something else, remove, or close.
           const rank = item => item.matches('input, textarea, select') ? 0 : item.matches('.ag-close') ? 4
             : /^(Delete|Remove this)/.test(item.getAttribute('aria-label') || item.textContent) ? 3
-            : item.matches('summary, [data-beat-row], .ag-skill-open, .ag-family-link, .ag-flow-row, [data-output-open], [data-team-start], [data-skill-new], .ag-proposal-head') ? 2 : 1;
+            : item.matches('summary, [data-beat-row], .ag-skill-open, .ag-family-link, .ag-flow-row, [data-output-open], [data-team-start], [data-skill-new], .ag-proposal-head, .ag-open-stream, .ag-ask-side, [data-steps-mode], [data-stream-filter], [data-stream-agent], [data-stream-node], [data-tl-step]') ? 2 : 1;
           const controls = collect(); controls.sort((a, b) => rank(a) - rank(b));
           for (const item of controls) {
             if (!shown(item)) continue;
@@ -9057,7 +9057,7 @@
         press(viewportOf(root), 'n'); await settle();
         assert(!/side chat/i.test([...root.querySelectorAll('.ag-add-menu, .ag-agents-list, .ag-team-form')].map(item => item.textContent).join(' ')), 'the moon is offered in an editor');
         open(root, 'orchestrator'); await settle();
-        assert(!/side chat/i.test(root.querySelector('.ag-detail').textContent), 'the orchestrator\'s details name the moon');
+        { const copy = root.querySelector('.ag-detail').cloneNode(true); copy.querySelectorAll('.ag-ask-row').forEach(row => row.remove()); assert(!/side chat/i.test(copy.textContent), 'the orchestrator\'s details name the moon'); }
       }, sideMount(host));
     });
 
@@ -13669,6 +13669,368 @@
       });
     });
     // ==== council round: end ====
+
+    // ==== Desktop UI Pack v3: live stream, timeline, spotlight, command palette, ask side chat, toasts, ASCII graph ====
+    const PK_NOW = 1800000000, PK_HOSTILE = '<img src=x onerror="window.packPwned = 1">';
+    // A run with: the main chat and one worker busy (tools, one error), a stalled lane, a failed gate, a human gate and a side chat.
+    function pkFixture() {
+      const data = fixture(), t = PK_NOW;
+      data.generated = t;
+      data.agents = [
+        agent('orchestrator', 'hub', { busy: 1, model: 'anthropic/claude-sonnet-5-5#high', sessions: [{ id: 's0', title: 'Main', busy: true, model: 'm', cost: 1 }],
+          activity: { kind: 'tool', tool: 'webfetch', zone: 'web', status: 'running', target: PK_HOSTILE, time: t - 2, recent: [
+            { zone: 'terminal', tool: 'shell', target: 'npm test', status: 'completed', time: t - 30, seconds: 8.4 },
+            { zone: 'search', tool: 'grep', target: 'Retry-After', status: 'error', time: t - 50, seconds: .4 }] } }),
+        agent('impl-openai', 'build', { busy: 1, model: 'openai/gpt-6.2-sol-fast#xhigh', sessions: [{ id: 's1', title: 'Work', busy: true, model: 'm', cost: 0 }], activity: { kind: 'tool', tool: 'shell', zone: 'terminal', status: 'running', target: 'npm test -- middleware', time: t - 5 } }),
+        agent('impl-claude', 'build', { model: 'anthropic/claude-opus-5-5#high' }), agent('reviewer', 'verify'), agent('explorer', 'understand'), agent('oracle', 'decide')];
+      const node = (id, owner, extra) => step(id, owner, { goal: 'Goal of ' + id, ...extra });
+      data.graph = { ...data.graph, task: 'pack-run', goal: 'Pack', status: 'running', progress: { passed: 3, total: 6 }, objectives: [], problems: [], advice: [], amendments: [], lessons: [],
+        waves: [['n1', 'n2'], ['n3'], ['n4'], ['n5'], ['n6']],
+        nodes: [
+          node('n1', 'explorer', { status: 'passed', wave: 0, started: t - 900, finished: t - 700 }),
+          node('n2', 'explorer', { status: 'passed', wave: 0, started: t - 900, finished: t - 600 }),
+          node('n3', 'impl-claude', { status: 'passed', wave: 1, depends_on: ['n1', 'n2'], started: t - 560, finished: t - 300, artifacts: [{ id: 'handoff', revision: 3, path: 'h.md' }] }),
+          node('n4', 'impl-openai', { status: 'running', busy: true, session: 's1', wave: 2, depends_on: ['n3'], started: t - 250, evidence: 'two of nine failing' }),
+          node('n5', 'reviewer', { status: 'pending', wave: 3, depends_on: ['n4'], type: 'gate' }),
+          node('n6', 'oracle', { status: 'pending', wave: 4, depends_on: ['n5'], type: 'human' })],
+        events: [{ time: t - 900, node: 'n1', event: 'dispatched', note: 'explorer' }, { time: t - 560, node: 'n3', event: 'dispatched', note: 'impl-claude' }, { time: t - 120, node: 'n4', event: 'stalled', note: 'no progress ' + PK_HOSTILE }, { time: t - 100, node: 'n5', event: 'evaluated', note: 'failed: missing header' }, { time: t - 90, node: 'n4', event: 'returned', note: '' }],
+        edges: [], flows: [], loops: [], work_loops: [] };
+      data.sidechat = { installed: true, session: 'ses_side', model: 'openai/gpt-6-luna', busy: false, spent: .01 };
+      return data;
+    }
+    const pkOptions = extra => ({ motion: 'none', actions: { side: async () => ({ ok: true, answer: 'ok' }) }, ...extra });
+    const pkRgb = css => (css.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
+    const pkGreen = css => { const [r, g, b] = pkRgb(css); return g > r + 12 && g > b + 12; };
+    const pkNodeBox = (root, name) => root.querySelector('[data-agent="' + name + '"] .ag-halo').getBoundingClientRect();
+    const pkKey = (target, key, extra = {}) => target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra }));
+    const pkRows = root => [...root.querySelectorAll('.ag-stream-row')];
+    const pkStream = async root => { root.querySelector('.ag-run-button').click(); await settled(); root.querySelector('[data-open-stream]').click(); await settled(); };
+    const pkPill = (root, key) => root.querySelector('[data-stream-filter="' + key + '"]');
+    const pkOverlap = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > .5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > .5;
+
+    await test('pack v3 live stream: the Run header Stream button (and the palette) opens one feed of every busy agent\'s actions and the graph\'s events, newest first; All, Tools, Errors and Graph filter it (amber, never green); a row opens its agent or step and the camera centres on it; hostile words are text', async () => {
+      await using(pkFixture(), async (root, app) => {
+        assert(!root.querySelector('.ag-stream-toggle') && root.querySelectorAll('.ag-controls .ag-control:not([hidden])').length <= 4, 'the dock grew');
+        root.querySelector('.ag-run-button').click(); await settled();
+        const button = root.querySelector('.ag-run-head [data-open-stream]'); assert(button && button.textContent === 'Stream' && root.querySelector('.ag-run-head .ag-run-title'), 'no Stream button in the Run drawer header');
+        button.click(); await settled();
+        assert(root.querySelector('.ag-detail-title').textContent === 'Live stream', 'the stream did not open');
+        assert([...root.querySelectorAll('.ag-stream-pill')].map(pill => pill.textContent).join() === 'All,Tools,Errors,Graph', 'the filters are ' + [...root.querySelectorAll('.ag-stream-pill')].map(pill => pill.textContent).join());
+        const rows = pkRows(root), tools = rows.filter(row => row.dataset.streamType === 'tool'), events = rows.filter(row => row.dataset.streamType === 'graph');
+        assert(tools.length === 4 && events.length === 5, 'rows: ' + tools.length + ' actions, ' + events.length + ' events');
+        assert(tools.slice(0, 2).map(row => row.dataset.streamAgent).join() === 'orchestrator,impl-openai' && tools[0].dataset.status === 'running' && tools[1].dataset.status === 'running', 'the newest actions are not first');
+        const stamps = rows.map(row => row.querySelector('.ag-stream-when').textContent); assert(stamps[0] === '2s' && stamps[1] === '5s', 'times: ' + stamps.slice(0, 3));
+        assert(rows.indexOf(tools.at(-1)) < rows.indexOf(events[0]) && events[0].dataset.event === 'returned' && events.at(-1).dataset.event === 'dispatched', 'actions and events are not one list in time order');
+        assert(rows.some(row => row.dataset.status === 'error' && row.dataset.streamType === 'tool'), 'an errored action is not marked');
+        // The filters.
+        pkPill(root, 'tools').click(); await settled();
+        assert(pkRows(root).length === 4 && pkRows(root).every(row => row.dataset.streamType === 'tool') && pkPill(root, 'tools').getAttribute('aria-pressed') === 'true' && document.activeElement === pkPill(root, 'tools'), 'Tools shows ' + pkRows(root).length);
+        assert(!pkGreen(getComputedStyle(pkPill(root, 'tools')).backgroundColor) && pkRgb(getComputedStyle(pkPill(root, 'tools')).backgroundColor)[0] > pkRgb(getComputedStyle(pkPill(root, 'tools')).backgroundColor)[2], 'the active pill is not warm: ' + getComputedStyle(pkPill(root, 'tools')).backgroundColor);
+        pkPill(root, 'errors').click(); await settled();
+        assert(pkRows(root).length === 3 && pkRows(root).every(row => row.dataset.status === 'error'), 'Errors shows ' + pkRows(root).map(row => row.dataset.status + ' ' + (row.dataset.streamAgent || row.dataset.streamNode)).join(';'));
+        pkPill(root, 'graph').click(); await settled();
+        assert(pkRows(root).length === 5 && pkRows(root).every(row => row.dataset.streamType === 'graph'), 'Graph shows ' + pkRows(root).length);
+        pkPill(root, 'all').click(); await settled();
+        assert(pkRows(root).length === 9, 'All shows ' + pkRows(root).length);
+        // Hostile text stays text, and the page does not run it.
+        assert(!root.querySelector('.ag-stream-list img, .ag-stream-list b') && window.packPwned === undefined && root.querySelector('.ag-stream-list').textContent.includes(PK_HOSTILE), 'a word the host sent was made into markup');
+        // A tool row: that agent, camera centred. A graph row: that step, open.
+        pkRows(root).find(row => row.dataset.streamAgent === 'impl-openai').click(); await settled();
+        assert(root.querySelector('[data-agent="impl-openai"]').dataset.selected === 'true' && /impl-openai/.test(root.querySelector('.ag-detail-title').textContent), 'the tool row did not open its agent');
+        const vp = root.querySelector('.ag-viewport').getBoundingClientRect(), b = pkNodeBox(root, 'impl-openai');
+        assert(Math.abs(b.left + b.width / 2 - (vp.left + vp.width / 2)) < 40, 'the planet is not centred: ' + Math.round(b.left + b.width / 2 - (vp.left + vp.width / 2)) + ' px off');
+        await pkStream(root);
+        pkRows(root).find(row => row.dataset.streamNode === 'n3').click(); await settled();
+        assert(root.querySelector('[data-agent="impl-claude"]').dataset.selected === 'true' && root.querySelector('.ag-step[data-step="n3"][data-highlighted="true"]')?.open, 'the graph row did not open its step');
+      }, pkOptions());
+    });
+
+    await test('pack v3 live stream: it is built with textContent only (no markup is made in the pack code), it fits at 300, 360 and 440 px, and it follows the next snapshot', async () => {
+      const source = [...document.scripts].find(script => script.textContent.includes('function call(fn, request)')).textContent;
+      const code = source.slice(source.indexOf('// ==== Desktop UI Pack v3 ===='), source.indexOf('// ==== end Desktop UI Pack v3 ===='));
+      assert(code.length > 20000 && !/innerHTML|insertAdjacentHTML|outerHTML|document\.write|new Function|eval\(/.test(code), 'the pack code builds markup or runs text');
+      for (const width of [300, 360, 440]) await using(pkFixture(), async (root, app) => {
+        await resizeTo(root, width, 700); await settled();
+        await pkStream(root);
+        assert(root.querySelectorAll('.ag-stream-row').length === 9, width + ': rows');
+        const frame = root.getBoundingClientRect(), list = root.querySelector('.ag-detail-scroll');
+        assert(root.scrollWidth <= frame.width + 1 && list.scrollWidth <= list.clientWidth + 1, width + ': the feed scrolls sideways');
+        root.querySelectorAll('.ag-stream-pills, .ag-stream-row').forEach(item => { const b = item.getBoundingClientRect(); assert(b.right <= frame.right + .5 && b.left >= frame.left - .5, width + ': ' + item.className + ' is clipped'); });
+      }, pkOptions());
+      const data = pkFixture();
+      await using(data, async (root, app) => {
+        await pkStream(root);
+        data.agents[0].activity = { kind: 'tool', tool: 'read', zone: 'files', status: 'running', target: 'src/new.ts', time: PK_NOW + 1, recent: [] }; data.generated = PK_NOW + 2;
+        await app.refresh(); await settled();
+        assert(pkRows(root)[0].dataset.streamAgent === 'orchestrator' && pkRows(root)[0].textContent.includes('src/new.ts'), 'the feed did not follow the snapshot');
+      }, pkOptions());
+    });
+
+    const pkOpenSteps = async root => { root.querySelector('.ag-run-button').click(); await settled(); await uiFold(root, 'steps'); };
+    await test('pack v3 timeline: Steps keeps its List by default and gains a List | Timeline toggle; the timeline puts each step on one time axis (bars by start and end, waves stacked), dashes a lag over 15 s, rings the critical path in amber and says how long it is; a bar opens its step', async () => {
+      await using(pkFixture(), async root => {
+        await pkOpenSteps(root);
+        const toggle = [...root.querySelectorAll('[data-steps-mode]')];
+        assert(toggle.map(item => item.textContent).join() === 'List,Timeline' && toggle[0].getAttribute('aria-pressed') === 'true' && toggle[1].getAttribute('aria-pressed') === 'false', 'the toggle is ' + toggle.map(item => item.textContent + item.getAttribute('aria-pressed')));
+        assert(root.querySelectorAll('.ag-step').length === 6 && !root.querySelector('.ag-tl'), 'the default is not the list');
+        toggle[1].click(); await settled();
+        assert(document.activeElement.dataset.stepsMode === 'timeline' && !root.querySelector('.ag-step') && root.querySelector('.ag-tl')?.dataset.timeline === 'time', 'the timeline did not replace the list');
+        const wave = number => root.querySelector('.ag-tl-wave[data-wave="' + number + '"]'), bar = id => root.querySelector('[data-tl-step="' + id + '"] .ag-tl-bar'), track = id => root.querySelector('[data-tl-step="' + id + '"] .ag-tl-track').getBoundingClientRect();
+        assert([0, 1, 2, 3, 4].every(number => wave(number)) && wave(0).querySelectorAll('.ag-tl-row').length === 2, 'the waves are not stacked');
+        // Positions: a shared axis of 0 .. 900 s (the first start to the snapshot).
+        const at = id => { const b = bar(id).getBoundingClientRect(), t = track(id); return [(b.left - t.left) / t.width, (b.right - t.left) / t.width]; };
+        const near = (got, want, why) => assert(Math.abs(got - want) < .02, why + ': ' + got.toFixed(3) + ' not ' + want.toFixed(3));
+        near(at('n1')[0], 0, 'n1 start'); near(at('n1')[1], 200 / 900, 'n1 end'); near(at('n2')[1], 300 / 900, 'n2 end'); near(at('n3')[0], 340 / 900, 'n3 start'); near(at('n3')[1], 600 / 900, 'n3 end');
+        near(at('n4')[0], 650 / 900, 'n4 start'); near(at('n4')[1], 1, 'a running step reaches now');
+        assert(wave(0).querySelector('[data-tl-step="n1"]').getBoundingClientRect().top < wave(0).querySelector('[data-tl-step="n2"]').getBoundingClientRect().top && at('n1')[0] === at('n2')[0] || Math.abs(at('n1')[0] - at('n2')[0]) < .01, 'parallel steps do not start together');
+        assert(root.querySelector('[data-tl-step="n5"]').dataset.waiting === 'true' && !bar('n5'), 'a step that has not started has a bar');
+        // The lag: n3 started 40 s after n2 finished, n4 50 s after n3: both over 15 s; none between n1 and n2 (no dependency).
+        const lags = [...root.querySelectorAll('.ag-tl-lag')]; assert(lags.length === 2 && lags.map(item => item.closest('[data-tl-step]').dataset.tlStep).join() === 'n3,n4' && lags.map(item => item.dataset.lag).join() === '40,50', 'lags: ' + lags.map(item => item.dataset.lag));
+        assert(getComputedStyle(lags[0]).borderTopStyle === 'dashed', 'the lag is not dashed');
+        // The critical path: n2 (300 s) -> n3 (260 s) -> n4 (250 s).
+        const caption = root.querySelector('.ag-tl-caption'); assert(caption && caption.textContent === 'Critical path · 14m' && caption.dataset.criticalPath === 'n2 n3 n4', 'caption: ' + caption?.textContent + ' / ' + caption?.dataset.criticalPath);
+        assert([...root.querySelectorAll('[data-critical="true"]')].map(row => row.dataset.tlStep).join() === 'n2,n3,n4', 'ringed: ' + [...root.querySelectorAll('[data-critical="true"]')].map(row => row.dataset.tlStep));
+        const ring = getComputedStyle(bar('n3')).boxShadow, amber = getComputedStyle(root).getPropertyValue('--ag-work').trim();
+        assert(ring !== 'none' && !pkGreen(ring.match(/rgb[a]?\([^)]*\)/g).at(-1)) && pkRgb(ring.match(/rgb[a]?\([^)]*\)/g).at(-1))[0] > pkRgb(ring.match(/rgb[a]?\([^)]*\)/g).at(-1))[2] && amber, 'the critical path is not ringed in amber: ' + ring);
+        assert(getComputedStyle(bar('n1')).boxShadow === 'none', 'a step off the path is ringed');
+        // A bar opens its step, in the same drawer.
+        root.querySelector('[data-tl-step="n4"]').click(); await settled();
+        assert(root.querySelector('.ag-tl-detail .ag-step[data-step="n4"]')?.open && root.querySelector('[data-tl-step="n4"]').dataset.highlighted === 'true', 'the bar did not open its step');
+        root.querySelector('[data-steps-mode="list"]').click(); await settled();
+        assert(root.querySelectorAll('.ag-step').length === 6 && !root.querySelector('.ag-tl'), 'List did not come back');
+      }, pkOptions());
+    });
+
+    await test('pack v3 timeline: without timestamps it falls back to wave columns; at 300, 360 and 440 px nothing clips or scrolls sideways', async () => {
+      const bare = pkFixture(); bare.graph.nodes.forEach(item => { item.started = null; item.finished = null; });
+      await using(bare, async root => {
+        await pkOpenSteps(root); root.querySelector('[data-steps-mode="timeline"]').click(); await settled();
+        assert(root.querySelector('.ag-tl').dataset.timeline === 'waves' && root.querySelectorAll('.ag-tl-bar').length === 6, 'no wave fallback');
+        const lefts = ['n1', 'n3', 'n4', 'n5', 'n6'].map(id => root.querySelector('[data-tl-step="' + id + '"] .ag-tl-bar').getBoundingClientRect().left);
+        assert(lefts.every((left, i) => !i || left > lefts[i - 1]) && root.querySelector('.ag-tl-lag') === null, 'the waves are not columns left to right');
+        assert(/Critical path · 5 steps/.test(root.querySelector('.ag-tl-caption').textContent), 'caption: ' + root.querySelector('.ag-tl-caption').textContent);
+      }, pkOptions());
+      for (const width of [300, 360, 440]) await using(pkFixture(), async root => {
+        await resizeTo(root, width, 700); await settled(); await pkOpenSteps(root); root.querySelector('[data-steps-mode="timeline"]').click(); await settled();
+        const scroll = root.querySelector('.ag-detail-scroll'), frame = root.getBoundingClientRect();
+        assert(scroll.scrollWidth <= scroll.clientWidth + 1 && root.scrollWidth <= frame.width + 1, width + ': the timeline scrolls sideways');
+        root.querySelectorAll('.ag-tl-row, .ag-tl-caption, .ag-steps-view').forEach(item => { const b = item.getBoundingClientRect(); assert(b.left >= frame.left - .5 && b.right <= frame.right + .5, width + ': ' + item.className + ' is clipped'); });
+        const track = root.querySelector('.ag-tl-track').getBoundingClientRect(); assert(track.width > 120, width + ': the lanes are only ' + track.width + ' px');
+      }, pkOptions());
+    });
+
+    await test('pack v3 spotlight: F (not while typing) fades the idle planets to ghosts (about .18) and their lines, keeps the hub, the working and the troubled lit, frames them, shows a pill, and F again brings the old view back; it never fires from an input', async () => {
+      const data = pkFixture(); data.agents.push(agent('lookup', 'understand'));
+      await using(data, async (root, app) => {
+        const vp = viewportOf(root); vp.focus();
+        const was = root.querySelector('.ag-drawing > g').getAttribute('transform'), idle = ['impl-claude', 'oracle', 'lookup'];
+        pkKey(vp, 'f'); await sleep(60);
+        assert(root.dataset.spotlight === 'true' && root.dataset.agSpotlight === 'true', 'F did not turn the spotlight on');
+        idle.forEach(name => { const node = root.querySelector('[data-agent="' + name + '"]'); assert(node.dataset.spot === 'dim' && Math.abs(Number(getComputedStyle(node).opacity) - .18) < .02, name + ' is not a ghost: ' + getComputedStyle(node).opacity); });
+        ['orchestrator', 'impl-openai'].forEach(name => assert(root.querySelector('[data-agent="' + name + '"]').dataset.spot === 'keep' && getComputedStyle(root.querySelector('[data-agent="' + name + '"]')).opacity === '1', name + ' is not lit'));
+        const pill = root.querySelector('.ag-spot-pill'); assert(!pill.hidden && /Spotlight/.test(pill.textContent) && !pkGreen(getComputedStyle(pill).backgroundColor), 'pill: ' + pill.textContent);
+        assert(root.querySelector('.ag-drawing > g').getAttribute('transform') !== was, 'the camera did not frame the lit planets');
+        const edges = [...root.querySelectorAll('.ag-edges line[data-edge]')]; assert(edges.length && edges.some(line => line.dataset.spot === 'dim'), 'the lines to idle planets are not faded');
+        pkKey(vp, 'f'); await sleep(60);
+        assert(root.dataset.spotlight === undefined && !root.querySelector('[data-spot]') && pill.hidden, 'F did not turn it off');
+        assert(root.querySelector('.ag-drawing > g').getAttribute('transform') === was, 'the earlier view did not come back: ' + root.querySelector('.ag-drawing > g').getAttribute('transform') + ' vs ' + was);
+        // Typing in a field: F is a letter.
+        root.querySelector('.ag-run-button').click(); await settled();
+        const field = document.createElement('input'); root.querySelector('.ag-detail-scroll').append(field); field.focus(); pkKey(field, 'f'); await sleep(30);
+        assert(root.dataset.spotlight === undefined, 'F in an input turned the spotlight on');
+        // The user's own zoom is kept, not replaced, when the spotlight goes.
+        root.querySelector('.ag-detail-scroll').removeChild(field); vp.focus(); root.querySelector('.ag-close').click(); await settled();
+        pkKey(vp, '+'); await sleep(30); const zoomed = root.querySelector('.ag-drawing > g').getAttribute('transform');
+        pkKey(vp, 'f'); await sleep(60); pkKey(vp, 'f'); await sleep(60);
+        assert(root.querySelector('.ag-drawing > g').getAttribute('transform') === zoomed, 'the user\'s zoom was lost');
+      }, pkOptions());
+    });
+
+    await test('pack v3 spotlight: with nobody busy it keeps the hub and says so quietly; Fit leaves it; it works in 3D, where idle planets ghost too', async () => {
+      const calm = pkFixture(); calm.agents.forEach(item => { item.busy = 0; delete item.activity; }); calm.graph.nodes.forEach(item => { item.busy = false; if (item.status === 'running') item.status = 'pending'; });
+      await using(calm, async root => {
+        viewportOf(root).focus(); pkKey(viewportOf(root), 'f'); await sleep(60);
+        const pill = root.querySelector('.ag-spot-pill'); assert(root.dataset.spotlight === 'true' && pill.textContent === 'Spotlight: no active agents' && root.querySelector('[data-agent="orchestrator"]').dataset.spot === 'keep', 'calm: ' + pill.textContent);
+        root.querySelector('.ag-fit').click(); await sleep(60);
+        assert(root.dataset.spotlight === undefined && pill.hidden, 'Fit left the spotlight on');
+      }, pkOptions());
+      await tcMount(900, 'dark', async root => {
+        viewportOf(root).focus(); pkKey(viewportOf(root), 'f'); await sleep(80); await settled();
+        assert(root.dataset.agView === '3d' && root.dataset.spotlight === 'true', 'no spotlight in 3D');
+        const planets = tcPlanets(root), ghosts = planets.filter(node => node.dataset.spot === 'dim'), lit = planets.filter(node => node.dataset.spot === 'keep');
+        assert(ghosts.length >= 3 && lit.length >= 1 && ghosts.every(node => Math.abs(Number(getComputedStyle(node).opacity) - .18) < .02) && lit.every(node => getComputedStyle(node).opacity === '1'), '3D: ' + ghosts.length + ' ghosts, ' + lit.length + ' lit');
+        assert(root.dataset.agBlend === '1', '3D is not the shown view');
+        pkKey(viewportOf(root), 'f'); await sleep(60);
+        assert(!root.querySelector('[data-spot]') && root.dataset.spotlight === undefined, '3D: F did not turn it off');
+      });
+    });
+
+    await test('pack v3 palette: Ctrl or Cmd+K opens a centred sheet that filters agents, steps, views and presets as you type; arrows move, Enter runs, Escape closes and gives focus back; Tab stays inside', async () => {
+      const data = pkFixture(); data.setup = { preset: 'fast', presets: ['fast', 'deep'], override: null, saved: [], models: [], agent_models: {} }; data.skills = [{ name: 'review-skill', description: 'Review things', editable: true }];
+      await using(data, async (root, app) => {
+        const vp = viewportOf(root); vp.focus();
+        pkKey(vp, 'k', { ctrlKey: true }); await sleep(30);
+        const scrim = root.querySelector('.ag-palette-scrim'), box = root.querySelector('.ag-palette'), input = root.querySelector('.ag-palette-input');
+        assert(!scrim.hidden && document.activeElement === input && box.getAttribute('role') === 'dialog' && box.getAttribute('aria-modal') === 'true', 'Ctrl+K did not open the palette');
+        const sections = [...root.querySelectorAll('.ag-palette-head')].map(item => item.textContent).join(); assert(sections === 'Views & toggles,Agents,Task steps,Presets & skills', 'sections: ' + sections);
+        const labels = [...root.querySelectorAll('.ag-palette-label')].map(item => item.textContent);
+        ['Toggle 2D / 3D', 'Toggle Active Spotlight (F)', 'Open Live Stream', 'Open Usage & Telemetry', 'Toggle Blocker Lens (!)', 'Switch Auto / Ask Mode', 'Copy ASCII Live Graph', 'Fit View'].forEach(label => assert(labels.includes(label), 'no "' + label + '" in the palette'));
+        const centre = (box.getBoundingClientRect().left + box.getBoundingClientRect().right) / 2, view = root.getBoundingClientRect(); assert(Math.abs(centre - (view.left + view.right) / 2) < 2, 'the sheet is not centred');
+        assert(!pkGreen(getComputedStyle(root.querySelector('.ag-palette-item[aria-selected="true"]')).backgroundColor), 'a green highlight');
+        // Agents carry a busy dot, steps a glyph and their blocks.
+        assert(root.querySelector('.ag-palette-dot[data-dot="busy"]') && root.querySelector('.ag-palette-dot[data-dot="idle"]'), 'no busy / idle dots');
+        const type = async value => { input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); await sleep(10); };
+        await type('impl op'); assert(root.querySelector('.ag-palette-label').textContent === 'impl-openai' && root.querySelectorAll('.ag-palette-item').length >= 1, 'agent filter: ' + [...root.querySelectorAll('.ag-palette-label')].map(item => item.textContent));
+        assert(root.querySelector('.ag-palette-meta').textContent.startsWith('● '), 'no busy dot text in the hint: ' + root.querySelector('.ag-palette-meta').textContent);
+        await type('n4'); assert(root.querySelector('.ag-palette-glyph')?.textContent === '▶' && /^n4 /.test(root.querySelector('.ag-palette-label').textContent), 'step filter');
+        await type('spot'); assert(root.querySelector('.ag-palette-label').textContent === 'Toggle Active Spotlight (F)', 'view filter');
+        await type('zzz'); assert(root.querySelector('.ag-palette-none') && !root.querySelector('.ag-palette-item'), 'no empty state');
+        await type('deep'); assert(root.querySelector('.ag-palette-label').textContent === 'Preset deep', 'preset filter'); await type('review-sk'); assert(root.querySelector('.ag-palette-label').textContent === 'Skill review-skill', 'skill filter');
+        // Arrows and Enter.
+        await type('toggle'); const first = root.querySelectorAll('.ag-palette-item');
+        pkKey(input, 'ArrowDown'); assert(first[1].getAttribute('aria-selected') === 'true' && input.getAttribute('aria-activedescendant') === first[1].id, 'ArrowDown did not move'); pkKey(input, 'ArrowUp'); pkKey(input, 'ArrowUp');
+        assert(root.querySelectorAll('.ag-palette-item')[first.length - 1].getAttribute('aria-selected') === 'true', 'ArrowUp did not wrap');
+        await type('spotlight'); pkKey(input, 'Enter'); await sleep(40);
+        assert(scrim.hidden && root.dataset.spotlight === 'true', 'Enter did not run the spotlight toggle and close'); assert(document.activeElement === vp, 'focus did not go back');
+        pkKey(vp, 'f'); await sleep(40);
+        // Tab stays; Escape closes and gives focus back to what had it.
+        const back = root.querySelector('.ag-fit'); back.focus(); pkKey(back, 'k', { metaKey: true }); await sleep(30);
+        assert(!scrim.hidden, 'Cmd+K did not open it'); pkKey(input, 'Tab'); assert(document.activeElement === input, 'Tab left the palette');
+        pkKey(input, 'Escape'); await sleep(20); assert(scrim.hidden && document.activeElement === back, 'Escape did not close and restore focus');
+        assert(root.querySelector('.ag-detail')?.hidden !== false, 'Escape also closed the details');
+        // A step and an agent jump.
+        pkKey(back, 'k', { ctrlKey: true }); await sleep(20); await type('n3'); pkKey(input, 'Enter'); await settled();
+        assert(root.querySelector('.ag-step[data-step="n3"][data-highlighted="true"]'), 'a step from the palette did not open');
+        pkKey(root.querySelector('.ag-detail'), 'k', { ctrlKey: true }); await sleep(20); await type('reviewer'); root.querySelector('.ag-palette-item').click(); await settled();
+        assert(root.querySelector('[data-agent="reviewer"]').dataset.selected === 'true', 'a click on an agent in the palette did not open it');
+      }, pkOptions({ actions: { side: async () => ({ ok: true, answer: 'ok' }), setup: async () => ({}), skillfile: async () => ({ text: 'x' }) } }));
+    });
+
+    await test('pack v3 palette: it fits at 300, 360, 440 and 1100 px, light and dark, inside the pane (its width at most the pane\'s less 24 px) and never clips', async () => {
+      for (const scheme of ['light', 'dark']) for (const width of [300, 360, 440, 1100]) await using(pkFixture(), async (root, app) => {
+        await resizeTo(root, width, 640); await settled();
+        viewportOf(root).focus(); pkKey(viewportOf(root), 'k', { ctrlKey: true }); await sleep(30);
+        const box = root.querySelector('.ag-palette').getBoundingClientRect(), frame = root.getBoundingClientRect();
+        assert(box.width <= frame.width - 24 + .5 && box.left >= frame.left + 11.5 && box.right <= frame.right - 11.5 && box.bottom <= frame.bottom && box.top >= frame.top, scheme + ' ' + width + ': the sheet is ' + Math.round(box.left - frame.left) + '..' + Math.round(box.right - frame.left) + ' of ' + Math.round(frame.width));
+        const list = root.querySelector('.ag-palette-list'); assert(list.scrollWidth <= list.clientWidth + 1, scheme + ' ' + width + ': the list scrolls sideways');
+        assert(root.scrollWidth <= frame.width + 1, scheme + ' ' + width + ': the pane overflows');
+        pkKey(root.querySelector('.ag-palette-input'), 'Escape');
+      }, pkOptions({ scheme }));
+    });
+
+    await test('pack v3 ask side chat: an agent\'s and a step\'s drawer each have Ask side chat, which opens the side chat with the facts (id, status, evidence, recent actions, r(N-1)→r(N)) in its box, focused, and sends nothing', async () => {
+      const asked = [];
+      await using(pkFixture(), async (root, app) => {
+        await openAgent(root, 'impl-openai'); await settled();
+        assert(root.querySelector('.ag-detail-scroll > .ag-ask-row .ag-ask-side')?.textContent === 'Ask side chat', 'no Ask side chat on the agent drawer');
+        const stepAsk = () => root.querySelector('.ag-step[data-step="n4"] [data-ask-side="step:n4"]');
+        root.querySelector('.ag-step[data-step="n4"] summary').click(); await settled(); assert(stepAsk(), 'no Ask side chat on the step drawer');
+        root.querySelector('[data-ask-side="agent:impl-openai"]').click(); await settled();
+        const box = root.querySelector('.ag-side-box'); assert(root.querySelector('.ag-detail-title').textContent === 'side chat' && document.activeElement === box, 'the side chat is not open with its box focused');
+        assert(box.value.startsWith('Context · Agent impl-openai') && /Status: 1 working/.test(box.value) && /running · npm test -- middleware/.test(box.value) && /Step n4: Working/.test(box.value) && /evidence: two of nine failing/.test(box.value) && /\n\nQuestion: $/.test(box.value), 'the facts are: ' + JSON.stringify(box.value));
+        assert(box.selectionStart === box.value.length && box.rows > 2 && asked.length === 0, 'the cursor is not after "Question: " or something was sent');
+        box.value += 'why does it stall?'; box.dispatchEvent(new Event('input', { bubbles: true }));
+        
+        // A step with revisions: n3's handoff went from r2 to r3.
+        root.querySelector('.ag-run-button').click(); await settled(); await uiFold(root, 'steps'); root.querySelector('.ag-step[data-step="n3"] summary').click(); await settled();
+        root.querySelector('.ag-step[data-step="n3"] [data-ask-side]').click(); await settled();
+        const again = root.querySelector('.ag-side-box'); assert(/^Context · Step n3 \(implement\) · agent impl-claude/.test(again.value) && /handoff r2→r3/.test(again.value) && again.value.endsWith('why does it stall?'), 'the step facts are: ' + JSON.stringify(again.value));
+        assert(again.value.match(/Context · /g).length === 1, 'the facts were stacked');
+        assert(asked.length === 0, 'the box was sent');
+      }, pkOptions({ actions: { side: async question => { asked.push(question); return { ok: true, answer: 'ok' }; } } }));
+      // Without a side chat (or a way to ask it) there is no button.
+      const none = pkFixture(); none.sidechat = { installed: false };
+      await using(none, async root => { await openAgent(root, 'impl-openai'); await settled(); assert(!root.querySelector('[data-ask-side]'), 'a button with no side chat'); }, pkOptions());
+      await using(pkFixture(), async root => { await openAgent(root, 'impl-openai'); await settled(); assert(!root.querySelector('[data-ask-side]'), 'a button with no way to ask'); }, { motion: 'none' });
+    });
+
+    await test('pack v3 toasts: none at load; a quiet pill when a lane stalls, a gate fails or a human gate is ready (sticky, with Jump and ×), and a linen one that goes by itself when the graph passes; at most three; no overlap with the dock at 300, 360, 440 and 1400 px', async () => {
+      const data = pkFixture(); data.graph.nodes.find(item => item.id === 'n4').stalled = true; data.graph.nodes.find(item => item.id === 'n5').status = 'failed';
+      await using(data, async (root, app) => {
+        await sleep(300); assert(root.querySelectorAll('.ag-toast').length === 0, 'a toast at load: ' + root.querySelector('.ag-toast')?.textContent);
+        await app.refresh(); await app.refresh(); await settled(); assert(root.querySelectorAll('.ag-toast').length === 0, 'a toast with nothing new');
+        // n4 stops being stalled and n5 recovers, then they go bad again: now they are transitions.
+        const node = id => data.graph.nodes.find(item => item.id === id);
+        node('n4').stalled = false; node('n5').status = 'pending'; await app.refresh(); await settled(); assert(root.querySelectorAll('.ag-toast').length === 0, 'a recovery made a toast');
+        node('n4').stalled = true; await app.refresh(); await settled();
+        let toast = root.querySelector('.ag-toast[data-toast="stalled"]'); assert(toast && toast.textContent === 'n4 stalled · Jump×', 'stalled toast: ' + toast?.textContent);
+        node('n5').status = 'failed'; node('n5').verdict = 'refuted'; await app.refresh(); await settled();
+        assert(root.querySelector('.ag-toast[data-toast="failed"]')?.textContent === 'n5 failed · Jump×', 'failed toast');
+        node('n5').status = 'passed'; node('n5').verdict = 'confirmed'; node('n6').status = 'pending'; await app.refresh(); await settled();
+        toast = root.querySelector('.ag-toast[data-toast="needs"]'); assert(toast?.textContent === 'n6 needs you · Jump×', 'human gate toast: ' + toast?.textContent);
+        const colour = name => getComputedStyle(root.querySelector('.ag-toast[data-toast="' + name + '"]')).backgroundColor;
+        assert(pkRgb(colour('stalled'))[0] > 150 && pkRgb(colour('stalled'))[0] > pkRgb(colour('stalled'))[1] + 40 && !pkGreen(colour('stalled')), 'crimson: ' + colour('stalled'));
+        assert(pkRgb(colour('needs'))[0] > pkRgb(colour('needs'))[2] + 40 && !pkGreen(colour('needs')) && colour('needs') !== colour('stalled'), 'amber: ' + colour('needs'));
+        assert(root.querySelectorAll('.ag-toast').length === 3, 'not three pills');
+        // Jump opens the step; × dismisses; a fourth evicts the oldest.
+        root.querySelector('.ag-toast[data-toast="stalled"] .ag-toast-main').click(); await settled();
+        assert(!root.querySelector('.ag-toast[data-toast="stalled"]') && root.querySelector('.ag-step[data-step="n4"][data-highlighted="true"]'), 'Jump did not open the step or the pill stayed');
+        root.querySelector('.ag-toast[data-toast="failed"] .ag-toast-x').click(); assert(!root.querySelector('.ag-toast[data-toast="failed"]') && root.querySelectorAll('.ag-toast').length === 1, '× did not dismiss');
+        // The graph passes: a linen pill that goes away alone.
+        data.graph.nodes.forEach(item => { item.status = 'passed'; }); data.graph.status = 'passed'; data.graph.progress = { passed: 6, total: 6 }; await app.refresh(); await settled();
+        toast = root.querySelector('.ag-toast[data-toast="passed"]'); assert(toast?.textContent === 'Graph passed · 6/6×', 'passed toast: ' + toast?.textContent);
+        assert(!pkGreen(getComputedStyle(toast).backgroundColor) && !toast.textContent.includes('Jump'), 'the passed pill is not linen');
+        await sleep(1700); assert(!root.querySelector('.ag-toast[data-toast="passed"]'), 'the passed pill did not go by itself');
+        assert(root.querySelector('.ag-toast[data-toast="needs"]'), 'the sticky pill went with it');
+      }, pkOptions({ toastPassMs: 1200 }));
+      // A static load (a demo) shows nothing, and a team switch of the same snapshot too.
+      await using(pkFixture(), async root => { await sleep(200); assert(!root.querySelector('.ag-toast'), 'a toast in a static load'); }, pkOptions({ intervalMs: 250 }));
+      for (const width of [300, 360, 440, 1400]) {
+        const heavy = pkFixture(), scale = heavy.graph.nodes;
+        await using(heavy, async (root, app) => {
+          await resizeTo(root, width, 700); await settled();
+          scale.find(item => item.id === 'n4').stalled = true; scale.find(item => item.id === 'n5').status = 'failed'; scale.find(item => item.id === 'n6').status = 'pending'; scale.find(item => item.id === 'n5').status = 'passed'; await app.refresh();
+          scale.find(item => item.id === 'n5').status = 'failed'; scale.find(item => item.id === 'n5').verdict = 'refuted'; await app.refresh(); await settled();
+          const toasts = [...root.querySelectorAll('.ag-toast')]; assert(toasts.length === 3, width + ': ' + toasts.length + ' toasts');
+          const dock = [...root.querySelectorAll('.ag-controls, .ag-orbit-dock, .ag-pan-cue:not([hidden]), .ag-usage')].filter(item => item.getClientRects().length).map(item => item.getBoundingClientRect()), frame = root.getBoundingClientRect();
+          toasts.forEach(item => { const b = item.getBoundingClientRect(); assert(b.left >= frame.left - .5 && b.right <= frame.right + .5, width + ': a toast is clipped'); dock.forEach(d => assert(!pkOverlap(b, d), width + ': a toast overlaps the dock')); });
+          assert(root.scrollWidth <= frame.width + 1, width + ': the pane overflows');
+        }, pkOptions());
+      }
+    });
+
+    await test('pack v3 ASCII graph: the Run header has Copy ASCII (and the palette too) that formats Hub → running agents and the Flow of waves with its tags, copies it, and says Copied ASCII; the fallback copies when there is no clipboard API', async () => {
+      const data = pkFixture(); data.graph.nodes.find(item => item.id === 'n4').stalled = true;
+      const copied = [], saved = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { copied.push(value); } } });
+      try {
+        await using(data, async (root, app) => {
+          const text = app.asciiGraph(), lines = text.split('\n');
+          assert(lines.length >= 5 && lines.length <= 12, 'the card is ' + lines.length + ' lines: ' + JSON.stringify(text));
+          assert(/^Live Graph · pack-run · 3\/6 passed · 1 running/.test(lines[0]) && /^◉ orchestrator/.test(lines[1]), 'head:' + JSON.stringify(text));
+          assert(lines.some(line => /^└─▶ impl-openai\s+running · npm test -- middleware/.test(line)), 'the running worker is missing:' + JSON.stringify(text));
+          assert(lines.some(line => /^Idle \(4\): impl-claude · reviewer · explorer · oracle$/.test(line)), 'the idle tray is missing:' + JSON.stringify(text));
+          const flow = lines.filter(line => /^Flow|^ {6}/.test(line)).join(' '); assert(/Flow\s+\[✓ n1, n2\] ──▶ \[✓ n3\] ──▶ \[▶ n4 STALLED\] ──▶ \[○ n5\] ──▶ \[○ n6\]/.test(flow), 'the flow is: ' + flow);
+          assert(lines.every(line => line.length <= 80), 'a line is wider than 80');
+          root.querySelector('.ag-run-button').click(); await settled();
+          const button = root.querySelector('.ag-run-head [data-copy-ascii]'); assert(button && button.textContent === 'Copy ASCII' && button.closest('.ag-run-head') && root.querySelector('.ag-run-head .ag-run-title'), 'no Copy ASCII in the Run header');
+          button.click(); await sleep(30); await settled();
+          assert(copied.length === 1 && copied[0] === text, 'the clipboard got:\n' + copied[0]);
+          assert(root.querySelector('[data-copy-ascii]').textContent === 'Copied ASCII' && /Copied ASCII/.test(root.querySelector('.ag-status-note').textContent), 'no confirmation');
+          await sleep(2000); assert(root.querySelector('[data-copy-ascii]').textContent === 'Copy ASCII', 'the confirmation did not clear');
+          viewportOf(root).focus(); pkKey(viewportOf(root), 'k', { ctrlKey: true }); await sleep(20);
+          const input = root.querySelector('.ag-palette-input'); input.value = 'ascii'; input.dispatchEvent(new Event('input', { bubbles: true })); pkKey(input, 'Enter'); await sleep(40); await settled();
+          assert(copied.length === 2 && copied[1] === text, 'the palette did not copy');
+        }, pkOptions());
+        // No API: the old way, with a hidden text box that is gone again at once.
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+        const run = document.execCommand; let legacy = '';
+        document.execCommand = command => { if (command === 'copy') { legacy = document.activeElement?.value || ''; return true; } return false; };
+        try {
+          await using(pkFixture(), async (root, app) => {
+            root.querySelector('.ag-run-button').click(); await settled(); root.querySelector('[data-copy-ascii]').click(); await sleep(40); await settled();
+            assert(legacy === app.asciiGraph() && !root.querySelector('textarea[readonly]') && root.querySelector('[data-copy-ascii]').textContent === 'Copied ASCII', 'the fallback did not copy');
+          }, pkOptions());
+        } finally { document.execCommand = run; }
+      } finally { if (saved) Object.defineProperty(navigator, 'clipboard', saved); else delete navigator.clipboard; }
+      // Idle all round: the card says so.
+      const calm = pkFixture(); calm.agents.forEach(item => { item.busy = 0; delete item.activity; });
+      await using(calm, async (root, app) => { assert(/all idle/.test(app.asciiGraph().split('\n')[0]) && /└─ all idle/.test(app.asciiGraph()), 'idle card:' + JSON.stringify(app.asciiGraph())); }, pkOptions());
+      // No task graph: the flow line says so.
+      const bare = pkFixture(); bare.graph = null;
+      await using(bare, async (root, app) => { assert(/Flow\s+no task graph/.test(app.asciiGraph()), 'no-graph card:' + JSON.stringify(app.asciiGraph())); }, pkOptions());
+    });
+    // ==== end Desktop UI Pack v3 ====
 
     document.getElementById('results').textContent = results.join('\n') + '\nRESULT: ' + (results.every(r => r.startsWith('PASS ')) ? 'PASS' : 'FAIL') + ' (' + results.filter(r => r.startsWith('PASS ')).length + '/' + results.length + ')';
   })().catch(error => { document.getElementById('results').textContent = 'RESULT: FAIL ' + error.stack; });

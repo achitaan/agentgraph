@@ -686,7 +686,7 @@
     // The shortcut list (the ? key): keys and two-word labels, no prose. Built once, shown and hidden in place.
     const keysSheet = el('div', 'ag-keys-sheet');
     keysSheet.hidden = true; keysSheet.tabIndex = -1; keysSheet.setAttribute('role', 'dialog'); keysSheet.setAttribute('aria-label', 'Keyboard shortcuts');
-    [['!', 'Next issue'], ['[ ]', 'Previous / next'], ['d', '2D / 3D'], ['r', 'Reset 3D'], ['Ctrl Z', 'Undo'], ['Esc', 'Close'], ['?', 'This list']].forEach(([key, label]) => {
+    [['!', 'Next issue'], ['[ ]', 'Previous / next'], ['d', '2D / 3D'], ['f', 'Spotlight'], ['Ctrl K', 'Commands'], ['r', 'Reset 3D'], ['Ctrl Z', 'Undo'], ['Esc', 'Close'], ['?', 'This list']].forEach(([key, label]) => {
       const row = el('div', 'ag-keys-row'); row.append(el('kbd', '', key), el('span', '', label)); keysSheet.append(row);
     });
     const USAGE_OPEN = 'Open usage & telemetry', usage = el('button', 'ag-usage');
@@ -3060,13 +3060,13 @@
       workLoopViews.forEach((view, agent) => { if (!shown.has(agent)) { view.group.remove(); workLoopViews.delete(agent); } });
     }
     function highlight() {
-      paintLens();
+      paintLens(); paintSpotlight();
       // With flow drawing the pressed state is the newest step of the pending path.
       nodes.forEach((node, key) => { const active = !!selected && ['agent', 'work-loop'].includes(selected.type) && selected.key === key; node.dataset.selected = String(active); node.setAttribute('aria-pressed', String(flowAction ? !trailPending && trail.at(-1) === key : active)); });
       const selecting = !!selected && ['agent', 'work-loop'].includes(selected.type);
       const chosenFlow = selected?.type === 'flow' ? selected.key : '';
       if (pickedFlow && !routeById(pickedFlow)) pickedFlow = '';
-      routeLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry'].includes(selected.type));
+      routeLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry', 'stream'].includes(selected.type));
       routeViews.forEach((view, id) => {
         const marked = chosenFlow === id || pickedFlow === id;
         view.group.dataset.selected = String(marked); view.group.setAttribute('aria-pressed', String(marked));
@@ -3077,7 +3077,7 @@
         const related = selecting && (pair.edge.from === selected.key || pair.edge.to === selected.key);
         pair.line.dataset.related = String(!!related); pair.flow.dataset.related = String(!!related);
       });
-      loopLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry'].includes(selected.type));
+      loopLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry', 'stream'].includes(selected.type));
       loopViews.forEach((view, id) => {
         const related = selected?.type === 'loop' ? selected.key === id : selecting && [view.loop.worker, view.loop.evaluator].includes(selected.key);
         view.group.dataset.related = String(!!related);
@@ -4120,6 +4120,7 @@
         built = true;
         const body = el('div', 'ag-step-body');
         body.append(el('p', 'ag-loop-meta', (step.attempts || 0) + ((step.attempts || 0) === 1 ? ' try' : ' tries') + (step.stalled ? ' · Stalled' : '') + (step.pattern ? ' · ' + step.pattern : '')));
+        { const ask = askSideButton('step', step.id); if (ask) { const line = el('div', 'ag-ask-row'); line.append(ask); body.append(line); } }
         section(body, 'Passes when', step.done_when, true);
         section(body, 'Agent trail', step.tiers?.length ? step.tiers : step.agent);
         section(body, 'Baseline', step.baseline);
@@ -6813,7 +6814,7 @@
     // ---- end usage & telemetry ----
     function renderRunDetail(graph) {
       eyebrow.textContent = '';
-      detailScroll.append(el('h2', 'ag-detail-title ag-run-title', 'Run'));
+      { const head = el('div', 'ag-run-head'); head.append(el('h2', 'ag-detail-title ag-run-title', 'Run'), runTools()); detailScroll.append(head); }
       if (teamChoices.length > 1) {
         const field = el('label', 'ag-run-team'), choice = el('select', 'ag-team-select'); choice.dataset.runTeam = ''; choice.dataset.teamSwitch = '';
         choice.setAttribute('aria-label', 'Team');
@@ -6893,6 +6894,8 @@
         // (A step picked on the graph opens the list in select(), once; shut by hand it stays shut, the heading still saying how far the run is.)
         const working = graph.nodes.filter(node => groupOf(node) === states[0]).length;
         runFold('Steps', 'steps', (working ? working + ' active · ' : '') + graph.progress.passed + '/' + graph.progress.total, steps => {
+          if (ordered.length) stepsToggle(steps);
+          if (stepsMode === 'timeline' && ordered.length) { renderTimeline(steps, graph); return; }
           const groups = new Map();
           if (!ordered.length) steps.append(el('p', 'ag-run-empty', 'None'));
           appendList(steps, ordered, node => {
@@ -7723,6 +7726,7 @@
       if (blocked) side.send.setAttribute('aria-disabled', 'true'); else side.send.removeAttribute('aria-disabled');
       side.el.dataset.state = side.sending ? 'asking' : info?.busy ? 'busy' : 'ready';
       side.count.textContent = counted ? counted.said : ''; if (counted) side.count.dataset.kind = counted.kind; else delete side.count.dataset.kind;
+      side.box.rows = clamp(side.box.value.split('\n').length, 2, 8); // (facts put in the box by Ask side chat show whole)
       side.noteEl.textContent = side.note ? side.note.text : ''; if (side.note) side.noteEl.dataset.kind = side.note.kind; else delete side.noteEl.dataset.kind;
     }
     // What the chat adds to the feed until the feed has it: the question out (pending) or the question and its answer.
@@ -7844,6 +7848,7 @@
       else if (selected.type === 'new-skill') renderNewSkill(selected.key);
       else if (selected.type === 'skill') renderSkill(selected.key);
       else if (selected.type === 'telemetry') renderTelemetry();
+      else if (selected.type === 'stream') renderStream();
       else if (selected.type === 'work-loop') {
         eyebrow.textContent = 'Loop';
         detailScroll.append(el('h2', 'ag-detail-title', workLoop ? workLoop.agent : 'Unavailable'));
@@ -7930,6 +7935,7 @@
         if (agent.effort) badges.append(el('span', 'ag-badge', agent.effort + ' effort'));
         if (agent.pool) badges.append(el('span', 'ag-badge', 'Pool of ' + agent.pool));
         detailScroll.append(badges);
+        { const ask = askSideButton('agent', agent.name); if (ask) { const line = el('div', 'ag-ask-row'); line.append(ask); detailScroll.append(line); } }
         // The red dot on its circle (and the "! N" above the graph): what it means for this agent.
         const trouble = attentionAgents().get(agent.name);
         if (trouble) { const line = el('p', 'ag-agent-note ag-attention-note', 'Needs attention: ' + trouble + '.'); line.title = 'The red dot on its circle, counted in the “! N” above the graph.'; line.dataset.kind = 'error'; detailScroll.append(line); }
@@ -9932,6 +9938,629 @@
       if (blockerLens) { setLens(false); return; }
       setLens(true); nextAttention(1);
     });
+    // ==== Desktop UI Pack v3 ====================================================================================================
+    // The live stream, the steps' timeline, the spotlight, the command palette, "Ask side chat", the needs-attention toasts and
+    // the ASCII live graph. All of it reads the snapshot and draws with textContent and attributes: no word the host sent is ever
+    // made into markup. Nothing polls; the only thing that runs between snapshots is the camera's own short glide (one frame at a
+    // time, only while it moves).
+    const PACK_ROWS = 80, PACK_LAG_SECONDS = 15, PACK_COPIED_MS = 1800, PACK_GLIDE_MS = 340, PACK_ASCII_WIDTH = 74;
+    const toastPassMs = Number(options.toastPassMs) > 0 ? Number(options.toastPassMs) : 6000; // (a host or a check may shorten it)
+    const STEP_MARK = { pending: '○', returned: '◎', passed: '✓', failed: '✗', blocked: '×', running: '▶' };
+    const stepMark = step => step.status === 'running' && unconfirmed(step) ? '▷' : STEP_MARK[step.status] || '?';
+    const packNow = () => (Number(snapshot?.generated) > 0 ? Number(snapshot.generated) : Date.now() / 1000);
+    // 42 s, 4 m, 1 h 5 m: the shortest honest words for a span of seconds.
+    function packSpan(seconds) {
+      const s = Math.max(0, Math.round(Number(seconds) || 0));
+      return s < 60 ? s + 's' : s < 3600 ? Math.max(1, Math.round(s / 60)) + 'm' : Math.floor(s / 3600) + 'h ' + Math.round(s % 3600 / 60) + 'm';
+    }
+    const sinceWords = time => Number(time) > 0 ? packSpan(Math.max(0, packNow() - Number(time))) : '';
+    function packFocus(selector) { detailScroll.querySelector(selector)?.focus({ preventScroll: true }); }
+    // A planet and its details in one move (the camera glides there): an agent, with a step of it open.
+    function focusAgent(name, step) {
+      if (!name || !agentsByName.has(name)) return false;
+      select('agent', name, nodes.get(name), step || undefined);
+      if (!step) detailScroll.scrollTop = 0;
+      centerOn(name); return true;
+    }
+    // A step: its agent's details with the step open, else the run's with it open.
+    function focusStep(id) {
+      const step = stepsById.get(id);
+      if (!step) return false;
+      const owner = nodeOwners.get(id);
+      if (owner && agentsByName.has(owner)) return focusAgent(owner, id);
+      select('run', '', runDetails, id); return true;
+    }
+
+    // ---- the camera's glide: pan and zoom to a place in about a third of a second (at once under reduced motion) ----
+    let glide = null;
+    function glideStop() { if (glide) { cancelAnimationFrame(glide.raf); glide = null; } }
+    cleanups.push(glideStop);
+    function glideTo(to, done) {
+      glideStop();
+      const from = { x: camera.x, y: camera.y, scale: camera.scale };
+      const finish = () => { camera.x = to.x; camera.y = to.y; camera.scale = to.scale; clampPan(true); transform(); if (done) done(); };
+      if (reducedMotion() || document.hidden || (Math.abs(from.x - to.x) + Math.abs(from.y - to.y) + Math.abs(from.scale - to.scale)) < .5) { finish(); return; }
+      const started = performance.now(), mine = glide = { raf: 0 };
+      const tick = now => {
+        if (glide !== mine || !alive) return;
+        const k = Math.min(1, (now - started) / PACK_GLIDE_MS), e = 1 - Math.pow(1 - k, 3);
+        if (k >= 1) { glide = null; finish(); return; }
+        camera.x = from.x + (to.x - from.x) * e; camera.y = from.y + (to.y - from.y) * e; camera.scale = from.scale + (to.scale - from.scale) * e;
+        clampPan(true); transform(); mine.raf = requestAnimationFrame(tick);
+      };
+      mine.raf = requestAnimationFrame(tick);
+    }
+    // The planet to the middle of the room the figures and the details leave, at the scale it is seen at.
+    function centerOn(name) {
+      const p = finalOf(name);
+      if (!p || !viewport.clientWidth || !camera.initialized) return;
+      const s = camera.scale, w = viewport.clientWidth, h = viewport.clientHeight, top = topInset();
+      camera.touched = true; camera.own = true;
+      glideTo({ scale: s, x: w / 2 - p.x * s, y: (top + h - 8) / 2 - p.y * s });
+    }
+    listen(viewport, 'pointerdown', glideStop, true);
+    listen(viewport, 'wheel', glideStop, { capture: true, passive: true });
+
+    // ---- 1. the live stream: what the agents do now and what the graph recorded, newest first ----
+    let streamFilter = 'all';
+    const STREAM_FILTERS = [['all', 'All'], ['tools', 'Tools'], ['errors', 'Errors'], ['graph', 'Graph']];
+    const BAD_EVENTS = new Set(['stalled', 'invalidated', 'blocked', 'escalated', 'failed']);
+    const badEvent = event => BAD_EVENTS.has(event.event) || (event.event === 'evaluated' && /fail|refut/i.test(text(event.note)));
+    function streamItems() {
+      const items = [];
+      visibleAgents.forEach(agent => {
+        const doing = agent.activity;
+        if (!agent.busy || !doing || typeof doing !== 'object') return;
+        const provider = modelProvider(modelOfAgent(agent)), live = liveOf(agent), kind = doing.kind;
+        items.push({ type: 'tool', agent: agent.name, provider, zone: live?.zone || 'tools',
+          tool: kind === 'tool' ? liveLine(doing.tool, 60) || 'tool' : kind === 'reasoning' ? 'thinking' : kind === 'text' ? 'replying' : 'working',
+          target: kind === 'tool' ? live?.target || '' : liveLine(doing.text, 120), status: live?.status === 'error' ? 'error' : live?.status === 'completed' ? 'done' : 'running',
+          time: Number(doing.time) || 0, seconds: null });
+        (Array.isArray(doing.recent) ? doing.recent : []).slice(0, LIVE_TRAIL).forEach(raw => {
+          if (!raw || typeof raw !== 'object') return;
+          items.push({ type: 'tool', agent: agent.name, provider, zone: LIVE_ZONES.includes(raw.zone) ? raw.zone : 'tools', tool: liveLine(raw.tool, 60) || 'tool', target: liveLine(raw.target, 120),
+            status: raw.status === 'error' ? 'error' : raw.status === 'running' ? 'running' : 'done', time: Number(raw.time) || 0, seconds: Number.isFinite(raw.seconds) && raw.seconds >= 0 ? raw.seconds : null });
+        });
+      });
+      (Array.isArray(snapshot?.graph?.events) ? snapshot.graph.events : []).forEach(event => {
+        if (!event || typeof event !== 'object') return;
+        items.push({ type: 'graph', node: liveLine(event.node, 40) || 'graph', event: liveLine(event.event, 24) || 'event', note: liveLine(event.note, 160), time: Number(event.time) || 0, bad: badEvent(event) });
+      });
+      return items.map((item, at) => ({ item, at })).sort((a, b) => (b.item.time - a.item.time) || (a.at - b.at)).map(entry => entry.item);
+    }
+    const streamKeeps = (item, filter) => filter === 'all' || (filter === 'tools' ? item.type === 'tool' : filter === 'graph' ? item.type === 'graph' : (item.type === 'tool' && item.status === 'error') || (item.type === 'graph' && item.bad));
+    function streamRow(item) {
+      const row = el('button', 'ag-stream-row'); row.type = 'button'; row.dataset.streamType = item.type;
+      const mark = el('span', 'ag-stream-mark'), main = el('span', 'ag-stream-main'), head = el('span', 'ag-stream-head'), when = el('span', 'ag-stream-when');
+      if (item.type === 'tool') {
+        row.dataset.streamAgent = item.agent; row.dataset.status = item.status; row.dataset.zone = item.zone;
+        const symbol = svg('svg', { class: 'ag-stream-symbol', viewBox: '-7 -7 14 14', 'aria-hidden': 'true', focusable: 'false' });
+        symbol.append(modelGlyph(item.provider, 5.2)); mark.append(symbol);
+        head.append(el('span', 'ag-stream-who', item.agent), el('span', 'ag-stream-what', item.tool), el('span', 'ag-stream-state', item.status === 'running' ? '● running' : item.status === 'error' ? '✗ error' : '✓ done'));
+        if (item.target) main.append(head, el('span', 'ag-stream-note', item.target)); else main.append(head);
+        when.textContent = item.status === 'running' ? sinceWords(item.time) || 'now' : item.seconds !== null ? liveTaken(item.seconds).replace(' s', 's').replace(' min ', 'm ') : sinceWords(item.time);
+        row.title = item.agent + ' · ' + item.tool + (item.target ? ': ' + item.target : '') + ' · ' + item.status;
+      } else {
+        row.dataset.streamNode = item.node; row.dataset.status = item.bad ? 'error' : 'event'; row.dataset.event = item.event;
+        mark.textContent = '◆';
+        head.append(el('span', 'ag-stream-who', item.node), el('span', 'ag-stream-what', item.event));
+        if (item.note) main.append(head, el('span', 'ag-stream-note', item.note)); else main.append(head);
+        when.textContent = sinceWords(item.time);
+        row.title = item.node + ' · ' + item.event + (item.note ? ': ' + item.note : '');
+      }
+      row.append(mark, main, when);
+      return row;
+    }
+    function renderStream() {
+      eyebrow.textContent = '';
+      detailScroll.append(el('h2', 'ag-detail-title ag-stream-title', 'Live stream'));
+      const all = streamItems(), bar = el('div', 'ag-stream-bar'), pills = el('div', 'ag-stream-pills');
+      pills.setAttribute('role', 'group'); pills.setAttribute('aria-label', 'Filter');
+      STREAM_FILTERS.forEach(([key, label]) => {
+        const pill = el('button', 'ag-stream-pill', label), count = all.filter(item => streamKeeps(item, key)).length;
+        pill.type = 'button'; pill.dataset.streamFilter = key; pill.dataset.count = String(count); pill.title = plural(count, 'item', 'items'); pill.setAttribute('aria-pressed', String(streamFilter === key));
+        pills.append(pill);
+      });
+      const running = all.filter(item => item.type === 'tool' && item.status === 'running').length;
+      bar.append(pills, el('span', 'ag-stream-live', running ? running + ' running' : 'quiet'));
+      detailScroll.append(bar);
+      const list = el('div', 'ag-stream-list'), shown = all.filter(item => streamKeeps(item, streamFilter));
+      list.setAttribute('role', 'list'); list.setAttribute('aria-live', 'off');
+      if (!shown.length) list.append(el('p', 'ag-run-empty', streamFilter === 'all' ? 'Nothing yet' : 'Nothing here'));
+      shown.slice(0, PACK_ROWS).forEach(item => list.append(streamRow(item)));
+      detailScroll.append(list);
+      if (shown.length > PACK_ROWS) detailScroll.append(el('p', 'ag-run-empty', '+' + (shown.length - PACK_ROWS) + ' older'));
+    }
+
+    // ---- 2. the steps as lanes in time: bars on one axis, waves stacked, the longest chain marked ----
+    let stepsMode = 'list';
+    // The longest chain through depends_on, each step weighing `weight(step)`: { ids, length } or null.
+    function criticalPath(list, weight) {
+      const byId = new Map(list.map(step => [step.id, step])), memo = new Map(), open = new Set();
+      const best = id => {
+        if (memo.has(id)) return memo.get(id);
+        if (open.has(id)) return { length: 0, via: '' };
+        open.add(id);
+        let top = { length: 0, via: '' };
+        (Array.isArray(byId.get(id).depends_on) ? byId.get(id).depends_on : []).forEach(need => { if (!byId.has(need)) return; const found = best(need); if (found.length > top.length) top = { length: found.length, via: need }; });
+        open.delete(id);
+        const result = { length: top.length + weight(byId.get(id)), via: top.via }; memo.set(id, result); return result;
+      };
+      let end = '', most = 0;
+      list.forEach(step => { const found = best(step.id); if (found.length > most) { most = found.length; end = step.id; } });
+      if (!end) return null;
+      const ids = []; for (let at = end; at && !ids.includes(at); at = memo.get(at).via) ids.unshift(at);
+      return { ids, length: most };
+    }
+    function stepsToggle(parent) {
+      const seg = el('div', 'ag-seg ag-steps-view'); seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', 'Steps view');
+      [['list', 'List'], ['timeline', 'Timeline']].forEach(([key, label]) => {
+        const button = el('button', 'ag-seg-btn', label); button.type = 'button'; button.dataset.stepsMode = key; button.setAttribute('aria-pressed', String(stepsMode === key)); seg.append(button);
+      });
+      parent.append(seg);
+    }
+    function renderTimeline(body, graph) {
+      const list = graph.nodes.slice(0, LIST_LIMIT), byId = new Map(list.map(step => [step.id, step])), now = packNow();
+      const startOf = step => Number(step.started) > 0 ? Number(step.started) : 0, endOf = step => Number(step.finished) >= startOf(step) && Number(step.finished) > 0 ? Number(step.finished) : 0;
+      const timed = list.some(step => startOf(step) > 0);
+      const waveOf = step => Number.isFinite(Number(step.wave)) ? Math.max(0, Math.floor(Number(step.wave))) : Math.max(0, (graph.waves || []).findIndex(ids => Array.isArray(ids) && ids.includes(step.id)));
+      const waves = new Map();
+      list.forEach(step => { const w = waveOf(step); if (!waves.has(w)) waves.set(w, []); waves.get(w).push(step); });
+      const order = [...waves.keys()].sort((a, b) => a - b), waveCount = Math.max(1, (order.at(-1) ?? 0) + 1);
+      let t0 = 0, t1 = 1;
+      if (timed) {
+        const starts = list.map(startOf).filter(value => value > 0), running = list.some(step => startOf(step) > 0 && !endOf(step) && step.status === 'running');
+        t0 = Math.min(...starts); t1 = Math.max(running ? now : 0, ...list.map(endOf), ...starts); if (!(t1 > t0)) t1 = t0 + 1;
+      }
+      const pct = value => clamp(value, 0, 1) * 100;
+      const at = time => pct((time - t0) / (t1 - t0));
+      const weight = step => timed ? (startOf(step) > 0 ? Math.max(0, (endOf(step) || t1) - startOf(step)) : 0) : 1;
+      const critical = criticalPath(list, weight), inCritical = new Set(critical && critical.length > 0 ? critical.ids : []);
+      const chart = el('div', 'ag-tl'); chart.dataset.timeline = timed ? 'time' : 'waves'; chart.setAttribute('role', 'group'); chart.setAttribute('aria-label', 'Steps on a time axis');
+      const axis = el('div', 'ag-tl-axis'); axis.setAttribute('aria-hidden', 'true');
+      axis.append(el('span', 'ag-tl-id'), el('span', 'ag-tl-ends'));
+      axis.lastChild.append(el('span', '', timed ? '0' : 'wave 1'), el('span', '', timed ? packSpan(t1 - t0) : 'wave ' + waveCount));
+      chart.append(axis);
+      order.forEach(w => {
+        const group = el('div', 'ag-tl-wave'); group.dataset.wave = String(w);
+        const head = el('div', 'ag-tl-wave-head', 'Wave ' + (w + 1)); head.append(el('span', '', String(waves.get(w).length))); group.append(head);
+        waves.get(w).forEach(step => {
+          const row = el('button', 'ag-tl-row'); row.type = 'button'; row.dataset.tlStep = step.id; row.dataset.status = step.status;
+          if (step.stalled) row.dataset.stalled = 'true';
+          if (inCritical.has(step.id)) row.dataset.critical = 'true';
+          row.dataset.highlighted = String(step.id === highlightedStep);
+          const track = el('span', 'ag-tl-track'); track.setAttribute('aria-hidden', 'true');
+          let words = step.id + ' · ' + oneLine(step.goal || step.id, 80) + ' · ' + state(step.status);
+          if (timed) {
+            const from = startOf(step), to = endOf(step) || t1;
+            if (from > 0) {
+              const left = at(from), width = Math.max(1.6, at(to) - left), bar = el('i', 'ag-tl-bar');
+              bar.style.left = Math.min(left, 100 - width).toFixed(2) + '%'; bar.style.width = width.toFixed(2) + '%'; track.append(bar);
+              const needs = (Array.isArray(step.depends_on) ? step.depends_on : []).map(id => byId.get(id)).filter(Boolean);
+              const done = needs.length && needs.every(up => endOf(up) > 0) ? Math.max(...needs.map(endOf)) : 0;
+              if (done > 0 && from - done > PACK_LAG_SECONDS) {
+                const gap = el('i', 'ag-tl-lag'), begin = at(done); gap.dataset.lag = String(Math.round(from - done));
+                gap.style.left = begin.toFixed(2) + '%'; gap.style.width = Math.max(.8, left - begin).toFixed(2) + '%'; track.append(gap);
+                words += ' · waited ' + packSpan(from - done) + ' to start';
+              }
+              words += ' · ' + packSpan(to - from);
+            } else { row.dataset.waiting = 'true'; words += ' · not started'; }
+          } else {
+            const left = waveOf(step) / waveCount * 100, bar = el('i', 'ag-tl-bar'); bar.style.left = left.toFixed(2) + '%'; bar.style.width = (92 / waveCount).toFixed(2) + '%'; track.append(bar);
+          }
+          row.title = words; row.setAttribute('aria-label', words);
+          row.append(el('span', 'ag-tl-id', step.id), track); group.append(row);
+        });
+        chart.append(group);
+      });
+      body.append(chart);
+      if (critical && critical.length > 0) {
+        const foot = el('div', 'ag-tl-foot'), caption = el('p', 'ag-tl-caption', 'Critical path · ' + (timed ? packSpan(critical.length) : plural(critical.ids.length, 'step', 'steps')));
+        caption.dataset.criticalPath = critical.ids.join(' ');
+        const chain = el('span', 'ag-tl-chain', critical.ids.join(' → ')); chain.title = critical.ids.join(' → ');
+        foot.append(caption, chain); body.append(foot);
+      }
+      const shown = highlightedStep && byId.get(highlightedStep);
+      if (shown) { const holder = el('div', 'ag-tl-detail'); stepRow(holder, shown); body.append(holder); }
+    }
+
+    // ---- 3. the spotlight: what is working stays lit, the rest fades; the camera frames the lit ones ----
+    let spotlight = false, spotSaved = null, spotPainted = false;
+    const spotPill = el('button', 'ag-spot-pill'); spotPill.type = 'button'; spotPill.hidden = true; spotPill.setAttribute('aria-pressed', 'true'); spotPill.setAttribute('aria-keyshortcuts', 'F');
+    spotPill.title = 'Spotlight on: what is working stays lit. Press F to show everything.';
+    status.append(spotPill);
+    // The agents kept lit: the hub, every agent working now, in trouble or quiet, the owners of steps that run or wait for a decision, the open agent.
+    function spotKeep() {
+      const keep = new Set(); if (hubName) keep.add(hubName);
+      visibleAgents.forEach(agent => { if (agent.busy > 0) keep.add(agent.name); });
+      attentionAgents().forEach((_, name) => keep.add(name)); quietAgents().forEach((_, name) => keep.add(name));
+      (snapshot?.graph?.nodes || []).forEach(step => { if (['running', 'returned', 'failed', 'blocked'].includes(step.status) || step.stalled) { const owner = nodeOwners.get(step.id); if (owner && shownAgents.has(owner)) keep.add(owner); } });
+      if (selected?.type === 'agent' && shownAgents.has(selected.key)) keep.add(selected.key);
+      [...keep].forEach(name => { const parent = shownAgents.get(name)?.parent; if (parent && shownAgents.has(parent)) keep.add(parent); });
+      return keep;
+    }
+    function spotMark(item, value) { if (!item) return; if (value) { if (item.dataset.spot !== value) item.dataset.spot = value; } else if ('spot' in item.dataset) delete item.dataset.spot; }
+    function paintSpotlight() {
+      if (!spotlight && !spotPainted) return;
+      const keep = spotlight && snapshot ? spotKeep() : null, quiet = !!keep && keep.size <= (hubName ? 1 : 0);
+      spotPainted = !!keep;
+      if (keep) root.dataset.spotlight = 'true'; else delete root.dataset.spotlight;
+      const lit = (...names) => keep ? (names.every(name => keep.has(name)) ? 'keep' : 'dim') : '';
+      nodes.forEach((node, name) => spotMark(node, lit(name)));
+      lines.forEach(pair => { const value = lit(pair.edge.from, pair.edge.to); spotMark(pair.line, value); spotMark(pair.flow, value); });
+      loopViews.forEach(view => spotMark(view.group, lit(view.loop.worker, view.loop.evaluator)));
+      workLoopViews.forEach((view, name) => spotMark(view.group, lit(name)));
+      routeViews.forEach(view => spotMark(view.group, lit(...(view.flow.path || []))));
+      teamLines.forEach(view => spotMark(view.group, lit(view.team.lead, view.member)));
+      senateViews.forEach((view, lead) => spotMark(view.group, lit(lead)));
+      spotPill.hidden = !keep;
+      if (keep) { spotPill.textContent = quiet ? 'Spotlight: no active agents' : 'Spotlight · ' + (keep.size - (hubName ? 1 : 0)); spotPill.dataset.quiet = String(quiet); }
+      root.dataset.spotCount = keep ? String(keep.size) : '';
+    }
+    // The camera's place that shows the lit agents (names kept readable), as Fit does for all of them.
+    function spotTarget(keep) {
+      const w = viewport.clientWidth, h = viewport.clientHeight, points = [...keep].map(finalOf).filter(Boolean);
+      if (!points.length || !w || !h) return null;
+      const boxes = points.map(p => { const e = revealExtentOf(p); return { left: p.x + e.left, right: p.x + e.right, top: p.y + e.top, bottom: p.y + e.bottom }; });
+      const box = { left: Math.min(...boxes.map(b => b.left)), right: Math.max(...boxes.map(b => b.right)), top: Math.min(...boxes.map(b => b.top)), bottom: Math.max(...boxes.map(b => b.bottom)) };
+      const inset = topInset(), pad = arrangement === 'compact' ? 8 : 26, room = { w: w - pad * 2, h: h - inset - pad };
+      const fitScale = Math.min(room.w / Math.max(1, box.right - box.left), room.h / Math.max(1, box.bottom - box.top), arrangement === 'compact' ? 1 : 1.3);
+      const scale = clamp(fitScale, READABLE, 3);
+      return { scale, x: w / 2 - (box.left + box.right) / 2 * scale, y: (inset + h - pad) / 2 - (box.top + box.bottom) / 2 * scale };
+    }
+    function setSpotlight(on, restore = true) {
+      on = !!on && !!snapshot;
+      if (on === spotlight) return;
+      spotlight = on;
+      if (on) {
+        spotSaved = camera.initialized ? { x: camera.x, y: camera.y, scale: camera.scale, own: camera.own, touched: camera.touched, view: orbit.want, moves: 0 } : null;
+        paintSpotlight();
+        const target = camera.initialized && spotKeep().size > 1 ? spotTarget(spotKeep()) : null;
+        if (target && spotSaved) { glideTo(target, () => { spotSaved.moves = userMoves; }); camera.own = true; spotSaved.moves = userMoves; }
+      } else {
+        paintSpotlight();
+        const saved = spotSaved; spotSaved = null;
+        // The user's earlier pan and zoom come back as they were, unless the user has moved the view since or the view (2D or 3D) changed.
+        if (saved && restore && camera.initialized && saved.view === orbit.want && userMoves === saved.moves) {
+          if (saved.own) glideTo({ x: saved.x, y: saved.y, scale: saved.scale }, () => { camera.touched = saved.touched; });
+          else {
+            const now = { x: camera.x, y: camera.y, scale: camera.scale };
+            fitView(false); const back = { x: camera.x, y: camera.y, scale: camera.scale };
+            Object.assign(camera, now); transform();
+            glideTo(back, () => { camera.own = false; camera.touched = saved.touched; });
+          }
+        }
+      }
+      root.dataset.agSpotlight = String(spotlight); spotPill.hidden = !spotlight;
+      if (!spotlight) spotPill.textContent = '';
+    }
+    const toggleSpotlight = () => setSpotlight(!spotlight);
+    listen(fit, 'click', () => { glideStop(); if (spotlight) setSpotlight(false, false); });
+    listen(spotPill, 'click', () => { setSpotlight(false); viewport.focus({ preventScroll: true }); });
+
+    // ---- 5. Ask side chat: the side chat's box, filled with the facts about one agent or step, never sent ----
+    const SIDE_CONTEXT_CHARS = 1800;
+    const cut = (value, max) => { const line = oneLine(value, max + 1); return line.length > max ? line.slice(0, max - 1).trimEnd() + '…' : line; };
+    function recentActions(agent) {
+      const doing = agent?.activity, rows = [];
+      if (doing && typeof doing === 'object') {
+        const live = liveOf(agent); if (live) rows.push(live.line + (live.status ? ' (' + live.status + ')' : ''));
+        (Array.isArray(doing.recent) ? doing.recent : []).slice(0, 4).forEach(raw => { if (raw && typeof raw === 'object') rows.push(cut(raw.tool, 40) + (raw.target ? ': ' + cut(raw.target, 70) : '') + (raw.status === 'error' ? ' (error)' : '')); });
+      }
+      return rows;
+    }
+    function revisionLine(step) {
+      const moved = (Array.isArray(step.artifacts) ? step.artifacts : []).filter(item => item && Number(item.revision) > 1).map(item => cut(item.id || item.path || 'output', 40) + ' r' + (Number(item.revision) - 1) + '→r' + Number(item.revision));
+      const stale = (Array.isArray(step.inputs) ? step.inputs : []).filter(item => item && item.stale).map(item => cut(item.artifact || item.from, 40) + ' from ' + cut(item.from, 20) + ' is stale');
+      return [...moved, ...stale].join(' · ');
+    }
+    function sideContext(kind, key) {
+      const rows = [];
+      if (kind === 'step') {
+        const step = stepsById.get(key); if (!step) return '';
+        rows.push('Step ' + step.id + (step.type ? ' (' + step.type + ')' : '') + ' · agent ' + (nodeOwners.get(step.id) || step.agent || '—'));
+        rows.push('Status: ' + state(step.status) + [step.stalled ? 'stalled' : '', quietOf(step)?.words || '', step.verdict || '', step.failure_kind || ''].filter(Boolean).map(word => ' · ' + word).join('') + ' · ' + plural(step.attempts || 0, 'try', 'tries'));
+        if (step.goal) rows.push('Goal: ' + cut(step.goal, 240));
+        if (step.evidence) rows.push('Evidence: ' + cut(step.evidence, 400));
+        const owner = agentsByName.get(nodeOwners.get(step.id)), actions = recentActions(owner);
+        if (actions.length) rows.push('Recent actions: ' + actions.slice(0, 4).join(' | '));
+        const diff = revisionLine(step); if (diff) rows.push('Since the last revision: ' + diff);
+        if (blocksOf(step)) rows.push('It holds up ' + plural(blocksOf(step), 'step', 'steps') + '.');
+      } else {
+        const agent = agentsByName.get(key); if (!agent) return '';
+        rows.push('Agent ' + agent.name + ' · ' + (shortModelLabel(modelOfAgent(agent)) || modelOfAgent(agent) || '—'));
+        const trouble = attentionAgents().get(agent.name);
+        rows.push('Status: ' + (agent.busy ? agent.busy + ' working' : 'idle') + (trouble ? ' · needs attention: ' + trouble : ''));
+        const actions = recentActions(agent); if (actions.length) rows.push('Recent actions: ' + actions.slice(0, 4).join(' | '));
+        const mine = stepsFor(agent), bad = mine.filter(step => troubled(step) || step.status === 'running' || step.status === 'returned').slice(0, 3);
+        bad.forEach(step => rows.push('Step ' + step.id + ': ' + state(step.status) + (step.stalled ? ' · stalled' : '') + (step.goal ? ' · ' + cut(step.goal, 100) : '') + (step.evidence ? ' · evidence: ' + cut(step.evidence, 160) : '') + (revisionLine(step) ? ' · ' + revisionLine(step) : '')));
+      }
+      return rows.join('\n').slice(0, SIDE_CONTEXT_CHARS);
+    }
+    const sideReady = () => !!sideAction && !!sideInfo();
+    function askSideButton(kind, key) {
+      if (!sideReady()) return null;
+      const button = el('button', 'ag-text-button ag-ask-side', 'Ask side chat'); button.type = 'button'; button.dataset.askSide = kind + ':' + key;
+      button.title = 'Open the side chat with the facts about this ' + kind + ' in the box. Nothing is sent until you press Send.';
+      return button;
+    }
+    function askSide(kind, key, origin) {
+      if (!sideReady()) return false;
+      const head = sideContext(kind, key); if (!head) return false;
+      select('sidechat', '', origin || nodes.get(hubName) || runDetails);
+      const current = side.box.value, before = side.box.dataset.seeded || '';
+      // What the user already typed stays after the facts; a facts block put there earlier is replaced.
+      const tail = before && current.startsWith(before) ? current.slice(before.length) : current;
+      const seeded = 'Context · ' + head + '\n\nQuestion: ';
+      side.box.value = seeded + tail; side.box.dataset.seeded = seeded; side.note = null; sidePanel();
+      side.box.focus({ preventScroll: false }); side.box.setSelectionRange(seeded.length, seeded.length);
+      return true;
+    }
+
+    // ---- 7. the ASCII live graph: the CLI's Live Graph as a card of text, one press to copy ----
+    function asciiPill(glyph, ids, tag) { return '[' + glyph + ' ' + ids + (tag ? ' ' + tag : '') + ']'; }
+    function asciiFlow(graph) {
+      if (!graph || !graph.nodes.length) return ['Flow  no task graph'];
+      const waves = new Map();
+      graph.nodes.forEach(step => { const w = Number.isFinite(Number(step.wave)) ? Number(step.wave) : 0; if (!waves.has(w)) waves.set(w, []); waves.get(w).push(step); });
+      const ordered = [...waves.keys()].sort((a, b) => a - b).map(w => waves.get(w));
+      const tagOf = step => step.stalled ? 'STALLED' : blocksOf(step) ? '!' + blocksOf(step) : step.stuck_streaming === true ? 'STUCK' : unconfirmed(step) ? 'QUIET' : '';
+      const pillsOf = steps => {
+        const passed = steps.filter(step => step.status === 'passed' && !step.stalled), pending = steps.filter(step => step.status === 'pending' && !troubled(step)), grouped = new Set([...passed, ...pending]), out = [];
+        if (passed.length) out.push(asciiPill('✓', passed.map(step => step.id).join(', ')));
+        steps.filter(step => !grouped.has(step)).forEach(step => out.push(asciiPill(stepMark(step), step.id, tagOf(step))));
+        if (pending.length) out.push(asciiPill('○', pending.map(step => step.id).join(', ')));
+        return out;
+      };
+      const build = fold => {
+        const tokens = []; let start = 0;
+        if (fold) { while (start < ordered.length && ordered[start].every(step => step.status === 'passed' && !step.stalled)) start++; if (start) tokens.push({ lead: '', body: asciiPill('✓', ordered.slice(0, start).reduce((sum, steps) => sum + steps.length, 0) + ' passed') }); }
+        ordered.slice(start).forEach(steps => pillsOf(steps).forEach((body, i) => tokens.push({ lead: i === 0 ? (tokens.length ? ' ──▶ ' : '') : ' ', body })));
+        return tokens;
+      };
+      const lay = tokens => {
+        const rows = []; let current = 'Flow  ';
+        tokens.forEach(({ lead, body }) => {
+          if (current.length + lead.length + body.length <= PACK_ASCII_WIDTH || current.trim() === 'Flow') { current += lead + body; return; }
+          rows.push(current.trimEnd()); current = '      ' + lead.replace(/^ /, '') + body;
+        });
+        rows.push(current.trimEnd()); return rows;
+      };
+      let rows = lay(build(false));
+      if (rows.length > 3) rows = lay(build(true));
+      if (rows.length > 3) { rows = rows.slice(0, 3); rows[2] = rows[2].slice(0, PACK_ASCII_WIDTH - 9).trimEnd() + ' +more…'; }
+      return rows;
+    }
+    function asciiGraph() {
+      if (!snapshot) return '';
+      const graph = snapshot.graph, working = visibleAgents.filter(agent => agent.busy > 0 && agent.name !== hubName), hub = shownAgents.get(hubName), rows = [];
+      const nowOf = agent => { const live = liveOf(agent); return live ? live.line : agent.activity ? activityLine(agent) || 'working' : 'working'; };
+      const model = agent => { const label = shortModelLabel(modelOfAgent(agent)).split(' · ')[0]; return label.length > 18 ? label.slice(0, 17) + '…' : label; };
+      rows.push('Live Graph' + (graph ? ' · ' + cut(graph.task, 28) + ' · ' + graph.progress.passed + '/' + graph.progress.total + ' passed' : '') + ' · ' + (working.length ? working.length + ' running' : 'all idle'));
+      if (hub) rows.push('◉ ' + hub.name + (model(hub) ? '  ' + model(hub) : '') + (hub.busy > 0 ? ' · ' + cut(nowOf(hub), 40) : ' · idle'));
+      const wide = Math.min(16, Math.max(6, ...working.map(agent => agent.name.length)));
+      working.slice(0, 6).forEach((agent, i, shown) => rows.push((i === shown.length - 1 && working.length <= 6 ? '└─▶ ' : '├─▶ ') + cut(agent.name, 16).padEnd(wide) + '  ' + cut(nowOf(agent), 44)));
+      if (working.length > 6) rows.push('└─▶ +' + (working.length - 6) + ' more running');
+      if (!working.length) rows.push('└─ all idle');
+      const idle = visibleAgents.filter(agent => !(agent.busy > 0) && agent.name !== hubName).map(agent => agent.name);
+      if (idle.length) {
+        let line = 'Idle (' + idle.length + '): ', used = 0;
+        idle.forEach((name, i) => { if (used === i && (line + name).length + 12 < PACK_ASCII_WIDTH) { line += (i ? ' · ' : '') + name; used++; } });
+        rows.push(line + (used < idle.length ? (used ? ' · ' : '') + '+' + (idle.length - used) + ' more' : ''));
+      }
+      rows.push(...asciiFlow(graph));
+      return rows.join('\n');
+    }
+    function copyLegacy(value) {
+      const holder = document.activeElement, box = document.createElement('textarea');
+      box.value = value; box.setAttribute('readonly', ''); box.setAttribute('aria-hidden', 'true'); box.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none';
+      root.append(box); box.select();
+      let ok = false; try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+      box.remove(); if (holder && holder.isConnected && holder.focus) holder.focus({ preventScroll: true });
+      return ok;
+    }
+    function copyText(value) {
+      try { if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') return Promise.resolve(navigator.clipboard.writeText(value)).then(() => true, () => copyLegacy(value)); } catch (_) { /* the fallback below */ }
+      return Promise.resolve(copyLegacy(value));
+    }
+    let asciiCopied = 0, asciiFailed = false;
+    const asciiLabel = () => asciiCopied ? (asciiFailed ? 'Copy failed' : 'Copied ASCII') : 'Copy ASCII';
+    function asciiPaint() { detailScroll.querySelectorAll('[data-copy-ascii]').forEach(button => { button.textContent = asciiLabel(); button.dataset.copied = String(!!asciiCopied && !asciiFailed); }); }
+    function copyAscii() {
+      const value = asciiGraph(); if (!value) return Promise.resolve(false);
+      return copyText(value).then(ok => {
+        if (!alive) return ok;
+        const mine = asciiCopied = Date.now(); asciiFailed = !ok; asciiPaint(); noteInStatus(ok ? 'Copied ASCII' : 'Could not copy');
+        later(() => { if (asciiCopied === mine) { asciiCopied = 0; asciiFailed = false; asciiPaint(); } }, PACK_COPIED_MS);
+        return ok;
+      });
+    }
+    function runTools() {
+      const tools = el('div', 'ag-run-tools');
+      const copy = el('button', 'ag-text-button ag-copy-ascii', asciiLabel()); copy.type = 'button'; copy.dataset.copyAscii = ''; copy.title = 'Copy the live graph as text'; copy.dataset.copied = String(!!asciiCopied && !asciiFailed);
+      const feed = el('button', 'ag-text-button ag-open-stream', 'Stream'); feed.type = 'button'; feed.dataset.openStream = ''; feed.title = 'The live stream of actions and graph events';
+      tools.append(feed, copy); return tools;
+    }
+
+    // ---- 6. needs-attention toasts: a quiet pill when something turns bad, never at load, never a sound ----
+    const toastBox = el('div', 'ag-toasts'); toastBox.setAttribute('role', 'status'); toastBox.setAttribute('aria-live', 'polite');
+    network.append(toastBox);
+    const toasts = [], TOAST_MAX = 3;
+    let toastMem = null;
+    function toastDrop(toast) { const at = toasts.indexOf(toast); if (at >= 0) toasts.splice(at, 1); toast.element.remove(); }
+    function toastPush(kind, id, said) {
+      const key = kind + ':' + id, old = toasts.find(toast => toast.key === key);
+      if (old) toastDrop(old);
+      const element = el('div', 'ag-toast'); element.dataset.toast = kind; element.dataset.toastFor = id;
+      const main = el('button', 'ag-toast-main', said + (kind === 'passed' ? '' : ' · Jump')); main.type = 'button';
+      const dismiss = el('button', 'ag-toast-x', '×'); dismiss.type = 'button'; dismiss.setAttribute('aria-label', 'Dismiss');
+      element.append(main, dismiss);
+      const toast = { key, kind, id, element };
+      main.addEventListener('click', () => { toastDrop(toast); if (kind === 'passed') select('run', '', runDetails); else if (!focusStep(id)) select('run', '', runDetails); });
+      dismiss.addEventListener('click', () => toastDrop(toast));
+      toasts.push(toast); toastBox.append(element);
+      while (toasts.length > TOAST_MAX) toastDrop(toasts[0]);
+      if (kind === 'passed') later(() => { if (toasts.includes(toast)) toastDrop(toast); }, toastPassMs);
+    }
+    // What a step's flags were and are: only a change from the one before shows a toast. The first snapshot (and a different graph) only sets the baseline.
+    const toastFlags = step => ({
+      failed: step.status === 'failed' || step.verdict === 'refuted',
+      stalled: step.stalled === true && step.status !== 'passed',
+      stuck: step.stuck_streaming === true && step.status === 'running',
+      needs: step.type === 'human' && !['passed', 'failed', 'blocked'].includes(step.status) && !step.verdict && (Array.isArray(step.depends_on) ? step.depends_on : []).every(id => stepsById.get(id)?.status === 'passed')
+    });
+    function toastScan() {
+      const graph = snapshot?.graph;
+      if (!graph) { toastMem = null; return; }
+      const flags = new Map(graph.nodes.map(step => [step.id, toastFlags(step)])), before = toastMem;
+      toastMem = { task: graph.task, passed: graph.status === 'passed', flags };
+      if (!before || before.task !== graph.task) return;
+      graph.nodes.forEach(step => {
+        const was = before.flags.get(step.id) || {}, now = flags.get(step.id);
+        if (now.failed && !was.failed) toastPush('failed', step.id, step.id + ' failed');
+        else if (now.stalled && !was.stalled) toastPush('stalled', step.id, step.id + ' stalled');
+        else if (now.stuck && !was.stuck) toastPush('stalled', step.id, step.id + ' stuck');
+        if (now.needs && !was.needs) toastPush('needs', step.id, step.id + ' needs you');
+      });
+      if (!before.passed && graph.status === 'passed') toastPush('passed', '', 'Graph passed · ' + graph.progress.passed + '/' + graph.progress.total);
+    }
+    cleanups.push(() => { toasts.length = 0; toastBox.replaceChildren(); });
+
+    // ---- 4. the command palette: Ctrl or Cmd+K; agents, steps, views, presets and skills, found as you type ----
+    const palette = { open: false, items: [], shown: [], at: 0, back: null, query: '' };
+    const paletteScrim = el('div', 'ag-palette-scrim'); paletteScrim.hidden = true;
+    const paletteBox = el('div', 'ag-palette'); paletteBox.setAttribute('role', 'dialog'); paletteBox.setAttribute('aria-modal', 'true'); paletteBox.setAttribute('aria-label', 'Command palette');
+    const paletteInput = el('input', 'ag-palette-input'); paletteInput.type = 'text'; paletteInput.autocomplete = 'off'; paletteInput.spellcheck = false; paletteInput.placeholder = 'Jump to an agent, a step or a view';
+    paletteInput.setAttribute('role', 'combobox'); paletteInput.setAttribute('aria-expanded', 'true'); paletteInput.setAttribute('aria-autocomplete', 'list'); paletteInput.setAttribute('aria-label', 'Search agents, steps and views');
+    const paletteList = el('ul', 'ag-palette-list'); paletteList.setAttribute('role', 'listbox'); paletteList.id = 'ag-palette-list-' + uid; paletteInput.setAttribute('aria-controls', paletteList.id);
+    const paletteHint = el('div', 'ag-palette-foot'); paletteHint.setAttribute('aria-hidden', 'true');
+    [['↑↓', 'move'], ['Enter', 'open'], ['Esc', 'close']].forEach(([key, label]) => { const part = el('span'); part.append(el('kbd', '', key), ' ' + label); paletteHint.append(part); });
+    paletteBox.append(paletteInput, paletteList, paletteHint); paletteScrim.append(paletteBox); root.append(paletteScrim);
+    function paletteEntries() {
+      const entries = [], add = (section, label, hint, run, extra = {}) => entries.push({ section, label, hint, run, ...extra });
+      const modeWord = modeNow() === 'auto' ? 'Auto' : 'Ask';
+      add('Views & toggles', 'Toggle 2D / 3D', orbit.want === '3d' ? '3D' : '2D', () => orbitToggle(), { keys: 'd' });
+      add('Views & toggles', 'Toggle Active Spotlight (F)', spotlight ? 'on' : 'off', () => toggleSpotlight(), { keys: 'f' });
+      add('Views & toggles', 'Open Live Stream', '', () => select('stream', '', runDetails), { keys: 'stream feed' });
+      add('Views & toggles', 'Open Usage & Telemetry', cost(snapshot?.totals?.cost), () => select('telemetry', '', telemetryButton), { keys: 'usage cost spend' });
+      add('Views & toggles', 'Toggle Blocker Lens (!)', attentionAgents().size ? '! ' + attentionAgents().size : 'nothing blocked', () => { if (attentionAgents().size) setLens(!blockerLens); else noteInStatus('Nothing needs attention'); }, { keys: 'attention blocked' });
+      add('Views & toggles', 'Switch Auto / Ask Mode', modeWord, () => { if (modeAction) pickMode(modeNow() === 'auto' ? 'ask' : 'auto'); else noteInStatus('The mode cannot be changed here'); }, { keys: 'mode execution' });
+      add('Views & toggles', 'Copy ASCII Live Graph', '', () => copyAscii(), { keys: 'copy text graph' });
+      add('Views & toggles', 'Fit View', '', () => { glideStop(); setSpotlight(false, false); reseat(); visibleAgents.forEach(agent => positionNode(agent.name)); updateEdges(); fitView(true); }, { keys: 'fit zoom reset' });
+      add('Views & toggles', 'Open Run details', '', () => select('run', '', runDetails), { keys: 'run' });
+      visibleAgents.forEach(agent => add('Agents', agent.name, (agent.busy > 0 ? '● ' : '○ ') + (shortModelLabel(modelOfAgent(agent)).split(' · ')[0] || ''), () => focusAgent(agent.name), { dot: agent.busy > 0 ? 'busy' : 'idle', rank: agent.busy > 0 ? 0 : 1 }));
+      (snapshot?.graph?.nodes || []).slice(0, LIST_LIMIT).forEach(step => add('Task steps', step.id + ' ' + cut(step.goal || '', 60), (blocksOf(step) ? 'blocks ' + blocksOf(step) : state(step.status)), () => focusStep(step.id), { glyph: stepMark(step), rank: troubled(step) ? 0 : step.status === 'running' ? 1 : 2, keys: (nodeOwners.get(step.id) || step.agent || '') + ' ' + step.status }));
+      const setup = setupOf();
+      if (setup && Array.isArray(setup.presets)) setup.presets.filter(name => typeof name === 'string' && name).slice(0, 30).forEach(name => add('Presets & skills', 'Preset ' + name, name === setup.preset ? 'active' : '', () => { select('run', '', runDetails); if (name !== setup.preset && setupAction) { presetPick = name; forceDetail(); } detailScroll.querySelector('[data-run-section="preset"]')?.scrollIntoView({ block: 'start' }); }, { keys: 'switch' }));
+      (Array.isArray(snapshot?.skills) ? snapshot.skills : []).slice(0, LIST_LIMIT).forEach(skill => { if (skill && typeof skill.name === 'string') add('Presets & skills', 'Skill ' + skill.name, skillfileAction ? '' : 'read only', () => { if (skillfileAction) openSkill(skill.name, '', runDetails); else select('run', '', runDetails); }, { keys: cut(skill.description, 80) }); });
+      return entries;
+    }
+    // Every word of the query must be inside the entry's words (anywhere), else its letters must follow in order; sooner and tighter is better.
+    function paletteScore(entry, query) {
+      if (!query) return entry.section === 'Views & toggles' ? 40 : entry.section === 'Agents' ? 30 - (entry.rank || 0) : entry.section === 'Task steps' ? 20 - (entry.rank || 0) * 3 : 5;
+      const label = entry.label.toLowerCase(), haystack = (entry.label + ' ' + (entry.keys || '') + ' ' + entry.section + ' ' + entry.hint).toLowerCase();
+      let score = 0;
+      for (const word of query.split(/\s+/).filter(Boolean)) {
+        const at = label.indexOf(word), anywhere = haystack.indexOf(word);
+        if (at === 0) score += 100; else if (at > 0 && /[\s\-_/.:]/.test(label[at - 1])) score += 80; else if (at > 0) score += 60 - Math.min(30, at); else if (anywhere >= 0) score += 30 - Math.min(20, anywhere / 4);
+        else { let k = 0; for (const ch of label) if (ch === word[k]) k++; if (k === word.length && word.length > 1) score += 8; else return -1; }
+      }
+      return score + (entry.section === 'Views & toggles' ? 4 : 0) - (entry.rank || 0);
+    }
+    function paletteFilter() {
+      const query = palette.query.trim().toLowerCase();
+      const scored = palette.items.map((entry, at) => ({ entry, at, score: paletteScore(entry, query) })).filter(row => row.score >= 0);
+      scored.sort((a, b) => b.score - a.score || a.at - b.at);
+      const limit = query ? 40 : 30, out = []; const per = new Map();
+      for (const row of scored) { const used = per.get(row.entry.section) || 0; if (!query && used >= (row.entry.section === 'Views & toggles' ? 9 : row.entry.section === 'Agents' ? 8 : 5)) continue; per.set(row.entry.section, used + 1); out.push(row.entry); if (out.length >= limit) break; }
+      return out;
+    }
+    function paletteDraw() {
+      palette.shown = paletteFilter(); palette.at = clamp(palette.at, 0, Math.max(0, palette.shown.length - 1));
+      paletteList.replaceChildren();
+      let section = '';
+      palette.shown.forEach((entry, i) => {
+        if (entry.section !== section) { section = entry.section; const head = el('li', 'ag-palette-head', section); head.setAttribute('role', 'presentation'); paletteList.append(head); }
+        const item = el('li', 'ag-palette-item'); item.id = paletteList.id + '-' + i; item.setAttribute('role', 'option'); item.dataset.paletteIndex = String(i); item.setAttribute('aria-selected', String(i === palette.at));
+        if (entry.dot) { const dot = el('span', 'ag-palette-dot'); dot.dataset.dot = entry.dot; dot.setAttribute('aria-hidden', 'true'); item.append(dot); }
+        if (entry.glyph) { const glyph = el('span', 'ag-palette-glyph', entry.glyph); glyph.setAttribute('aria-hidden', 'true'); item.append(glyph); }
+        item.append(el('span', 'ag-palette-label', entry.label), el('span', 'ag-palette-meta', entry.hint));
+        paletteList.append(item);
+      });
+      if (!palette.shown.length) { const none = el('li', 'ag-palette-none', 'Nothing matches'); none.setAttribute('role', 'presentation'); paletteList.append(none); }
+      paletteMark();
+    }
+    function paletteMark() {
+      paletteList.querySelectorAll('.ag-palette-item').forEach(item => item.setAttribute('aria-selected', String(Number(item.dataset.paletteIndex) === palette.at)));
+      const current = paletteList.querySelector('.ag-palette-item[aria-selected="true"]');
+      if (current) { paletteInput.setAttribute('aria-activedescendant', current.id); current.scrollIntoView({ block: 'nearest' }); } else paletteInput.removeAttribute('aria-activedescendant');
+    }
+    function paletteOpen() {
+      if (palette.open || !snapshot) return;
+      palette.open = true; palette.back = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+      palette.items = paletteEntries(); palette.query = ''; palette.at = 0; paletteInput.value = '';
+      paletteScrim.hidden = false; root.dataset.palette = 'open'; paletteDraw(); paletteInput.focus({ preventScroll: true });
+    }
+    function paletteClose(restore = true) {
+      if (!palette.open) return;
+      palette.open = false; paletteScrim.hidden = true; delete root.dataset.palette;
+      const back = palette.back; palette.back = null;
+      if (restore) (back && back.isConnected ? back : viewport).focus({ preventScroll: true });
+    }
+    function paletteRun(at = palette.at) {
+      const entry = palette.shown[at]; if (!entry) return;
+      paletteClose(true);
+      try { entry.run(); } catch (error) { noteInStatus(oneLine(error?.message, 80) || 'That did not work'); }
+    }
+    listen(paletteInput, 'input', () => { palette.query = paletteInput.value; palette.at = 0; paletteDraw(); });
+    listen(paletteScrim, 'keydown', event => {
+      if (!palette.open) return;
+      const key = event.key;
+      if (key === 'Escape') { event.preventDefault(); event.stopPropagation(); paletteClose(true); return; }
+      if (key === 'ArrowDown' || key === 'ArrowUp') { event.preventDefault(); event.stopPropagation(); const n = palette.shown.length; if (n) { palette.at = (palette.at + (key === 'ArrowDown' ? 1 : -1) + n) % n; paletteMark(); } return; }
+      if (key === 'Home' || key === 'End') { if (palette.shown.length && event.target !== paletteInput) { event.preventDefault(); palette.at = key === 'Home' ? 0 : palette.shown.length - 1; paletteMark(); } return; }
+      if (key === 'Enter' && !event.isComposing) { event.preventDefault(); event.stopPropagation(); paletteRun(); return; }
+      if (key === 'Tab') { event.preventDefault(); paletteInput.focus({ preventScroll: true }); return; }
+      event.stopPropagation();
+    });
+    listen(paletteList, 'click', event => { const item = event.target.closest('.ag-palette-item'); if (item) paletteRun(Number(item.dataset.paletteIndex)); });
+    listen(paletteList, 'pointermove', event => { const item = event.target.closest('.ag-palette-item'); if (item && Number(item.dataset.paletteIndex) !== palette.at) { palette.at = Number(item.dataset.paletteIndex); paletteMark(); } });
+    listen(paletteScrim, 'pointerdown', event => { if (event.target === paletteScrim) { event.preventDefault(); paletteClose(true); } });
+    listen(paletteScrim, 'focusin', event => { if (palette.open && !paletteBox.contains(event.target)) paletteInput.focus({ preventScroll: true }); });
+    cleanups.push(() => { palette.open = false; });
+    // Ctrl or Cmd+K, from anywhere inside the view (and on a page of its own, from anywhere on it).
+    const paletteKey = event => (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (event.key === 'k' || event.key === 'K');
+    listen(root, 'keydown', event => {
+      if (!alive || !snapshot || !paletteKey(event) || event.defaultPrevented) return;
+      event.preventDefault(); event.stopPropagation();
+      if (palette.open) paletteClose(true); else paletteOpen();
+    });
+    if (options.autofocus === true) listen(document, 'keydown', event => {
+      if (!alive || !snapshot || !paletteKey(event) || event.defaultPrevented || root.contains(event.target)) return;
+      event.preventDefault(); paletteOpen();
+    });
+
+    // One listener for the pack's controls inside the details.
+    listen(detailScroll, 'click', event => {
+      const filter = event.target.closest('[data-stream-filter]');
+      if (filter) { streamFilter = filter.dataset.streamFilter; forceDetail(); packFocus('[data-stream-filter="' + streamFilter + '"]'); return; }
+      const feedAgent = event.target.closest('[data-stream-agent]');
+      if (feedAgent) { focusAgent(feedAgent.dataset.streamAgent); return; }
+      const feedNode = event.target.closest('[data-stream-node]');
+      if (feedNode) { if (!focusStep(feedNode.dataset.streamNode)) select('run', '', runDetails); return; }
+      const mode = event.target.closest('[data-steps-mode]');
+      if (mode) { stepsMode = mode.dataset.stepsMode; openFolds.add('steps'); forceDetail(); packFocus('[data-steps-mode="' + stepsMode + '"]'); return; }
+      const lane = event.target.closest('[data-tl-step]');
+      if (lane) {
+        const id = lane.dataset.tlStep; highlightedStep = id; openSteps.add(id); openFolds.add('steps'); forceDetail();
+        packFocus('[data-tl-step="' + CSS.escape(id) + '"]'); detailScroll.querySelector('.ag-tl-detail')?.scrollIntoView({ block: 'nearest' }); return;
+      }
+      const ask = event.target.closest('[data-ask-side]');
+      if (ask) { const [kind, ...rest] = ask.dataset.askSide.split(':'); askSide(kind, rest.join(':'), ask); return; }
+      if (event.target.closest('[data-copy-ascii]')) { copyAscii(); return; }
+      if (event.target.closest('[data-open-stream]')) { select('stream', '', runDetails); return; }
+    });
+    // ==== end Desktop UI Pack v3 ================================================================================================
     function keysClose(refocus) {
       if (keysSheet.hidden) return;
       keysSheet.hidden = true;
@@ -9943,6 +10572,7 @@
       if (!alive || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !snapshot) return;
       if (event.target.closest?.('textarea, input, select, [contenteditable="true"]')) return;
       if (event.key === '?') { event.preventDefault(); if (keysSheet.hidden) keysOpen(); else keysClose(true); return; }
+      if (event.key === 'f' || event.key === 'F') { event.preventDefault(); toggleSpotlight(); return; }
       if (event.key === '!') { if (nextAttention(1)) event.preventDefault(); return; }
       if ((event.key === '[' || event.key === ']') && stepAgent(event.key === ']' ? 1 : -1)) event.preventDefault();
     });
@@ -10249,7 +10879,6 @@
       if (event.target !== viewport) return;
       if (event.key === '+' || event.key === '=') zoomAt(camera.scale * 1.2);
       else if (event.key === '-') zoomAt(camera.scale / 1.2);
-      else if (event.key.toLowerCase() === 'f') fitView(true);
       else if (event.key === 'ArrowLeft') camera.x += 45;
       else if (event.key === 'ArrowRight') camera.x -= 45;
       else if (event.key === 'ArrowUp') camera.y += 45;
@@ -10402,6 +11031,7 @@
       if (trail.some(name => !shownAgents.has(name))) dropTrail();
       const graph = data.graph;
       telemetryButton.hidden = false;
+      toastScan();
       runDetails.dataset.notices = String(data.warnings.length + (graph ? graph.problems.length : 0) > 0 || !!data.learning?.due);
       renderActivity(); updatePlus(); updateMcp();
       orbitRuns();
@@ -10554,6 +11184,7 @@
     function reset() {
       if (!alive) return Promise.resolve();
       generation++; pending = null; snapshot = null; stopLayout(); lastFreshAt = 0; pollMisses = 0; paintFresh(); setLens(false); keysClose(false);
+      paletteClose(false); glideStop(); toasts.slice().forEach(toastDrop); toastMem = null; spotlight = false; spotSaved = null; paintSpotlight(); root.dataset.agSpotlight = 'false';
       if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
       resizeFrame = null;
       pointers.forEach((_, id) => { if (viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id); });
@@ -10584,7 +11215,7 @@
     // The age on the pill moves between polls; checked each second (not while the page is hidden, when nothing polls).
     const freshTimer = setInterval(() => { if (!document.hidden) paintFresh(); }, 1000);
     refresh();
-    return { refresh, reset, destroy() {
+    return { refresh, reset, asciiGraph, spotlight: setSpotlight, openPalette: paletteOpen, destroy() {
       if (!alive) return;
       alive = false; generation++; stopLayout(); if (resizeFrame !== null) cancelAnimationFrame(resizeFrame); clearInterval(timer); clearInterval(freshTimer); timers.forEach(clearTimeout); timers.clear(); ceilings.forEach(id => clock.clearTimeout(id)); ceilings.clear(); resize.disconnect(); schemeObserver.disconnect(); cleanups.forEach(fn => fn());
       pointers.forEach((_, id) => { if (viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id); });
