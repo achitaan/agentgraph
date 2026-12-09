@@ -957,3 +957,48 @@ class HarvestAndLoopHealthTests(unittest.TestCase):
         stuck = [{"state": "stuck", "round": 4, "updated": 30.0}]
         health = snapshot_json.loop_health(None, stuck, [], 50.0)
         self.assertEqual((health["state"], health["stalled_loops"], health["max_round"], health["age_seconds"]), ("stalled", 1, 4, 20))
+
+
+class CacheTotalsTests(unittest.TestCase):
+    def database(self, root, columns=True):
+        import sqlite3
+        from contextlib import closing
+        path = Path(root) / "opencode.db"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE session_v2 (id TEXT, tokens_cache_read INTEGER, tokens_cache_write INTEGER)" if columns
+                       else "CREATE TABLE session_v2 (id TEXT)")
+            for name, read, write in (("a", 100, 10), ("b", 50, 5), ("other", 9000, 900)):
+                db.execute("INSERT INTO session_v2 VALUES (?, ?, ?)" if columns else "INSERT INTO session_v2 (id) VALUES (?)",
+                           (name, read, write) if columns else (name,))
+            db.commit()
+        return path
+
+    def sessions(self, *ids):
+        return [Session(name, None, "explorer", "t", "m", "", False, 1.0, 2.0) for name in ids]
+
+    def test_cache_read_and_write_are_summed_over_the_listed_sessions_only(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            path = self.database(t)
+            self.assertEqual(snapshot_json.cache_totals(self.sessions("a", "b", "missing"), path), {"cache_read": 150, "cache_write": 15})
+            self.assertEqual(snapshot_json.cache_totals([], path), None)
+            self.assertIsNone(snapshot_json.cache_totals(self.sessions("a"), Path(t) / "nope.db"))
+
+    def test_a_database_without_the_columns_leaves_the_totals_alone(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            self.assertIsNone(snapshot_json.cache_totals(self.sessions("a"), self.database(t, columns=False)))
+
+    def test_the_live_document_totals_carry_the_cache_figures(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            path = self.database(t)
+            snap = Snapshot(1000.0, root=self.sessions("a")[0], sessions=self.sessions("b"))
+            real = snapshot_json.cache_totals
+            with patch.object(snapshot_json, "cache_totals", side_effect=lambda sessions, db_path=None: real(sessions, path)), \
+                    patch.object(snapshot_json, "learning_document", return_value=None), \
+                    patch.object(snapshot_json, "load_structure", return_value=None):
+                totals = snapshot_json.live_document(snap, "live")["totals"]
+            self.assertEqual((totals["cache_read"], totals["cache_write"]), (150, 15))
+            plain = snapshot_json.snapshot_document(snap, "live")["totals"]
+            self.assertNotIn("cache_read", plain)  # the plain document keeps its exact keys

@@ -311,6 +311,16 @@ class SessionTests(Scratch):
         code, out, _ = self.main("--no-cost", "--sessions", str(self.home))
         self.assertIn("SESSION ANOMALIES (1)", out)
 
+    def test_two_homes_below_the_threshold_do_not_add_up_to_due(self):
+        first, second = self.tmp / "memory-a", self.tmp / "memory-b"
+        self.plant(first, count=2)
+        self.plant(second, count=2)
+        items = evidence.session_anomalies([first, second])
+        self.assertEqual([(item["key"], item["count"], item["due"]) for item in items], [("session:tool_errors", 2, False)])
+        self.plant(second, count=3)  # due in one home: due overall, still not summed
+        items = evidence.session_anomalies([first, second])
+        self.assertEqual([(item["count"], item["due"]) for item in items], [(3, True)])
+
     def test_session_anomalies_become_rule_cases_with_to_cases(self):
         self.plant()
         code, out, err = self.main("--to-cases", "--no-cost", "--only", "session", "--home", str(self.home))

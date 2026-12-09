@@ -749,6 +749,48 @@ class SignalTests(unittest.TestCase):
         self.assertIn("nothing due", text)
 
 
+class BudgetAndRetentionTests(Base):
+    def test_a_run_cut_short_keeps_what_it_read_and_the_next_run_goes_on(self):
+        from unittest.mock import patch
+        for n in range(6):
+            self.db.session(f"s{n}", updated=NOW - (6 - n) * 3600)
+        ticks = iter(range(1_000_000))
+        with patch.object(harvest.time, "monotonic", side_effect=lambda: float(next(ticks))):
+            first = self.run_harvest(time_budget=3)
+        self.assertTrue(first["partial"])
+        kept = set(self.rows())
+        self.assertTrue(0 < len(kept) < 6, kept)
+        self.assertEqual(kept, {f"s{n}" for n in range(len(kept))})  # oldest first, so the watermark advances
+        beat = self.beat()
+        self.assertTrue(beat["partial"] and beat["db_ok"] and beat["last_harvest"] == NOW)
+        self.assertEqual(beat["added"], len(kept))
+        # the cut-short run's own time does not hide the sessions it never reached
+        second = self.run_harvest(now=NOW + 60)
+        self.assertFalse(second["partial"])
+        self.assertEqual(set(self.rows()), {f"s{n}" for n in range(6)})
+        self.assertFalse(self.beat()["partial"])
+
+    def test_a_cut_short_first_run_with_nothing_read_still_backfills_next_time(self):
+        from unittest.mock import patch
+        self.db.session("s0", updated=NOW - 3600)
+        ticks = iter(range(1_000_000))
+        with patch.object(harvest.time, "monotonic", side_effect=lambda: float(next(ticks))):
+            self.assertTrue(self.run_harvest(time_budget=0.5)["partial"])
+        self.assertEqual(self.rows(), {})
+        self.run_harvest(now=NOW + 60)
+        self.assertEqual(set(self.rows()), {"s0"})
+
+    def test_rows_older_than_the_retention_are_pruned_and_baseline_rows_kept(self):
+        self.home.mkdir()
+        old = {"session_id": "ancient", "updated": NOW - (harvest.RETENTION_DAYS + 5) * DAY}
+        baseline = {"session_id": "baseline", "updated": NOW - 20 * DAY}
+        (self.home / harvest.SESSIONS_FILE).write_text("".join(json.dumps(r) + "\n" for r in (old, baseline)))
+        self.db.session("new", updated=NOW - 3600)
+        self.run_harvest()
+        self.assertEqual(set(self.rows()), {"baseline", "new"})
+        self.assertEqual(harvest.RETENTION_DAYS, 90)
+
+
 class CommandTests(Base):
     def main(self, *args):
         out = io.StringIO()
@@ -790,6 +832,20 @@ class CommandTests(Base):
             import contextlib
             with contextlib.redirect_stderr(io.StringIO()):
                 harvest.main(["--home", str(self.home), "--backfill-days", "0"])
+
+    def test_time_budget_option_is_passed_on_and_must_be_positive(self):
+        import contextlib
+        from unittest.mock import patch
+        with patch.object(harvest, "harvest", return_value={"db_ok": True, "homes": {}, "last_error": None}) as run:
+            self.assertEqual(self.main("--home", str(self.home), "--quiet")[0], 0)
+            self.assertEqual(run.call_args.kwargs["time_budget"], harvest.TIME_BUDGET)
+            self.assertEqual(self.main("--home", str(self.home), "--quiet", "--time-budget", "7.5")[0], 0)
+            self.assertEqual(run.call_args.kwargs["time_budget"], 7.5)
+            for bad in ("0", "-3", "nan", "inf"):
+                with self.subTest(bad=bad), self.assertRaises(SystemExit) as stop, \
+                        contextlib.redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                    harvest.main(["--home", str(self.home), "--time-budget", bad])
+                self.assertEqual(stop.exception.code, 2)
 
     def test_launcher_routes_harvest(self):
         from agentgraph import cli

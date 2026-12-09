@@ -38,6 +38,7 @@ SESSIONS_FILE = "sessions.jsonl"
 HEARTBEAT_FILE = "harvest-heartbeat.json"
 LOCK_FILE = ".harvest.lock"
 WINDOW_DAYS = 14
+RETENTION_DAYS = 90      # rows older than this are dropped when the file is rewritten (the file stays under READ_LIMIT)
 IDLE_SETTLE_SECONDS = 300
 WATERMARK_SLACK = 60
 PRESET_HOMES = {"fast": "memory-fast", "normal": "memory-normal", "ultra-fast": "memory-o2"}
@@ -480,7 +481,8 @@ def _watermark(rows: list[dict], beat: dict, now: float, backfill_days: float) -
     marks = []
     if rows:
         marks.append(max(row["updated"] for row in rows) - WATERMARK_SLACK)
-    if _number(beat.get("last_harvest")):
+    if _number(beat.get("last_harvest")) and not beat.get("partial"):
+        # (after a run cut short by its time budget the rows alone say how far it got)
         # a session still open at the last run settles later with an older time; look back past the settle wait
         marks.append(min(beat["last_harvest"], now) - IDLE_SETTLE_SECONDS - WATERMARK_SLACK)
     if not marks:
@@ -488,11 +490,11 @@ def _watermark(rows: list[dict], beat: dict, now: float, backfill_days: float) -
     return max(min(marks), floor)
 
 
-def _beat(prev: dict, now: float, plugin_tick: bool, counts: dict, total: int) -> dict:
+def _beat(prev: dict, now: float, plugin_tick: bool, counts: dict, total: int, partial: bool = False) -> dict:
     tick = prev.get("last_plugin_tick") if _number(prev.get("last_plugin_tick")) else None
     return {"last_harvest": now, "last_plugin_tick": now if plugin_tick else tick, "last_error": None,
             "scanned": counts["scanned"], "added": counts["added"], "updated": counts["updated"],
-            "skipped_errors": counts["skipped_errors"], "total_sessions": total, "db_ok": True}
+            "skipped_errors": counts["skipped_errors"], "total_sessions": total, "db_ok": True, "partial": partial}
 
 
 _ABS_PATH = re.compile(r"(?<![\w.~])(?:[A-Za-z]:)?[\\/](?:[^\s'\":,;)\\/]+[\\/])*[^\s'\":,;)\\/]*")
@@ -513,7 +515,7 @@ def _safe_error(exc: BaseException, *paths: Path | None) -> str:
 
 def _error_beat(prev: dict, error: str, total: int) -> dict:
     keep = {key: prev.get(key) if _number(prev.get(key)) else None for key in ("last_harvest", "last_plugin_tick")}
-    return {**keep, "last_error": error[:200], "scanned": 0, "added": 0, "updated": 0, "skipped_errors": 0,
+    return {**keep, "partial": bool(prev.get("partial")), "last_error": error[:200], "scanned": 0, "added": 0, "updated": 0, "skipped_errors": 0,
             "total_sessions": total, "db_ok": False}
 
 
@@ -549,7 +551,7 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
     existing = {home: load_sessions(home) for home in targets}
     beats = {home: _read_json(home / HEARTBEAT_FILE) for home in targets}
     marks = {home: _watermark(existing[home], beats[home], now, backfill_days) for home in targets}
-    since = min(marks.values())
+    since = max(min(marks.values()), now - RETENTION_DAYS * DAY)  # older rows would be pruned at once
 
     found: dict[Path, list[dict]] = {home: [] for home in targets}
     counts = {home: {"scanned": 0, "added": 0, "updated": 0, "skipped_errors": 0} for home in targets}
@@ -626,6 +628,9 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
                     if old is None or record["updated"] > old["updated"]:
                         rows[record["session_id"]] = record
                         changed = True
+                for sid in [sid for sid, row in rows.items() if row["updated"] < now - RETENTION_DAYS * DAY]:
+                    del rows[sid]
+                    changed = True
                 graph = _graph_ids(home) | extra_ids
                 for sid, row in rows.items():
                     tagged = sid in graph
@@ -634,7 +639,8 @@ def harvest(home_override: Path | None = None, *, db_path: Path | None = None, n
                         changed = True
                 if changed:
                     _write_rows(home, list(rows.values()))
-                _write_heartbeat(home, _beat(_read_json(home / HEARTBEAT_FILE), now, plugin_tick, counts[home], len(rows)))
+                _write_heartbeat(home, _beat(_read_json(home / HEARTBEAT_FILE), now, plugin_tick, counts[home], len(rows),
+                                                result["partial"]))
             result["homes"][names[home]] = {**counts[home], "total_sessions": len(rows)}
         except (OSError, ValueError) as exc:
             error = _safe_error(exc, home)
@@ -962,10 +968,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--quiet", action="store_true", help="print nothing after a harvest")
     parser.add_argument("--backfill-days", type=float, default=WINDOW_DAYS, help="days read on the first run")
+    parser.add_argument("--time-budget", type=float, default=TIME_BUDGET, metavar="SECONDS",
+                        help=f"seconds of database reading per run (default {TIME_BUDGET:g}); a longer backfill continues next run")
     parser.add_argument("--plugin-tick", action="store_true", help="mark this run as the plugin's")
     args = parser.parse_args(argv)
     if args.backfill_days <= 0 or not math.isfinite(args.backfill_days):
         parser.error("--backfill-days must be a positive number")
+    if args.time_budget <= 0 or not math.isfinite(args.time_budget):
+        parser.error("--time-budget must be a positive number")
     home = args.home
     if home is None and os.environ.get("AGENTGRAPH_HOME"):
         home = Path(os.environ["AGENTGRAPH_HOME"])
@@ -973,7 +983,8 @@ def main(argv: list[str] | None = None) -> int:
         report = status_report(home)
         print(json.dumps(report, allow_nan=False) if args.json else format_status(report))
         return 0
-    result = harvest(home, db_path=args.db, backfill_days=args.backfill_days, plugin_tick=args.plugin_tick)
+    result = harvest(home, db_path=args.db, backfill_days=args.backfill_days, plugin_tick=args.plugin_tick,
+                     time_budget=args.time_budget)
     if args.json:
         print(json.dumps(result, allow_nan=False))
     elif not args.quiet:

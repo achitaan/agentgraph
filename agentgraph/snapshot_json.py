@@ -836,6 +836,32 @@ def skills_document(config_dir: Path | None = None, *, skills_dir: Path | None =
     return found
 
 
+def cache_totals(sessions: list[Session], db_path=None) -> dict[str, int] | None:
+    """`{"cache_read", "cache_write"}` tokens summed over the given sessions, from the database's session columns
+    (read-only, ids in chunks); None when the database or the columns are not there."""
+    from . import sources
+    ids = [item.id for item in sessions if item.id]
+    path = db_path if db_path is not None else sources.DB_PATH
+    if not ids or not Path(path).is_file():
+        return None
+    try:
+        from contextlib import closing
+        with closing(sources._connect(path)) as conn:
+            present = {row[1] for row in conn.execute("PRAGMA table_info(session_v2)")}
+            if not {"tokens_cache_read", "tokens_cache_write"} <= present:
+                return None
+            read = write = 0
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                got = conn.execute(f"SELECT coalesce(sum(tokens_cache_read), 0), coalesce(sum(tokens_cache_write), 0) "
+                                   f"FROM session_v2 WHERE id IN ({marks})", chunk).fetchone()
+                read, write = read + int(got[0] or 0), write + int(got[1] or 0)
+            return {"cache_read": read, "cache_write": write}
+    except Exception:  # noqa: BLE001  the totals just stay without cache figures
+        return None
+
+
 def live_document(snapshot: Snapshot, source: str, task: str | None = None, *, session: str | None = None,
                   detail: bool = True) -> dict:
     """The snapshot document plus `learning` for a live source. `detail` False leaves every agent's activity
@@ -849,6 +875,9 @@ def live_document(snapshot: Snapshot, source: str, task: str | None = None, *, s
     if source == "live":
         from . import mcpview, roster, skillfiles, skillset  # each imports this module
         document["learning"] = _json_safe(learning_document())
+        cache = cache_totals(([snapshot.root] if snapshot.root is not None else []) + snapshot.sessions)
+        if cache is not None:
+            document["totals"].update(cache)  # the Usage view's Cache read and Cache write
         from . import flowrun  # flowrun imports this module
         from .sources import DB_PATH
         flowrun.annotate(document, structure_dir=None, ledger=ledger_home(),

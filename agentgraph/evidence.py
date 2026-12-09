@@ -282,8 +282,8 @@ SESSION_TEXT = {
 
 
 def session_anomalies(homes: list[Path], now: float | None = None) -> list[dict]:
-    """The harvested-session triggers of the given homes with a non-zero count, summed over the homes, due ones and the
-    biggest first. Plain agent and tool names and counts only."""
+    """The harvested-session triggers of the given homes with a non-zero count, due ones and the biggest first. Each
+    home is judged on its own (a trigger is due when it is due in any home; counts are the biggest home's, never summed). Plain agent and tool names and counts only."""
     merged: dict[str, dict] = {}
     for home in homes:
         triggers = harvest.status_report(Path(home), now).get("triggers") or {}
@@ -295,17 +295,14 @@ def session_anomalies(homes: list[Path], now: float | None = None) -> list[dict]
                 continue
             item = merged.setdefault(name, {"key": f"session:{name}", "trigger": name, "text": SESSION_TEXT[name], "count": 0,
                                             "threshold": trigger.get("threshold"), "over_solo": 0, "unverified_impl": 0,
-                                            "top_agent": None, "top_tool": None, "_best": -1})
-            item["count"] += count
-            item["over_solo"] += trigger.get("over_solo", 0)
-            item["unverified_impl"] += trigger.get("unverified_impl", 0)
-            if count > item["_best"]:
-                item["_best"] = count
+                                            "top_agent": None, "top_tool": None, "due": False})
+            item["due"] = item["due"] or bool(trigger.get("due"))
+            item["over_solo"] = max(item["over_solo"], trigger.get("over_solo", 0))
+            item["unverified_impl"] = max(item["unverified_impl"], trigger.get("unverified_impl", 0))
+            if count > item["count"]:
+                item["count"] = count
                 item["top_agent"] = trigger.get("top_agent")
                 item["top_tool"] = trigger.get("top_tool")
-    for item in merged.values():
-        item.pop("_best")
-        item["due"] = item["count"] >= (item["threshold"] or 1)
     return sorted(merged.values(), key=lambda item: (not item["due"], -item["count"], item["key"]))
 
 
