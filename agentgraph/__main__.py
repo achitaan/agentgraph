@@ -13,6 +13,12 @@ restores the terminal and stops; SIGCONT takes the screen back and repaints.
 When stdin is not a terminal, or stops working, no keys are read and the view
 keeps refreshing.
 
+Colour is truecolor when COLORTERM says so, else 256 or 16 colours; NO_COLOR or
+--no-color gives plain ASCII. Live data also feeds an optional telemetry envelope
+(data age, loop health, harvest heartbeat, hosts and the 14-day series): the
+heartbeat is polled cheaply at each data read, the 14-day rollup at most every
+ROLLUP_SECONDS and only when sessions.jsonl changed.
+
 --once into a pipe whose reader leaves early (`| head`) stops quietly with
 status 141 (128 + SIGPIPE, what a standard tool killed by SIGPIPE reports).
 Error messages, on stderr and in the fallback frame, are reduced to printable
@@ -34,8 +40,8 @@ from pathlib import Path
 
 from . import winconsole
 from .demo import demo_snapshot
-from .view import render, render_html
-from .viewstate import KEY_HELP, PANELS, ViewState, clamp, decode_keys, handle_key
+from .view import STALE_AFTER, color_depth, render, render_html
+from .viewstate import FOOTER_HINT, KEY_HELP, PANELS, ViewState, clamp, decode_keys, handle_key
 
 try:  # terminal control is POSIX; the view still works without it
     import termios
@@ -52,6 +58,7 @@ LATEST_TIME = 4102444800   # 2100-01-01: later --at values are refused
 QUIT_KEYS = ("q", "Q", "ctrl-c")
 COMPLAINT_LIMIT = 500      # longest stderr line when stderr is not a terminal
 PIPE_CLOSED_STATUS = 128 + getattr(signal, "SIGPIPE", 13)  # 141, as for a tool killed by SIGPIPE
+ROLLUP_SECONDS = 30.0      # the 14-day harvest rollup and hosts are refreshed at most this often
 
 ENTER_SCREEN = "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J"  # alternate screen, hidden cursor, cleared
 LEAVE_SCREEN = "\x1b[0m\x1b[?25h\x1b[?1049l"        # plain style, cursor shown, main screen
@@ -132,7 +139,7 @@ def _arguments(argv=None):
     parser.add_argument("--interval", type=float, default=1.0,
                         help="seconds between data reads in live mode (default 1.0)")
     parser.add_argument("--no-color", action="store_true",
-                        help="plain ASCII output without colour")
+                        help="plain ASCII output without colour (also when NO_COLOR is set)")
     parser.add_argument("--at", type=_unix_time, metavar="UNIX_TIME",
                         help="draw as if the clock read this time, for reproducible frames")
     return parser.parse_args(argv)
@@ -170,6 +177,170 @@ def _size(args):
 
 def _initial_state(args) -> ViewState:
     return ViewState(focus=args.focus, scroll=args.scroll)
+
+
+def _wants_color(args, environ=None) -> bool:
+    """Colour unless --no-color is given or NO_COLOR is set to anything non-empty (no-color.org)."""
+    environ = os.environ if environ is None else environ
+    return not args.no_color and not environ.get("NO_COLOR")
+
+
+def _ascii_output(color: bool, encoding) -> bool:
+    """Sparklines use the ASCII ramp for plain output and for a terminal that does not speak UTF-8."""
+    return not color or "utf" not in str(encoding or "").lower().replace("-", "")
+
+
+def _render_extras(telemetry, ascii: bool) -> dict:
+    """Keyword arguments for render: only the ones that differ from its defaults."""
+    extras = {}
+    if telemetry is not None:
+        extras["telemetry"] = telemetry
+    if ascii:
+        extras["ascii"] = True
+    return extras
+
+
+# --- telemetry: the optional envelope the view draws in the status strip and the usage panel ---------
+
+
+def _harvest_view(doc, beat) -> dict | None:
+    """The harvest part of the envelope: the newest heartbeat over the cached rollup. None when neither is known."""
+    doc = doc if isinstance(doc, dict) else {}
+    beat = beat if isinstance(beat, dict) else {}
+    if not doc and not beat:
+        return None
+    alive = beat.get("alive", doc.get("alive"))
+    error = beat.get("last_error", doc.get("last_error"))
+    last = beat.get("last_harvest", doc.get("last_harvest"))
+    if error:
+        state = "error"
+    elif alive:
+        state = "alive"
+    elif last is not None:
+        state = "stale"
+    else:
+        state = None  # never run: drawn as a dash
+    return {"state": state, "age_seconds": beat.get("age_seconds", doc.get("age_seconds")),
+            "source": beat.get("source", doc.get("source")), "last_error": error,
+            "hosts": doc.get("hosts"), "daily": doc.get("daily"), "triggers": doc.get("triggers"),
+            "due_reasons": doc.get("due_reasons"), "total_14d": doc.get("total_14d"), "today": doc.get("today")}
+
+
+def _loop_health(snap, now: float):
+    """snapshot_json.loop_health for the first graph of a snapshot, from its cheap parts; None when it cannot say."""
+    try:
+        from . import contract, snapshot_json
+        graph = next((g for g in snap.graphs or [] if g is not None), None)
+        sessions = [s for s in ([snap.root] if snap.root is not None else []) + list(snap.sessions or []) if s is not None]
+        doc = None
+        if graph is not None:
+            busy = {s.id for s in sessions if s.busy}
+            liveness = contract.graph_liveness(graph, snap.known)
+            counts = {kind: sum(state == kind for state, _ in liveness.values()) for kind in contract.LIVENESS}
+            doc = {"status": graph.status, "liveness": counts,
+                   "work_loops": contract.agent_work_loops(graph, busy_ids=busy),
+                   "loops": contract.agent_loops(graph, busy_ids=busy),
+                   "nodes": [{"stalled": n.stalled, "status": n.status} for n in graph.nodes],
+                   "events": [{"time": e.time} for e in graph.events[-200:]]}
+        return snapshot_json.loop_health(doc, [], sessions, now)
+    except Exception:  # noqa: BLE001 - loose data only means the strip shows a dash
+        return None
+
+
+class _Telemetry:
+    """Builds the envelope without slowing the 125 ms frame loop: the heartbeat (one small file) is read at each
+    data read, the 14-day rollup and hosts at most every ROLLUP_SECONDS and only when sessions.jsonl's
+    (mtime_ns, size) or the day changed. Data age counts from the last successful snapshot read, not the frame clock."""
+
+    def __init__(self, home=None, learning=None, heartbeat=None, clock=None, wall=None):
+        self._home = home          # the ledger home; looked up lazily when None
+        self._home_known = home is not None
+        self._learning = learning  # () -> learning_document() (tests pass a fake)
+        self._heartbeat = heartbeat
+        self._clock = clock or time.monotonic
+        self._wall = wall or time.time
+        self.rollup = None         # the cached harvest document
+        self.rollup_key = None     # (mtime_ns, size, day) of the read it came from
+        self.rollup_at = None      # monotonic time of the last check
+        self.rollup_reads = 0      # how many times the rollup was actually rebuilt
+        self.beat = None
+        self.loop = None
+        self.last_ok = None        # wall time of the last successful snapshot read
+        self.error = ""
+
+    def home(self):
+        if not self._home_known:
+            self._home_known = True
+            try:
+                from .snapshot_json import ledger_home
+                self._home = ledger_home()
+            except Exception:  # noqa: BLE001
+                self._home = None
+        return self._home
+
+    def _stat_key(self):
+        home = self.home()
+        if home is None:
+            return None
+        try:
+            from .harvest import SESSIONS_FILE
+            info = os.stat(Path(home) / SESSIONS_FILE)
+            return (info.st_mtime_ns, info.st_size, time.strftime("%Y-%m-%d", time.localtime(self._wall())))
+        except (OSError, ValueError, ImportError):
+            return None
+
+    def _refresh_rollup(self) -> None:
+        now = self._clock()
+        if self.rollup_at is not None and now - self.rollup_at < ROLLUP_SECONDS:
+            return
+        self.rollup_at = now
+        key = self._stat_key()
+        if key is None:
+            self.rollup, self.rollup_key = None, None
+            return
+        if key == self.rollup_key:
+            return
+        try:
+            if self._learning is not None:
+                doc = self._learning()
+            else:
+                from .snapshot_json import learning_document
+                doc = learning_document()
+            self.rollup = doc.get("harvest") if isinstance(doc, dict) else None
+        except Exception:  # noqa: BLE001
+            self.rollup = None
+        self.rollup_key = key
+        self.rollup_reads += 1
+
+    def _poll_heartbeat(self) -> None:
+        home = self.home()
+        if home is None:
+            self.beat = None
+            return
+        try:
+            if self._heartbeat is not None:
+                self.beat = self._heartbeat(home, self._wall())
+            else:
+                from .harvest import _heartbeat
+                self.beat = _heartbeat(Path(home), self._wall())
+        except Exception:  # noqa: BLE001
+            self.beat = None
+
+    def after_read(self, snap, ok: bool, note: str = "") -> None:
+        """Called once per data read (every --interval), never per frame."""
+        if ok:
+            self.last_ok = self._wall()
+        self.error = note
+        self._poll_heartbeat()
+        self._refresh_rollup()
+        self.loop = _loop_health(snap, self._wall()) if snap is not None else None
+
+    def envelope(self) -> dict:
+        """The envelope for one frame: cheap, no file is read here."""
+        age = None if self.last_ok is None else max(0.0, self._wall() - self.last_ok)
+        return {"stale_seconds": age, "stale": bool(self.error) or (age is not None and age > STALE_AFTER),
+                "read_error": self.error or None, "loop": self.loop,
+                "harvest": _harvest_view(self.rollup, self.beat)}
 
 
 def _plain_text(text, width: int) -> str:
@@ -221,7 +392,7 @@ def _silence_stdout() -> None:
 
 def _once(args) -> int:
     # Colour only for a terminal: a redirected frame is plain text unless asked otherwise.
-    color = not args.no_color and sys.stdout.isatty()
+    color = _wants_color(args) and sys.stdout.isatty()
     state = None
     if color and WINDOWS:  # coloured output needs ANSI switched on in the console, and put back after
         console = winconsole.load_console()
@@ -239,9 +410,15 @@ def _once_frame(args, color) -> int:
         if note:
             _complain(f"{note}; showing the demo")
         width, height = _size(args)
+        telemetry = None
+        if source == "live" and not note:
+            tel = _Telemetry()
+            tel.after_read(snap, True)
+            telemetry = tel.envelope()
+        ascii = _ascii_output(color, getattr(sys.stdout, "encoding", None))
         frame = render(_pinned(snap, args), width, height, source=source,
-                       state=_initial_state(args))
-        rows = frame.rows_ansi(color=color)
+                       state=_initial_state(args), **_render_extras(telemetry, ascii))
+        rows = frame.rows_ansi(color=color, depth=color_depth(os.environ)) if color else frame.rows_ansi(color=False)
     except Exception as exc:  # a broken frame is an error message, not a traceback
         _complain(f"could not draw the frame: {exc}")
         return 1
@@ -597,12 +774,15 @@ class _MessageFrame:
         return list(self.lines)
 
 
-def _safe_frame(view, width: int, height: int, source: str, hint: str, state, color: bool):
+def _safe_frame(view, width: int, height: int, source: str, hint: str, state, color: bool,
+                telemetry=None, ascii: bool = False, depth: str = "truecolor"):
     """Returns (frame, rows). A live frame must never take the screen down:
     on an error, show it on one line."""
     try:
-        frame = render(view, width, height, source=source, hint=hint, state=state)
-        return frame, frame.rows_ansi(color=color)
+        frame = render(view, width, height, source=source, hint=hint, state=state,
+                       **_render_extras(telemetry, ascii))
+        return frame, (frame.rows_ansi(color=True, depth=depth) if color and depth != "truecolor"
+                       else frame.rows_ansi(color=color))
     except Exception as exc:  # defensive; the frame still refreshes
         frame = _MessageFrame(width, height, f"agentgraph could not draw this frame: {exc}")
         return frame, frame.rows_ansi(color=color)
@@ -639,7 +819,10 @@ def _apply_keys(state: ViewState, keys, page: int):
 
 def _loop(args, term) -> int:
     interval = max(0.1, args.interval)
-    color = not args.no_color
+    color = _wants_color(args)
+    depth = color_depth(os.environ)
+    ascii = _ascii_output(color, getattr(term, "encoding", "utf-8"))
+    telemetry = None if args.demo else _Telemetry()
     state = _initial_state(args)
     snap, source, note = None, "demo", ""
     last_good = None
@@ -653,13 +836,17 @@ def _loop(args, term) -> int:
             snap, source, note = _load(args, last_good)
             if source == "live" and not note:
                 last_good = snap
+            if telemetry is not None and source == "live":
+                telemetry.after_read(snap, not note, note)
             next_read = started + interval
         dims = term.size()
         now = args.at if args.at is not None else time.time()
         view = dataclasses.replace(snap, now=now)  # the animation clock, not the data clock
         if note:
             view = dataclasses.replace(view, warnings=list(view.warnings) + [note])
-        frame, rows = _safe_frame(view, dims[0], dims[1], source, KEY_HELP, state, color)
+        envelope = telemetry.envelope() if telemetry is not None and source == "live" else None
+        frame, rows = _safe_frame(view, dims[0], dims[1], source, FOOTER_HINT, state, color,
+                                  envelope, ascii, depth)
         full = (term.take_repaint() or shown_rows is None or dims != shown_size
                 or len(rows) != len(shown_rows))
         parts = ["\x1b[H\x1b[2J"] if full else []
@@ -672,6 +859,9 @@ def _loop(args, term) -> int:
         last_line = getattr(frame, "last_line", None)
         if _is_int(last_line):
             state = clamp(state, last_line)
+        shown = getattr(frame, "scroll", None)
+        if state.jump and _is_int(shown) and shown != state.scroll:  # j/k after ! go on from where ! jumped
+            state = dataclasses.replace(state, scroll=shown)
         page = _page_size(frame, dims[1])
         # Wait for the next animation frame, but repaint at once after a key that
         # changed the state. The data is still read only once per interval.
