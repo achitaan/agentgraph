@@ -3,7 +3,7 @@
 A tiny OpenCode server plugin that keeps session harvesting running by itself. When a session settles, and once shortly after OpenCode starts, it runs
 
 ```
-agentgraph harvest --quiet --plugin-tick
+agentgraph harvest --quiet --plugin-tick --time-budget <seconds>
 ```
 
 in the background. It adds no model call and no cost, and it never blocks OpenCode.
@@ -27,7 +27,7 @@ in the background. It adds no model call and no cost, and it never blocks OpenCo
 
 ## Privacy
 
-The plugin reads only the **type** of each event, plus its status or finish field. It never reads, stores or passes on message text, tool output or file contents. The child gets no arguments except `harvest --quiet --plugin-tick` and the optional `--home` and `--db` paths below.
+The plugin reads only the **type** of each event, plus its status or finish field. It never reads, stores or passes on message text, tool output or file contents. The child gets no arguments except `harvest --quiet --plugin-tick --time-budget <seconds>` and the optional `--home` and `--db` paths below.
 
 ## Settings
 
