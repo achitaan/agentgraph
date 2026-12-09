@@ -143,9 +143,9 @@ def _arguments(argv=None):
     parser.add_argument("--height", type=_positive_int,
                         help="frame height for --once and --html (default: the terminal)")
     parser.add_argument("--focus", choices=PANELS, default="all",
-                        help="panel to show full screen (live mode: the starting panel)")
+                        help="panel to show full screen, graph for the live graph (live mode: the starting panel)")
     parser.add_argument("--scroll", type=_non_negative_int, default=0, metavar="N",
-                        help="first line shown in the focused panel (agents, tasks, loops: the selected row)")
+                        help="first line shown in the focused panel (agents, tasks, loops, graph: the selected row)")
     parser.add_argument("--interval", type=float, default=1.0,
                         help="seconds between data reads in live mode (default 1.0)")
     parser.add_argument("--no-color", action="store_true",

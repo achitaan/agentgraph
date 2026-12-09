@@ -787,6 +787,16 @@ class LiveLoop(unittest.TestCase):
         self.assertEqual(cli._apply_keys(ViewState(), ["3", "j"], page=10),
                          (ViewState(focus="loops", scroll=1), False))
 
+    def test_graph_keys(self):
+        self.assertEqual(cli._apply_keys(ViewState(), ["v", "j", "j", "enter"], page=10),
+                         (ViewState(focus="graph", scroll=2, inspect=True), False))
+        self.assertEqual(cli._apply_keys(ViewState(focus="tasks", scroll=4), ["7"], page=10),
+                         (ViewState(focus="graph"), False))
+        self.assertEqual(cli._apply_keys(ViewState(focus="graph", scroll=5), ["g"], page=10),
+                         (ViewState(focus="graph"), False))  # g stays the jump to the top
+        self.assertEqual(cli._apply_keys(ViewState(focus="graph", scroll=2, inspect=True), ["esc", "backspace"], page=10),
+                         (ViewState(), False))
+
 
 @posix_only
 class TerminalCleanup(unittest.TestCase):
@@ -979,6 +989,25 @@ class Arguments(unittest.TestCase):
             return body.group(1).split("\n")
 
         self.assertFocusedAndScrolled(export)
+
+    def test_focus_graph_draws_the_live_graph_tab(self):
+        self.assertEqual(cli._arguments(["--focus", "graph"]).focus, "graph")
+        result = _cli("--demo", "--once", "--focus", "graph", "--no-color", "--width", "110", "--height", "36",
+                      "--at", AT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = result.stdout.splitlines()
+        self.assertEqual(len(rows), 36)
+        self.assertIn(" 7 Graph ", rows[0])
+        self.assertTrue(rows[2].startswith("╭─ 7 Graph "), rows[2])
+        self.assertIn("Task dependency DAG", result.stdout)
+        ascii_result = _cli("--demo", "--once", "--focus", "graph", "--ascii", "--width", "110", "--height", "36",
+                            "--at", AT)
+        self.assertEqual(ascii_result.returncode, 0, ascii_result.stderr)
+        self.assertTrue(all(ch < "\x7f" for ch in ascii_result.stdout))
+        self.assertIn("7 Graph", ascii_result.stdout)
+        overview = _cli("--demo", "--once", "--no-color", "--width", "110", "--height", "36", "--at", AT)
+        self.assertTrue(overview.stdout.splitlines()[2].startswith("╭─ Live Graph "))
+        self.assertIn("v full graph", overview.stdout)
 
     def test_focus_and_scroll_reach_render_in_once_and_html(self):
         seen = []
