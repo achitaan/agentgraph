@@ -45,6 +45,16 @@ class Shipped(unittest.TestCase):
             self.assertIn(keys["model"], ("opus", "sonnet", "haiku", "fable", "inherit"))
             self.assertNotIn("~/.config/opencode/orchestration", text, path)
 
+    def test_the_quiz_command_is_ported_standalone(self):
+        self.assertIn("quiz", claudeexport.PORTED_COMMANDS)
+        shipped = (REPO / "claude" / "commands" / "quiz.md").read_text(encoding="utf-8")
+        self.assertEqual(shipped, claudeexport.render()["commands/quiz.md"])
+        self.assertTrue(shipped.startswith("---\ndescription: "))
+        self.assertTrue(shipped.rstrip().endswith("Argument:\n$ARGUMENTS"))
+        self.assertIn("file:line", shipped)  # the workflow is inline, no skill needed
+        self.assertNotIn("~/.config/opencode", shipped)
+        self.assertEqual(claudeexport.stale(claudeexport.render(), claudeexport.PLUGIN), [])
+
 
 LAUNCHER = REPO / "claude" / "bin" / "mcp-launch.mjs"
 
