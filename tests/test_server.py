@@ -140,6 +140,22 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/ascii?demo=1")[0], 405)
         self.live.assert_not_called()
 
+    def test_width_and_limit_take_only_a_few_ascii_digits(self):
+        # "²" passes str.isdigit and a 5000-digit number is past int()'s limit: both were a ValueError outside the
+        # handler's try. Each is a 400 now, and an /api/chat limit the same way.
+        for bad in ("width=%C2%B2", "width=%D9%A8%D9%A0", "width=" + "9" * 5000, "width=0080", "width=+80", "width=%2080"):
+            with self.subTest(bad=bad[:20]):
+                status, headers, body = self.request("GET", f"/api/ascii?demo=1&{bad}")
+                self.assertEqual((status, headers.get_content_type()), (400, "text/plain"))
+                self.assertIn(b"width takes a whole number", body)
+        self.assertEqual(self.request("GET", "/api/ascii?demo=1&width=080")[0], 200)
+        for bad in ("limit=%C2%B2", "limit=" + "9" * 5000, "limit=00001", "limit=-1"):
+            with self.subTest(bad=bad[:20]):
+                status, _, body = self.request("GET", f"/api/chat?demo=1&session=ses_root&{bad}")
+                self.assertEqual(status, 400)
+                self.assertIn(b"limit from 1 to 200", body)
+        self.live.assert_not_called()
+
     def test_ascii_graph_live(self):
         snapshot = demo_snapshot(900)
         self.live.side_effect = None

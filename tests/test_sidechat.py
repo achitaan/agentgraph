@@ -430,6 +430,41 @@ class RunTests(Case):
         self.assertEqual(len(self.calls()), 1)  # a timeout is not retried on the fallback model
         self.assertFalse(sidechat.is_busy(self.project))
 
+    def test_an_interrupted_wait_stops_the_process_first(self):
+        seen = []
+
+        def on_proc(proc):
+            seen.append(proc)
+            if proc is not None:  # Ctrl-C while the host is being waited for
+                proc.communicate = mock.Mock(side_effect=KeyboardInterrupt)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.ask(on_proc=on_proc)
+        proc = seen[0]
+        self.assertIsNotNone(proc.poll())  # Ctrl-C during the wait leaves no host running
+        self.assertEqual(seen[1:], [None])  # and the caller is told it is done
+        self.assertFalse(sidechat.is_busy(self.project))
+
+    def test_the_live_view_closing_stops_the_host_in_flight(self):
+        import agentgraph.__main__ as viewer
+        self.plan([{"text": "never", "sleep": 30, "session": SIDE}])
+        side = viewer._SideChat(lambda question, main, on_proc=None: self.ask(question, on_proc=on_proc)["answer"])
+        side.request("agent oracle", "where are we?", MAIN)
+        pid_file = self.bin / "slept.pid"
+        deadline = time.time() + 20
+        while not (pid_file.exists() and pid_file.read_text()) and time.time() < deadline:
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        started = time.time()
+        side.close()  # q in the live view
+        side.thread.join(15)
+        self.assertFalse(side.thread.is_alive())
+        self.assertLess(time.time() - started, 15)
+        time.sleep(0.2)
+        self.assertFalse(osproc.is_alive(pid))
+        self.assertEqual(side.view()["status"], "error")
+        self.assertFalse(sidechat.is_busy(self.project))
+
     def test_a_failure_falls_back_once_to_the_other_model(self):
         self.plan([{"error": "blocked_service_tier", "exit": 1, "session": SIDE}, {"text": "from haiku"}])
         result = self.ask()

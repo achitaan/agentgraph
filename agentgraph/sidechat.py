@@ -733,11 +733,13 @@ def _events(output: str) -> dict:
     return result
 
 
-def _run(cmd: list[str], message: str, cwd, timeout: float) -> tuple[int | None, dict, str]:
+def _run(cmd: list[str], message: str, cwd, timeout: float, on_proc=None) -> tuple[int | None, dict, str]:
     """(exit code or None when stopped on the timeout, the parsed events, the first line of stderr). The message (the
     question and the brief, up to some 28,000 characters) goes to the host on stdin: `opencode run` reads it there when
     it is given no message argument (probed, `.opencode/artifacts/agentgraph-chat/n11/r2/stdin-probe.txt`), so it is
-    not in the process list and does not count against the argument limit."""
+    not in the process list and does not count against the argument limit. Anything that ends the wait early (Ctrl-C,
+    a stop signal) stops the process family first. `on_proc(proc)` is told of the running process, and `on_proc(None)`
+    when it is done, so a caller can stop it from another thread (the live view on quit)."""
     cwd = os.path.abspath(cwd)
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -747,12 +749,27 @@ def _run(cmd: list[str], message: str, cwd, timeout: float) -> tuple[int | None,
         hint = f" (on Windows set {ENV_BINARY} to the full path of opencode.exe or opencode.cmd)" if osproc.is_windows() else ""
         raise SidechatError(f"cannot start {cmd[0]}: {exc.strerror}{hint}") from exc
     try:
-        out, err = proc.communicate(input=message, timeout=timeout)
-        code = proc.returncode
-    except subprocess.TimeoutExpired:
-        _stop(proc)
-        out, err = proc.communicate()
-        code = None
+        try:
+            if on_proc is not None:
+                on_proc(proc)
+            out, err = proc.communicate(input=message, timeout=timeout)
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            _stop(proc)
+            out, err = proc.communicate()
+            code = None
+        except BaseException:  # never leave a paid model run behind
+            _stop(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except (OSError, ValueError):
+                    pass
+            raise
+    finally:
+        if on_proc is not None:
+            on_proc(None)
     first = next((line.strip() for line in chatfeed.clean(err).split("\n") if line.strip()), "")
     return code, _events(out or ""), first[:160]
 
@@ -787,10 +804,12 @@ def _snapshot(project, main, db_path, config_dir, session_graph_dir):
 
 
 def ask(question, *, main, project=None, db_path=None, config_dir=None, session_graph_dir=sources.ORCHESTRATION_GRAPH_DIR,
-        model: str | None = None, timeout: float = TIMEOUT, full: bool = False, executable: str | None = None) -> dict:
+        model: str | None = None, timeout: float = TIMEOUT, full: bool = False, executable: str | None = None,
+        on_proc=None) -> dict:
     """Ask the side chat one question about the main session `main`. Returns {answer, session, model, fallback, route,
     brief: {chars, full, task, sections: {name: chars}, files}, cost, tokens, tools, seconds}. Refused
-    (SidechatError) for a bad question or session, a second question at the same time, a timeout, or a failed run."""
+    (SidechatError) for a bad question or session, a second question at the same time, a timeout, or a failed run.
+    `on_proc` is told of each host process as it starts and ends (`_run`)."""
     question = clean_question(question)
     project = Path(project) if project is not None else Path.cwd()
     db_path = Path(db_path) if db_path is not None else sources.DB_PATH
@@ -818,7 +837,7 @@ def ask(question, *, main, project=None, db_path=None, config_dir=None, session_
             left = deadline - time.monotonic()
             if left <= 0:
                 raise SidechatError(f"the side chat did not answer within {int(timeout)} seconds and was stopped")
-            code, found, stderr = _run(cmd, message, project, left)
+            code, found, stderr = _run(cmd, message, project, left, on_proc=on_proc)
             total_cost += found["cost"]
             for key, value in found["tokens"].items():
                 tokens[key] = tokens.get(key, 0) + value

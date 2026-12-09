@@ -5,6 +5,7 @@ import argparse
 import dataclasses
 import json
 import os
+import re
 import signal
 import socket
 import socketserver
@@ -911,7 +912,7 @@ def make_server(
             does not show is 404; a malformed parameter is 400."""
             params = parse_qs(query, keep_blank_values=True)
             widths, tasks, asciis = params.get("width", []), params.get("task", []), params.get("ascii", [])
-            if len(widths) > 1 or (widths and not (widths[0].isdigit() and 20 <= int(widths[0]) <= 240)):
+            if len(widths) > 1 or (widths and not (re.fullmatch(r"[0-9]{1,3}", widths[0]) and 20 <= int(widths[0]) <= 240)):
                 self._reply(400, "text/plain; charset=utf-8", b"width takes a whole number from 20 to 240\n")
                 return
             if len(tasks) > 1 or len(asciis) > 1 or (asciis and asciis[0] not in ("0", "1")):
@@ -952,7 +953,7 @@ def make_server(
                 return
             first = bool(firsts)
             if len(ids) != 1 or not chatfeed.valid_session(ids[0]) or len(limits) > 1 or (
-                    limits and not (limits[0].isdigit() and 1 <= int(limits[0]) <= chatfeed.MAX_LIMIT)):
+                    limits and not (re.fullmatch(r"[0-9]{1,4}", limits[0]) and 1 <= int(limits[0]) <= chatfeed.MAX_LIMIT)):
                 self._refuse(400, "give one session id (ses_...) and, optionally, a limit from 1 to 200")
                 return
             wanted, limit = ids[0], int(limits[0]) if limits else chatfeed.DEFAULT_LIMIT
