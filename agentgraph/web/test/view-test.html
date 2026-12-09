@@ -1284,7 +1284,7 @@
         const cells = [...root.querySelectorAll('.ag-detail .ag-stats')][0].textContent;
         assert(cells === 'Spent$6.75In13.4kOut1.0kContext48.0k', 'agent usage is wrong: ' + cells);
         assert(root.querySelector('.ag-session-meta').textContent.includes('$5.50 · 12.4k↑ 950↓ · ctx 48.0k'), 'session usage missing');
-        root.querySelector('.ag-close').click(); usage.click();
+        root.querySelector('.ag-close').click(); root.querySelector('.ag-run-button').click();
         assert(!root.querySelector('.ag-detail').hidden && root.querySelector('[data-run-section="spend"] .ag-spend-row').textContent.startsWith('impl-openai'), 'usage does not open the run with spend by agent');
         root.querySelector('.ag-close').click(); await resizeTo(root, 300, 600);
         assert(getComputedStyle(root.querySelector('.ag-usage-tokens')).display === 'none' && root.querySelector('.ag-usage-cost').getClientRects().length, 'a narrow panel does not keep dollars and drop tokens');
@@ -1312,7 +1312,7 @@
         const frame = root.getBoundingClientRect(), edge = usage.getBoundingClientRect();
         assert(frame.right - edge.right <= 12 && edge.top - frame.top <= 12 && usage.tagName === 'BUTTON', 'the readout is no longer a button at the top right');
         assert(getComputedStyle(fill).animationName === 'none' && getComputedStyle(fill).transitionDuration === '0s', 'the bar moves');
-        usage.click();
+        root.querySelector('.ag-run-button').click();
         assert(!root.querySelector('.ag-detail').hidden && root.querySelector('[data-run-section="wear"]'), 'the readout does not open the session block');
       });
     });
@@ -1353,7 +1353,7 @@
     await test('the session block draws the context history and the plain facts, and says when the session is worn', async () => {
       const data = wearFixture({ summaries: 3, level: 'worn' });
       await using(data, async (root, app) => {
-        root.querySelector('.ag-usage').click();
+        root.querySelector('.ag-run-button').click();
         const block = root.querySelector('[data-run-section="wear"]'), lines = [...block.querySelectorAll('.ag-wear-fact')].map(item => item.textContent);
         const chart = block.querySelector('svg.ag-wear-chart'), poly = chart.querySelector('polyline.ag-wear-history'), last = chart.querySelector('circle.ag-wear-last');
         assert(block.querySelector('h3').textContent === 'Session' && poly.getAttribute('points').split(' ').length === 6, 'the history chart is missing or has the wrong number of points');
@@ -1381,7 +1381,7 @@
         await using(data, root => {
           const usage = root.querySelector('.ag-usage');
           assert(usage.textContent === '$431.402.1M↑ 310k↓ctx 566k' && !usage.querySelector('.ag-wear-bar') && !usage.hasAttribute('title'), 'the old readout changed for wear=' + JSON.stringify(wear) + ': ' + usage.textContent);
-          usage.click(); assert(!root.querySelector('[data-run-section="wear"]'), 'a session block without wear');
+          root.querySelector('.ag-run-button').click(); assert(!root.querySelector('[data-run-section="wear"]'), 'a session block without wear');
         });
       }
       const data = wearFixture();
@@ -1402,8 +1402,9 @@
         const marked = [...root.querySelectorAll('[data-agent]')].filter(node => node.dataset.attention === 'true').map(node => node.dataset.agent).sort().join();
         assert(marked === 'impl-claude,impl-hard,impl-openai', 'wrong agents marked: ' + marked);
         assert(getComputedStyle(root.querySelector('[data-agent="impl-hard"] .ag-alert')).display !== 'none' && getComputedStyle(root.querySelector('[data-agent="reviewer"] .ag-alert')).display === 'none', 'alert dot shown on the wrong agents');
-        chip.click(); assert(!root.querySelector('.ag-detail').hidden && root.querySelector('[data-run-section="attention"]'), 'the count does not open what needs attention');
-        root.querySelector('.ag-close').click();
+        chip.click(); await sleep(150); assert(!root.querySelector('.ag-detail').hidden && root.dataset.blockerLens === 'true' && marked.split(',').includes(root.querySelector('.ag-detail-title').textContent), 'the count does not open the first agent that needs attention and turn the lens on');
+        root.querySelector('.ag-run-button').click(); await sleep(150); assert(root.querySelector('[data-run-section="attention"]'), 'Run does not list what needs attention');
+        root.querySelector('.ag-close').click(); chip.click(); await sleep(150); assert(root.dataset.blockerLens === undefined, 'a second press kept the lens');
         data.graph.nodes.pop(); data.graph.work_loops = []; data.graph.loops.forEach(loop => { loop.state = 'closed'; loop.active = false; }); await app.refresh();
         assert(chip.hidden && !root.querySelector('[data-attention="true"]'), 'attention stays after it is resolved');
       });
@@ -3977,7 +3978,8 @@
         // The marker.
         const marker = root.querySelector('.ag-attention');
         assert(!marker.hidden && marker.textContent === '! 3' && /3 agents need attention/.test(marker.getAttribute('aria-label')) && /3 agents need attention/.test(marker.title), 'the marker has no name that says what it counts');
-        marker.click(); await settle();
+        marker.click(); await settle(); assert(root.dataset.blockerLens === 'true', 'the marker does not light the trouble');
+        root.querySelector('.ag-run-button').click(); await settle();
         assert(root.querySelector('.ag-attention-key')?.textContent.includes('! 3'), 'the run details do not explain the marker');
         open(root, 'reviewer'); await settle();
         assert(root.querySelector('.ag-attention-note')?.textContent.startsWith('Needs attention: Failed'), 'the agent does not explain its mark');
@@ -6606,7 +6608,7 @@
           const flows = n114Flows('A').slice(2, 3), data = n114Data(flows), host = worldHost(data);
           await using(data, async root => {
             await resizeTo(root, width, 800); await settle();
-            for (const [what, show] of [['agent', () => context(nodeOf(root, 'impl-hard'), centre(root, 'impl-hard'))], ['path', () => press(routeOf(root, flows[0].id), 'Enter')], ['run', () => root.querySelector('.ag-usage').click()]]) {
+            for (const [what, show] of [['agent', () => context(nodeOf(root, 'impl-hard'), centre(root, 'impl-hard'))], ['path', () => press(routeOf(root, flows[0].id), 'Enter')], ['run', () => root.querySelector('.ag-run-button').click()]]) {
               show(); await settled(); await settleSheet(root);
               const label = width + ' ' + what, detail = root.querySelector('.ag-detail'), frame = detail.getBoundingClientRect();
               if (detail.hidden) { problems.push(label + ': the details did not open'); continue; }
@@ -6930,6 +6932,24 @@
           const a = turnOf(root), f = framesOf(root); await sleep(120);
           assert(turnOf(root) === a && framesOf(root) === f, 'the system turns by itself with reduced motion');
         }, { motion: 'none' });
+      });
+      await test('council 11: while the host is stale the 3D self-turn holds still (and the moons with it), and it turns again with the next good snapshot', async () => {
+        const data = n105Data(); let down = false;
+        clearPositions();
+        const root = host(), app = AgentGraph.mount(root, { fetchSnapshot: async () => { if (down) throw new Error('down'); return data; }, intervalMs: 600000, motion: 'full' });
+        try {
+          await app.refresh(); await settle();
+          press(viewportOf(root), 'd'); await until(() => in3d(root)); assert(in3d(root), 'd did not switch to 3D');
+          let a = turnOf(root); await until(() => turnOf(root) > a, 400);
+          assert(turnOf(root) > a, 'no self-turn in 3D before the host stops');
+          down = true; await app.refresh(); await app.refresh(); await settle();
+          assert(root.dataset.stale === 'true', 'the view is not stale');
+          await frame(); await frame(); a = turnOf(root); const f = framesOf(root); await sleep(250);
+          assert(turnOf(root) === a && framesOf(root) === f, 'the system turns while the host is stale');
+          down = false; await app.refresh(); await settle(); a = turnOf(root);
+          await until(() => turnOf(root) > a, 600);
+          assert(root.dataset.stale === undefined && turnOf(root) > a, 'the self-turn does not come back with a good snapshot');
+        } finally { app.destroy(); root.remove(); }
       });
       await test('n105 item 5 (ruling 3): 3D is for looking: a click picks an agent or a line, a right-click and Enter open details to read, Escape lets go; undo, drawing a path, a double-click loop, N and the +, Delete, Backspace, G, moving an agent, typing in the details and pressing their controls are each refused with one status-line sentence and ask nothing of the host', async () => {
         const data = n105Data(), host = worldHost(data);
@@ -7594,9 +7614,9 @@
         'a group lead': async root => { open(root, 'impl-claude'); },
         'a path': async root => { openStep(root, 'f1', 0); },
         'a skill file': async root => { open(root, 'reviewer'); await settle(); skillOpener(root, 'gamma').click(); },
-        'the run details: spend limit, preset and saved setups (n10)': async root => { root.querySelector('.ag-usage').click(); await settled(); await foldOpen(root, 'setups'); },
+        'the run details: spend limit, preset and saved setups (n10)': async root => { root.querySelector('.ag-run-button').click(); await settled(); await foldOpen(root, 'setups'); },
         'a rejected proposal open in the learning panel (n24)': async root => {
-          root.querySelector('.ag-usage').click(); await settled();
+          root.querySelector('.ag-run-button').click(); await settled();
           for (let i = 0; i < 40 && !root.querySelector('.ag-detail [data-proposal="p-rej"]'); i++) await sleep(25);
           root.querySelector('.ag-detail [data-proposal="p-rej"] .ag-proposal-head').click();
           for (let i = 0; i < 40 && !root.querySelector('.ag-detail [data-proposal="p-rej"] .ag-proposal-body'); i++) await sleep(25);
@@ -9347,7 +9367,7 @@
     const n10in3d = root => root.dataset.agView === '3d' && root.dataset.agBlend === '1';
     const n10Detail = root => root.querySelector('.ag-detail');
     const n10Q = (root, selector) => n10Detail(root)?.querySelector(selector);
-    const n10Open = async root => { root.querySelector('.ag-usage').click(); await settled(); assert(n10Detail(root) && !n10Detail(root).hidden, 'the run details did not open'); };
+    const n10Open = async root => { root.querySelector('.ag-run-button').click(); await settled(); assert(n10Detail(root) && !n10Detail(root).hidden, 'the run details did not open'); };
     const n10Click = async (root, selector) => { const item = n10Q(root, selector); assert(item, 'no ' + selector); item.click(); await settled(); };
     const n10Type = (root, selector, value) => { const box = n10Q(root, selector); assert(box, 'no ' + selector); box.focus(); box.value = value; box.dispatchEvent(new Event('input', { bubbles: true })); return box; };
     const n10Said = root => n10Q(root, '[data-setup-line]')?.textContent || '';
@@ -12791,7 +12811,7 @@
         await uiFold(root, 'steps', false);
         assert(!n10Q(root, '[data-run-fold="steps"]').open, 'Steps did not shut');
         data.totals.cost += 1; data.graph.nodes[0].goal = 'Changed goal'; await uiFold(root, 'working', false).catch(() => null);
-        root.querySelector('.ag-usage').click(); await settled(); root.querySelector('.ag-usage').click(); await settled();
+        root.querySelector('.ag-run-button').click(); await settled(); root.querySelector('.ag-run-button').click(); await settled();
         assert(!n10Q(root, '[data-run-fold="steps"]')?.open, 'a redraw opened Steps again');
       });
     });
@@ -12866,7 +12886,7 @@
         assert(noNaN(root), 'a bad number in the chart');
         pills()[0].click(); await settled();
         const labels = [...view.querySelectorAll('.ag-tele-kpi .ag-stat-label')].map(item => item.textContent).join();
-        assert(labels === 'Spent,Burn $/hr,Cache %,Sessions 14d', 'the figures: ' + labels);
+        assert(labels === 'Spent,Burn $/hr (30m),Cache %,Sessions 14d', 'the figures: ' + labels);
         assert(/\$4\.20/.test(view.querySelector('.ag-tele-kpi').textContent) && /42/.test(view.querySelector('.ag-tele-kpi').textContent), 'the figures are not filled');
         assert(view.querySelector('[data-tele="context"] polyline.ag-tele-line') && view.querySelectorAll('[data-tele="context"] .ag-tele-ceil').length === 2 && /90\.0k \/ 180k/.test(uiLabel(root, '[data-tele="context"] .ag-tele-read')) && /2/.test(uiLabel(root, '[data-tele="context"] .ag-tele-read')), 'the context curve');
         assert(view.querySelectorAll('.ag-tele-split i').length === 2 && /Chat \$2\.41/.test(uiLabel(root, '.ag-tele-figures')) && /Workers \$5\.24/.test(uiLabel(root, '.ag-tele-figures')), 'the spend split');
@@ -13063,6 +13083,299 @@
 
 
     // ==== implementer loops: end ====
+
+    // ==== council round: freshness, quiet rings, blocker lens, flags, step bars, usage chip, revision diff ====
+    {
+      const NOW = 1_800_000_000;
+      const councilFixture = () => {
+        const data = fixture(); data.generated = NOW;
+        data.graph.nodes = [
+          step('done-1', 'reviewer', { status: 'passed', started: NOW - 1800, finished: NOW - 1500, goal: 'Plan the work' }),
+          step('broken', 'impl-claude', { status: 'failed', started: NOW - 1500, finished: NOW - 1200, goal: 'Build the broken part', depends_on: ['done-1'] }),
+          step('after-1', 'impl-hard', { status: 'pending', goal: 'Needs the broken part', depends_on: ['broken'] }),
+          step('after-2', 'impl-hard', { status: 'pending', goal: 'Needs the step after', depends_on: ['after-1'] }),
+          step('lagging', 'impl-hard', { status: 'pending', goal: 'Should have started', depends_on: ['done-1'] }),
+          step('fresh-wait', 'impl-hard', { status: 'pending', goal: 'Just became ready', depends_on: ['recent'] }),
+          step('recent', 'reviewer', { status: 'passed', started: NOW - 120, finished: NOW - 30, goal: 'Finished a moment ago' }),
+          step('quiet-one', 'impl-openai', { status: 'running', session: 's1', busy: true, started: NOW - 900, liveness: 'quiet', idle_since: NOW - 300, goal: 'Said nothing for a while' })
+        ];
+        return data;
+      };
+      const ringOf = (root, name) => root.querySelector('[data-agent="' + name + '"]');
+      // Each check below runs at 300, 360, 440 px and wide: the same facts, and nothing cut off or scrolling sideways.
+      const WIDTHS = [300, 360, 440, 1100];
+      async function acrossWidths(make, run, options) {
+        for (const width of WIDTHS) {
+          try {
+            await using(make(), async (root, app) => {
+              await resizeTo(root, width, 760); await settled();
+              await run(root, app, width);
+              const frame = root.getBoundingClientRect();
+              assert(root.scrollWidth <= frame.width + 1, 'the pane scrolls sideways');
+              const scroll = root.querySelector('.ag-detail-scroll');
+              assert(!scroll || scroll.scrollWidth <= scroll.clientWidth + 1, 'the details scroll sideways (' + scroll.scrollWidth + ' > ' + scroll.clientWidth + ')');
+            }, options);
+          } catch (error) { error.message = width + ' px: ' + error.message; throw error; }
+        }
+      }
+      // A thing sits wholly inside a box (a pixel of slack).
+      const within = (item, box, what) => { const b = item.getBoundingClientRect(); assert(b.width > 0 && b.left >= box.left - 1 && b.right <= box.right + 1, what + ' is cut off (' + b.left.toFixed(0) + '–' + b.right.toFixed(0) + ' of ' + box.left.toFixed(0) + '–' + box.right.toFixed(0) + ')'); };
+      await test('council 1: a host that stops answering is marked stale (two missed polls, or no good snapshot for 15 s): animations hold still, a pill says how old the picture is, and one good snapshot clears it; the demo is never marked', async () => {
+        const data = fixture(); let down = false;
+        clearPositions();
+        const root = host(), app = AgentGraph.mount(root, { fetchSnapshot: async () => { if (down) throw new Error('host is down'); return data; }, intervalMs: 600000, motion: 'none' });
+        const realNow = Date.now;
+        try {
+          await app.refresh(); await settled();
+          const pill = root.querySelector('.ag-freshness');
+          assert(pill && pill.hidden && root.dataset.stale === undefined, 'a fresh view is marked stale');
+          down = true; await app.refresh(); await settled();
+          assert(root.dataset.stale === undefined && pill.hidden, 'one missed poll marked the view stale');
+          await app.refresh(); await settled();
+          assert(root.dataset.stale === 'true' && !pill.hidden && /^Stale · \d+s ago$/.test(pill.textContent), 'two missed polls did not mark it stale: ' + pill.textContent);
+          assert(getComputedStyle(root.querySelector('.ag-halo')).animationPlayState === 'paused' && getComputedStyle(root.querySelector('.ag-flow')).animationPlayState === 'paused', 'animations still run while stale');
+          assert(root.querySelector('[data-agent]'), 'the last picture was taken away');
+          down = false; await app.refresh(); await settled();
+          assert(root.dataset.stale === undefined && pill.hidden && getComputedStyle(root.querySelector('.ag-halo')).animationPlayState !== 'paused', 'a good snapshot did not clear the mark');
+          // No answer for 15 s while the host still "works": the age alone marks it.
+          Date.now = () => realNow() + 24000; await sleep(1200);
+          assert(root.dataset.stale === 'true' && /^Stale · 2[3-6]s ago$/.test(pill.textContent), 'age alone did not mark it stale: ' + pill.textContent);
+          Date.now = realNow; await app.refresh(); await settled();
+          assert(root.dataset.stale === undefined && pill.hidden, 'a good snapshot did not clear the age mark');
+        } finally { Date.now = realNow; app.destroy(); root.remove(); }
+        clearPositions();
+        const demoRoot = host(), demo = AgentGraph.mount(demoRoot, { fetchSnapshot: async () => { if (down) throw new Error('host is down'); return data; }, intervalMs: 600000, motion: 'none', chatDemo: true });
+        try {
+          down = false; await demo.refresh(); down = true; await demo.refresh(); await demo.refresh(); await settled();
+          assert(demoRoot.dataset.stale === undefined && demoRoot.querySelector('.ag-freshness').hidden, 'the demo was marked stale');
+        } finally { demo.destroy(); demoRoot.remove(); }
+      });
+      await test('council 2: a quiet, orphan or stuck-streaming worker wears a still hollow dashed ring (never a pulse), a worker verified live does not, and all three are counted in "! N" with a dot; the tasks colour is no longer green-leaning (at 300, 360, 440 px and wide)', async () => {
+        const data = fixture(); data.generated = NOW;
+        data.graph.nodes = [
+          step('q', 'impl-openai', { session: 's1', busy: true, liveness: 'quiet', idle_since: NOW - 200 }),
+          step('o', 'impl-claude', { liveness: 'orphan', busy: true }),
+          step('s', 'impl-hard', { stuck_streaming: true, busy: true }),
+          step('v', 'reviewer', { liveness: 'live', busy: true })
+        ];
+        data.agents.forEach(item => { if (['impl-claude', 'impl-hard', 'reviewer'].includes(item.name)) item.busy = 1; });
+        await acrossWidths(() => data, async root => {
+          assert(root.querySelector('.ag-attention').textContent === '! 3', 'quiet, orphan and stuck are not counted: ' + root.querySelector('.ag-attention').textContent);
+          assert(ringOf(root, 'impl-openai').dataset.liveness === 'quiet' && ringOf(root, 'impl-claude').dataset.liveness === 'orphan' && ringOf(root, 'impl-hard').dataset.liveness === 'quiet', 'wrong rings: ' + ['impl-openai', 'impl-claude', 'impl-hard'].map(name => ringOf(root, name).dataset.liveness));
+          assert(ringOf(root, 'reviewer').dataset.liveness === undefined && ringOf(root, 'orchestrator').dataset.liveness === undefined, 'a live worker or the hub wears a quiet ring');
+          const ring = ringOf(root, 'impl-openai').querySelector('.ag-quiet-ring'), live = ringOf(root, 'reviewer').querySelector('.ag-quiet-ring');
+          assert(getComputedStyle(ring).display !== 'none' && getComputedStyle(ring).strokeDasharray !== 'none' && getComputedStyle(ring).fill === 'none' && getComputedStyle(live).display === 'none', 'the ring is not a dashed hollow circle');
+          assert(getComputedStyle(ringOf(root, 'impl-openai').querySelector('.ag-halo')).animationName === 'none', 'a quiet worker still pulses');
+          assert(Number(ring.getAttribute('r')) > Number(ringOf(root, 'impl-openai').querySelector('.ag-core').getAttribute('r')), 'the ring is not outside the circle');
+          assert(getComputedStyle(ringOf(root, 'impl-openai').querySelector('.ag-alert')).display !== 'none', 'no red dot on a quiet worker');
+          const view = viewportOf(root).getBoundingClientRect();
+          ['impl-openai', 'impl-claude', 'impl-hard'].forEach(name => { const b = ringOf(root, name).querySelector('.ag-quiet-ring').getBoundingClientRect(); assert(b.width > 0 && b.left >= view.left - 1 && b.right <= view.right + 1, name + '\'s ring is cut off at the sides'); });
+          within(root.querySelector('.ag-attention'), root.getBoundingClientRect(), 'the ! N');
+          const hue = hex => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255), hi = Math.max(r, g, b), lo = Math.min(r, g, b); if (hi === lo) return 0; const d = hi - lo; return (hi === r ? ((g - b) / d + 6) % 6 : hi === g ? (b - r) / d + 2 : (r - g) / d + 4) * 60; };
+          const tasks = getComputedStyle(root).getPropertyValue('--ag-zone-tasks').trim();
+          assert(tasks === '#8c7653' && !(hue(tasks) >= 60 && hue(tasks) <= 170), 'the tasks colour is still green-leaning: ' + tasks + ' hue ' + hue(tasks));
+        }, { scheme: 'light' });
+        await using(data, root => {
+          const tasks = getComputedStyle(root).getPropertyValue('--ag-zone-tasks').trim();
+          assert(tasks === '#b09872', 'dark tasks colour: ' + tasks);
+        }, { scheme: 'dark' });
+      });
+      await test('council 3: "! N" turns the blocker lens on (healthy unrelated planets and lines dim to .22, trouble and what it waits on stay bright) and opens the first agent in trouble; a second press or Escape ends it (at 300, 360, 440 px and wide)', async () => {
+        const data = councilFixture();
+        data.graph.nodes.push(step('lone', 'council', { status: 'passed', goal: 'Unrelated and healthy', started: NOW - 600, finished: NOW - 500 }));
+        await acrossWidths(() => data, async root => {
+          const chip = root.querySelector('.ag-attention');
+          within(chip, root.getBoundingClientRect(), 'the ! N');
+          assert(chip.textContent === '! 2' && chip.getAttribute('aria-pressed') === 'false', 'count: ' + chip.textContent);
+          chip.click(); await sleep(450); await settled();
+          assert(root.dataset.blockerLens === 'true' && chip.getAttribute('aria-pressed') === 'true', 'the lens did not turn on');
+          assert(!root.querySelector('.ag-detail').hidden && root.querySelector('.ag-detail-title').textContent === 'impl-claude', 'the first agent in trouble did not open: ' + root.querySelector('.ag-detail-title')?.textContent);
+          const lens = name => ringOf(root, name).dataset.lens;
+          assert(lens('impl-claude') === 'keep' && lens('impl-openai') === 'keep' && lens('reviewer') === 'keep' && lens('council') === 'dim' && lens('impl-hard') === 'dim', 'wrong planets lit: ' + ['impl-claude', 'impl-openai', 'reviewer', 'council', 'impl-hard'].map(name => name + '=' + lens(name)));
+          assert(Math.abs(Number(getComputedStyle(ringOf(root, 'council')).opacity) - .22) < .02 && Number(getComputedStyle(ringOf(root, 'impl-claude')).opacity) === 1, 'dimming is not .22 / 1: ' + getComputedStyle(ringOf(root, 'council')).opacity);
+          within(chip, root.getBoundingClientRect(), 'the lit ! N');
+          const dimmed = [...root.querySelectorAll('[data-edge]')].filter(item => item.dataset.lens === 'dim');
+          assert(dimmed.length && dimmed.every(item => Number(getComputedStyle(item).opacity) <= .23) && [...root.querySelectorAll('[data-edge]')].some(item => item.dataset.lens === 'keep'), 'lines are not dimmed in step');
+          chip.click(); await settled();
+          assert(root.dataset.blockerLens === undefined && chip.getAttribute('aria-pressed') === 'false' && !root.querySelector('[data-lens]'), 'a second press did not end the lens');
+          chip.click(); await settled(); press(root.querySelector('.ag-detail'), 'Escape'); await settled();
+          assert(root.dataset.blockerLens === undefined && root.querySelector('.ag-detail').hidden && !root.querySelector('[data-lens]'), 'Escape did not end the lens and close the details');
+        });
+      });
+      await test('council 4: ! cycles the agents in trouble and opens the failing or quiet step, [ and ] step through the agents, ? shows a small shortcut dialog Escape closes; none of them act while typing in a field (at 300, 360, 440 px and wide)', async () => {
+        await acrossWidths(councilFixture, async root => {
+          const view = viewportOf(root), title = () => root.querySelector('.ag-detail-title')?.textContent;
+          view.focus(); press(view, '!'); await settled();
+          assert(title() === 'impl-claude' && root.querySelector('.ag-detail [data-step="broken"]')?.open, '! did not open the first agent and its failing step: ' + title());
+          press(view, '!'); await settled();
+          assert(title() === 'impl-openai' && root.querySelector('.ag-detail [data-step="quiet-one"]')?.open, 'the second ! did not go to the quiet one: ' + title());
+          press(view, '!'); await settled(); assert(title() === 'impl-claude', 'the cycle did not wrap: ' + title());
+          const names = [...root.querySelectorAll('[data-agent]')].map(node => node.dataset.agent);
+          press(view, ']'); await settled(); const next = title();
+          press(view, '['); await settled();
+          assert(next !== 'impl-claude' && names.includes(next) && title() === 'impl-claude', '] and [ did not step through the agents: ' + next + ' / ' + title());
+          // Typing: nothing fires from a field.
+          const field = document.createElement('input'); root.append(field); field.focus();
+          press(field, '!'); press(field, ']'); press(field, '?'); await settled();
+          assert(title() === 'impl-claude' && root.querySelector('.ag-keys-sheet').hidden, 'a key acted while typing');
+          field.remove();
+          const sheet = root.querySelector('.ag-keys-sheet');
+          press(view, '?'); await settled();
+          assert(!sheet.hidden && sheet.getAttribute('role') === 'dialog' && document.activeElement === sheet && ['!', '[ ]', 'r', 'Esc', '?'].every(key => [...sheet.querySelectorAll('kbd')].some(item => item.textContent === key)), 'the shortcut dialog is not shown with its keys');
+          assert([...sheet.querySelectorAll('.ag-keys-row')].every(row => row.textContent.length < 24), 'the shortcut list has prose');
+          press(sheet, 'Escape'); await settled();
+          assert(sheet.hidden && !root.querySelector('.ag-detail').hidden, 'Escape did not close only the dialog');
+          press(view, '?'); press(view, '?'); await settled(); assert(sheet.hidden, '? did not toggle the dialog');
+        });
+      });
+      await test('council 5: Needs attention comes first in Run when there is any; failed or quiet steps say "blocks N" (pending steps below them, all the way down); a pending step whose dependencies all passed over a minute ago says "Waiting to start · Nm" (at 300, 360, 440 px and wide)', async () => {
+        await acrossWidths(councilFixture, async root => {
+          root.querySelector('.ag-run-button').click(); await settled(); await stepsOpen(root); await settled();
+          [...root.querySelectorAll('.ag-detail .ag-flag')].forEach(flag => within(flag, root.querySelector('.ag-detail').getBoundingClientRect(), 'a "' + flag.textContent + '" tag'));
+          assert(root.querySelectorAll('.ag-detail .ag-flag').length >= 3, 'the tags are missing');
+          const sections = [...root.querySelectorAll('.ag-detail [data-run-section]')].map(item => item.dataset.runSection);
+          assert(sections.indexOf('attention') >= 0 && sections.indexOf('attention') < sections.indexOf('working'), 'Needs attention is not above Working now: ' + sections);
+          const flag = (where, id, kind) => root.querySelector(where + ' [data-step="' + id + '"] .ag-flag.' + kind)?.textContent || '';
+          assert(root.querySelector('.ag-detail [data-run-section="attention"] [data-run-step="broken"] .ag-blocks')?.textContent === 'blocks 2', 'Needs attention does not say blocks 2: ' + root.querySelector('.ag-detail [data-run-section="attention"]').textContent);
+          assert(flag('.ag-detail', 'broken', 'ag-blocks') === 'blocks 2' && flag('.ag-detail', 'quiet-one', 'ag-blocks') === '', 'Steps: wrong blocks tags: ' + flag('.ag-detail', 'broken', 'ag-blocks'));
+          assert(flag('.ag-detail', 'lagging', 'ag-lag') === 'Waiting to start · 25m' && flag('.ag-detail', 'fresh-wait', 'ag-lag') === '' && flag('.ag-detail', 'after-1', 'ag-lag') === '' && flag('.ag-detail', 'done-1', 'ag-blocks') === '', 'dispatch lag is wrong: ' + [...root.querySelectorAll('.ag-detail .ag-lag')].map(item => item.textContent));
+          assert(!root.querySelector('.ag-detail [data-step="after-1"] .ag-blocks'), 'a healthy pending step says it blocks');
+        });
+        const clean = fixture();
+        await using(clean, async root => { root.querySelector('.ag-run-button').click(); await settled(); const sections = [...root.querySelectorAll('.ag-detail [data-run-section]')].map(item => item.dataset.runSection); assert(sections.indexOf('working') < sections.indexOf('attention'), 'with nothing in trouble Working now keeps first place: ' + sections); });
+      });
+      await test('council 6: opening details puts focus on the details panel, not the ×: Enter on the agent then Enter again leaves the details open; Escape and the × still close them (at 300, 360, 440 px and wide)', async () => {
+        await acrossWidths(fixture, async root => {
+          const node = root.querySelector('[data-agent="impl-openai"]');
+          node.focus(); press(node, 'Enter'); await settled();
+          const detail = root.querySelector('.ag-detail');
+          assert(!detail.hidden && document.activeElement === detail && detail.tabIndex === -1 && document.activeElement !== detail.querySelector('.ag-close'), 'focus is not on the panel: ' + document.activeElement?.className);
+          press(document.activeElement, 'Enter'); await settled();
+          assert(!detail.hidden, 'a second Enter closed the details');
+          press(detail, 'Escape'); await settled(); assert(detail.hidden && document.activeElement === node, 'Escape did not close and give focus back');
+          press(node, 'Enter'); await settled(); detail.querySelector('.ag-close').click(); await settled(); assert(detail.hidden, 'the × no longer closes');
+        });
+      });
+      await test('council 7: each step with a start time has a 3 px time bar placed in proportion to the graph span, running steps reach the snapshot, and a quiet tail is drawn in diagonal stripes; a step without a start has none (at 300, 360, 440 px and wide)', async () => {
+        await acrossWidths(councilFixture, async root => {
+          root.querySelector('.ag-run-button').click(); await settled(); await stepsOpen(root); await settled();
+          const start = NOW - 1800, span = NOW - start, bar = id => root.querySelector('.ag-detail [data-step="' + id + '"] .ag-step-bar');
+          assert(bar('done-1') && bar('broken') && bar('quiet-one') && !bar('after-1') && !bar('lagging'), 'bars on the wrong steps');
+          assert(Math.round(bar('done-1').getBoundingClientRect().height) === 3, 'the track is not 3 px');
+          const part = (id, name) => { const item = bar(id).querySelector(name), track = bar(id).getBoundingClientRect().width; return { left: parseFloat(item.style.left), width: parseFloat(item.style.width), box: item.getBoundingClientRect(), track }; };
+          const done = part('done-1', '.ag-step-run'), broken = part('broken', '.ag-step-run'), quiet = part('quiet-one', '.ag-step-run');
+          const near = (a, b) => Math.abs(a - b) < .05;
+          assert(near(done.left, 0) && near(done.width, 300 / span * 100) && near(broken.left, 300 / span * 100) && near(broken.width, 300 / span * 100), 'passed and failed bars are not in proportion: ' + [done.left, done.width, broken.left, broken.width]);
+          assert(near(quiet.left, 900 / span * 100) && near(quiet.left + quiet.width, 100), 'a running bar does not reach the snapshot: ' + [quiet.left, quiet.width]);
+          const idle = part('quiet-one', '.ag-step-idle');
+          assert(near(idle.left, 1500 / span * 100) && near(idle.left + idle.width, 100) && /repeating-linear-gradient/.test(getComputedStyle(bar('quiet-one').querySelector('.ag-step-idle')).backgroundImage) && !bar('done-1').querySelector('.ag-step-idle'), 'the quiet tail is wrong: ' + [idle.left, idle.width]);
+          assert(!bar('quiet-one').textContent && bar('quiet-one').getAttribute('aria-hidden') === 'true', 'the bar carries text');
+          ['done-1', 'broken', 'quiet-one'].forEach(id => within(bar(id), root.querySelector('.ag-detail').getBoundingClientRect(), id + '\'s bar'));
+          assert(bar('quiet-one').getBoundingClientRect().width > 40, 'the bar is squeezed');
+        });
+      });
+      await test('council 8: the usage figures top right open and close the Usage view at 300, 360, 440 px and wide (a button, named); Burn says (30m); a day with no sessions is a gap dot, never a zero bar, and the cache line never bridges it', async () => {
+        const days = teleDays(); days[3].sessions = 0; days[3].cost = 0; days[3].cache_share = null; days[4].sessions = 0; days[4].cost = 0; days[4].cache_share = null;
+        const problems = [];
+        for (const width of [300, 360, 440, 1100]) {
+          await using(teleFixture(days), async root => {
+            await resizeTo(root, width, 900); await settled();
+            const chip = root.querySelector('.ag-usage'), detail = root.querySelector('.ag-detail');
+            if (!(chip.getAttribute('role') === 'button' && chip.tabIndex === 0 && chip.getAttribute('aria-label').startsWith('Open usage & telemetry') && getComputedStyle(chip).cursor === 'pointer')) problems.push(width + ': the chip is not a named button');
+            chip.click(); await settled();
+            if (detail.hidden || !/^Usage$/.test(detail.querySelector('.ag-detail-title')?.textContent)) problems.push(width + ': the chip did not open Usage');
+            if (chip.dataset.active !== 'true') problems.push(width + ': the chip does not show it is open');
+            chip.click(); await settled();
+            if (!detail.hidden) problems.push(width + ': a second press did not close it');
+          });
+        }
+        await using(teleFixture(days), async root => {
+          await resizeTo(root, 1100, 800); await settled(); root.querySelector('.ag-usage').click(); await settled();
+          const detail = root.querySelector('.ag-detail');
+          assert([...detail.querySelectorAll('.ag-tele-kpi .ag-stat-label')].map(item => item.textContent).join() === 'Spent,Burn $/hr (30m),Cache %,Sessions 14d', 'the burn label: ' + [...detail.querySelectorAll('.ag-tele-kpi .ag-stat-label')].map(item => item.textContent));
+          const gaps = () => [...detail.querySelectorAll('.ag-tele-gap')].map(item => item.dataset.day);
+          assert(gaps().join() === days[3].day + ',' + days[4].day && detail.querySelectorAll('.ag-tele-bar').length === 12, 'spend gaps/bars: ' + gaps() + ' / ' + detail.querySelectorAll('.ag-tele-bar').length);
+          detail.querySelector('[data-tele-metric="sessions"]').click(); await settled();
+          assert(gaps().length === 2 && detail.querySelectorAll('.ag-tele-bar').length === 12, 'sessions gaps/bars');
+          detail.querySelector('[data-tele-metric="cache"]').click(); await settled();
+          const lines = [...detail.querySelectorAll('[data-tele="days"] .ag-tele-line')];
+          assert(gaps().length === 2 && lines.length === 2, 'the cache line bridges the gap: ' + lines.length + ' lines');
+          const xs = line => line.getAttribute('points').split(' ').map(point => Number(point.split(',')[0]));
+          assert(Math.max(...xs(lines[0])) < Math.min(...xs(lines[1])) - 30, 'the two parts are not apart');
+          assert(noNaN(root), 'a bad number in the chart');
+        });
+        assert(!problems.length, problems.join('; '));
+      });
+      await test('council 9: an output from revision 2 on has a "Diff r1→r2" button; it asks { op: "diff" } and shows +added / −removed with the diff box; a same-text answer and a failure are said plainly; no button at revision 1 (at 300, 360, 440 px and wide)', async () => {
+        const data = outputFixture(), host = outputHost(data, { text: 'one\ntwo\n' });
+        host.files['write-report/report'].revision = 2; host.stamp();
+        let mode = 'diff';
+        const output = async request => {
+          if (request.op !== 'diff') return host.output(request);
+          host.calls.push(JSON.parse(JSON.stringify(request)));
+          if (mode === 'fail') throw new Error('revision 1 is gone');
+          if (mode === 'empty') return { has_diff: true, revision: 2, previous_revision: 1, lines: [], added: 0, removed: 0, truncated: false };
+          if (mode === 'same') return { has_diff: false, revision: 2, previous_revision: 1, lines: [], added: 0, removed: 0, truncated: false };
+          return { has_diff: true, revision: 2, previous_revision: 1, lines: [{ kind: 'hunk', text: '@@ -1,2 +1,2 @@' }, { kind: 'context', text: 'one' }, { kind: 'remove', text: 'two' }, { kind: 'add', text: 'three' }], added: 1, removed: 1, truncated: mode === 'cut' };
+        };
+        await acrossWidths(() => data, async root => {
+          mode = 'diff'; host.calls.length = 0;
+          open(root, 'impl-openai'); await settled();
+          const buttons = [...root.querySelectorAll('.ag-detail [data-output-diff]')];
+          within(buttons[0], root.querySelector('.ag-detail').getBoundingClientRect(), 'the diff button');
+          assert(buttons.length === 1 && JSON.parse(buttons[0].dataset.outputDiff)[2] === 'report' && buttons[0].textContent === 'Diff r1→r2', 'the diff button is missing or on the wrong output: ' + buttons.map(item => item.textContent));
+          buttons[0].click(); await settled();
+          const call = host.calls.find(item => item.op === 'diff');
+          assert(call && call.task === 'view-tests' && call.node === 'write-report' && call.artifact === 'report', 'the request is wrong: ' + JSON.stringify(call));
+          const view = root.querySelector('.ag-detail .ag-output-diff'), rows = [...view.querySelectorAll('.ag-diff .ag-diff-line')].map(row => row.dataset.kind + ':' + row.textContent);
+          assert(view && view.querySelector('.ag-diff-head').textContent === 'r1 → r2+1−1' && rows.join('|') === 'hunk:@@ -1,2 +1,2 @@|same:one|del:-two|add:+three', 'the diff is not drawn: ' + view?.textContent + ' / ' + rows);
+          assert(root.querySelector('.ag-detail [data-output-diff]').getAttribute('aria-expanded') === 'true', 'the button does not show it is open');
+          within(view.querySelector('.ag-diff'), root.querySelector('.ag-detail').getBoundingClientRect(), 'the diff box'); within(view.querySelector('.ag-diff-head'), root.querySelector('.ag-detail').getBoundingClientRect(), 'the diff header');
+          root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
+          assert(!root.querySelector('.ag-detail .ag-output-diff'), 'a second press did not hide the diff');
+          mode = 'same'; root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
+          assert(/No difference between r1 and r2/.test(root.querySelector('.ag-detail .ag-output-diff')?.textContent) && !root.querySelector('.ag-detail .ag-diff'), 'an empty diff is not said plainly');
+          root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
+          mode = 'empty'; root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
+          assert(/^No difference between revisions\.$/.test(root.querySelector('.ag-detail .ag-output-diff')?.textContent) && !root.querySelector('.ag-detail .ag-diff'), 'a diff with no lines does not say so: ' + root.querySelector('.ag-detail .ag-output-diff')?.textContent);
+          root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
+          mode = 'fail'; root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
+          const bad = root.querySelector('.ag-detail .ag-output-diff [role="alert"]');
+          assert(bad && /revision 1 is gone/.test(bad.textContent), 'a failure is not said: ' + root.querySelector('.ag-detail .ag-output-diff')?.textContent);
+          root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
+          mode = 'cut'; root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
+          assert(/cut short/.test(root.querySelector('.ag-detail .ag-output-diff').textContent), 'a cut diff is not said');
+          assert(!root.querySelector('.ag-detail .ag-diff-none')?.textContent.includes('agentgraph improve'), 'the diff box names the wrong command');
+        }, { actions: { output } });
+        const flat = outputHost(outputFixture());
+        await using(outputFixture(), async root => { open(root, 'impl-openai'); await settled(); assert(!root.querySelector('.ag-detail [data-output-diff]'), 'a revision 1 output has a diff button'); }, { actions: { output: flat.output } });
+      });
+      await test('council 10: at 300, 360, 440 px and wide the stale pill, the shortcut dialog and the lens keep clear of the usage figures and inside the pane, with no sideways scroll', async () => {
+        const problems = [];
+        for (const width of [300, 360, 440, 1100]) {
+          const data = councilFixture(); let down = false;
+          clearPositions();
+          const root = host(), app = AgentGraph.mount(root, { fetchSnapshot: async () => { if (down) throw new Error('down'); return data; }, intervalMs: 600000, motion: 'none' });
+          try {
+            await app.refresh(); await resizeTo(root, width, 700); await settled();
+            down = true; await app.refresh(); await app.refresh(); await settled(); await resizeTo(root, width, 700);
+            const frame = root.getBoundingClientRect(), pill = root.querySelector('.ag-freshness'), usage = root.querySelector('.ag-usage'), chip = root.querySelector('.ag-attention');
+            if (pill.hidden) { problems.push(width + ': no stale pill'); continue; }
+            const p = pill.getBoundingClientRect(), u = usage.getBoundingClientRect(), a = chip.getBoundingClientRect();
+            if (p.left < frame.left || p.right > frame.right) problems.push(width + ': the pill is outside the pane');
+            if (!usage.hidden && usage.getClientRects().length && p.right > u.left - 2 && p.bottom > u.top && p.top < u.bottom) problems.push(width + ': the pill overlaps the usage figures (' + p.right + ' > ' + u.left + ')');
+            if (chip.getClientRects().length && p.left < a.right && p.right > a.left && p.top < a.bottom && p.bottom > a.top) problems.push(width + ': the pill overlaps the ! N');
+            press(viewportOf(root), '?'); await settled();
+            const s = root.querySelector('.ag-keys-sheet').getBoundingClientRect();
+            if (s.left < frame.left || s.right > frame.right || s.top < frame.top || s.bottom > frame.bottom) problems.push(width + ': the shortcut dialog is outside the pane');
+            press(root.querySelector('.ag-keys-sheet'), 'Escape');
+            if (root.scrollWidth > frame.width + 1) problems.push(width + ': it scrolls sideways');
+          } finally { app.destroy(); root.remove(); }
+        }
+        assert(!problems.length, problems.join('; '));
+      });
+    }
+    // ==== council round: end ====
 
     document.getElementById('results').textContent = results.join('\n') + '\nRESULT: ' + (results.every(r => r.startsWith('PASS ')) ? 'PASS' : 'FAIL') + ' (' + results.filter(r => r.startsWith('PASS ')).length + '/' + results.length + ')';
   })().catch(error => { document.getElementById('results').textContent = 'RESULT: FAIL ' + error.stack; });
