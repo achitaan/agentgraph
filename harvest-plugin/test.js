@@ -17,7 +17,11 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "harvest-test-"));
 const plugin = require("./index.js");
 let n = 0;
 const sleep = (t) => new Promise((r) => setTimeout(r, t));
+// wait until `cond()` is true, for at most `max` ms (a slow CI machine gets the time; a fast one does not wait): for checks that something DOES happen
+const until = async (cond, max = 1500) => { const end = Date.now() + max; while (!cond() && Date.now() < end) await sleep(5); };
 
+// the POSIX tests pin `platform: "linux"` (the plugin takes options.platform), so they mean the same on a real Windows machine;
+// the Windows launch has its own tests below, which pin `platform: "win32"` and run on every system
 // a stand-in command that exists and is executable (the plugin only checks that, the fake spawn runs nothing)
 const BIN = path.join(root, "agentgraph");
 fs.writeFileSync(BIN, "#!/bin/sh\nexit 0\n");
@@ -49,7 +53,7 @@ function harness(extra = {}, { subscribeThrows = false, streamThrows = false, no
     h.children.push(c);
     return c;
   };
-  h.ctx = { options: { bin: BIN, startupDelayMs: null, keepaliveMs: null, reconnectBaseMs: 20, reconnectMaxMs: 80, debounceMs: 20, minIntervalMs: 60, timeoutMs: 5000, spawn: h.spawn, ...extra } };
+  h.ctx = { options: { platform: "linux", bin: BIN, startupDelayMs: null, keepaliveMs: null, reconnectBaseMs: 20, reconnectMaxMs: 80, debounceMs: 20, minIntervalMs: 60, timeoutMs: 5000, spawn: h.spawn, ...extra } };
   if (!noEvent) h.ctx.event = { subscribe };
   return h;
 }
@@ -300,7 +304,8 @@ function ok(name) { n++; console.log("ok " + name); }
     d();
     ok("a spawn that returns nothing does not wedge the lock");
   }
-  for (const bin of [path.join(root, "missing"), path.join(root, "notexec")]) {
+  // Windows has no execute bit (X_OK is the same as F_OK there), so a non-executable file can only be told apart on POSIX
+  for (const bin of process.platform === "win32" ? [path.join(root, "missing")] : [path.join(root, "missing"), path.join(root, "notexec")]) {
     fs.writeFileSync(path.join(root, "notexec"), "x");
     fs.chmodSync(path.join(root, "notexec"), 0o644);
     const h = harness({ startupDelayMs: 0, bin });
@@ -428,15 +433,15 @@ function ok(name) { n++; console.log("ok " + name); }
     const d = await plugin.setup(h.ctx);
     await sleep(40);
     assert.strictEqual(h.calls.length, 0);
-    await sleep(60);
+    await until(() => h.calls.length >= 1);
     assert.strictEqual(h.calls.length, 1, "first keepalive run");
     h.children[0].emit("exit", 0);
-    await sleep(80);
+    await until(() => h.calls.length >= 2);
     assert.strictEqual(h.calls.length, 2, "second keepalive run");
     d();
     const h2 = harness({ keepaliveMs: 40, debounceMs: 5, minIntervalMs: 5 }, { subscribeThrows: true });
     const d2 = await plugin.setup(h2.ctx);
-    await sleep(70);
+    await until(() => h2.calls.length >= 1);
     assert.ok(h2.calls.length >= 1, "keepalive works with a broken event bus");
     d2();
     ok("the keepalive keeps harvesting when the event bus is missing or broken");
@@ -497,7 +502,7 @@ function ok(name) { n++; console.log("ok " + name); }
   // a context whose subscribe is `make(callIndex, signal)` and that records the time of every subscribe call
   const timedCtx = (opts, make) => {
     const t = { times: [], ctx: null };
-    t.ctx = { options: { bin: BIN, startupDelayMs: null, keepaliveMs: null, spawn: () => new EventEmitter(), ...opts },
+    t.ctx = { options: { platform: "linux", bin: BIN, startupDelayMs: null, keepaliveMs: null, spawn: () => new EventEmitter(), ...opts },
       event: { subscribe: ({ signal }) => { t.times.push(Date.now()); return make(t.times.length, signal); } } };
     t.gaps = () => t.times.slice(1).map((x, i) => x - t.times[i]);
     return t;
@@ -617,6 +622,158 @@ function ok(name) { n++; console.log("ok " + name); }
     h.children[0].kill = () => { throw new Error("already dead"); };
     assert.doesNotThrow(() => { d(); d(); });
     ok("dispose never throws, even when the child cannot be killed");
+  }
+
+  // ---- native Windows: python -P -m agentgraph.cli, never the sh script ----
+  {
+    // a checkout laid out as bin/agentgraph under an orchestration folder
+    const orch = path.join(root, "orch");
+    const winBin = path.join(orch, "bin", "agentgraph");
+    fs.mkdirSync(path.dirname(winBin), { recursive: true });
+    fs.writeFileSync(winBin, "#!/bin/sh\nexit 0\n");
+    const PY = path.join(root, "py", "python.exe");
+    const WARGS = ["-P", "-m", "agentgraph.cli", ...ARGS];
+    const check = (call, py, dir) => {
+      assert.strictEqual(call.bin, py);
+      assert.notStrictEqual(call.bin, winBin, "the sh script is never started on Windows");
+      assert.deepStrictEqual(call.args, WARGS);
+      assert.strictEqual(call.opts.windowsHide, true);
+      assert.strictEqual(call.opts.stdio, "ignore");
+      assert.strictEqual(call.opts.shell, undefined, "no shell");
+      assert.strictEqual(call.opts.env.PYTHONPATH, dir);
+      assert.strictEqual(call.opts.env.PYTHONIOENCODING, "utf-8");
+    };
+    // explicit options.python
+    {
+      const h = harness({ platform: "win32", bin: winBin, python: "  " + PY + "  ", startupDelayMs: 0, resolvePython: () => { throw new Error("not asked when options.python is set"); } });
+      const d = await plugin.setup(h.ctx);
+      await sleep(30);
+      assert.strictEqual(h.calls.length, 1);
+      check(h.calls[0], PY, orch);
+      d();
+      ok("win32 with options.python: python -P -m agentgraph.cli harvest ..., PYTHONPATH, PYTHONIOENCODING=utf-8, windowsHide, no sh script");
+    }
+    // default probe: `py -3` first, then `python`; answered once and remembered
+    {
+      const asked = [];
+      const fake = (file, a, o) => {
+        asked.push([file, a, o]);
+        if (file === "py") throw new Error("no launcher");
+        return "\r\n" + PY + "\r\n";
+      };
+      const h = harness({ platform: "win32", bin: winBin, execFileSync: fake, startupDelayMs: 0, debounceMs: 5, minIntervalMs: 5 });
+      const d = await plugin.setup(h.ctx);
+      await sleep(30);
+      check(h.calls[0], PY, orch);
+      assert.deepStrictEqual(asked.map((x) => x[0]), ["py", "python"]);
+      assert.deepStrictEqual(asked[0][1].slice(0, 2), ["-3", "-c"]);
+      assert.strictEqual(asked[1][1][0], "-c");
+      assert.ok(asked[0][1][2].includes("sys.executable") && asked[0][1][2].includes("(3, 11)"));
+      assert.strictEqual(asked[0][2].windowsHide, true);
+      assert.strictEqual(asked[0][2].timeout, 5000);
+      h.children[0].emit("exit", 0);
+      d.trigger();
+      await sleep(40);
+      assert.strictEqual(h.calls.length, 2);
+      check(h.calls[1], PY, orch);
+      assert.strictEqual(asked.length, 2, "the lookup is cached: not repeated on the next run");
+      d();
+      // `py -3` answers first
+      const asked2 = [];
+      const h2 = harness({ platform: "win32", bin: winBin, execFileSync: (f, a) => { asked2.push(f); return PY + "\n"; }, startupDelayMs: 0 });
+      const d2 = await plugin.setup(h2.ctx);
+      await sleep(30);
+      check(h2.calls[0], PY, orch);
+      assert.deepStrictEqual(asked2, ["py"]);
+      d2();
+      ok("win32 default: probes `py -3` then `python` once (5 s limit, hidden window) and reuses the answer");
+    }
+    // the resolvePython hook, and the default command folder
+    {
+      const defaultBin = path.join(os.homedir(), ".config", "opencode", "orchestration", "bin", "agentgraph");
+      fs.mkdirSync(path.dirname(defaultBin), { recursive: true });
+      fs.writeFileSync(defaultBin, "#!/bin/sh\nexit 0\n");
+      try {
+        const h = harness({ platform: "win32", bin: undefined, resolvePython: () => PY, startupDelayMs: 0 });
+        const d = await plugin.setup(h.ctx);
+        await sleep(30);
+        check(h.calls[0], PY, path.join(os.homedir(), ".config", "opencode", "orchestration"));
+        d();
+      } finally { fs.rmSync(defaultBin, { force: true }); }
+      ok("win32: options.resolvePython is used, and the default PYTHONPATH is the orchestration folder in the config folder");
+    }
+    // no Python: silent
+    {
+      for (const resolvePython of [() => null, () => { throw new Error("no python"); }, () => "   "]) {
+        let asks = 0;
+        const h = harness({ platform: "win32", bin: winBin, resolvePython: () => { asks++; return resolvePython(); }, startupDelayMs: 0, debounceMs: 5, minIntervalMs: 5 });
+        const d = await plugin.setup(h.ctx);
+        await sleep(30);
+        d.trigger();
+        await sleep(40);
+        assert.strictEqual(h.calls.length, 0);
+        assert.strictEqual(d.state().running, false);
+        assert.strictEqual(asks, 1, "a failed lookup is not repeated on every run");
+        d();
+      }
+      const h = harness({ platform: "win32", bin: winBin, execFileSync: () => { throw new Error("ENOENT"); }, startupDelayMs: 0 });
+      const d = await plugin.setup(h.ctx);
+      await sleep(30);
+      assert.strictEqual(h.calls.length, 0);
+      d();
+      ok("win32 without a usable Python: no spawn, nothing thrown, lock free");
+    }
+    // a missing checkout, or a Python that cannot start
+    {
+      const h = harness({ platform: "win32", bin: path.join(root, "nowhere", "bin", "agentgraph"), python: PY, startupDelayMs: 0 });
+      const d = await plugin.setup(h.ctx);
+      await sleep(30);
+      assert.strictEqual(h.calls.length, 0);
+      d();
+      const h2 = harness({ platform: "win32", bin: winBin, python: PY, startupDelayMs: 0, spawn: () => { throw new Error("spawn exploded"); } });
+      const d2 = await plugin.setup(h2.ctx);
+      await sleep(30);
+      assert.strictEqual(d2.state().running, false);
+      d2();
+      const h3 = harness({ platform: "win32", bin: winBin, python: PY, startupDelayMs: 0 });
+      const d3 = await plugin.setup(h3.ctx);
+      await sleep(30);
+      h3.children[0].emit("error", new Error("ENOENT"));
+      assert.strictEqual(d3.state().running, false);
+      d3();
+      ok("win32: a missing checkout is skipped; a Python that will not start only counts as a failure");
+    }
+    // options.python on POSIX: python is used unless a command was chosen
+    {
+      const h = harness({ platform: "linux", bin: undefined, python: PY, startupDelayMs: 0 });
+      const defaultBin = path.join(os.homedir(), ".config", "opencode", "orchestration", "bin", "agentgraph");
+      fs.mkdirSync(path.dirname(defaultBin), { recursive: true });
+      fs.writeFileSync(defaultBin, "#!/bin/sh\nexit 0\n");
+      try {
+        const d = await plugin.setup(h.ctx);
+        await sleep(30);
+        check(h.calls[0], PY, path.join(os.homedir(), ".config", "opencode", "orchestration"));
+        d();
+      } finally { fs.rmSync(defaultBin, { force: true }); }
+      const h2 = harness({ platform: "linux", python: PY, startupDelayMs: 0 });   // options.bin = BIN: run as it is
+      const d2 = await plugin.setup(h2.ctx);
+      await sleep(30);
+      assert.strictEqual(h2.calls[0].bin, BIN);
+      assert.deepStrictEqual(h2.calls[0].args, ARGS);
+      d2();
+      ok("POSIX: options.python runs python -P -m agentgraph.cli; an explicit bin still runs as it is");
+    }
+    // POSIX default is unchanged
+    {
+      const h = harness({ platform: "darwin", startupDelayMs: 0, resolvePython: () => { throw new Error("no Python lookup on POSIX"); } });
+      const d = await plugin.setup(h.ctx);
+      await sleep(30);
+      assert.strictEqual(h.calls[0].bin, BIN);
+      assert.deepStrictEqual(h.calls[0].args, ARGS);
+      assert.strictEqual(h.calls[0].opts.env, process.env);
+      d();
+      ok("POSIX: the bin/agentgraph command is run directly, as before");
+    }
   }
 
   console.log(`all ${n} passed`);
