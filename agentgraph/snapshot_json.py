@@ -538,6 +538,52 @@ def live_loop_reads(snapshot: Snapshot, db_path=None) -> dict[str, dict]:
     return chatfeed.loop_reads(ids, db_path=db_path if db_path is not None else DB_PATH) if ids else {}
 
 
+def _ago(seconds: int) -> str:
+    return f"{seconds}s" if seconds < 60 else f"{seconds // 60}m" if seconds < 3600 else f"{seconds // 3600}h"
+
+
+def loop_health(graph_doc: dict | None, implementer_loops: list[dict], sessions: list[Session], now: float) -> dict:
+    """Whether the agents' work/check loops are moving: `active` (a loop is working), `stalled` (a loop is stuck or a
+    running node's session went quiet) or `idle`. Counts only; read from the shown graph's work loops, review loops and
+    node liveness, the implementer loops, and the busy sessions. A finished graph (passed) adds no loops."""
+    graph = graph_doc if isinstance(graph_doc, dict) and graph_doc.get("status") != "passed" else {}
+    work = [item for item in graph.get("work_loops") or [] if isinstance(item, dict)]
+    review = [item for item in graph.get("loops") or [] if isinstance(item, dict)]
+    nodes = [item for item in graph.get("nodes") or [] if isinstance(item, dict)]
+    impl = [item for item in implementer_loops or [] if isinstance(item, dict)]
+    liveness = graph.get("liveness") or {}
+    active = (sum(item.get("state") == "working" for item in work) + sum(bool(item.get("active")) for item in review)
+              + sum(item.get("state") == "working" for item in impl))
+    stalled = (sum(item.get("state") == "stuck" for item in work) + sum(item.get("state") == "stuck" for item in impl)
+               + sum(bool(item.get("stalled")) and item.get("status") != "passed" for item in nodes))
+    quiet = int(liveness.get("quiet") or 0) + int(liveness.get("orphan") or 0)
+
+    def number(value) -> int:
+        return value if type(value) is int and value > 0 else 0
+
+    rounds = ([number(item.get("rounds")) for item in work if item.get("state") in ("working", "stuck", "waiting")]
+              + [number(item.get("rounds")) for item in review if item.get("active")]
+              + [number(item.get("round")) for item in impl if item.get("state") in ("working", "stuck", "waiting")])
+    stamps = [item.get("time") for item in graph.get("events") or [] if isinstance(item, dict)]
+    stamps += [item.get("updated") for item in impl]
+    stamps += [item.updated for item in sessions if item.busy]
+    stamps = [value for value in stamps if type(value) in (int, float) and isfinite(value) and value <= now + 60]
+    last = max(stamps) if stamps else None
+    age = max(0, int(now - last)) if last is not None else None
+    state = "stalled" if stalled > 0 or quiet > 0 else "active" if active > 0 else "idle"
+    if state == "stalled":
+        parts = ["Stalled"] + ([f"{stalled} stuck"] if stalled else []) + ([f"{quiet} quiet node{'s' * (quiet != 1)}"] if quiet else [])
+        parts += [f"{_ago(age)} quiet"] if age is not None else []
+    elif state == "active":
+        parts = [f"{active} active loop{'s' * (active != 1)}"] + ([f"round {max(rounds)}"] if rounds and max(rounds) else [])
+        parts += [f"{_ago(age)} ago"] if age is not None else []
+    else:
+        parts = ["Idle", "0 active"]
+    return {"state": state, "active_loops": active, "stalled_loops": stalled, "quiet_nodes": quiet,
+            "max_round": max(rounds) if rounds else 0, "last_activity": last, "age_seconds": age,
+            "summary": " · ".join(parts)}
+
+
 def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, *,
                       session: str | None = None, structure: dict | None = None,
                       activity: dict[str, dict] | None = None, loop_reads: dict[str, dict] | None = None) -> dict:
@@ -663,6 +709,7 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
                    for group, agents in grouped.items()],
         "agents": listed,
         "implementer_loops": loops,
+        "loop_health": loop_health(graph_doc, loops, sessions, snapshot.now),
         "escalation": [{"from": a, "to": b, "used": (a, b) in handoffs}
                        for a, b in shape.escalation if a in names and b in names],
         "graph": graph_doc,
@@ -701,6 +748,21 @@ def _proposals(home: Path) -> list[dict]:
         return []
 
 
+def _harvest_document(sess: dict | None) -> dict | None:
+    if not isinstance(sess, dict):
+        return None
+    hb = sess.get("heartbeat") or {}
+    return {
+        "alive": bool(hb.get("alive")), "last_harvest": hb.get("last_harvest"), "age_seconds": hb.get("age_seconds"),
+        "last_error": hb.get("last_error"), "source": str(hb.get("source") or "none"), "db_ok": bool(hb.get("db_ok")),
+        "today": int(sess.get("today", 0)), "total_14d": int(sess.get("total_14d", 0)),
+        "qa_only_14d": int(sess.get("qa_only_14d", 0)), "in_graph_14d": int(sess.get("in_graph_14d", 0)),
+        "due": bool(sess.get("due")), "due_reasons": list(sess.get("due_reasons") or []),
+        "triggers": sess.get("triggers") or {}, "daily": list(sess.get("daily") or []),
+        "agents": dict(list((sess.get("agents") or {}).items())[:20]),
+    }
+
+
 def learning_document(home_root: Path | None = None, config_dir: Path | None = None,
                       config_path: Path | None = None) -> dict | None:
     """What the ledger has stored for the active preset: the user's notes in
@@ -714,6 +776,10 @@ def learning_document(home_root: Path | None = None, config_dir: Path | None = N
         report = ledger.signals(home, None, all_items=True)
         notes = sorted(report["feedback"], key=lambda item: item.get("time", 0), reverse=True)
         last = report.get("last_improvement")
+        try:
+            harvest = _harvest_document(report.get("sessions"))
+        except Exception:  # noqa: BLE001
+            harvest = None
         return {
             "total": len(notes), "pending": report["pending"]["feedback"], "due": bool(report["due"]),
             "runs": sum(report["outcomes"].values()), "improvements": len(report.get("improvements", [])),
@@ -733,6 +799,8 @@ def learning_document(home_root: Path | None = None, config_dir: Path | None = N
                        for name, stats in list(report["agents"].items())[:100]},
             # Improvement proposals (agentgraph.improve): id, created, title, state, verdict; the terminal panel lists them.
             "proposals": _proposals(home),
+            # Harvested sessions (agentgraph harvest): heartbeat, 14-day counts, the four triggers, a daily series.
+            "harvest": harvest,
         }
     except Exception:  # noqa: BLE001
         return None

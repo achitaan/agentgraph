@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -270,6 +271,57 @@ class ToCasesTests(Scratch):
             code = improve.main(["evidence", "--to-cases", "--no-cost", "--graphs", str(self.graphs), "--results", str(self.results)])
         self.assertEqual(code, 1)
         self.assertIn("--to-cases needs --home", err.getvalue())
+
+
+class SessionTests(Scratch):
+    """Harvested sessions (`sessions.jsonl` of a memory home) show up as plain-name, count-only anomalies."""
+
+    def plant(self, home=None, count=3, **fields):
+        home = home or self.home
+        home.mkdir(parents=True, exist_ok=True)
+        rows = [{"session_id": f"ses_{n}", "updated": time.time() - 60 - n, "agent": "fixer", "tool_error_streak": 3, "tool_errors": 3,
+                 "tool_error_by_tool": {"bash": 3}, "idle_outcome": "succeeded", "turns": 4, "cost": 0.1,
+                 "title": "SECRET TITLE", "directory": "/secret/place", **fields} for n in range(count)]
+        (home / "sessions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    def test_tool_error_streaks_are_listed_by_agent_tool_and_count_only(self):
+        self.plant()
+        items = evidence.session_anomalies([self.home])
+        self.assertEqual([(item["key"], item["count"], item["due"], item["top_agent"], item["top_tool"]) for item in items],
+                         [("session:tool_errors", 3, True, "fixer", "bash")])
+        report = evidence.collect(db=None, graphs=None, results=None, feedback=[], sessions=[self.home])
+        self.assertEqual(report["sessions"], items)
+        rendered = evidence.text(report) + json.dumps(report)
+        self.assertIn("SESSION ANOMALIES (1)", rendered)
+        self.assertIn("tool_errors", rendered)
+        self.assertNotIn("SECRET", rendered)
+        self.assertNotIn("/secret", rendered)
+
+    def test_no_sessions_file_is_an_empty_list_and_cost_rule_feedback_are_kept(self):
+        report = evidence.collect(db=None, graphs=None, results=None, feedback=[], sessions=[self.tmp / "nowhere"])
+        self.assertEqual(report["sessions"], [])
+        self.assertTrue(all(key in report for key in ("cost", "rules", "feedback", "notes")))
+        self.assertIn("SESSION ANOMALIES (0)", evidence.text(report))
+
+    def test_the_command_reads_the_home_and_json_has_the_sessions_list(self):
+        self.plant()
+        code, out, err = self.main("--json", "--no-cost", "--home", str(self.home))
+        self.assertEqual(code, 0, err)
+        self.assertEqual([item["key"] for item in json.loads(out)["sessions"]], ["session:tool_errors"])
+        code, out, _ = self.main("--no-cost", "--sessions", str(self.home))
+        self.assertIn("SESSION ANOMALIES (1)", out)
+
+    def test_session_anomalies_become_rule_cases_with_to_cases(self):
+        self.plant()
+        code, out, err = self.main("--to-cases", "--no-cost", "--only", "session", "--home", str(self.home))
+        self.assertEqual(code, 0, err)
+        self.assertIn("session:tool_errors", out)
+        stored = [json.loads(line) for line in (self.home / "cases.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(item["kind"], item["agent"], item["replayable"]) for item in stored], [("rule", "fixer", False)])
+        self.assertNotIn("SECRET", json.dumps(stored))
+        code, out, _ = self.main("--to-cases", "--no-cost", "--only", "session", "--home", str(self.home))
+        self.assertIn("added 0 case(s)", out)
+        self.assertEqual(len(cases.load(self.home)), 1)
 
 
 if __name__ == "__main__":

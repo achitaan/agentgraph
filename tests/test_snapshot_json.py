@@ -21,7 +21,7 @@ class SnapshotDocumentTests(unittest.TestCase):
         for snapshot, source in ((demo_snapshot(1000), "demo"), (Snapshot(1000), "live")):
             with self.subTest(source=source):
                 doc = snapshot_json.snapshot_document(snapshot, source)
-                self.assertKeys(doc, "version generated source warnings team totals root structure groups agents implementer_loops escalation graph graphs")
+                self.assertKeys(doc, "version generated source warnings team totals root structure groups agents implementer_loops loop_health escalation graph graphs")
                 self.assertEqual(doc["team"], "main")
                 self.assertEqual((doc["version"], doc["generated"], doc["source"], doc["warnings"]),
                                  (1, 1000, source, []))
@@ -873,3 +873,87 @@ class SnapshotCommandTests(unittest.TestCase):
             self.assertEqual(self.run_main([])[1]["graph"]["task"], "add-rate-limit")
         with patch.object(snapshot_json, "build_snapshot", side_effect=RuntimeError("test\nerror")):
             self.assertEqual(self.run_main([]), (1, {"version": 1, "error": "test\nerror"}))
+
+
+class HarvestAndLoopHealthTests(unittest.TestCase):
+    def test_learning_carries_the_harvest_with_its_daily_series(self):
+        import tempfile
+        import time
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            home = root / "memory"
+            home.mkdir()
+            doc = snapshot_json.learning_document(root, root)
+            self.assertEqual((doc["harvest"]["alive"], doc["harvest"]["total_14d"], doc["harvest"]["source"], doc["harvest"]["last_harvest"]),
+                             (False, 0, "none", None))
+            self.assertEqual(len(doc["harvest"]["daily"]), 14)
+            now = time.time()
+            rows = [{"session_id": f"ses_{n}", "updated": now - 60 - n, "agent": "fixer", "tool_error_streak": 3,
+                     "tool_error_by_tool": {"bash": 3}, "idle_outcome": "succeeded", "turns": 2, "cost": 0.25,
+                     "tokens": {"input": 10, "output": 5}} for n in range(3)]
+            (home / "sessions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            (home / "harvest-heartbeat.json").write_text(
+                json.dumps({"last_harvest": now - 30, "db_ok": True, "last_error": None, "last_plugin_tick": now - 30}), encoding="utf-8")
+            harvest = snapshot_json.learning_document(root, root)["harvest"]
+            self.assertEqual(set(harvest), set("alive last_harvest age_seconds last_error source db_ok today total_14d qa_only_14d "
+                                               "in_graph_14d due due_reasons triggers daily agents".split()))
+            self.assertEqual((harvest["alive"], harvest["db_ok"], harvest["source"], harvest["total_14d"], harvest["today"]),
+                             (True, True, "plugin", 3, 3))
+            self.assertTrue(harvest["due"])
+            self.assertEqual(harvest["due_reasons"], ["tool_errors"])
+            self.assertEqual(harvest["triggers"]["tool_errors"]["top_agent"], "fixer")
+            self.assertEqual(len(harvest["daily"]), 14)
+            self.assertEqual(harvest["daily"][-1]["sessions"], 3)
+            self.assertAlmostEqual(harvest["daily"][-1]["cost"], 0.75)
+            self.assertEqual(harvest["agents"]["fixer"]["sessions"], 3)
+            json.dumps(snapshot_json._json_safe(harvest), allow_nan=False)
+
+    def test_a_harvest_that_cannot_be_built_leaves_learning_intact(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "memory").mkdir()
+            with patch.object(snapshot_json, "_harvest_document", side_effect=ValueError("bad")):
+                doc = snapshot_json.learning_document(root, root)
+            self.assertIsNone(doc["harvest"])
+            self.assertEqual(doc["total"], 0)
+
+    def snapshot(self, nodes=(), sessions=(), now=1000.0, status="running"):
+        graph = TaskGraph("x", "task", "goal", status, 1, 2, nodes=list(nodes),
+                          events=[Event(now - 12, "a", "dispatched")]) if nodes else None
+        return Snapshot(now, sessions=list(sessions), graphs=[graph] if graph else [])
+
+    def session(self, sid, busy, updated=988.0):
+        return Session(sid, None, "explorer", "title", "model", "", busy, 900.0, updated)
+
+    def test_loop_health_is_idle_without_work(self):
+        health = snapshot_json.snapshot_document(Snapshot(1000.0), "live")["loop_health"]
+        self.assertEqual(health, {"state": "idle", "active_loops": 0, "stalled_loops": 0, "quiet_nodes": 0, "max_round": 0,
+                                  "last_activity": None, "age_seconds": None, "summary": "Idle · 0 active"})
+
+    def test_loop_health_is_active_while_a_work_loop_is_working(self):
+        busy = self.session("ses_a", True)
+        node = Node("a", "implement", "impl-openai", "goal", status="running", attempts=3, session="ses_a")
+        health = snapshot_json.snapshot_document(self.snapshot([node], [busy]), "live")["loop_health"]
+        self.assertEqual((health["state"], health["active_loops"], health["stalled_loops"], health["quiet_nodes"]), ("active", 1, 0, 0))
+        self.assertEqual((health["max_round"], health["last_activity"], health["age_seconds"]), (3, 988.0, 12))
+        self.assertEqual(health["summary"], "1 active loop · round 3 · 12s ago")
+
+    def test_loop_health_is_stalled_for_a_stuck_loop_or_a_quiet_node(self):
+        failed = Node("a", "implement", "impl-openai", "goal", status="failed", attempts=2, session="ses_a")
+        health = snapshot_json.snapshot_document(self.snapshot([failed], [self.session("ses_a", False)]), "live")["loop_health"]
+        self.assertEqual((health["state"], health["stalled_loops"], health["max_round"]), ("stalled", 1, 2))
+        self.assertTrue(health["summary"].startswith("Stalled · 1 stuck"))
+        quiet = Node("a", "implement", "impl-openai", "goal", status="running", attempts=1, session="ses_a")
+        health = snapshot_json.snapshot_document(self.snapshot([quiet], [self.session("ses_a", False, updated=400.0)]), "live")["loop_health"]
+        self.assertEqual((health["state"], health["quiet_nodes"]), ("stalled", 1))  # stalled wins over the running node
+        self.assertIn("1 quiet node", health["summary"])
+
+    def test_a_finished_graph_is_idle_and_the_helper_survives_odd_input(self):
+        done = Node("a", "implement", "impl-openai", "goal", status="passed", attempts=1, session="ses_a")
+        health = snapshot_json.snapshot_document(self.snapshot([done], [], status="passed"), "live")["loop_health"]
+        self.assertEqual((health["state"], health["stalled_loops"]), ("idle", 0))
+        self.assertEqual(snapshot_json.loop_health(None, [], [], 50.0)["state"], "idle")
+        stuck = [{"state": "stuck", "round": 4, "updated": 30.0}]
+        health = snapshot_json.loop_health(None, stuck, [], 50.0)
+        self.assertEqual((health["state"], health["stalled_loops"], health["max_round"], health["age_seconds"]), ("stalled", 1, 4, 20))

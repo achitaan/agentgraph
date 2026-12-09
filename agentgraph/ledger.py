@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
 
-from . import check, cost, osfs, outputs, sources
+from . import check, cost, harvest, osfs, outputs, sources
 from .contract import FAILURE_KINDS, VERDICTS, TaskGraph, objective_coverage
 
 DUE_RUNS = 5
@@ -1096,6 +1096,7 @@ def signals(home: Path, now: float | None, *, all_items: bool = False, cost_db: 
         "cases": case_report,
         "models": _models(home, improvements),
         "verifier": _overturned(home, generated, runs, responses, improvements, hand_edits),
+        "sessions": harvest.session_signals(home, generated, improvements),  # reads sessions.jsonl and the heartbeat only
     }
     if message_db is not None:
         report.update(_message_report(message_db, generated, messages_since, keep, responses, handled))
@@ -1133,6 +1134,36 @@ def _sizes_text(sizes: dict) -> str:
     return ", ".join(f"{agent} {delta:+,}" for agent, delta in sizes.items()) or "no change"
 
 
+CATCH_UP_SECONDS = 8.0  # database reading per `record` or `signals`; the harvest command or plugin does the rest
+
+
+def _print_sessions(report: dict) -> None:
+    beat = report.get("heartbeat") or {}
+    if report.get("total_14d") or beat.get("last_harvest") is not None:
+        print(f"Sessions: {report.get('total_14d', 0)} harvested in {harvest.WINDOW_DAYS} days, {report.get('today', 0)} today, "
+              f"{report.get('qa_only_14d', 0)} questions only (harvest {'alive' if beat.get('alive') else 'not running'})")
+    for line in harvest.signal_lines(report):
+        print(line)
+
+
+def _catch_up(home: Path, args, db: Path | None) -> None:
+    """A fast, best-effort harvest of new sessions into the memory home, run by `record` and `signals` (never inside
+    `signals()`, so library callers stay isolated). It needs a readable database: `db` when the command named one, else
+    the default one, but a command with an explicit --home and no database named is left alone (`agentgraph harvest
+    --home` fills such a folder). A missing or locked database, or any error, is ignored."""
+    explicit = db is not None
+    if getattr(args, "no_harvest", False) or not Path(home).is_dir():
+        return
+    if not explicit and getattr(args, "home", None) is not None:
+        return
+    path = Path(db) if explicit else Path(sources.DB_PATH)
+    try:
+        if path.is_file():
+            harvest.harvest(home_override=home, db_path=path, time_budget=CATCH_UP_SECONDS)
+    except Exception:  # noqa: BLE001  a missing or locked database must not stop the ledger
+        pass
+
+
 def _print_report(report: dict) -> None:
     _print_due(report)
     _print_bloat(report.get("bloat") or {})
@@ -1140,6 +1171,7 @@ def _print_report(report: dict) -> None:
     _print_cases(report.get("cases") or {})
     _print_overturned(report.get("verifier") or {})
     _print_models(report.get("models") or {})
+    _print_sessions(report.get("sessions") or {})
     _print_cost(report)
     for title, field in (("Feedback", "feedback"), ("Lessons", "lessons"), ("Discovered", "discovered")):
         if report[field]:
@@ -1258,7 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
     record_parser = commands.add_parser("record", help="record task graphs")
     record_parser.add_argument("--dir", type=Path, help="graph directory (default: nearest .opencode/graph)")
     record_parser.add_argument("--task")
-    record_parser.add_argument("--db", type=Path, default=sources.DB_PATH, help="OpenCode session database")
+    record_parser.add_argument("--db", type=Path, help="OpenCode session database (default: the live one)")
     record_parser.add_argument("--abandoned", action="store_true", help="record one abandoned task (requires --task)")
     feedback_parser = commands.add_parser("feedback", help="record user feedback")
     feedback_parser.add_argument("text", nargs="?")
@@ -1301,6 +1333,8 @@ def main(argv: list[str] | None = None) -> int:
     signals_parser.add_argument("--settings-log", type=Path, help="log of the cost settings over time")
     signals_parser.add_argument("--config", type=Path, help="OpenCode config file")
     for command_parser in (record_parser, signals_parser):
+        command_parser.add_argument("--no-harvest", action="store_true", default=False,
+                                    help="do not first read new sessions into sessions.jsonl (agentgraph harvest)")
         command_parser.add_argument("--hand-days", type=float, help="window of the hand-edit signal (default 14)")
         command_parser.add_argument("--hand-edits", type=int, help="output edits that make it due (default 3)")
         command_parser.add_argument("--hand-tasks", type=int, help="tasks those edits must span (default 2)")
@@ -1325,8 +1359,9 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
                 print(f"no graph matches task {args.task!r}")
                 return 2
-            result = record(home, None, graph_dir, task=args.task, db_path=args.db,
+            result = record(home, None, graph_dir, task=args.task, db_path=args.db or sources.DB_PATH,
                             abandoned=args.abandoned)
+            _catch_up(home, args, args.db)
             for warning in result.warnings:
                 print(f"UNREADABLE  {warning}")
             for note in result.notes:
@@ -1340,6 +1375,7 @@ def main(argv: list[str] | None = None) -> int:
                 rows, responses, improvements = _history(home)
             _print_overturned(_overturned(home, None, _records(rows), responses, improvements, _hand_options(args)))
             _print_models(_models(home, improvements))
+            _print_sessions(harvest.session_signals(home, None, improvements))
             return result.code
         if args.command == "feedback":
             if feedback(home, None, _feedback_text(args), agent=args.agent, task=args.task) is None:
@@ -1362,6 +1398,7 @@ def main(argv: list[str] | None = None) -> int:
             item = mark_entry(home, args.time, args.status, counterevidence_ids=args.counterevidence_ids, proposal=args.proposal)
             print(f"marked the improvement of {item['time']} {item['status']}")
         else:
+            _catch_up(home, args, args.db or args.cost_db)
             log = args.settings_log or cost.SETTINGS_LOG
             if not args.no_cost:
                 try:

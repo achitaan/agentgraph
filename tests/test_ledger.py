@@ -1238,5 +1238,83 @@ class AttributionTests(unittest.TestCase):
         self.assertFalse(ledger._valid_node({**summary["nodes"][1], "incident": "text"}))
 
 
+class HarvestedSessionTests(unittest.TestCase):
+    """`signals` carries the harvested sessions; `record` and `signals` catch up first, best effort, unless told not to."""
+
+    setUp, write_graph, cli, record, report = Ledger.setUp, Ledger.write_graph, Ledger.cli, Ledger.record, Ledger.report
+
+    def plant_sessions(self, count=3, **fields):
+        self.home.mkdir(parents=True, exist_ok=True)
+        rows = [{"session_id": f"ses_{n}", "updated": 90.0 - n, "agent": "fixer", "tool_error_streak": 3, "tool_errors": 3,
+                 "tool_error_by_tool": {"bash": 3}, "idle_outcome": "succeeded", "turns": 4, "cost": 0.1, **fields}
+                for n in range(count)]
+        (self.home / "sessions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        (self.home / "harvest-heartbeat.json").write_text(
+            json.dumps({"last_harvest": 95.0, "db_ok": True, "last_error": None, "last_plugin_tick": 95.0}), encoding="utf-8")
+
+    def fake_db(self):
+        path = self.project / "fake.db"
+        path.write_bytes(b"")
+        return path
+
+    def test_signals_without_harvested_sessions_are_clean_zeroes(self):
+        sessions = self.report()["sessions"]
+        self.assertEqual((sessions["total_14d"], sessions["today"], sessions["due"]), (0, 0, False))
+        self.assertIsNone(sessions["heartbeat"]["last_harvest"])
+        self.assertNotIn("Sessions:", self.cli("signals")[1])
+
+    def test_signals_report_the_harvested_sessions_and_print_what_is_due(self):
+        self.plant_sessions()
+        sessions = self.report()["sessions"]
+        self.assertEqual(sessions["total_14d"], 3)
+        self.assertTrue(sessions["triggers"]["tool_errors"]["due"])
+        self.assertEqual((sessions["triggers"]["tool_errors"]["top_agent"], sessions["triggers"]["tool_errors"]["top_tool"]), ("fixer", "bash"))
+        self.assertTrue(sessions["heartbeat"]["alive"])
+        status, output, errors = self.cli("signals")
+        self.assertEqual(status, 0, errors)
+        self.assertIn("Sessions: 3 harvested in 14 days", output)
+        self.assertIn("improvement due: sessions: fixer had 3 sessions with tool error streaks", output)
+        self.assertNotIn("ses_0", output)
+
+    def test_signals_function_alone_never_reads_a_database(self):
+        with patch.object(ledger.harvest, "harvest", side_effect=AssertionError("must not harvest")):
+            self.assertIn("sessions", ledger.signals(self.home, 100.0))
+
+    def test_signals_and_record_catch_up_unless_no_harvest(self):
+        db = self.fake_db()
+        self.home.mkdir()
+        for command, extra in (("signals", ["--no-cost"]), ("record", ["--dir", str(self.directory)])):
+            with self.subTest(command=command):
+                self.write_graph("first")
+                with patch.object(ledger.harvest, "harvest") as harvest_run:
+                    self.assertEqual(self.cli(command, "--db", str(db), *extra)[0], 0)
+                    self.assertEqual(harvest_run.call_count, 1)
+                    self.assertEqual(harvest_run.call_args.kwargs["home_override"], self.home)
+                    self.assertEqual(harvest_run.call_args.kwargs["db_path"], db)
+                with patch.object(ledger.harvest, "harvest") as harvest_run:
+                    self.assertEqual(self.cli(command, "--db", str(db), "--no-harvest", *extra)[0], 0)
+                    harvest_run.assert_not_called()
+
+    def test_catch_up_needs_a_database_and_never_fails_the_command(self):
+        db = self.fake_db()
+        self.home.mkdir()
+        with patch.object(ledger.harvest, "harvest") as harvest_run:
+            self.cli("signals", "--no-cost")  # an explicit --home and no database named: left alone
+            self.cli("signals", "--db", str(self.project / "absent.db"), "--no-cost")  # no such file
+            harvest_run.assert_not_called()
+        for failure in (sqlite3.OperationalError("database is locked"), RuntimeError("boom")):
+            with self.subTest(failure=str(failure)), patch.object(ledger.harvest, "harvest", side_effect=failure):
+                self.assertEqual(self.cli("signals", "--db", str(db), "--no-cost")[0], 0)
+                self.write_graph("first")
+                self.assertEqual(self.cli("record", "--dir", str(self.directory), "--db", str(db))[0], 0)
+
+    def test_record_prints_the_harvested_sessions_that_are_due(self):
+        self.plant_sessions()
+        self.write_graph("first")
+        status, output, errors = self.cli("record", "--dir", str(self.directory), "--db", str(self.db), "--no-harvest")
+        self.assertEqual(status, 0, errors)
+        self.assertIn("improvement due: sessions: fixer had 3 sessions", output)
+
+
 if __name__ == "__main__":
     unittest.main()

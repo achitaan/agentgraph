@@ -18,12 +18,17 @@ No model is called, no message text is read, nothing is written (except `--to-ca
    coefficient of their word sets, `SIMILAR`, at least `SHARED` words; stop words left out). A group shows its size, its
    most common words, the note ids and the first 100 characters of one example.
 
+4. Session anomalies, from the harvested `sessions.jsonl` of the memory homes (`agentgraph harvest`; `--home` names the one
+   to read, else every `memory*` folder next to the orchestration): tool error streaks, repeated compactions or a low
+   prompt-cache share, cost outliers across all agents, and large changes done without a subagent. Only agent and tool
+   names and counts are shown, never text or paths.
+
 `--to-cases` turns the top `--top` items of each list (or the `--pick KEY` items) into cases of kind `cost`, `rule` or
-`feedback` in the memory home, so `agentgraph cases` lists them and a proposal can cite them. They are not replayable.
+`feedback` (session anomalies are stored as kind `rule`, key `session:...`; `--only session` takes just those) in the memory home, so `agentgraph cases` lists them and a proposal can cite them. They are not replayable.
 It refuses a live home: `--home` must be a scratch folder.
 
     python3 -m agentgraph.improve evidence [--json] [--limit N] [--db DB] [--graphs DIR] [--results DIR] [--feedback FILE ...]
-    python3 -m agentgraph.improve evidence --home SCRATCH --to-cases [--top N] [--only cost|rule|feedback] [--pick KEY ...]
+    python3 -m agentgraph.improve evidence --home SCRATCH --to-cases [--top N] [--only cost|rule|feedback|session] [--pick KEY ...]
 """
 from __future__ import annotations
 
@@ -36,7 +41,7 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
-from . import bench, cases, contract, cost, ledger, sources
+from . import bench, cases, contract, cost, harvest, ledger, sources
 from .handedits import AGENT_NAME, OUTPUT_NAME
 
 ORCHESTRATION = Path(__file__).resolve().parent.parent
@@ -266,14 +271,61 @@ def default_feedback_files() -> list[Path]:
     return sorted(ORCHESTRATION.glob("memory*/feedback.jsonl"))
 
 
+# --- 4. harvested sessions -----------------------------------------------------------------------------
+
+SESSION_TEXT = {
+    "tool_errors": "sessions with tool error streaks, errors or failed endings",
+    "cache_compaction": "sessions with repeated compactions or a low prompt-cache share",
+    "cost_outliers": "sessions that cost 3x their agent's median",
+    "delegation": "large changes done without a subagent, or implementer runs with no verifier",
+}
+
+
+def session_anomalies(homes: list[Path], now: float | None = None) -> list[dict]:
+    """The harvested-session triggers of the given homes with a non-zero count, summed over the homes, due ones and the
+    biggest first. Plain agent and tool names and counts only."""
+    merged: dict[str, dict] = {}
+    for home in homes:
+        triggers = harvest.status_report(Path(home), now).get("triggers") or {}
+        for name, trigger in triggers.items():
+            if name not in SESSION_TEXT:
+                continue
+            count = trigger.get("count", 0) if name != "delegation" else max(trigger.get("over_solo", 0), trigger.get("unverified_impl", 0))
+            if not count:
+                continue
+            item = merged.setdefault(name, {"key": f"session:{name}", "trigger": name, "text": SESSION_TEXT[name], "count": 0,
+                                            "threshold": trigger.get("threshold"), "over_solo": 0, "unverified_impl": 0,
+                                            "top_agent": None, "top_tool": None, "_best": -1})
+            item["count"] += count
+            item["over_solo"] += trigger.get("over_solo", 0)
+            item["unverified_impl"] += trigger.get("unverified_impl", 0)
+            if count > item["_best"]:
+                item["_best"] = count
+                item["top_agent"] = trigger.get("top_agent")
+                item["top_tool"] = trigger.get("top_tool")
+    for item in merged.values():
+        item.pop("_best")
+        item["due"] = item["count"] >= (item["threshold"] or 1)
+    return sorted(merged.values(), key=lambda item: (not item["due"], -item["count"], item["key"]))
+
+
+def default_session_homes() -> list[Path]:
+    return sorted(path for path in ORCHESTRATION.glob("memory*") if (path / harvest.SESSIONS_FILE).is_file())
+
+
+def _plain(value) -> str | None:
+    return value if isinstance(value, str) and AGENT_NAME.fullmatch(value) else None
+
+
 # --- the report --------------------------------------------------------------------------------------
 
 
 def collect(*, db: Path | None, graphs: Path | None, results: Path | None, feedback: list[Path], factor: float = FACTOR,
-            min_sessions: int = MIN_SESSIONS, min_cost: float = MIN_COST) -> dict:
-    """`{"cost": [...], "rules": [...], "feedback": [...], "notes": {...}}`; a source that cannot be read leaves its list
-    empty and says why under `notes`."""
-    report: dict = {"cost": [], "rules": [], "feedback": [], "notes": {}}
+            min_sessions: int = MIN_SESSIONS, min_cost: float = MIN_COST, sessions: list[Path] | None = None,
+            now: float | None = None) -> dict:
+    """`{"cost": [...], "rules": [...], "feedback": [...], "sessions": [...], "notes": {...}}`; a source that cannot be
+    read leaves its list empty and says why under `notes`. `sessions`: memory homes holding a harvested `sessions.jsonl`."""
+    report: dict = {"cost": [], "rules": [], "feedback": [], "sessions": [], "notes": {}}
     try:
         if db is not None:
             report["cost"] = cost_outliers(db, factor=factor, min_sessions=min_sessions, min_cost=min_cost)
@@ -289,6 +341,10 @@ def collect(*, db: Path | None, graphs: Path | None, results: Path | None, feedb
         report["notes"]["feedback_rows"] = len(notes)
     except Exception as exc:  # noqa: BLE001
         report["notes"]["feedback"] = f"not read: {exc}"
+    try:
+        report["sessions"] = session_anomalies(sessions or [], now)
+    except Exception as exc:  # noqa: BLE001
+        report["notes"]["sessions"] = f"not read: {exc}"
     return report
 
 
@@ -324,6 +380,17 @@ def text(report: dict, limit: int = 10) -> str:
         lines.append(f"      e.g. {item['example']}")
     if report["notes"].get("feedback"):
         lines.append("  " + report["notes"]["feedback"])
+    found = report.get("sessions") or []
+    lines.append("")
+    lines.append(f"SESSION ANOMALIES ({len(found)}): harvested sessions of the last {harvest.WINDOW_DAYS} days, by trigger")
+    for item in found[:limit]:
+        who = f" {item['top_agent']}" if item.get("top_agent") else ""
+        tool = f", most errors: {item['top_tool']}" if item.get("top_tool") else ""
+        counts = (f"{item['over_solo']} without a subagent, {item['unverified_impl']} with no verifier"
+                  if item["trigger"] == "delegation" else f"{item['count']}/{item['threshold']}")
+        lines.append(f"  {item['trigger']:<17}{'DUE ' if item['due'] else '    '}{counts}{who}{tool}  {item['text']}")
+    if report["notes"].get("sessions"):
+        lines.append("  " + report["notes"]["sessions"])
     return "\n".join(lines)
 
 
@@ -346,14 +413,19 @@ def to_cases(report: dict, home: Path, *, top: int, only: str | None, pick: list
         raise ValueError(f"{home} is a live memory folder; --to-cases writes to a scratch home only")
     stamp = ledger._now(now)
     chosen, made = [], []
-    for kind, name in (("cost", "cost"), ("rule", "rules"), ("feedback", "feedback")):
+    for kind, name in (("cost", "cost"), ("rule", "rules"), ("feedback", "feedback"), ("session", "sessions")):
         if only not in (None, kind):
             continue
-        items = report[name]
-        picked = [item for item in items if item["key"] in pick] if pick else [item for item in items[:top] if kind != "rule" or item["count"]]
+        items = report.get(name) or []
+        picked = [item for item in items if item["key"] in pick] if pick else [item for item in items[:top] if kind not in ("rule", "session") or item["count"]]
         for item in picked:
             chosen.append(item["key"])
-            if kind == "cost":
+            if kind == "session":
+                made.append(cases.evidence_case(
+                    "rule", item["key"], _plain(item.get("top_agent")) or "unknown", f"session anomaly {item['trigger']}: "
+                    f"{item['count']} of {item['threshold']}", item["text"], now=stamp, task="session-evidence",
+                    node=item["trigger"], findings=[name for name in (item.get("top_agent"), item.get("top_tool")) if name]))
+            elif kind == "cost":
                 made.append(cases.evidence_case(
                     "cost", item["key"], item["agent"], f"worker session {item['session']} of {item['agent']} cost "
                     f"${item['billed']:.2f} over {item['turns']} turns", f"{item['times_per_turn']:.1f}x the agent's median cost per turn, "
@@ -386,7 +458,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--min-cost", type=float, default=MIN_COST, help="dollars a session must cost to be listed")
     parser.add_argument("--to-cases", action="store_true", help="add the top items as cases (kind cost, rule, feedback) to --home, a scratch folder")
     parser.add_argument("--top", type=int, default=3, help="items of each list --to-cases takes (default 3)")
-    parser.add_argument("--only", choices=("cost", "rule", "feedback"), help="--to-cases: one list only")
+    parser.add_argument("--only", choices=("cost", "rule", "feedback", "session"), help="--to-cases: one list only")
+    parser.add_argument("--sessions", type=Path, action="append", metavar="HOME", help="a memory home with a harvested sessions.jsonl (repeatable; default: --home, else every memory* folder that has one)")
     parser.add_argument("--pick", action="append", default=[], metavar="KEY", help="--to-cases: this item (its key is in --json), repeatable")
 
 
@@ -394,8 +467,9 @@ def run(args: argparse.Namespace) -> int:
     graphs = args.graphs if args.graphs is not None else ORCHESTRATION / ".opencode" / "graph"
     results = args.results if args.results is not None else bench.RESULTS
     feedback = args.feedback if args.feedback else default_feedback_files()
+    homes = list(args.sessions) if args.sessions else ([args.home] if args.home is not None else default_session_homes())
     report = collect(db=None if args.no_cost else args.db or sources.DB_PATH, graphs=graphs, results=results, feedback=feedback,
-                     factor=args.factor, min_sessions=args.min_sessions, min_cost=args.min_cost)
+                     factor=args.factor, min_sessions=args.min_sessions, min_cost=args.min_cost, sessions=homes)
     if args.to_cases:
         if args.home is None:
             print("improve evidence: --to-cases needs --home, a scratch memory folder", file=sys.stderr)
@@ -410,7 +484,7 @@ def run(args: argparse.Namespace) -> int:
     limit = max(1, args.limit)
     if args.json:
         print(json.dumps({**report, "cost": report["cost"][:limit], "rules": report["rules"][:limit],
-                          "feedback": report["feedback"][:limit]}, indent=2, ensure_ascii=False, allow_nan=False))
+                          "feedback": report["feedback"][:limit], "sessions": report["sessions"][:limit]}, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(text(report, limit))
     return 0
