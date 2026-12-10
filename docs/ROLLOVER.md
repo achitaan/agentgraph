@@ -280,7 +280,7 @@ what it removes is the model summary and the dependence on what that summary kee
 ### Task close (`chat_task_min`)
 
 A listed chat would otherwise carry every finished task until `chat_ask_at`. When the chat itself runs `agentgraph record` (the ledger command the
-orchestrator runs when it closes a task graph) and the command succeeds, the plugin notes the time of that close (`taskClosedAt` in the state file;
+orchestrator runs when it closes a task graph) and the command's output says it recorded the task, the plugin notes the time of that close (`taskClosedAt` in the state file;
 `task_closed` in the log, with the session and nothing of the command). At the next step end where the context is at or above `chat_task_min`
 (default 100,000) and still below `ask_at`, the chat gets the usual chat ask with one sentence in front saying a task was just recorded as closed,
 under the usual limits (`max_asks`, `reask_steps`, `reask_growth`, the notes floor); at the first step end where its notes cover the context the
@@ -289,13 +289,20 @@ chat keeps its session. Below `chat_task_min` the close is dropped at that step 
 at or above `ask_at` the chat is asked and rolled exactly as before.
 
 - **Seen through OpenCode's tool hook** (`ctx.tool.hook("execute.after")`, OpenCode 2.5): the tool is `shell`, the command is in `input.command`,
-  success is status `completed` with `result.output.exitCode` 0 (a non-zero exit is also `completed`), the session is `sessionID`. A host with no
+  success is status `completed` with `result.output.exitCode` 0 (a non-zero exit is also `completed`), the session is `sessionID`, and the command's
+  text output is `result.output.output` (the combined stdout and stderr as one string; when that is not a string, the `text` parts of `result.content`,
+  whose first part is the same output). A host with no
   `tool.hook` (older OpenCode) or one that refuses it turns this off and nothing else changes (one `error` line when registering fails).
 - **What counts.** A simple command of the shell line (split at `;`, `&&`, `||`, `|`, new lines) whose program is named `agentgraph` (any folder;
   `agentgraph.cmd` on Windows) or is `python -m agentgraph.ledger`, with `record` as its first word that is not an option (`--home DIR` may come
-  first). Not counted: a failed or backgrounded run, `--help` / `-h`, `--abandoned` (a task given up, not finished: the chat may well go on with the
-  same work), the words inside quotes (`echo "agentgraph record"`, `grep 'agentgraph record'`), a comment or a here-document body. The command text is
-  matched in memory only: it is never logged, saved or sent.
+  first), **and** a line in the run's output that starts with `recorded ` (after optional spaces or tabs): the line `agentgraph record` prints for
+  each task it recorded (`recorded <task>: N/N nodes passed (...)`). The exit code alone is not enough: `agentgraph record` also exits 0 when it
+  records nothing (`skipped <task>: unfinished (running)`), and such a run must never roll the chat over in the middle of its task. No such line, no
+  output, or output that is not text is no close; so is a huge output whose preview was cut before the line (the safe side). The line is looked for
+  in the output of the whole shell line, so another command of the same line that prints a line starting `recorded ` counts too. Not counted
+  either: a failed or backgrounded run, `--help` / `-h`, `--abandoned` (a task given up, not finished: the chat may well go on with the same work),
+  the words inside quotes (`echo "agentgraph record"`, `grep 'agentgraph record'`), a comment or a here-document body. The command text and the
+  output are matched in memory only: neither is ever logged, saved or sent.
 - **How long a close stays pending.** Until the rollover (which clears it) or a step end below `chat_task_min` (which drops it). A chat that never
   writes notes is not asked forever: the task-close asks count toward `max_asks` like any other ask in the cycle, and after that no more asks go out
   until a rollover (OpenCode's own compaction remains the backstop). A second close while one is pending only moves its time.

@@ -98,6 +98,14 @@ const ACTIVE = Symbol.for("agentgraph.rollover.active");
 // -m agentgraph.ledger / agentgraph.cli, and its first word that is not an option (--home takes a value) must be `record`. A quoted string is one
 // word, so `echo "agentgraph record"` or `grep 'agentgraph record'` is no close. Neither is a run with --help / -h (nothing is recorded) or with
 // --abandoned (a task given up, not finished: the chat may well go on with the same work).
+// the text a shell result shows: result.output.output (OpenCode 2.5.1: the combined stdout and stderr), else the text parts of result.content; "" when neither is text
+const RECORDED_LINE = /^[ \t]*recorded /m;
+function outputText(result) {
+  if (typeof result.output.output === "string") return result.output.output;
+  const parts = typeof result.content === "string" ? [result.content] : Array.isArray(result.content)
+    ? result.content.filter((p) => p && typeof p === "object" && p.type === "text" && typeof p.text === "string").map((p) => p.text) : [];
+  return parts.join("\n");
+}
 const PREFIX_WORDS = new Set(["env", "exec", "command", "time", "nohup", "!", "{", "if", "then", "else", "elif", "do", "while", "until"]);
 function simpleCommands(text) {
   const out = []; let words = [], word = null, heredocs = [], i = 0;
@@ -772,14 +780,18 @@ module.exports = {
       s.taskClosedAt = Date.now(); saveState(s);
       log(s, "task_closed");
     };
-    // the event (OpenCode 2.5.1): {tool, sessionID, input: {command, ...}, status: "completed", result: {output: {exitCode, ...}, ...}} or status "error";
-    // a non-zero exit is still "completed" (exitCode != 0), a backgrounded command has a shellID and no exit code yet: neither is a close
+    // the event (OpenCode 2.5.1): {tool, sessionID, input: {command, ...}, status: "completed", result: {output: {exitCode, output, ...}, content}} or
+    // status "error"; a non-zero exit is still "completed" (exitCode != 0), a backgrounded command has a shellID and no exit code yet: neither is a close.
+    // `agentgraph record` exits 0 also when it records nothing (`skipped <task>: unfinished (running)`), so the run's own output must have a line that
+    // starts with `recorded ` (result.output.output, the combined stdout and stderr; else the text parts of result.content). No such line, or no
+    // output as text: no close. The output, like the command, is matched here in memory only
     const onToolAfter = (event) => {
       try {
         if (!active() || !isObj(event) || !validId(event.sessionID) || (event.tool !== "shell" && event.tool !== "bash")) return;
         if (event.status !== "completed" || !isObj(event.result) || !isObj(event.result.output)) return;
         const out = event.result.output;
         if (out.exitCode !== 0 || out.shellID !== undefined || !isObj(event.input) || !recordsTask(event.input.command)) return;
+        if (!RECORDED_LINE.test(outputText(event.result))) return;
         const sid = event.sessionID;
         enqueue(sid, "task close", () => onTaskClosed(state(sid)));
       } catch { /* nothing here throws into OpenCode */ }

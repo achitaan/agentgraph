@@ -172,11 +172,17 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
   h.hook = async (sid = main.sid) => { const event = { sessionID: sid, agent: "impl-openai" }; await hooks.compaction(event); return event; };
   // a shell tool call that has ended, as OpenCode's `execute.after` tool hook gives it (the shape of OpenCode 2.5.1): the command is in
   // input.command, success is status "completed" with result.output.exitCode 0, a backgrounded command has a shellID and no exit code yet
-  h.tool = async (command, { sid = main.sid, exitCode = 0, tool = "shell", status = "completed", background = false, agent = "orchestrator" } = {}) => {
+  // the shell result of OpenCode 2.5.1: result.output = {output: the combined stdout and stderr (a string), exitCode, wallTimeSeconds, ...};
+  // result.content = [{type: "text", text: that output, or "(no output, exit code 0)" when it is empty}, ...notices]. `output: null` leaves the
+  // string out of result.output (content keeps its text); `contentOnly` puts the text in content alone
+  h.tool = async (command, { sid = main.sid, exitCode = 0, tool = "shell", status = "completed", background = false, agent = "orchestrator",
+    output: text = "recorded demo: 2/2 nodes passed\n", contentOnly = false } = {}) => {
     const event = { tool, codemode: false, sessionID: sid, agent, messageID: "msg_x", id: "call_x", input: { command } };
     if (status === "completed") {
-      const output = background ? { exitCode: null, status: "running", shellID: "sh_x" } : { exitCode, status: exitCode === 0 ? "completed" : "failed" };
-      Object.assign(event, { status, result: { output, content: [{ type: "text", text: "output of the command" }], metadata: { status: output.status } } });
+      const output = background ? { exitCode: null, status: "running", shellID: "sh_x" } : { exitCode, status: exitCode === 0 ? "completed" : "failed", wallTimeSeconds: 0.1 };
+      if (typeof text === "string" && !contentOnly && !background) output.output = text;
+      const shown = typeof text === "string" && text ? text : exitCode === 0 ? "(no output, exit code 0)" : "(no output)";
+      Object.assign(event, { status, result: { output, content: [{ type: "text", text: shown }], metadata: { status: output.status } } });
     } else Object.assign(event, { status, error: { message: "tool failed" } });
     if (toolHooks["execute.after"]) await toolHooks["execute.after"](event);
     await new Promise((r) => setImmediate(r)); await dispose.idle();
@@ -1308,16 +1314,52 @@ const cases = {
     for (const [cmd, o] of yes) { await h.tool(cmd, { sid: c.sid, ...o }); count += 1; assert.equal(armed(), count, "not armed by " + JSON.stringify([cmd, o])); }
     h.stop();
   },
+  async "task close: only a run whose own output has a line starting `recorded ` arms it (a skipped record, no output or output that is not text do not)"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const armed = () => h.logRows().filter((r) => r.event === "task_closed").length;
+    const cmd = "agentgraph record --task demo";
+    const no = [
+      { output: "skipped demo: unfinished (running)\n" }, { output: null }, { output: "" }, { output: null, contentOnly: true },
+      { output: "skipped demo: unfinished (running)\nnot recorded: demo\n" }, { output: "nothing recorded\n" }, { output: "Recorded demo: 1/1\n" },
+      { output: "recorded:demo\n" }, { output: "skipped a: unfinished (running)\nsee: recorded b earlier\n" },
+    ];
+    for (const o of no) { await h.tool(cmd, { sid: c.sid, ...o }); assert.equal(armed(), 0, "armed by " + JSON.stringify(o)); }
+    // the output is a string field or a part of content; neither as text (a number, an object, parts that are not text) is no close
+    for (const result of [{ output: { exitCode: 0, output: 42 }, content: [{ type: "image", text: "recorded demo: 1/1 nodes passed" }] },
+      { output: { exitCode: 0, output: { text: "recorded demo" } }, content: "x" }, { output: { exitCode: 0 } }]) {
+      await h.toolHooks["execute.after"]({ tool: "shell", sessionID: c.sid, input: { command: cmd }, status: "completed", result });
+      await new Promise((r) => setImmediate(r)); await h.dispose.idle();
+      assert.equal(armed(), 0, "armed by " + JSON.stringify(result));
+    }
+    await h.step(150000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 0, "a skipped record never asks");
+    const yes = [
+      { output: "recorded demo: 2/2 nodes passed (0 failed)\n" }, { output: "  recorded demo: 1/1 nodes passed\n" }, { output: "\trecorded demo: 1/1\r\n" },
+      { output: "skipped a: unfinished (running)\nrecorded b: 3/3 nodes passed\n" },
+      { output: "recorded demo: 1/1 nodes passed\n", contentOnly: true },
+    ];
+    let count = 0;
+    for (const o of yes) { await h.tool(cmd, { sid: c.sid, ...o }); count += 1; assert.equal(armed(), count, "not armed by " + JSON.stringify(o)); }
+    // a chain: an earlier command prints text, the record prints its line
+    await h.tool("echo hello && agentgraph record --task demo", { sid: c.sid, output: "hello\nrecorded demo: 1/1 nodes passed\n" }); count += 1;
+    assert.equal(armed(), count, "the chain whose record says recorded arms it");
+    await h.tool("echo recorded demo && agentgraph record --task demo", { sid: c.sid, output: "recorded demo\nskipped demo: unfinished (running)\n" }); count += 1;
+    assert.equal(armed(), count, "the line is matched in the output, not traced to a command (documented)");
+    h.stop();
+  },
   async "task close: the command text is matched in memory only: it is in no log line, no state file and nothing sent"() {
     const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
     const secret = "TaskNameSecret42";
-    await h.step(140000, "tool-calls", c.sid); await h.tool(`agentgraph record --task ${secret} --dir /tmp/${secret}`, { sid: c.sid });
+    const outSecret = "OutputSecret77";
+    await h.step(140000, "tool-calls", c.sid);
+    await h.tool(`agentgraph record --task ${secret} --dir /tmp/${secret}`, { sid: c.sid, output: `building ${outSecret}\nrecorded ${outSecret}: 4/4 nodes passed (${outSecret})\n` });
     await h.step(150000, "stop", c.sid); h.notes(c.sid, 0, 400); await h.step(151000, "stop", c.sid); await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" });
     assert.equal(h.calls.synthetic.length, 1); assert.equal(h.calls.compact.length, 1);
     const stateDir = path.join(h.home, "state");
     const all = [fs.readFileSync(path.join(h.home, "rollover.log"), "utf8"), ...fs.readdirSync(stateDir).map((f) => fs.readFileSync(path.join(stateDir, f), "utf8")),
       JSON.stringify(h.calls), h.buildArgs().join("\n")].join("\n");
     assert.ok(!all.includes(secret) && !/agentgraph record/.test(all), "the command text is nowhere");
+    assert.ok(!all.includes(outSecret) && !/nodes passed/.test(all), "the output text is nowhere");
     const row = h.logRows().find((r) => r.event === "task_closed");
     assert.equal(row.session, c.sid); assert.deepEqual(Object.keys(row).sort(), ["agent", "context", "event", "session", "t"], "an event name and the session (with the usual context and agent)");
     h.stop();
