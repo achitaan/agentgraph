@@ -189,6 +189,20 @@ class Ledger(unittest.TestCase):
                          {"running": "abandoned", "finished": "passed"})
         self.assertEqual(self.report()["outcomes"], {"abandoned": 1, "passed": 1, "unknown": 0})
 
+    def test_record_output_lines_that_the_rollover_plugin_reads(self):
+        # rollover-plugin counts a task as closed only when the output of `agentgraph record` has a line that
+        # starts with "recorded "; a run that records nothing also exits 0. Changing either line breaks it silently.
+        self.write_graph("finished")
+        self.write_graph("running", status="running")
+        code, output, _ = self.record()
+        self.assertEqual(code, 0)
+        self.assertRegex(output, r"(?m)^recorded finished: \d+/\d+ nodes passed \(")
+        self.assertRegex(output, r"(?m)^skipped running: unfinished \(running\)$")
+        code, output, _ = self.record("--task", "running")
+        self.assertEqual(code, 0)
+        self.assertRegex(output, r"(?m)^skipped running: unfinished \(running\)$")
+        self.assertNotRegex(output, r"(?m)^[ \t]*recorded ")
+
     def test_cannot_abandon_a_passed_graph_or_overwrite_a_passed_outcome(self):
         self.write_graph("finished")
         code, output, _ = self.record("--abandoned", "--task", "finished")
