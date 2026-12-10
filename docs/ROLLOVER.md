@@ -77,7 +77,7 @@ a temp file and renamed, so a reader never sees half a file, and a torn or empty
 **Several locations in one process.** OpenCode loads the plugin once per open location (`ctx.location`: folder, optional workspace) in one
 server process, and every instance receives the events of all sessions. An instance acts only on a session whose folder is its location's
 (compared as real paths, without a trailing separator, case-insensitively on Windows) and, when both name one, whose workspace is the same;
-for any other session it asks nothing, requests nothing, answers no hook and writes no state. A second setup for the same location and state
+for any other session it asks nothing, requests nothing, answers no hook, writes no state and never removes its state file. A second setup for the same location and state
 folder in one process (a plugin reload that did not dispose the first) stops the earlier instance (`instance_replaced`). An OpenCode without
 `ctx.location` gets the earlier behaviour: every instance acts on every session.
 

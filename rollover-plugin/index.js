@@ -317,10 +317,12 @@ module.exports = {
     };
     const inScope = async (s) => {
       await leadsRead;
+      if (disposed) return false;     // stopped while this event waited: an event queued before dispose acts on nothing
       if (!s.info) {
         if (s.infoFailAt && Date.now() - s.infoFailAt < LOOKUP_RETRY) return false;
         let info = null;
         try { info = await ctx.session.get({ sessionID: s.sid }); } catch (e) { s.infoFailAt = Date.now(); log(s, "error", { reason: "session lookup: " + shortError(e) }); return false; }
+        if (disposed) return false;
         if (!isObj(info)) { s.infoFailAt = Date.now(); return false; }
         s.info = info;
         if (!s.agent && typeof info.agent === "string") s.agent = info.agent;
@@ -456,6 +458,7 @@ module.exports = {
     // a compaction requested (by this or another process sharing the state folder) that has not ended and is within its patience: no second request
     const rollingFresh = (s) => s.rollingAt > 0 && Date.now() - s.rollingAt <= num(settings().compaction_patience_ms);
     const requestCompaction = (s, reason, marker = null) => {
+      if (disposed) return;
       const now = Date.now();
       s.rolling = { at: now, reason, ctx: s.lastCtx, hookUsed: false, marker };
       s.rollingAt = now; saveState(s);     // written before the request, so another process sees it is pending
@@ -534,6 +537,7 @@ module.exports = {
           if (grew > num(lim.hook_growth)) { log(s, "fell_back", { reason: `the context grew ${grew} tokens since the request (limit ${lim.hook_growth}); a normal model summary is made` }); return; }
         }
         const got = await build(s, roll.newer);
+        if (disposed) return;     // stopped (or replaced by a newer instance) while the build ran: this instance answers nothing
         if (got.text) {
           event.result = { summary: got.text }; roll.hookUsed = true; s.supplied = roll;
           s.lastSummary = { text: got.text, at: Date.now() };
@@ -559,6 +563,7 @@ module.exports = {
     };
 
     const maybeAsk = async (s, lim, turnContinues) => {
+      if (disposed) return;
       const ctxNow = s.lastCtx;
       const thin = thinNotes(s);          // a chat whose notes are under the floor is asked again at once (the ask limits below still hold)
       const due = !s.asked || thin || (s.steps - s.asked.step >= num(lim.reask_steps) && ctxNow - s.asked.ctx >= num(lim.reask_growth));
@@ -651,6 +656,7 @@ module.exports = {
     };
 
     const handle = async (ev) => {
+      if (disposed) return;     // queued before dispose, reached after it
       const s = state(ev.data.sessionID);
       switch (ev.type) {
         case "session.step.started": return onStepStarted(s, ev.data);
@@ -659,7 +665,10 @@ module.exports = {
         case "session.compaction.ended": return onCompactionEnded(s, ev.data);
         case "session.compaction.failed": return onCompactionFailed(s, ev.data);
         case "session.compaction.started": if (s.scoped && !s.rolling) log(s, "compaction_started", { reason: ev.data.reason || "opencode" }); return;
-        case "session.deleted": sessions.delete(s.sid); try { fs.rmSync(stateFile(s.sid), { force: true }); } catch { /* best effort */ } return;
+        case "session.deleted":
+          // only the session's own location removes its state file (with no location given: every instance, as before)
+          if (!ctxDir || (s.scoped && locationOk(s))) { try { fs.rmSync(stateFile(s.sid), { force: true }); } catch { /* best effort */ } }
+          sessions.delete(s.sid); return;
         default:
       }
     };

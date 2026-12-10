@@ -1134,6 +1134,41 @@ const cases = {
     first.stop(); assert.ok([...registryOf().values()].includes(second.dispose), "the replaced instance's dispose leaves the new one registered");
     second.stop(); assert.ok(![...registryOf().values()].includes(second.dispose), "dispose removes it");
   },
+  async "dispose: an event already queued when the instance stops asks nothing and requests nothing (a slow session lookup in flight)"() {
+    const h = await harness({}, { getDelay: { ses_slowD: 300 } }); const d = h.add("ses_slowD");
+    h.emit("session.step.ended", stepData(130000), { sid: d.sid, wait: 0 });   // over ask_at: would ask
+    await sleep(30); h.stop(); await sleep(400); await h.dispose.idle();
+    assert.equal(h.calls.get.filter((x) => x === d.sid).length, 1, "the lookup was in flight");
+    assert.equal(h.calls.synthetic.length, 0); assert.ok(!h.has("asked")); assert.equal(h.state(d.sid), null, "no state written either");
+    // the same for a compaction: saved notes that cover the context, then a stopped instance with the lookup in flight
+    const a = await harness({}); await a.step(100000); a.notes(); await a.step(106000); a.stop();
+    const b = await harness({}, { from: a, getDelay: { [a.sid]: 300 } });
+    b.emit("session.step.ended", stepData(116000), { wait: 0 });                // covered at ask_at: would compact
+    await sleep(30); b.stop(); await sleep(400); await b.dispose.idle();
+    assert.equal(b.calls.compact.length, 0); assert.ok(!b.has("roll_requested")); assert.equal(b.state().rollingAt || 0, 0);
+  },
+  async "dispose: a hook call in flight when the instance stops (or is replaced) supplies no summary"() {
+    const h = await harness({}, { build: "sleep 0.5; echo SUMMARY" }); await h.step(116000); h.notes(); await h.step(117000);
+    assert.equal(h.calls.compact.length, 1);
+    const event = { sessionID: h.sid, agent: "impl-openai" }; const p = h.hooks.compaction(event);
+    await sleep(100); h.stop(); await p;
+    assert.equal(event.result, undefined); assert.ok(!h.has("summary_supplied"));
+    const first = await harness({}, { build: "sleep 0.5; echo SUMMARY", location: "main" });
+    await first.step(116000); first.notes(); await first.step(117000); assert.equal(first.calls.compact.length, 1);
+    const ev2 = { sessionID: first.sid, agent: "impl-openai" }; const p2 = first.hooks.compaction(ev2);
+    await sleep(100); const second = await harness({}, { from: first, build: "sleep 0.5; echo SUMMARY", location: "main" }); await p2;   // a reload replaces the first meanwhile
+    assert.equal(ev2.result, undefined, "the replaced instance does not answer"); assert.ok(second.has("instance_replaced")); second.stop();
+  },
+  async "locations: session.deleted removes the state file only in the session's own location"() {
+    const own = await harness({}, { location: "main" });
+    const other = await harness({}, { from: own, location: path.join(own.dir, "elsewhere") });
+    await broadcast([own, other], "session.step.ended", stepData(120000));     // both have looked the session up; only one owns it
+    const file = path.join(own.home, "state", `${own.sid}.json`); assert.ok(fs.existsSync(file));
+    await other.emit("session.deleted", {}, { sid: own.sid });
+    assert.ok(fs.existsSync(file), "another location's instance leaves the state file alone");
+    await own.emit("session.deleted", {}, { sid: own.sid });
+    assert.ok(!fs.existsSync(file), "the own location removes it"); own.stop(); other.stop();
+  },
   async "processes: a pending ask and a pending compaction request are written before they are sent; the other process neither asks nor compacts again"() {
     const a = await harness({}, { delays: { synthetic: 300 } });
     const b = await harness({}, { from: a });            // another process on the same state folder (no location: no instance is replaced)
