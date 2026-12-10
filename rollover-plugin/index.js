@@ -7,7 +7,8 @@
 // summary again. A lane that marks a finished subtask in fresh notes (a line `Boundary: subtask complete` or `<!-- rollover:boundary -->`) is
 // rolled over at that step end as soon as the context is at or above boundary_min (default 35k), instead of waiting for ask_at; no marker, no change. In every other case the plugin sets nothing and OpenCode's normal model summary is made. Root chats and the
 // orchestrating agents are never touched, unless an agent is named in chat_agents (default none): its ROOT chat then gets a chat-shaped ask
-// and the summary of `handoff build --chat` (the user's messages word for word, late subagent reports, the notes). See docs/ROLLOVER.md.
+// and the summary of `handoff build --chat` (the user's messages word for word, late subagent reports, the notes). Such a chat that closes a task (it runs
+// `agentgraph record`, seen through OpenCode's tool hook) is asked and rolled over below ask_at too, from chat_task_min (default 100k) on. See docs/ROLLOVER.md.
 // Files: the lane's notes in <session folder>/.opencode/handoff/<session>.md (with a .gitignore of `*`); everything else (state,
 // decision log) in one folder outside any project: <data home>/agentgraph/rollover/. Nothing is written for a session this plugin
 // does not act on. Several OpenCode processes (desktop server, CLI runs) can work on one session: before every decision the
@@ -33,6 +34,7 @@ const DEFAULTS = {
   only_agents: [],       // when not empty, act only on these agents (an unknown agent is then left alone)
   chat_agents: [],       // agents whose ROOT chat is covered too, with a chat-shaped ask and summary (default none: root chats stay untouched); e.g. ["orchestrator"]. Their child sessions follow the rules above
   chat_ask_at: null,     // ask_at for those chats (null = ask_at); ignored when it is not below hard_at
+  chat_task_min: 100000, // tokens of context: such a chat that has just recorded a task as closed (it ran `agentgraph record`) is asked and rolled over below ask_at from this much on (0 = off)
   chat_message_chars: 4000, // the chat summary carries the user's own messages word for word: at most this many characters of one message (the middle is cut) ...
   chat_user_chars: 12000,   // ... and this many in all (the first message and the newest ones are kept; one line says how many were left out)
   cache_seconds: 300,    // a session idle for longer than this has lost its prompt cache
@@ -74,7 +76,8 @@ const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const num = (v) => (isNum(v) ? v : 0);
 const family = (modelID) => { const m = String(modelID || "").toLowerCase(); return m.includes("opus") ? "opus" : m.includes("sonnet") ? "sonnet" : "other"; };
 const contextOf = (t) => (isObj(t) ? num(t.input) + (isObj(t.cache) ? num(t.cache.read) + num(t.cache.write) : 0) : 0);
-const shortError = (e) => String((e && e.message) || e).replace(/\s+/g, " ").slice(0, 200);
+// the text of a thrown value for a log line; it never throws (a value with no prototype, a throwing toString or message getter, a revoked Proxy: a fixed word)
+const shortError = (e) => { try { return String((e && e.message) || e).replace(/\s+/g, " ").slice(0, 200); } catch { return "unprintable error"; } };
 const validId = (v) => typeof v === "string" && SESSION_ID.test(v);
 // a line of the notes that says the lane has just finished a subtask (the same two forms agentgraph/handoff.py strips from the summary; a test compares them)
 const BOUNDARY_LINE = /^[ \t]*(?:<!--\s*rollover:boundary\s*-->|boundary:[ \t]*subtask complete\.?)[ \t]*\r?$/im;
@@ -90,6 +93,94 @@ function normDir(d) {
 // dispose the first) replaces it, so one session's events are never handled twice by one process
 const ACTIVE = Symbol.for("agentgraph.rollover.active");
 
+// Whether a shell command runs `agentgraph record` (or `python -m agentgraph.ledger record`): read in memory only, never kept, logged or sent.
+// Every simple command in it (split at ; & | ( ) ` and new lines outside quotes; comments and here-document bodies left out) is looked at: after
+// NAME=value words and wrappers (env, exec, ...) its program must be named agentgraph (any folder; .cmd, .exe, .bat on Windows) or be python with
+// -m agentgraph.ledger / agentgraph.cli, and its first word that is not an option (--home takes a value) must be `record`. A quoted string is one
+// word, so `echo "agentgraph record"` or `grep 'agentgraph record'` is no close. Neither is a run with --help / -h (nothing is recorded) or with
+// --abandoned (a task given up, not finished: the chat may well go on with the same work).
+// the text a shell result shows: result.output.output (OpenCode 2.5.1: the combined stdout and stderr), else the text parts of result.content; null when neither is text
+const RECORDED_LINE = /^[ \t]*recorded /m;
+function outputText(result) {
+  if (typeof result.output.output === "string") return result.output.output;
+  const parts = typeof result.content === "string" ? [result.content] : Array.isArray(result.content)
+    ? result.content.filter((p) => p && typeof p === "object" && p.type === "text" && typeof p.text === "string").map((p) => p.text) : [];
+  return parts.length ? parts.join("\n") : null;
+}
+// why a shell run of `agentgraph record` is not a task close: one fixed code word (the only thing about it that reaches the log), or null for a close.
+// unexpected_shape: the exit code or the output is not where OpenCode 2.5.1 puts it, so a host change that would silently turn the feature off shows in the log
+function closeVerdict(event) {
+  if (event.status !== "completed") return "not_completed";
+  const result = event.result;
+  if (!isObj(result) || !isObj(result.output)) return "unexpected_shape";
+  const out = result.output;
+  if (out.shellID !== undefined) return "backgrounded";
+  if (out.exitCode === null || (typeof out.exitCode === "number" && out.exitCode !== 0)) return "exit_not_zero";
+  if (out.exitCode !== 0) return "unexpected_shape";
+  const text = outputText(result);
+  if (text === null) return "unexpected_shape";
+  return RECORDED_LINE.test(text) ? null : "no_recorded_line";
+}
+const PREFIX_WORDS = new Set(["env", "exec", "command", "time", "nohup", "!", "{", "if", "then", "else", "elif", "do", "while", "until"]);
+function simpleCommands(text) {
+  const out = []; let words = [], word = null, heredocs = [], i = 0;
+  const endWord = () => { if (word !== null) { words.push(word); word = null; } };
+  const endCmd = () => { endWord(); if (words.length) out.push(words); words = []; };
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "'") { const j = text.indexOf("'", i + 1), end = j < 0 ? text.length : j; word = (word || "") + text.slice(i + 1, end); i = end + 1; continue; }
+    if (ch === '"') {
+      let j = i + 1, w = "";
+      while (j < text.length && text[j] !== '"') { if (text[j] === "\\" && '"\\$`'.includes(text[j + 1] || "x")) j += 1; w += text[j]; j += 1; }
+      word = (word || "") + w; i = j + 1; continue;
+    }
+    if (ch === "\\") {
+      if (text[i + 1] === "\n") { i += 2; continue; }                                   // a continued line
+      if (text[i + 1] === "'" || text[i + 1] === '"') { word = (word || "") + text[i + 1]; i += 2; continue; }
+      word = (word || "") + ch; i += 1; continue;                                       // a Windows path keeps its backslashes
+    }
+    if (ch === "#" && word === null) { while (i < text.length && text[i] !== "\n") i += 1; continue; }
+    if (ch === "<" && text[i + 1] === "<" && text[i + 2] !== "<") {                     // a here-document: its body is text, not commands
+      endWord(); let j = i + 2; if (text[j] === "-") j += 1;
+      while (text[j] === " " || text[j] === "\t") j += 1;
+      const m = /^(?:'([^'\n]*)'|"([^"\n]*)"|([^\s;&|<>()]+))/.exec(text.slice(j));
+      if (m) heredocs.push((m[1] ?? m[2] ?? m[3]).replace(/\\/g, ""));
+      i = j + (m ? m[0].length : 0); continue;
+    }
+    if (ch === "\n") {
+      endCmd(); i += 1;
+      for (const delim of heredocs) {
+        while (i < text.length) { const nl = text.indexOf("\n", i), line = text.slice(i, nl < 0 ? text.length : nl); i = nl < 0 ? text.length : nl + 1; if (line.trim() === delim) break; }
+      }
+      heredocs = []; continue;
+    }
+    if (";&|()`".includes(ch)) { endCmd(); i += 1; continue; }
+    if (ch === " " || ch === "\t" || ch === "\r") { endWord(); i += 1; continue; }
+    word = (word || "") + ch; i += 1;
+  }
+  endCmd();
+  return out;
+}
+function recordsTask(command) {
+  if (typeof command !== "string" || !command || command.length > 100000) return false;
+  return simpleCommands(command).some((words) => {
+    let k = 0;
+    while (k < words.length && (PREFIX_WORDS.has(words[k]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]))) k += 1;
+    if (k >= words.length) return false;
+    const program = words[k].split(/[\\/]/).pop().toLowerCase().replace(/\.(cmd|exe|bat)$/, "");
+    k += 1;
+    if (/^(?:python[0-9.]*|py)$/.test(program)) {
+      while (k < words.length && words[k] !== "-m" && words[k].startsWith("-")) k += 1;
+      if (words[k] !== "-m" || !["agentgraph.ledger", "agentgraph.cli"].includes(words[k + 1])) return false;
+      k += 2;
+    } else if (program !== "agentgraph") return false;
+    const rest = words.slice(k);
+    let j = 0;
+    while (j < rest.length && rest[j].startsWith("-")) j += rest[j] === "--home" ? 2 : 1;
+    return rest[j] === "record" && !rest.some((w) => w === "--help" || w === "-h" || w === "--abandoned");
+  });
+}
+
 // a notes folder must be a folder UNDER .opencode/ of the session's folder (it gets a .gitignore of `*`, so ".", "src" or ".opencode" itself would hide real work from git);
 // returns it normalized, or null
 function notesDirOk(v) {
@@ -104,7 +195,7 @@ function validated(raw, label, problems) {
   const out = {};
   if (!isObj(raw)) { problems.push(`${label}: not an object`); return out; }
   for (const [k, v] of Object.entries(raw)) {
-    if (k === "boundary_min") {
+    if (k === "boundary_min" || k === "chat_task_min") {
       if (isNum(v) && (v === 0 || (v >= 20000 && v <= 5e6))) out[k] = v; else problems.push(`${label}.${k}: must be 0 (off) or a number from 20000 to 5000000`);
     } else if (k in RANGES) {
       const [lo, hi] = RANGES[k];
@@ -166,8 +257,9 @@ function askText(notesFile) {
 const CHAT_NOTES_FLOOR = 300;
 const NOTE_TOPICS = [["objective", "goal"], ["requirement", "limit", "rule"], ["decision", "approv"], ["done", "running", "blocked", "state"], ["next"], ["file"]];
 const notesThin = (text) => { const low = text.trim().toLowerCase(); return low.length < CHAT_NOTES_FLOOR || NOTE_TOPICS.filter((topic) => topic.some((w) => low.includes(w))).length < 3; };
-function chatAskText(notesFile, thin) {
+function chatAskText(notesFile, thin, taskClosed = false) {
   return [
+    ...(taskClosed ? ["A task was just recorded as closed in this chat, so this is a good point to start fresh: the finished task's details no longer need to stay in the context."] : []),
     ...(thin ? [`The notes you wrote are too short to carry on from (at least ${CHAT_NOTES_FLOOR} characters are needed, and they must name at least 3 of: the objective, requirements and limits, decisions, work state (done, running, blocked), next steps, files; cover all the points below). Write them again in full.`] : []),
     "Checkpoint from the rollover plugin (automatic, not from the user). This chat's context is large and will be replaced by a short summary right after your notes are saved. That summary is made by code from exactly three things: your notes, the user's own messages (word for word, up to a size limit; old ones may be left out), and a list of the subagent sessions this chat started and the task graphs of the project. Anything that is in none of them is lost: tool results, files you read, what a subagent reported, your own earlier reasoning.",
     `Write your handoff notes NOW to ${notesFile} with the write tool (create the folder if it is missing, overwrite the file). Finish the tool call you are in first; start nothing else and read nothing first. This file is allowed even if your rules limit where you may write. The folder holds a .gitignore of \`*\` so the notes are never committed; leave it alone.`,
@@ -244,7 +336,7 @@ module.exports = {
         s.firstAskAt = num(v.firstAskAt); s.askCount = num(v.askCount);
         s.rolledMark = typeof v.rolledMark === "string" ? v.rolledMark.slice(0, 64) : null;
         s.failures = num(v.failures); s.waitSteps = num(v.waitSteps); s.givenUp = v.givenUp === true;
-        s.rollingAt = num(v.rollingAt);
+        s.rollingAt = num(v.rollingAt); s.taskClosedAt = num(v.taskClosedAt);
       } catch { /* none yet */ }
     };
     const saveState = (s) => {
@@ -254,7 +346,7 @@ module.exports = {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(tmp, JSON.stringify({ lastEnd: s.lastEnd, lastCtx: s.lastCtx, lastRollover: s.lastRollover, steps: s.steps, notesMtime: s.notesMtime,
           notesCtx: s.notesCtx, asked: s.asked, firstAskAt: s.firstAskAt, askCount: s.askCount, failures: s.failures, waitSteps: s.waitSteps, givenUp: s.givenUp, rolledMark: s.rolledMark,
-          rollingAt: s.rollingAt }));
+          rollingAt: s.rollingAt, taskClosedAt: s.taskClosedAt }));
         fs.renameSync(tmp, file);     // a reader never sees half a file
         s.stamp = stamp(s.sid);
       } catch { try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ } }
@@ -278,7 +370,7 @@ module.exports = {
       if (!s) {
         s = { sid, info: null, infoFailAt: 0, scoped: false, agent: null, model: null, family: "other", lastCtx: 0, lastEnd: 0, touched: Date.now(), steps: 0,
           asked: null, firstAskAt: 0, askCount: 0, rolling: null, rollingAt: 0, supplied: null, ownRoll: null, lastStart: 0, lastSummary: null, noTask: false, stamp: "", fellBack: false, lastRollover: 0, notesMtime: 0, notesCtx: null,
-          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, mark: null, substantive: false }, rolledMark: null };
+          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, mark: null, substantive: false }, rolledMark: null, taskClosedAt: 0 };
         sessions.set(sid, s);
       }
       s.touched = Date.now();
@@ -562,7 +654,7 @@ module.exports = {
       if (isObj(d.model) && d.model.id) { s.model = d.model.id; s.family = family(d.model.id); }
     };
 
-    const maybeAsk = async (s, lim, turnContinues) => {
+    const maybeAsk = async (s, lim, turnContinues, taskClosed = false) => {
       if (disposed) return;
       const ctxNow = s.lastCtx;
       const thin = thinNotes(s);          // a chat whose notes are under the floor is asked again at once (the ask limits below still hold)
@@ -576,8 +668,8 @@ module.exports = {
       saveState(s);     // written before the ask is sent, so another process that handles this step meanwhile does not ask again
       try {
         ensureFolder(s);
-        await ctx.session.synthetic({ sessionID: s.sid, text: isChat(s) ? chatAskText(notesFile(s), thin) : askText(notesFile(s)), description: "rollover: write handoff notes", metadata: { source: SOURCE }, delivery: "steer" });
-        log(s, "asked", { notes: path.basename(notesFile(s)), reason: notWhy(s, lim), count: s.askCount });
+        await ctx.session.synthetic({ sessionID: s.sid, text: isChat(s) ? chatAskText(notesFile(s), thin, taskClosed) : askText(notesFile(s)), description: "rollover: write handoff notes", metadata: { source: SOURCE }, delivery: "steer" });
+        log(s, "asked", { notes: path.basename(notesFile(s)), reason: (taskClosed ? "task closed; " : "") + notWhy(s, lim), count: s.askCount });
       } catch (e) { log(s, "error", { reason: "ask: " + shortError(e) }); }
     };
 
@@ -608,6 +700,16 @@ module.exports = {
       // a subtask boundary: fresh notes that cover the context and say the lane has just finished a subtask roll it over now, below ask_at, once the context is
       // worth replacing (boundary_min); the lane's own notes are the summary, built by `handoff build` as for any other roll. Lanes only: a chat's notes are not marked this way.
       if (isCovered && !isChat(s) && num(lim.boundary_min) > 0 && ctxNow >= num(lim.boundary_min) && ctxNow < num(lim.ask_at) && boundaryReady(s)) { requestCompaction(s, "boundary " + ctxNow, s.boundary.mark); return; }
+      // a task closed in a listed chat (it ran `agentgraph record`, see onTaskClosed): below ask_at, from chat_task_min on, the chat is asked (under the usual
+      // limits: max_asks, reask_steps, reask_growth, thin notes) and rolled over once its notes cover the context; the close stays pending until the rollover.
+      // Under chat_task_min (or when the feature is off for this session) the close is dropped, so a small chat is never asked for it. At or above ask_at: as before.
+      if (s.taskClosedAt && ctxNow < num(lim.ask_at)) {
+        const min = isChat(s) ? num(lim.chat_task_min) : 0;
+        if (!min || ctxNow < min) { s.taskClosedAt = 0; saveState(s); log(s, "task_close_dropped", { reason: min ? `the context is under chat_task_min (${min})` : "the task-close rollover is off for this session" }); return; }
+        if (isCovered) { requestCompaction(s, "task closed " + ctxNow); return; }
+        await maybeAsk(s, lim, true, true);
+        return;
+      }
       if (ctxNow >= num(lim.hard_at) && !isCovered && !s.fellBack) { s.fellBack = true; log(s, "fell_back", { reason: notWhy(s, lim) + " at hard_at; OpenCode's own compaction will run, with a model summary" }); }
       // a chat is asked at the end of its answer too: the ask is delivered to the running turn or waits for the next one, and says what to do in both cases
       if (ctxNow >= num(lim.ask_at) && !isCovered) await maybeAsk(s, lim, d.finish === "tool-calls" || isChat(s));
@@ -625,7 +727,7 @@ module.exports = {
     };
 
     const resetCycle = (s) => {
-      s.rolling = null; s.rollingAt = 0; s.supplied = null; s.asked = null; s.firstAskAt = 0; s.askCount = 0; s.fellBack = false; s.skipped.clear();
+      s.rolling = null; s.rollingAt = 0; s.supplied = null; s.asked = null; s.firstAskAt = 0; s.askCount = 0; s.fellBack = false; s.skipped.clear(); s.taskClosedAt = 0;
       s.failures = 0; s.waitSteps = 0; s.givenUp = false;
       s.lastRollover = Date.now(); s.lastEnd = s.lastRollover; s.lastCtx = 0; s.notesCtx = null; s.notesMtime = readNotes(s);
     };
@@ -673,14 +775,40 @@ module.exports = {
       }
     };
     const chains = new Map();   // one queue per session: a slow lookup, ask or build of one session never holds up another
-    const dispatch = (ev) => {
-      if (!isObj(ev) || !WATCHED.has(ev.type) || !isObj(ev.data) || !validId(ev.data.sessionID) || !active()) return;
-      const sid = ev.data.sessionID;
-      const next = (chains.get(sid) || Promise.resolve()).then(() => handle(ev)).catch((e) => {
-        try { const s = sessions.get(sid); if (s && s.scoped) log(s, "error", { reason: "event " + ev.type + ": " + shortError(e) }); } catch { /* ignore */ }
+    const enqueue = (sid, what, run) => {
+      const next = (chains.get(sid) || Promise.resolve()).then(run).catch((e) => {
+        try { const s = sessions.get(sid); if (s && s.scoped) log(s, "error", { reason: what + ": " + shortError(e) }); } catch { /* ignore */ }
       });
       chains.set(sid, next);
       next.then(() => { if (chains.get(sid) === next) chains.delete(sid); });
+    };
+    const dispatch = (ev) => {
+      if (!isObj(ev) || !WATCHED.has(ev.type) || !isObj(ev.data) || !validId(ev.data.sessionID) || !active()) return;
+      enqueue(ev.data.sessionID, "event " + ev.type, () => handle(ev));
+    };
+
+    // ---- a task closed: a listed chat ran `agentgraph record` and it succeeded (OpenCode's `execute.after` tool hook) ----
+    // Only the time is kept (state file: taskClosedAt); the command is matched here and never logged, saved or sent.
+    // `why` (a code word of closeVerdict) is a run that is not counted: one task_close_skipped row and nothing else, under the same gating
+    const onTaskClosed = async (s, why = null) => {
+      if (disposed || !(await inScope(s))) return;
+      if (!isChat(s) || !(num(limits(s).chat_task_min) > 0)) return;     // chats only; chat_task_min 0 = off
+      if (why) { log(s, "task_close_skipped", { reason: why }); return; }
+      s.taskClosedAt = Date.now(); saveState(s);
+      log(s, "task_closed");
+    };
+    // the event (OpenCode 2.5.1): {tool, sessionID, input: {command, ...}, status: "completed", result: {output: {exitCode, output, ...}, content}} or
+    // status "error"; a non-zero exit is still "completed" (exitCode != 0), a backgrounded command has a shellID and no exit code yet: neither is a close.
+    // `agentgraph record` exits 0 also when it records nothing (`skipped <task>: unfinished (running)`), so the run's own output must have a line that
+    // starts with `recorded ` (result.output.output, the combined stdout and stderr; else the text parts of result.content). No such line, or no
+    // output as text: no close. The output, like the command, is matched here in memory only; a record run that is not counted logs only a code word
+    const onToolAfter = (event) => {
+      try {
+        if (!active() || !isObj(event) || !validId(event.sessionID) || (event.tool !== "shell" && event.tool !== "bash")) return;
+        if (!isObj(event.input) || !recordsTask(event.input.command)) return;
+        const why = closeVerdict(event), sid = event.sessionID;
+        enqueue(sid, why ? "task close skipped" : "task close", () => onTaskClosed(state(sid), why));
+      } catch { /* nothing here throws into OpenCode */ }
     };
 
     // ---- housekeeping: sessions idle for a day leave memory; state files older than 30 days are deleted at start ----
@@ -707,11 +835,14 @@ module.exports = {
     const timer = setInterval(sweep, 3600000);
     if (timer.unref) timer.unref();
 
+    let toolReg = null;
+    const endReg = (reg) => { try { if (reg && typeof reg.dispose === "function") reg.dispose(); } catch { /* best effort */ } };
     const stop = new AbortController();
     const registry = globalThis[ACTIVE] instanceof Map ? globalThis[ACTIVE] : (globalThis[ACTIVE] = new Map());
     const key = ctxDir ? `${homeDir()}\0${ctxDir}\0${ctxWorkspace}` : null;   // no location given: no instance is replaced (e.g. two processes in one test)
     const dispose = () => {
       disposed = true; stop.abort(); clearInterval(timer);
+      endReg(toolReg);
       if (key && registry.get(key) === dispose) registry.delete(key);
     };
     if (key) {
@@ -722,6 +853,15 @@ module.exports = {
     void (async () => {
       try { for await (const ev of ctx.event.subscribe({ signal: stop.signal })) { if (disposed) break; dispatch(ev); } } catch { /* the subscription ended */ }
     })();
+    // the tool hook is registered after the subscription and not waited for: a host whose registration never settles cannot stall setup. One that
+    // settles after dispose is ended at once. An OpenCode without tool hooks (older, or a host that refuses them): the task-close rollover is off,
+    // everything else works as before
+    const hookFailed = (e) => { try { log(null, "error", { reason: "tool hook not registered: " + shortError(e) + "; the task-close rollover is off" }); } catch { /* never throws */ } };
+    try {
+      if (ctx.tool && typeof ctx.tool.hook === "function") {
+        Promise.resolve(ctx.tool.hook("execute.after", onToolAfter)).then((reg) => { if (disposed) endReg(reg); else toolReg = reg; }, hookFailed);
+      }
+    } catch (e) { hookFailed(e); }
     dispose.sweep = sweep;     // the hourly memory sweep, so a test can run it
     // resolves when the leads are read and every queued event has been handled (a test waits for this instead of a fixed time)
     dispose.idle = async () => { await leadsRead; while (chains.size) await Promise.all([...chains.values()]); await new Promise((r) => setImmediate(r)); };

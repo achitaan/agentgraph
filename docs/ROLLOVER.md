@@ -157,6 +157,7 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 | `only_agents` | `[]` | when not empty, act only on these agents |
 | `chat_agents` | `[]` | agents whose **root chat** is covered too (see "Main chats"); empty means root chats stay untouched. Their child sessions follow the rules above |
 | `chat_ask_at` | `null` | `ask_at` for those chats (`null` = `ask_at`; ignored when it is not below `hard_at`) |
+| `chat_task_min` | 100000 | tokens of context from which such a chat that has just recorded a task as closed is asked and rolled over below `ask_at` (see "Task close"); `0` is off, otherwise 20,000 or more. Can be set per family |
 | `chat_message_chars`, `chat_user_chars` | 4000, 12000 | the chat summary carries the user's messages word for word: at most this many characters of one message (the middle is cut) and in all (the first and the newest are kept) |
 | `workers_only` | `true` | only sessions that have a parent; `false` also acts on a top-level session |
 | `notes_gap` | 10000 | the notes cover the context (roll and pause) when it grew at most this much since they were written |
@@ -197,7 +198,7 @@ left alone (the context right after a rollover was about 9,000 tokens, most of i
 files are not deleted; delete `.opencode/handoff/` when you want them gone.
 
 **Audit a rollover.** `agentgraph handoff log` prints the decision log as a table (`--session ID` for one session, `--last N`):
-asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, compaction_skipped, gave_up, settings_invalid, state_reloaded, instance_replaced, leads_unreadable, log_cut, error; each with the
+asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, compaction_skipped, gave_up, task_closed, task_close_dropped, task_close_skipped, settings_invalid, state_reloaded, instance_replaced, leads_unreadable, log_cut, error; each with the
 session, the context size, the time and a reason, never message text. `agentgraph handoff check --session ID` says whether a lane's
 notes are fresh; `handoff path` and `handoff build` are what the plugin calls. To see exactly what a rollover put into the lane,
 read `<project>/.opencode/handoff/<session id>.md` (the lane's own words) and run `handoff build` by hand for the same session
@@ -275,6 +276,55 @@ about 24,000 tokens and OpenCode started its own compaction before the chat had 
 ($0.43) was made. A chat that reads big files in one step needs `chat_ask_at` lower: at 90,000 both runs got code summaries and no model summary, at the
 price of one more roll. On this short chat the plugin is only level with the plugin off (-1.4% and -0.9% weighted tokens, one run each at 90,000 against one off run);
 what it removes is the model summary and the dependence on what that summary keeps. A longer chat is not measured.
+
+### Task close (`chat_task_min`)
+
+A listed chat would otherwise carry every finished task until `chat_ask_at`. When the chat itself runs `agentgraph record` (the ledger command the
+orchestrator runs when it closes a task graph) and the command's output says it recorded the task, the plugin notes the time of that close (`taskClosedAt` in the state file;
+`task_closed` in the log, with the session and nothing of the command). At the next step end where the context is at or above `chat_task_min`
+(default 100,000) and still below `ask_at`, the chat gets the usual chat ask with one sentence in front saying a task was just recorded as closed,
+under the usual limits (`max_asks`, `reask_steps`, `reask_growth`, the notes floor); at the first step end where its notes cover the context the
+compaction is requested (reason `task closed <context>`) through the same path, guards and `handoff build --chat` summary as any chat rollover. The
+chat keeps its session. Below `chat_task_min` the close is dropped at that step end (`task_close_dropped`), so a small chat is never asked for it;
+at or above `ask_at` the chat is asked and rolled exactly as before.
+
+- **Seen through OpenCode's tool hook** (`ctx.tool.hook("execute.after")`, OpenCode 2.5): the tool is `shell`, the command is in `input.command`,
+  success is status `completed` with `result.output.exitCode` 0 (a non-zero exit is also `completed`), the session is `sessionID`, and the command's
+  text output is `result.output.output` (the combined stdout and stderr as one string; when that is not a string, the `text` parts of `result.content`,
+  whose first part is the same output). A host with no
+  `tool.hook` (older OpenCode) or one that refuses it turns this off and nothing else changes (one `error` line when registering fails). Setup
+  does not wait for the registration: the events are subscribed first, so a registration that never settles cannot stall the plugin; one that
+  settles late works from then on, and one that settles after the plugin was stopped is ended at once.
+- **What counts.** A simple command of the shell line (split at `;`, `&&`, `||`, `|`, new lines) whose program is named `agentgraph` (any folder;
+  `agentgraph.cmd` on Windows) or is `python -m agentgraph.ledger`, with `record` as its first word that is not an option (`--home DIR` may come
+  first), **and** a line in the run's output that starts with `recorded ` (after optional spaces or tabs): the line `agentgraph record` prints for
+  each task it recorded (`recorded <task>: N/N nodes passed (...)`). The exit code alone is not enough: `agentgraph record` also exits 0 when it
+  records nothing (`skipped <task>: unfinished (running)`), and such a run must never roll the chat over in the middle of its task. No such line, no
+  output, or output that is not text is no close; so is a huge output whose preview was cut before the line (the safe side). The line is looked for
+  in the output of the whole shell line, so another command of the same line that prints a line starting `recorded ` counts too. Not counted
+  either: a failed or backgrounded run, `--help` / `-h`, `--abandoned` (a task given up, not finished: the chat may well go on with the same work),
+  the words inside quotes (`echo "agentgraph record"`, `grep 'agentgraph record'`), a comment or a here-document body. The command text and the
+  output are matched in memory only: neither is ever logged, saved or sent.
+- **A record run that is not counted is logged** (`task_close_skipped`), so a feature that a host change has quietly turned off shows in the log.
+  It is written when a listed chat with the feature on (the same rules as `task_closed`: chats only, `chat_task_min` above 0, in this location)
+  runs a shell line that the command rule above accepts but the run is not a close. Its `reason` is one fixed code word and nothing else; nothing of
+  the command or the output is kept:
+
+  | code word | the run |
+  |---|---|
+  | `not_completed` | the tool event's status is not `completed` (an error) |
+  | `exit_not_zero` | `result.output.exitCode` is a number other than 0, or `null` (killed or timed out) |
+  | `backgrounded` | the command went to the background (`shellID`): its exit is not known yet |
+  | `no_recorded_line` | the output is text but has no line starting `recorded ` (a skipped record, no output) |
+  | `unexpected_shape` | the exit code or the output is not where OpenCode 2.5 puts it: no `result`, `result.output` not an object (a plain string), the exit code missing or not a number, or no output as text |
+
+  Rows of `unexpected_shape` after an OpenCode update mean the event changed and the task close is off until the plugin reads the new shape. A lane,
+  an unlisted root chat, or `chat_task_min: 0` writes no such row.
+- **How long a close stays pending.** Until the rollover (which clears it) or a step end below `chat_task_min` (which drops it). A chat that never
+  writes notes is not asked forever: the task-close asks count toward `max_asks` like any other ask in the cycle, and after that no more asks go out
+  until a rollover (OpenCode's own compaction remains the backstop). A second close while one is pending only moves its time.
+- Lanes are never affected (a lane that runs the same command is left as it is); with `chat_agents` empty nothing changes. Several processes share the
+  pending close through the state file, and the existing rules (an ask and a request are saved before they are sent) keep it from being acted on twice.
 
 ## `handoff build`: exit codes and size
 

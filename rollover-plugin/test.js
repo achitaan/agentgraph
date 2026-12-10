@@ -23,6 +23,15 @@ const broadcast = async (hs, type, data, sid = hs[0].sid) => {
   for (const h of hs) h.emit(type, data, { sid, wait: 0 });
   for (let i = 0; i < 2; i += 1) { await new Promise((r) => setImmediate(r)); await Promise.all(hs.map((h) => h.dispose.idle())); }
 };
+const isObject = (v) => v !== null && typeof v === "object";
+// collects the unhandled promise rejections of the test process while `run` and the turns after it go on, so a test can assert there were none
+async function unhandledDuring(run) {
+  const seen = []; const onRej = (reason) => seen.push(reason);
+  process.on("unhandledRejection", onRej);
+  try { await run(); for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r)); await sleep(20); } finally { process.off("unhandledRejection", onRej); }
+  return seen;
+}
+const TC = { chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000 };   // a listed chat with ask_at far above chat_task_min (default 100,000)
 const registryOf = () => globalThis[Symbol.for("agentgraph.rollover.active")];
 
 // The plugin runs the `agentgraph` command two ways. On Unix it runs bin/agentgraph itself (a /bin/sh script), and the
@@ -95,7 +104,8 @@ run(BUILD or "echo SUMMARY")
 // `from` reuses the folders of an earlier harness (a restart of OpenCode).
 // `location`: ctx.location of this instance (null: none, as before OpenCode gave one; "main": the main session's folder; a path; or {directory, workspaceID}).
 // `delays`: ms the fake synthetic / compact calls take before they return.
-async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null, location = null, delays = {} } = {}) {
+// `toolHook`: the context has `tool.hook` (OpenCode's tool hooks; "throws": registering fails); without it the host is an older OpenCode with none.
+async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null, location = null, delays = {}, toolHook = false } = {}) {
   const dir = from ? from.dir : path.join(root, `case${n++}`);
   const home = path.join(dir, "home");
   process.env.AGENTGRAPH_ROLLOVER_HOME = home;
@@ -117,7 +127,7 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
   const settingsFile = path.join(dir, "plugin", "rollover.json");
   fs.writeFileSync(settingsFile, rawSettings !== null ? rawSettings : JSON.stringify({ agentgraph_bin: fake, ...settings }));
   const queue = []; let wake = null;
-  const calls = { synthetic: [], compact: [], get: [] }; const hooks = {};
+  const calls = { synthetic: [], compact: [], get: [] }; const hooks = {}; const toolHooks = {}; const toolRegs = [];
   const infos = new Map(); const failures = new Set();
   const sessions = [];
   const add = (sid, { parent = "ses_parent", agent = "impl-openai", folder = null, workspace = null } = {}) => {
@@ -140,11 +150,27 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
       compact: async (a) => { calls.compact.push(a); if (delays.compact) await sleep(delays.compact); if (failures.has("compact")) throw new Error("boom"); },
       hook: async (name, fn) => { hooks[name] = fn; },
     },
+    // toolHook: true (registers at once), "throws" (refuses), "never" (a promise that never settles), "late" (settles when the test calls h.settleHook()),
+    // { throwSync: v } (a plain function that throws v), { reject: v } (returns a promise rejected with v)
+    ...(isObject(toolHook) && "throwSync" in toolHook ? { tool: { hook: () => { throw toolHook.throwSync; } } } : {}),
+    ...(isObject(toolHook) && "reject" in toolHook ? { tool: { hook: () => Promise.reject(toolHook.reject) } } : {}),
+    ...(toolHook && !isObject(toolHook) ? { tool: { hook: async (name, fn) => {
+      if (toolHook === "throws") throw new Error("no tool hooks here");
+      if (toolHook === "never") return new Promise(() => {});
+      toolHooks[name] = fn; const reg = { name, disposed: false, dispose() { reg.disposed = true; } };
+      if (toolHook === "late") await new Promise((r) => { settleHook = () => { toolRegs.push(reg); r(); }; });
+      else toolRegs.push(reg);
+      return reg;
+    } } } : {}),
   };
+  let settleHook = null;
   const fresh = require(path.join(dir, "plugin", "index.js"));
-  const dispose = await fresh.setup(fakeCtx);
+  let setupTimer = null;      // setup must not wait on the tool hook: a host whose hook never settles fails here instead of hanging the run
+  const dispose = await Promise.race([fresh.setup(fakeCtx), new Promise((_, no) => { setupTimer = setTimeout(() => no(new Error("setup did not finish within 3 s")), 3000); })])
+    .finally(() => clearTimeout(setupTimer));
   await dispose.idle();   // `agentgraph handoff leads` is read once at start; events wait for it
-  const h = { dir, home, main, sid: main.sid, work: main.work, calls, hooks, dispose, fail: (k) => failures.add(k), add, argsFile, settingsFile };
+  const h = { dir, home, main, sid: main.sid, work: main.work, calls, hooks, toolHooks, toolRegs, dispose, fail: (k) => failures.add(k), add, argsFile, settingsFile,
+    settleHook: async () => { settleHook(); await new Promise((r) => setImmediate(r)); } };
   // `wait` is a fixed time in ms (only where a test needs one session to be still busy); by default the plugin is waited for until it is idle
   h.emit = async (type, data, { sid = main.sid, wait = null } = {}) => {
     queue.push({ type, data: { sessionID: sid, ...data } }); if (wake) { const w = wake; wake = null; w(); }
@@ -164,6 +190,27 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
   h.state = (sid = main.sid) => { try { return JSON.parse(fs.readFileSync(path.join(home, "state", `${sid}.json`), "utf8")); } catch { return null; } };
   h.buildArgs = () => { try { return fs.readFileSync(argsFile, "utf8").trim().split("\n"); } catch { return []; } };
   h.hook = async (sid = main.sid) => { const event = { sessionID: sid, agent: "impl-openai" }; await hooks.compaction(event); return event; };
+  // a shell tool call that has ended, as OpenCode's `execute.after` tool hook gives it (the shape of OpenCode 2.5.1): the command is in
+  // input.command, success is status "completed" with result.output.exitCode 0, a backgrounded command has a shellID and no exit code yet
+  // the shell result of OpenCode 2.5.1: result.output = {output: the combined stdout and stderr (a string), exitCode, wallTimeSeconds, ...};
+  // result.content = [{type: "text", text: that output, or "(no output, exit code 0)" when it is empty}, ...notices]. `output: null` leaves the
+  // string out of result.output (content keeps its text); `contentOnly` puts the text in content alone. An event whose status is not "completed" carries
+  // an error, and a result too with `withResult`; `result` replaces the built result as it is (a host shape this plugin does not know)
+  h.tool = async (command, { sid = main.sid, exitCode = 0, tool = "shell", status = "completed", background = false, agent = "orchestrator",
+    output: text = "recorded demo: 2/2 nodes passed\n", contentOnly = false, withResult = false, result: raw } = {}) => {
+    const event = { tool, codemode: false, sessionID: sid, agent, messageID: "msg_x", id: "call_x", input: { command }, status };
+    if (status === "completed" || withResult) {
+      const output = background ? { exitCode: null, status: "running", shellID: "sh_x" } : { exitCode, status: exitCode === 0 ? "completed" : "failed", wallTimeSeconds: 0.1 };
+      if (typeof text === "string" && !contentOnly && !background) output.output = text;
+      const shown = typeof text === "string" && text ? text : exitCode === 0 ? "(no output, exit code 0)" : "(no output)";
+      event.result = { output, content: [{ type: "text", text: shown }], metadata: { status: output.status } };
+    }
+    if (raw !== undefined) event.result = raw;
+    if (status !== "completed") event.error = { message: "tool failed" };
+    if (toolHooks["execute.after"]) await toolHooks["execute.after"](event);
+    await new Promise((r) => setImmediate(r)); await dispose.idle();
+    return event;
+  };
   h.has = (event, re) => h.logRows().some((r) => r.event === event && (!re || re.test(r.reason || "")));
   h.stop = () => dispose && dispose();
   // a normal rollover: ask, notes, roll, hook, ended
@@ -1223,6 +1270,268 @@ const cases = {
     const r = await harness({ ask_at: 150000, hard_at: 600000, chat_ask_at: 550000 }); const o = r.add("ses_root", { parent: null, agent: "orchestrator" });
     await r.step(560000, "tool-calls", o.sid); await r.step(610000, "tool-calls", o.sid);
     assert.equal(r.calls.synthetic.length, 0); assert.equal(r.calls.compact.length, 0); assert.equal(r.state(o.sid), null, "chat_agents empty: a root chat is never touched"); r.stop();
+  },  // ---- task-close rollover: a listed chat that records a task (`agentgraph record`) rolls over below ask_at ----
+  async "task close: a listed chat that records a task is asked below ask_at and rolls over once its notes cover the context (one ask, one compaction, the chat summary)"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }), chat = (x) => x.sessionID === c.sid;
+    assert.deepEqual(h.toolRegs.map((r) => r.name), ["execute.after"], "one execute.after tool hook");
+    await h.step(140000, "tool-calls", c.sid); assert.equal(h.calls.synthetic.length, 0, "below ask_at: no ask");
+    await h.tool("~/.config/opencode/orchestration/bin/agentgraph record --task demo", { sid: c.sid });
+    assert.ok(h.has("task_closed")); assert.ok(h.state(c.sid).taskClosedAt > 0, "the pending close is saved as a time");
+    await h.step(150000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.filter(chat).length, 1, "the chat ask goes out at the step end");
+    const text = h.calls.synthetic[0].text;
+    assert.ok(/task was just recorded as closed/.test(text) && /user's own messages/.test(text) && text.includes("ses_chat.md"), "the chat ask, with the task-close lead");
+    await h.step(152000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "not asked again at once (the reask limits hold)");
+    h.notes(c.sid, 0, 400); await h.step(153000, "stop", c.sid);
+    assert.equal(h.calls.compact.filter(chat).length, 1, "the notes cover the context: one compaction"); assert.ok(h.has("roll_requested", /task closed/));
+    const ev = { sessionID: c.sid, agent: "orchestrator" }; await h.hooks.compaction(ev);
+    assert.equal(ev.result && ev.result.summary.trim(), "SUMMARY"); assert.ok(/--chat /.test(h.buildArgs()[0] + " "), h.buildArgs()[0]);
+    await h.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid }); assert.ok(h.has("rolled"));
+    assert.equal(h.state(c.sid).taskClosedAt, 0, "cleared by the rollover");
+    for (const ctx of [120000, 160000, 200000]) await h.step(ctx, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 1); assert.equal(h.calls.compact.length, 1, "nothing more until the next close (or ask_at)"); h.stop();
+  },
+  async "task close: below chat_task_min nothing happens and the pending close is dropped, so a small chat is never asked for it"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(50000, "tool-calls", c.sid); await h.tool("agentgraph record --task demo", { sid: c.sid }); assert.ok(h.has("task_closed"));
+    await h.step(60000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 0); assert.equal(h.calls.compact.length, 0);
+    assert.equal(h.state(c.sid).taskClosedAt, 0, "dropped"); assert.ok(h.has("task_close_dropped"));
+    h.notes(c.sid, 0, 400); await h.step(150000, "stop", c.sid); await h.step(151000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 0); assert.equal(h.calls.compact.length, 0, "a dropped close does not come back when the chat grows"); h.stop();
+    const m = await harness({ ...TC, chat_task_min: 200000 }, { toolHook: true }); const d = m.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await m.step(140000, "tool-calls", d.sid); await m.tool("agentgraph record", { sid: d.sid }); await m.step(150000, "stop", d.sid);
+    assert.equal(m.calls.synthetic.length, 0, "150k is under a chat_task_min of 200k"); assert.equal(m.state(d.sid).taskClosedAt, 0); m.stop();
+  },
+  async "task close: a lane, or an unlisted root chat, that runs the same command is untouched"() {
+    const h = await harness(TC, { toolHook: true });     // the main session is a lane
+    await h.step(140000); await h.tool("agentgraph record --task demo", { agent: "impl-openai" });
+    await h.step(150000); h.notes(); await h.step(151000);
+    assert.equal(h.calls.synthetic.length, 0); assert.equal(h.calls.compact.length, 0); assert.ok(!h.has("task_closed")); assert.ok(!h.state().taskClosedAt); h.stop();
+    const r = await harness({ ask_at: 300000, hard_at: 600000 }, { toolHook: true }); const o = r.add("ses_root", { parent: null, agent: "orchestrator" });
+    await r.step(140000, "tool-calls", o.sid); await r.tool("agentgraph record", { sid: o.sid }); await r.step(150000, "stop", o.sid);
+    assert.equal(r.calls.synthetic.length, 0); assert.equal(r.state(o.sid), null, "chat_agents empty: nothing written for a root chat"); r.stop();
+  },
+  async "task close: only a successful agentgraph record arms it; a failed, backgrounded or help run, an abandoned task and the words in a string or another command do not"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const armed = () => h.logRows().filter((r) => r.event === "task_closed").length;
+    const no = [
+      ["agentgraph record --task demo", { exitCode: 1 }], ["agentgraph record --task demo", { status: "error" }], ["agentgraph record --task demo", { background: true }],
+      ["agentgraph record --task demo", { tool: "read" }], ["agentgraph record --help", {}], ["agentgraph record -h", {}], ["agentgraph --help record", {}],
+      ["agentgraph record --task demo --abandoned", {}], ['echo "agentgraph record --task demo"', {}], ["grep -rn 'agentgraph record' docs", {}],
+      ["git commit -m 'agentgraph record'", {}], ["echo done # agentgraph record", {}], ["cat <<EOF > notes.txt\nagentgraph record --task demo\nEOF", {}],
+      ["agentgraph records", {}], ["agentgraph check && echo record", {}], ["agentgraph feedback record", {}], ["myagentgraph record", {}], ["", {}],
+      ["python3 -m agentgraph.views record", {}],
+    ];
+    for (const [cmd, o] of no) { await h.tool(cmd, { sid: c.sid, ...o }); assert.equal(armed(), 0, "armed by " + JSON.stringify([cmd, o])); }
+    await h.step(150000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 0);
+    const yes = [
+      ["agentgraph record", {}], ["~/.config/opencode/orchestration/bin/agentgraph record --task demo", {}],
+      ["cd /tmp/x && AGENTGRAPH_X=1 /opt/ag/bin/agentgraph --home /tmp/h record --task demo 2>&1 | tail -3", {}],
+      ["agentgraph record --home /tmp/h --task demo; echo ok", {}], ["agentgraph --home=/tmp/h record", {}],
+      ['"C:\\Program Files\\ag\\bin\\agentgraph.cmd" record --task demo', {}], ["python3 -m agentgraph.ledger record --task demo", {}],
+      ["agentgraph record --task 'the --help page'", {}], ["agentgraph record --task demo", { tool: "bash" }],
+    ];
+    let count = 0;
+    for (const [cmd, o] of yes) { await h.tool(cmd, { sid: c.sid, ...o }); count += 1; assert.equal(armed(), count, "not armed by " + JSON.stringify([cmd, o])); }
+    h.stop();
+  },
+  async "task close: only a run whose own output has a line starting `recorded ` arms it (a skipped record, no output or output that is not text do not)"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const armed = () => h.logRows().filter((r) => r.event === "task_closed").length;
+    const cmd = "agentgraph record --task demo";
+    const no = [
+      { output: "skipped demo: unfinished (running)\n" }, { output: null }, { output: "" }, { output: null, contentOnly: true },
+      { output: "skipped demo: unfinished (running)\nnot recorded: demo\n" }, { output: "nothing recorded\n" }, { output: "Recorded demo: 1/1\n" },
+      { output: "recorded:demo\n" }, { output: "skipped a: unfinished (running)\nsee: recorded b earlier\n" },
+    ];
+    for (const o of no) { await h.tool(cmd, { sid: c.sid, ...o }); assert.equal(armed(), 0, "armed by " + JSON.stringify(o)); }
+    // the output is a string field or a part of content; neither as text (a number, an object, parts that are not text) is no close
+    for (const result of [{ output: { exitCode: 0, output: 42 }, content: [{ type: "image", text: "recorded demo: 1/1 nodes passed" }] },
+      { output: { exitCode: 0, output: { text: "recorded demo" } }, content: "x" }, { output: { exitCode: 0 } }]) {
+      await h.toolHooks["execute.after"]({ tool: "shell", sessionID: c.sid, input: { command: cmd }, status: "completed", result });
+      await new Promise((r) => setImmediate(r)); await h.dispose.idle();
+      assert.equal(armed(), 0, "armed by " + JSON.stringify(result));
+    }
+    await h.step(150000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 0, "a skipped record never asks");
+    const yes = [
+      { output: "recorded demo: 2/2 nodes passed (0 failed)\n" }, { output: "  recorded demo: 1/1 nodes passed\n" }, { output: "\trecorded demo: 1/1\r\n" },
+      { output: "skipped a: unfinished (running)\nrecorded b: 3/3 nodes passed\n" },
+      { output: "recorded demo: 1/1 nodes passed\n", contentOnly: true },
+    ];
+    let count = 0;
+    for (const o of yes) { await h.tool(cmd, { sid: c.sid, ...o }); count += 1; assert.equal(armed(), count, "not armed by " + JSON.stringify(o)); }
+    // a chain: an earlier command prints text, the record prints its line
+    await h.tool("echo hello && agentgraph record --task demo", { sid: c.sid, output: "hello\nrecorded demo: 1/1 nodes passed\n" }); count += 1;
+    assert.equal(armed(), count, "the chain whose record says recorded arms it");
+    await h.tool("echo recorded demo && agentgraph record --task demo", { sid: c.sid, output: "recorded demo\nskipped demo: unfinished (running)\n" }); count += 1;
+    assert.equal(armed(), count, "the line is matched in the output, not traced to a command (documented)");
+    h.stop();
+  },
+  async "task close: an error event that still carries exit code 0 and a recorded line does not arm it"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const ev = await h.tool("agentgraph record --task demo", { sid: c.sid, status: "error", withResult: true });
+    assert.equal(ev.result.output.exitCode, 0); assert.match(ev.result.output.output, /^recorded /);
+    await h.step(150000, "stop", c.sid);
+    assert.ok(!h.has("task_closed"), "status error: no close"); assert.equal(h.state(c.sid).taskClosedAt, 0); assert.equal(h.calls.synthetic.length, 0);
+    h.stop();
+  },
+  async "task close: a recorded-task command that is not counted writes one task_close_skipped row with a fixed code word, one per cause"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const cmd = "agentgraph record --task demo";
+    const cases = [
+      ["not_completed", { status: "error" }], ["not_completed", { status: "error", withResult: true }],
+      ["exit_not_zero", { exitCode: 1 }], ["exit_not_zero", { exitCode: null }],
+      ["backgrounded", { background: true }],
+      ["no_recorded_line", { output: "skipped demo: unfinished (running)\n" }], ["no_recorded_line", { output: null }], ["no_recorded_line", { output: "" }],
+      ["unexpected_shape", { result: null }],                                                               // completed with no result
+      ["unexpected_shape", { result: { output: "recorded demo: 1/1 nodes passed\n", content: [] } }],       // result.output a plain string
+      ["unexpected_shape", { result: { output: { output: "recorded demo: 1/1 nodes passed\n" } } }],      // no exit code
+      ["unexpected_shape", { result: { output: { exitCode: "0", output: "recorded demo\n" } } }],         // the exit code not a number
+      ["unexpected_shape", { result: { output: { exitCode: 0, output: 42 }, content: [{ type: "image" }] } }],   // no output as text
+      ["unexpected_shape", { result: "recorded demo: 1/1 nodes passed" }],
+    ];
+    let n = 0;
+    for (const [word, o] of cases) {
+      await h.tool(cmd, { sid: c.sid, ...o });
+      n += 1;
+      const rows = h.logRows().filter((r) => r.event === "task_close_skipped");
+      assert.equal(rows.length, n, "one row for " + JSON.stringify(o)); assert.equal(rows[n - 1].reason, word, JSON.stringify(o));
+    }
+    assert.ok(!h.has("task_closed"), "nothing was armed");
+    const words = new Set(h.logRows().filter((r) => r.event === "task_close_skipped").map((r) => r.reason));
+    assert.deepEqual([...words].sort(), ["backgrounded", "exit_not_zero", "no_recorded_line", "not_completed", "unexpected_shape"]);
+    // a command that is not a record, another tool, a counted close: no skipped row
+    await h.tool("ls -la", { sid: c.sid, exitCode: 1 }); await h.tool(cmd, { sid: c.sid, tool: "read", status: "error" }); await h.tool(cmd, { sid: c.sid });
+    assert.equal(h.logRows().filter((r) => r.event === "task_close_skipped").length, n); assert.ok(h.has("task_closed"));
+    h.stop();
+  },
+  async "task close: a lane, an unlisted root chat or chat_task_min 0 writes no task_close_skipped row"() {
+    const h = await harness(TC, { toolHook: true });     // the main session is a lane
+    await h.step(140000); await h.tool("agentgraph record --task demo", { agent: "impl-openai", output: "skipped demo: unfinished (running)\n" });
+    await h.tool("agentgraph record --task demo", { agent: "impl-openai", exitCode: 1 });
+    assert.ok(!h.has("task_close_skipped"), "a lane writes nothing"); assert.ok(!h.state().taskClosedAt); h.stop();
+    const r = await harness({ ask_at: 300000, hard_at: 600000 }, { toolHook: true }); const o = r.add("ses_root", { parent: null, agent: "orchestrator" });
+    await r.step(140000, "tool-calls", o.sid); await r.tool("agentgraph record", { sid: o.sid, exitCode: 1 });
+    assert.ok(!r.has("task_close_skipped"), "an unlisted root chat writes nothing"); r.stop();
+    const z = await harness({ ...TC, chat_task_min: 0 }, { toolHook: true }); const d = z.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await z.step(140000, "tool-calls", d.sid); await z.tool("agentgraph record", { sid: d.sid, exitCode: 1 });
+    assert.ok(!z.has("task_close_skipped"), "the feature off: nothing"); z.stop();
+  },
+  async "task close: a tool.hook that throws at once or rejects, with any value (an Error, no prototype, a throwing toString or message, a Symbol, a revoked Proxy), writes one error row; setup completes, steps work, nothing is unhandled"() {
+    const revoked = Proxy.revocable({}, {}); revoked.revoke();
+    const values = {
+      error: new Error("no tool hooks here"), bare: Object.create(null), string: "refused",
+      toString: { toString() { throw new Error("x"); } }, message: Object.defineProperty({}, "message", { get() { throw new Error("x"); } }),
+      symbol: Symbol("nope"), proxy: revoked.proxy, nothing: undefined,
+    };
+    const forms = [];
+    for (const [name, v] of Object.entries(values)) forms.push(["throwSync " + name, { throwSync: v }], ["reject " + name, { reject: v }]);
+    const problems = [];      // every form is tried, so one failing form does not hide another
+    for (const [label, toolHook] of forms) {
+      let h = null;
+      try {
+      const unhandled = await unhandledDuring(async () => {
+        h = await harness(TC, { toolHook });
+        const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+        await h.step(300000, "stop", c.sid); h.notes(c.sid, 0, 400); await h.step(301000, "stop", c.sid);
+        assert.equal(h.calls.synthetic.length, 1, label + ": the chat is asked at ask_at as before"); assert.equal(h.calls.compact.length, 1, label + ": and rolled");
+      });
+      assert.equal(unhandled.length, 0, label + ": no unhandled rejection");
+      const errors = h.logRows().filter((r) => r.event === "error");
+      assert.equal(errors.length, 1, label + ": exactly one error row"); assert.match(errors[0].reason, /^tool hook not registered: .+; the task-close rollover is off$/, label);
+      } catch (e) {     // the thrown value may be one of the odd ones above: its text is read safely
+        let why = "setup or a check threw"; try { if (e instanceof Error) why = e.message.split("\n")[0]; } catch { /* keep the fixed text */ }
+        problems.push(label + ": " + why);
+      } finally { if (h) h.stop(); }
+    }
+    assert.deepEqual(problems, [], problems.join(" / "));
+  },
+  async "task close: setup does not wait on the tool hook: one that never settles still sets up and steps work; one that settles late works and is ended by dispose"() {
+    const h = await harness(TC, { toolHook: "never" }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(300000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "the chat is asked at ask_at as before");
+    h.notes(c.sid, 0, 400); await h.step(301000, "stop", c.sid); assert.equal(h.calls.compact.length, 1, "and rolled"); h.stop();
+    const l = await harness(TC, { toolHook: "late" }); const d = l.add("ses_chat", { parent: null, agent: "orchestrator" });
+    assert.equal(l.toolRegs.length, 0, "not settled yet"); await l.step(140000, "tool-calls", d.sid);
+    await l.settleHook(); assert.equal(l.toolRegs.length, 1);
+    await l.tool("agentgraph record", { sid: d.sid }); assert.ok(l.has("task_closed"), "a registration that settles late works");
+    l.stop(); assert.ok(l.toolRegs[0].disposed, "and dispose ends it");
+    const e = await harness(TC, { toolHook: "late" }); const f = e.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await e.step(140000, "tool-calls", f.sid); e.stop(); await e.settleHook();
+    assert.equal(e.toolRegs.length, 1); assert.ok(e.toolRegs[0].disposed, "a registration that settles after dispose is ended at once");
+    await e.tool("agentgraph record", { sid: f.sid }); assert.ok(!e.has("task_closed"));
+  },
+  async "task close: the command text is matched in memory only: it is in no log line, no state file and nothing sent"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const secret = "TaskNameSecret42";
+    const outSecret = "OutputSecret77";
+    await h.step(140000, "tool-calls", c.sid);
+    await h.tool(`agentgraph record --task ${secret} --dir /tmp/${secret}`, { sid: c.sid, output: `building ${outSecret}\nrecorded ${outSecret}: 4/4 nodes passed (${outSecret})\n` });
+    await h.step(150000, "stop", c.sid); h.notes(c.sid, 0, 400); await h.step(151000, "stop", c.sid); await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" });
+    assert.equal(h.calls.synthetic.length, 1); assert.equal(h.calls.compact.length, 1);
+    const stateDir = path.join(h.home, "state");
+    const all = [fs.readFileSync(path.join(h.home, "rollover.log"), "utf8"), ...fs.readdirSync(stateDir).map((f) => fs.readFileSync(path.join(stateDir, f), "utf8")),
+      JSON.stringify(h.calls), h.buildArgs().join("\n")].join("\n");
+    assert.ok(!all.includes(secret) && !/agentgraph record/.test(all), "the command text is nowhere");
+    assert.ok(!all.includes(outSecret) && !/nodes passed/.test(all), "the output text is nowhere");
+    // a run that is not counted writes one task_close_skipped row: the usual fields and a fixed code word, nothing of the command or the output
+    await h.tool(`agentgraph record --task ${secret}`, { sid: c.sid, output: `skipped ${outSecret}: unfinished (running)\n` });
+    await h.tool(`agentgraph record --task ${secret}`, { sid: c.sid, exitCode: 3, output: `${outSecret} failed\n` });
+    const again = [fs.readFileSync(path.join(h.home, "rollover.log"), "utf8"), ...fs.readdirSync(stateDir).map((f) => fs.readFileSync(path.join(stateDir, f), "utf8"))].join("\n");
+    assert.ok(!again.includes(secret) && !again.includes(outSecret) && !/agentgraph record|unfinished|failed/.test(again), "nothing of a skipped run is kept");
+    const skipped = h.logRows().filter((r) => r.event === "task_close_skipped");
+    assert.deepEqual(skipped.map((r) => r.reason), ["no_recorded_line", "exit_not_zero"]);
+    for (const r of skipped) assert.deepEqual(Object.keys(r).sort(), ["agent", "context", "event", "reason", "session", "t"], "the usual fields and the code word");
+    const row = h.logRows().find((r) => r.event === "task_closed");
+    assert.equal(row.session, c.sid); assert.deepEqual(Object.keys(row).sort(), ["agent", "context", "event", "session", "t"], "an event name and the session (with the usual context and agent)");
+    h.stop();
+  },
+  async "task close: chat_task_min 0 turns it off; under 20,000 it is refused with one log line; the default is 100,000 in the code and in rollover.json"() {
+    const h = await harness({ ...TC, chat_task_min: 0 }, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid); await h.tool("agentgraph record", { sid: c.sid }); await h.step(150000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 0); assert.ok(!h.has("task_closed")); h.stop();
+    const bad = await harness({ ...TC, chat_task_min: 5000 }, { toolHook: true }); const b = bad.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await bad.step(140000, "tool-calls", b.sid); assert.ok(bad.has("settings_invalid", /chat_task_min/));
+    await bad.tool("agentgraph record", { sid: b.sid }); await bad.step(150000, "stop", b.sid);
+    assert.equal(bad.calls.synthetic.length, 1, "the default (100,000) is used instead"); bad.stop();
+    assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8")).chat_task_min, 100000);
+    assert.ok(/\n  chat_task_min: 100000,/.test(fs.readFileSync(path.join(__dirname, "index.js"), "utf8")));
+  },
+  async "task close: a chat at or above ask_at is asked and rolled as today"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(290000, "tool-calls", c.sid); await h.tool("agentgraph record", { sid: c.sid }); await h.step(310000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 1); assert.ok(!/task was just recorded/.test(h.calls.synthetic[0].text), "the ask of today");
+    h.notes(c.sid, 0, 400); await h.step(311000, "stop", c.sid); assert.equal(h.calls.compact.length, 1); assert.ok(h.has("roll_requested", /^context 311000$/)); h.stop();
+  },
+  async "task close: a host without tool.hook (or whose tool.hook fails) sets up and works as before; dispose ends the registration"() {
+    const h = await harness({ chat_agents: ["orchestrator"] }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(105000, "tool-calls", c.sid); await h.tool("agentgraph record", { sid: c.sid }); await h.step(110000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 0, "no tool hook: the feature is off");
+    await h.step(116000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "the chat is asked at ask_at as before");
+    h.notes(c.sid, 0, 400); await h.step(117000, "stop", c.sid); assert.equal(h.calls.compact.length, 1); h.stop();
+    const t = await harness({ chat_agents: ["orchestrator"] }, { toolHook: "throws" }); const d = t.add("ses_chat", { parent: null, agent: "orchestrator" });
+    assert.ok(t.has("error", /tool hook/)); await t.step(116000, "stop", d.sid); assert.equal(t.calls.synthetic.length, 1); t.stop();
+    const g = await harness(TC, { toolHook: true }); const e = g.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await g.step(140000, "tool-calls", e.sid); g.stop(); assert.equal(g.toolRegs.length, 1); assert.ok(g.toolRegs[0].disposed, "the registration is disposed");
+    await g.tool("agentgraph record", { sid: e.sid }); assert.ok(!g.has("task_closed"), "a disposed instance arms nothing");
+  },
+  async "task close: the pending close survives a reload by a second process and is not acted on twice"() {
+    const a = await harness(TC, { toolHook: true }); const c = a.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const b = await harness(TC, { from: a, toolHook: true }); b.add("ses_chat", { parent: null, agent: "orchestrator", folder: c.work });
+    await a.step(140000, "tool-calls", c.sid); await b.step(140000, "tool-calls", c.sid);
+    await a.tool("agentgraph record --task demo", { sid: c.sid }); assert.ok(a.state(c.sid).taskClosedAt > 0);
+    await b.step(150000, "stop", c.sid); assert.equal(b.calls.synthetic.length, 1, "B reads A's pending close and asks");
+    await a.step(150000, "stop", c.sid); assert.equal(a.calls.synthetic.length, 0, "A sees B's ask and does not ask again");
+    a.notes(c.sid, 0, 400); await a.step(151000, "stop", c.sid); assert.equal(a.calls.compact.length, 1);
+    await b.step(151000, "stop", c.sid); assert.equal(b.calls.compact.length, 0, "B sees A's request and does not compact again");
+    const ev = { sessionID: c.sid, agent: "orchestrator" }; await a.hooks.compaction(ev); assert.equal(ev.result && ev.result.summary.trim(), "SUMMARY");
+    await a.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid }); assert.equal(a.state(c.sid).taskClosedAt, 0);
+    for (const ctx of [150000, 160000]) { await b.step(ctx, "stop", c.sid); await a.step(ctx + 500, "stop", c.sid); }
+    assert.equal(a.calls.synthetic.length + b.calls.synthetic.length, 1); assert.equal(a.calls.compact.length + b.calls.compact.length, 1, "the close was acted on once"); a.stop(); b.stop();
   },
 };
 
