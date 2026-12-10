@@ -2775,6 +2775,7 @@ var AGENTGRAPH_ASSETS = (function () {
     // An active line from the sun in 3D: its middle lifted ORBIT_ARCH of a ring radius out of the figure's plane (+z, scaled by the morph so
     // it is straight in 2D), seen through the camera as a quadratic curve; the packets swell with the agent's depth.
     function archOf(entry, p, q) {
+      if (!p || !q) return null;
       const risen = orbit.view?.risen, a = risen?.points.get(entry.from), b = risen?.points.get(entry.to);
       if (!a || !b || !orbit.view) return null;
       const camera3d = orbitCamera(orbitFigure(), orbit.view.turn, orbit.view.elevation), mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
@@ -9014,10 +9015,10 @@ var AGENTGRAPH_ASSETS = (function () {
       const edge = Math.max(0, r - .6).toFixed(2);
       lit.setAttribute('d', 'M0 -' + edge + 'A' + edge + ' ' + edge + ' 0 0 1 0 ' + edge);
       lit.style.opacity = (k * fresh * clamp(-c * 1.5, 0, .9)).toFixed(3);
-      // The catch-light: toward the sun, farther out the nearer the planet is, brighter the more of its day side faces us.
+      // The catch-light: toward the sun, from .2 of the radius out (a planet in front of the sun, z 1) to .48 (behind it, z -1), brighter the more of its day side faces us; none on a disc of no size.
       const reach = r * (.2 + .14 * (1 - z)), ax = Math.cos(heading) * reach, ay = Math.sin(heading) * reach;
       spec.setAttribute('cx', ax.toFixed(2)); spec.setAttribute('cy', ay.toFixed(2)); spec.setAttribute('r', Math.max(1.1, r * .12).toFixed(2));
-      spec.style.opacity = (k * fresh * (.12 + .5 * clamp((c + 1) / 2, 0, 1))).toFixed(3);
+      spec.style.opacity = r > 0 ? (k * fresh * (.12 + .5 * clamp((c + 1) / 2, 0, 1))).toFixed(3) : '0';
     }
     // The sun's equatorial corona (3D craft v2): two thin rings round it in the figure's plane, seen at the camera's tilt as ellipses; the
     // far half is in the sun's node (under its disc), the near half in the layer over the agents (over its disc).
@@ -9032,7 +9033,12 @@ var AGENTGRAPH_ASSETS = (function () {
       if (!far) { far = svg('path', { class: 'ag-sun-corona', 'data-side': 'far' }); node.querySelector(':scope > .ag-sun-glow').after(far); }
       if (!near) { near = svg('path', { class: 'ag-sun-corona', 'data-side': 'near' }); orbitFrontLayer.prepend(near); }
       far.setAttribute('d', ring(0, 0, 1, 1)); far.style.opacity = fade;
-      near.setAttribute('d', ring(hub.x, hub.y, d.s, 0)); near.style.opacity = ''; // (the layer fades with the morph)
+      // (the near half is drawn in pieces round any planet in front of the sun, which covers it)
+      const covered = (x, y) => orbitCovered(x, y, hubName, d.z), steps = 48, edge = [1.35, 1.85].map(m => { const rx = r * m * d.s, ry = rx * tilt; return Array.from({ length: steps + 1 }, (_, i) => { const t = i / steps * Math.PI; return [hub.x + rx * Math.cos(t), hub.y + ry * Math.sin(t)]; }); });
+      if (edge.some(points => points.some(([x, y]) => covered(x, y)))) {
+        near.setAttribute('d', edge.map(points => { let path = '', pen = false; points.forEach(([x, y]) => { if (covered(x, y)) { pen = false; return; } path += (pen ? 'L' : 'M') + x.toFixed(2) + ' ' + y.toFixed(2); pen = true; }); return path; }).join(''));
+      } else near.setAttribute('d', ring(hub.x, hub.y, d.s, 0));
+      near.style.opacity = ''; // (the layer fades with the morph)
       far.dataset.working = near.dataset.working = String(node.dataset.busy !== undefined && node.dataset.busy !== '0');
     }
     const orbitButton = el('button', 'ag-control ag-orbit-toggle');
@@ -9552,7 +9558,7 @@ var AGENTGRAPH_ASSETS = (function () {
     function orbitRings(project) {
       const figure = orbit.view.risen, shown = new Set();
       orbitLayer.style.opacity = orbitFrontLayer.style.opacity = orbit.k < .999 ? orbit.k.toFixed(3) : '';
-      const sun = positions.get(hubName), sunScale = orbit.depth.get(hubName)?.s || 1, sunR = sun ? (Number(sun.r) || 0) * sunScale : 0;
+      const sun = positions.get(hubName), sunScale = orbit.depth.get(hubName)?.s || 1, sunZ = orbit.depth.get(hubName)?.z ?? 0, sunR = sun ? (Number(sun.r) || 0) * sunScale : 0;
       figure.rings.forEach(ring => {
         shown.add(ring.key);
         let view = [...orbitLayer.children].filter(item => item.dataset.group === ring.key);
@@ -9565,7 +9571,7 @@ var AGENTGRAPH_ASSETS = (function () {
           if (last && last.side === side) parts[side] += ' L ' + xy;
           else { if (last) parts[last.side] += ' L ' + xy; parts[side] += ' M ' + (last ? last.xy : xy) + (last ? ' L ' + xy : ''); }
           last = { side, xy };
-          if (sunR && side === 'near' && Math.hypot(q.x - sun.x, q.y - sun.y) < sunR && !orbitCovered(q.x, q.y, hubName)) { cross += (pen ? ' L ' : ' M ') + xy; pen = true; } else pen = false;
+          if (sunR && side === 'near' && Math.hypot(q.x - sun.x, q.y - sun.y) < sunR && !orbitCovered(q.x, q.y, hubName, sunZ)) { cross += (pen ? ' L ' : ' M ') + xy; pen = true; } else pen = false;
         }
         view[0].setAttribute('d', parts.near.trim()); view[1].setAttribute('d', parts.far.trim());
         orbitCrossView('g:' + ring.key, 'ag-orbit-cross', { 'data-group': ring.key }).setAttribute('d', cross.trim());
@@ -9581,11 +9587,12 @@ var AGENTGRAPH_ASSETS = (function () {
       return view;
     }
     function orbitCrossPrune(prefix, keep) { orbitCross.forEach((view, key) => { if (key.startsWith(prefix) && !keep.has(key)) { view.remove(); orbitCross.delete(key); } }); }
-    // Whether another agent's disc (not `skip`, nor a moon of it) covers this point, so a ring drawn over the sun or a planet leaves it alone.
-    function orbitCovered(x, y, skip) {
+    // Whether the disc of an agent nearer than `minZ` (the depth of the body drawn over: the sun's 0, a planet's own; not `skip` itself) covers
+    // this point, so a ring or the sun's corona drawn over that body leaves it alone, while a planet behind it never does.
+    function orbitCovered(x, y, skip, minZ) {
       for (const [name, p] of positions) {
         if (name === skip || !nodes.has(name)) continue;
-        const d = orbit.depth.get(name); if (!d) continue;
+        const d = orbit.depth.get(name); if (!d || !(d.z > minZ)) continue;
         if (Math.hypot(x - p.x, y - p.y) < (Number(p.r) || 0) * d.s + 2) return true;
       }
       return false;
@@ -9614,7 +9621,7 @@ var AGENTGRAPH_ASSETS = (function () {
             if (last && last.side === side) parts[side] += ' L ' + xy;
             else { if (last) parts[last.side] += ' L ' + xy; parts[side] += ' M ' + (last ? last.xy : xy) + (last ? ' L ' + xy : ''); }
             last = { side, xy };
-            if (hostR && side === 'near' && Math.hypot(x - host.x, y - host.y) < hostR && !moons.some(m => Math.hypot(x - m.x, y - m.y) < m.r)) { cross += (pen ? ' L ' : ' M ') + xy; pen = true; } else pen = false;
+            if (hostR && side === 'near' && Math.hypot(x - host.x, y - host.y) < hostR && !moons.some(m => Math.hypot(x - m.x, y - m.y) < m.r) && !orbitCovered(x, y, lead, q.depth)) { cross += (pen ? ' L ' : ' M ') + xy; pen = true; } else pen = false;
           }
           view[0].setAttribute('d', parts.near.trim()); view[1].setAttribute('d', parts.far.trim());
           orbitCrossView('m:' + orb.name, 'ag-orbit-cross', { 'data-moon-host': lead, 'data-moon-cross': orb.name }).setAttribute('d', cross.trim());
@@ -9669,12 +9676,15 @@ var AGENTGRAPH_ASSETS = (function () {
         if (e !== orbit.elevation) c.vElev = 0;
         const damp = Math.pow(ORBIT_COAST_DAMP, dt / 16); c.vTurn *= damp; c.vElev *= damp;
         orbit.pausedUntil = performance.now() + ORBIT_RESUME_MS;
-        if (Math.abs(c.vTurn) < ORBIT_COAST_STOP && Math.abs(c.vElev) < ORBIT_COAST_STOP) orbit.coast = null; else again = true;
+        // (the coast's end starts the wait for the self-turn afresh: a timer armed when the hand let go would fire while it still ran)
+        if (Math.abs(c.vTurn) < ORBIT_COAST_STOP && Math.abs(c.vElev) < ORBIT_COAST_STOP) { orbit.coast = null; orbitTurned(); } else again = true;
       }
       // A frame only when the camera or the data changed (orbit.dirty: new places from 2D layout code, or entering).
       const angle = orbit.k + ' ' + orbit.turn + ' ' + orbit.elevation + ' ' + orbit.moon;
       if (orbit.dirty || angle !== orbit.drawn) { orbit.dirty = false; orbit.drawn = angle; orbitDraw(); }
       if (again) orbitRequest(); else orbit.last = 0;
+      // Held off with nothing left to wake it: the wait for the self-turn is armed again (it would never turn otherwise).
+      if (!again && !orbit.resume && orbit.want === '3d' && !orbit.fixed && now < orbit.pausedUntil) orbitTurned();
     }
     // The 2D places and camera back exactly; `draw` false when 2D code is about to draw (a team or arrangement change).
     function orbitRestore(draw) {
@@ -9847,7 +9857,7 @@ var AGENTGRAPH_ASSETS = (function () {
       if (!held) return;
       if (!orbit.grab || orbit.grab.id !== id) {
         if (Math.hypot(event.clientX - held.startX, event.clientY - held.startY) <= MOVE_PX) return;
-        orbit.grab = { id, x: held.startX, y: held.startY, turn: orbit.turn, elevation: orbit.elevation, at: performance.now(), vTurn: 0, vElev: 0, moved: 0 };
+        orbit.grab = { id, x: held.startX, y: held.startY, turn: orbit.turn, elevation: orbit.elevation, at: performance.now(), vTurn: 0, vElev: 0, samples: 0 };
         if (held === press) { cancelPress(); drag = { id, route: '', member: '', startX: held.startX, startY: held.startY, x: camera.x, y: camera.y, moved: true }; }
         else drag.moved = true;
         clearHold(); suppressClick = true; lastClick = null; viewport.dataset.dragging = 'true';
@@ -9859,8 +9869,11 @@ var AGENTGRAPH_ASSETS = (function () {
       orbit.turn = grab.turn - (event.clientX - grab.x) * ORBIT_TURN_PX;
       orbit.elevation = clamp(grab.elevation + (event.clientY - grab.y) * ORBIT_TILT_PX, ORBIT_LOW, ORBIT_HIGH);
       // The speed of the hand (radians a 16 ms frame), smoothed over the last few moves; what the view coasts on when let go.
-      const span = Math.max(now - grab.at, 4);
-      grab.vTurn = grab.vTurn * .4 + (orbit.turn - before.turn) / span * 16 * .6; grab.vElev = grab.vElev * .4 + (orbit.elevation - before.elevation) / span * 16 * .6;
+      // (the first move after the grab starts covers the distance from the press, not a step of time: it only sets the clock)
+      if (grab.samples++) {
+        const span = Math.max(now - grab.at, 4);
+        grab.vTurn = grab.vTurn * .4 + (orbit.turn - before.turn) / span * 16 * .6; grab.vElev = grab.vElev * .4 + (orbit.elevation - before.elevation) / span * 16 * .6;
+      }
       grab.at = now;
       orbitTurned();
     }, true);

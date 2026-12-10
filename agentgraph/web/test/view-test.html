@@ -13519,7 +13519,7 @@
     // ==== 3D planet craft: paint order, terminator, rim, atmosphere, sun, rings, glyph plates ====
     const tcUntil = async (condition, ms = 4000) => { const end = performance.now() + ms; while (!condition() && performance.now() < end) await sleep(15); return condition(); };
     const tc3d = root => root.dataset.agView === '3d' && root.dataset.agBlend === '1';
-    async function tcMount(width, scheme, run, shape) {
+    async function tcMount(width, scheme, run, shape, motion = 'none') {
       const data = trialRoster(); data.agents.find(item => item.name === 'reviewer').busy = 1; data.agents.find(item => item.name === 'reviewer').sessions = [{ id: 's9', title: 'Review', busy: true, model: 'claude-sonnet', cost: 1 }];
       data.agents.find(item => item.name === 'impl-claude').model = 'claude-opus'; data.agents.find(item => item.name === 'designer').model = 'gemini-pro'; data.agents.find(item => item.name === 'explorer').model = 'gpt-5';
       if (shape) shape(data);
@@ -13527,7 +13527,7 @@
         await resizeTo(root, width, 700); await settled();
         viewportOf(root).focus(); press(viewportOf(root), 'd'); assert(await tcUntil(() => tc3d(root)), 'did not reach 3D at ' + width); await settled();
         await run(root, app);
-      }, { scheme, motion: 'none' });
+      }, { scheme, motion });
     }
     const tcPlanets = root => [...root.querySelectorAll('.ag-nodes > [data-agent]')].filter(node => node.dataset.agent !== 'orchestrator');
     const tcOrder = node => [...node.children].map(child => child.getAttribute('class') || child.tagName);
@@ -13687,7 +13687,7 @@
         const hub = nodeOf(root, 'orchestrator'), farCorona = hub.querySelector(':scope > .ag-sun-corona'), nearCorona = front.querySelector(':scope > .ag-sun-corona'), core = hub.querySelector(':scope > .ag-core');
         assert(farCorona && nearCorona && farCorona.dataset.side === 'far' && nearCorona.dataset.side === 'near' && (farCorona.compareDocumentPosition(core) & Node.DOCUMENT_POSITION_FOLLOWING), 'the sun\'s rings are not half behind its disc and half over it');
         const sub = d => (d.match(/M/g) || []).length, arc = d => d.match(/A([\d.]+) ([\d.]+)/g).map(part => part.slice(1).split(' ').map(Number));
-        assert(sub(farCorona.getAttribute('d')) === 2 && sub(nearCorona.getAttribute('d')) === 2, 'the sun does not have two rings');
+        assert(sub(farCorona.getAttribute('d')) === 2 && sub(nearCorona.getAttribute('d')) >= 2, 'the sun does not have two rings');
         const [inner, outer] = arc(farCorona.getAttribute('d')), r = Number(core.getAttribute('r'));
         assert(Math.abs(inner[0] / r - 1.35) < .02 && Math.abs(outer[0] / r - 1.85) < .02 && inner[1] < inner[0] && getComputedStyle(farCorona).fill === 'none', 'the rings are not 1.35 and 1.85 times the core, seen at a tilt');
         assert(Number(getComputedStyle(nearCorona).opacity) < .6 && Number(getComputedStyle(farCorona).opacity) < Number(getComputedStyle(nearCorona).opacity), 'the near ring is not the stronger');
@@ -13766,17 +13766,17 @@
         await sleep(1800); const still = cvTurnOf(root); await cvFrame(); await cvFrame(); await sleep(100);
         assert(Math.abs(cvTurnOf(root) - still) < 1e-9, 'the coast does not stop');
         // a new press stops it
-        await drag(root, { step: 22, count: 8 }); await cvFrame(); const mid = cvTurnOf(root); await cvFrame(); assert(cvTurnOf(root) !== mid, 'no coast to stop');
+        await drag(root, { step: 22, count: 8 }); await cvFrame(); const mid = cvTurnOf(root); await cvFrame(); assert(cvTurnOf(root) !== mid, 'the quick drag did not coast, so there was nothing to stop');
         pointer('pointerdown', emptySpotAt(root)); const held = cvTurnOf(root); await cvFrame(); await cvFrame(); await cvFrame(); assert(Math.abs(cvTurnOf(root) - held) < 1e-9, 'a new press does not stop the coast'); pointer('pointerup', emptySpotAt(root));
         // a key, R, leaving
-        await drag(root, { step: 22, count: 8 }); await cvFrame(); viewportOf(root).focus(); press(viewportOf(root), 'r'); await cvFrame(); const reset = cvTurnOf(root); await cvFrame(); await cvFrame(); assert(reset === 0 && cvTurnOf(root) === 0, 'R does not stop the coast');
+        await drag(root, { step: 22, count: 8 }); await cvFrame(); viewportOf(root).focus(); press(viewportOf(root), 'r'); await cvFrame(); const reset = cvTurnOf(root); await cvFrame(); await cvFrame(); assert(reset === 0, 'R did not put the angle back'); assert(cvTurnOf(root) === 0, 'the coast went on after R: ' + cvTurnOf(root));
         // slow and rested drags never coast
         await drag(root, { step: .5, count: 16 }); await cvFrame(); await cvFrame(); const slow = cvTurnOf(root); await cvFrame(); await cvFrame(); await cvFrame(); assert(Math.abs(cvTurnOf(root) - slow) < 1e-9, 'a slow drag coasts ' + slow + ' -> ' + cvTurnOf(root));
         await drag(root, { step: 22, count: 8, rest: 250 }); await cvFrame(); await cvFrame(); const rested = cvTurnOf(root); await cvFrame(); await cvFrame(); await cvFrame(); assert(Math.abs(cvTurnOf(root) - rested) < 1e-9, 'a drag held still before letting go coasts');
         // tilt stays inside its bounds while coasting
         rootNow = root; const p = emptySpotAt(root); pointer('pointerdown', p); for (let i = 1; i <= 8; i++) { await cvFrame(); pointer('pointermove', { x: p.x, y: p.y + 40 * i }); } pointer('pointerup', { x: p.x, y: p.y + 320 });
         await sleep(900); assert(cvTiltOf(root) >= 0 && cvTiltOf(root) <= Math.PI / 2 + 1e-3, 'the tilt left its bounds: ' + cvTiltOf(root));
-        await drag(root, { step: 22, count: 8 }); await cvFrame(); press(viewportOf(root), 'd'); await sleep(900); const left = cvTurnOf(root); await sleep(200); assert(root.dataset.agView === '2d' && cvTurnOf(root) === left, 'the coast goes on after leaving 3D');
+        await drag(root, { step: 22, count: 8 }); await cvFrame(); press(viewportOf(root), 'd'); await sleep(900); const left = cvTurnOf(root); await sleep(200); assert(root.dataset.agView === '2d', 'the view did not go back to 2D'); assert(cvTurnOf(root) === left, 'the coast goes on after leaving 3D: ' + left + ' -> ' + cvTurnOf(root));
       }, { motion: 'full' });
       await using(trialRoster(), async root => {
         await live(root); await drag(root, { step: 22, count: 8 }); await cvFrame(); await cvFrame(); const at = cvTurnOf(root); const seen = await turns(root, 12);
@@ -13789,6 +13789,42 @@
         await drag(fixedRoot, { step: 22, count: 8 }); await cvFrame(); await cvFrame(); const at = cvTurnOf(fixedRoot); const seen = await turns(fixedRoot, 12);
         assert(seen.every(turn => Math.abs(turn - at) < 1e-9), 'a fixed angle coasts');
       } finally { app.destroy(); fixedRoot.remove(); }
+    });
+
+    await test('3d craft v2 5b: after a coast ends the self-turn and the moons start again ORBIT_RESUME_MS (3 s) later with nothing touched; the hold-off is not pushed out by the coast', async () => {
+      await tcMount(900, 'dark', async root => {
+        viewportOf(root).focus();
+        const p = (() => { const view = viewportOf(root).getBoundingClientRect(); for (let y = view.top + 70; y < view.bottom - 40; y += 23) for (let x = view.left + 30; x < view.right - 60; x += 29) { const under = document.elementFromPoint(x, y); if (under && viewportOf(root).contains(under) && !under.closest('[data-agent], [data-route], [data-team-line], [data-loop-id], [data-work-loop-id], .ag-control, .ag-orbit-dock')) return { x, y }; } throw new Error('no empty spot'); })();
+        const pointer = (type, q) => viewportOf(root).dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: q.x, clientY: q.y }));
+        pointer('pointerdown', p); for (let i = 1; i <= 8; i++) { await cvFrame(); pointer('pointermove', { x: p.x + 22 * i, y: p.y }); } pointer('pointerup', { x: p.x + 176, y: p.y });
+        // the coast: the angle goes on changing, then is still for a good while (the hold-off)
+        const read = () => cvTurnOf(root) + ' ' + root.dataset.agMoon;
+        let was = read(), calm = 0, ended = 0; const begun = performance.now();
+        while (calm < 12 && performance.now() - begun < 6000) { await sleep(40); const now = read(); calm = now === was ? calm + 1 : 0; was = now; }
+        assert(calm >= 12, 'the coast never ended');
+        ended = performance.now(); const still = read();
+        await sleep(2000); assert(read() === still, 'the self-turn came back before its wait was over');
+        assert(await tcUntil(() => read() !== still, 3500), 'the self-turn never came back after the coast (waited ' + Math.round(performance.now() - ended) + ' ms): ' + still);
+        const back = performance.now() - ended; assert(back >= 2400, 'the self-turn came back too soon (' + Math.round(back) + ' ms after the coast)');
+        const turned = cvTurnOf(root); await sleep(300); assert(cvTurnOf(root) !== turned, 'the self-turn does not go on once it is back');
+      }, undefined, 'full');
+    });
+
+    await test('3d craft v2 2b: a planet in front of the sun covers the sun\'s near ring (it is drawn in pieces, none of them over the planet)', async () => {
+      await tcMount(900, 'dark', async root => {
+        for (let i = 0; i < 4; i++) { press(viewportOf(root), 'ArrowDown'); await cvFrame(); }
+        const near = () => root.querySelector('.ag-orbit-front > .ag-sun-corona'), toScreen = (x, y) => new DOMPoint(x, y).matrixTransform(root.querySelector('.ag-drawing > g').getScreenCTM());
+        // the points a whole near ring would have (from the first arc of the far ring, which is never cut), on the screen
+        const ringPoints = () => { const far = root.querySelector('.ag-nodes > [data-agent="orchestrator"] > .ag-sun-corona'), hub = root.querySelector('.ag-nodes > [data-agent="orchestrator"]'); const [, x1, y1, rx, ry] = /M([-\d.]+) ([-\d.]+)A([\d.]+) ([\d.]+)/.exec(far.getAttribute('d')).map(Number); const m = hub.getScreenCTM(); return Array.from({ length: 49 }, (_, i) => { const t = i / 48 * Math.PI, local = new DOMPoint(x1 + rx + rx * Math.cos(t), y1 + ry * Math.sin(t)).matrixTransform(m); return { x: local.x, y: local.y }; }); };
+        const discs = tier => cvPhaseOf(root, tier).map(node => { const b = node.querySelector(':scope > .ag-core').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, r: b.width / 2 }; });
+        let found = null;
+        for (let i = 0; i < 48 && !found; i++) { await cvFrame(); await cvFrame(); const points = ringPoints(), disc = discs('back').find(d => points.some(p => Math.hypot(p.x - d.x, p.y - d.y) < d.r * .7)); if (disc) found = { disc, points }; else press(viewportOf(root), 'ArrowLeft'); }
+        assert(found, 'no angle puts a planet in front of the sun\'s ring');
+        const d = near().getAttribute('d'), pieces = d.match(/[ML][-\d.]+ [-\d.]+/g) || [];
+        assert(!/A/.test(d) && pieces.length > 4, 'the near ring is still whole arcs over a planet in front of the sun');
+        const inside = pieces.filter(point => { const [x, y] = point.slice(1).split(' ').map(Number), at = toScreen(x, y); return Math.hypot(at.x - found.disc.x, at.y - found.disc.y) < found.disc.r * .7; });
+        assert(!inside.length, inside.length + ' points of the near ring are drawn over the planet in front of the sun');
+      });
     });
 
     await test('3d craft v2 6: the craft stays cheap and clean: a 3D frame while turning is under 10 ms at the 95th percentile, no green in the new 3D parts, and nothing wider than the canvas at 300, 360 and 440 px', async () => {
