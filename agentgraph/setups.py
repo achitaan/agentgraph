@@ -1798,8 +1798,12 @@ def _print(args, result) -> None:
 
 
 def main(argv=None) -> int:
+    given = list(sys.argv[1:] if argv is None else argv)
+    if given[:2] == ["model", "fallback"]:  # read-only: agentgraph.models answers it, the preset file is not opened
+        from . import models
+        return models.main(given[1:])
     osfs.utf8_stdout()
-    args = _parser().parse_args(argv)
+    args = _parser().parse_args(given)
     try:
         paths = _paths(args)
         extra = {"expect": getattr(args, "expect", None)}

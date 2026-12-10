@@ -11,8 +11,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agentgraph import check, flowrun, roster, routing, snapshot_json, sources, structure, teams
+from unittest import mock
+
+from agentgraph import check, flowrun, osfs, roster, routing, snapshot_json, sources, structure, teams
 from tests.test_structure import graph as graph_of, make_structure, node, tree
+from tests.winskip import WINDOWS, needs_symlinks
 
 ROOT = Path(__file__).resolve().parent.parent
 HUBS = frozenset({"orchestrator"})
@@ -475,6 +478,144 @@ class FolderRulesInCheck(Scratch):
             self.assertEqual(len(widest), best)
             self.assertTrue(all(b not in after[a] and a not in after[b] for a, b in itertools.combinations(widest, 2)))
             self.assertEqual(bool(check.pool_problems(built, {"impl-openai": 1})), best > 1)
+
+
+class SoloTests(unittest.TestCase):
+    """`agentgraph route solo PATH`: the folder map and the solo or delegate hint, read-only, never through a link."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "proj"
+        self.root.mkdir()
+
+    def make(self, *names, size=10):
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x" * size, encoding="utf-8")
+
+    def test_one_or_two_files_are_the_solo_fast_path(self):
+        self.make("pkg/a.py", "pkg/b.py", "pkg/c.py")
+        found = routing.solo_map([self.root / "pkg" / "a.py"])
+        self.assertEqual((found["mode"], found["source_files"], found["candidates"]), ("solo", 1, ["a.py"]))
+        self.assertIn("<= 2 candidate files", found["reason"])
+        self.assertIn("150 changed lines", found["reason"])
+        found = routing.solo_map([self.root / "pkg" / "a.py", self.root / "pkg" / "b.py"])
+        self.assertEqual((found["mode"], found["candidates"]), ("solo", ["a.py", "b.py"]))
+
+    def test_three_source_files_or_more_modules_delegate(self):
+        self.make("api/routes.py", "api/models.py", "web/app.js", "README.md", "docs/guide.md")
+        found = routing.solo_map(self.root)
+        self.assertEqual((found["mode"], found["source_files"], found["modules"]), ("delegate", 3, 2))
+        self.assertIn("frozen interface", found["reason"])
+        self.assertEqual(found["candidates"], [])
+        folders = {entry["folder"]: entry for entry in found["folders"]}
+        self.assertEqual(folders["api"]["source"], 2)
+        self.assertEqual(folders["docs"]["source"], 0)
+        self.assertEqual(folders["."]["files"], 1)
+
+    def test_a_folder_with_two_source_files_and_docs_is_solo(self):
+        self.make("tool/main.py", "tool/util.py", "tool/README.md", "tool/notes.txt")
+        found = routing.solo_map(self.root / "tool")
+        self.assertEqual((found["mode"], found["files"], found["source_files"]), ("solo", 4, 2))
+
+    def test_skipped_folders_depth_and_file_caps(self):
+        self.make("src/a.py", ".git/x.py", "node_modules/m/x.js", "__pycache__/x.py", ".opencode/x.py", "memory-normal/x.py",
+                  "dist/x.js", "build/x.js", "a/b/c/deep.py")
+        found = routing.solo_map(self.root)
+        self.assertEqual(found["source_files"], 1)  # deep.py sits at depth 4: not walked
+        self.assertTrue(found["truncated"])
+        many = self.root / "many"
+        self.make(*[f"many/f{n:03}.py" for n in range(routing.SOLO_FILE_LIMIT + 5)])
+        found = routing.solo_map(many)
+        self.assertEqual(found["files"], routing.SOLO_FILE_LIMIT)
+        self.assertTrue(found["truncated"])
+        self.assertIn("+ source files", found["reason"])
+
+    def test_the_map_is_at_most_twelve_lines(self):
+        self.make(*[f"m{n:02}/x.py" for n in range(20)])
+        text = routing.solo_text(routing.solo_map(self.root))
+        lines = text.splitlines()
+        folder_lines = lines[1:next(n for n, line in enumerate(lines) if line.startswith("mode: "))]
+        self.assertLessEqual(len(folder_lines), routing.SOLO_MAP_LINES)
+        self.assertIn("... and 9 more folders", text)
+
+    @needs_symlinks
+    def test_symlinks_are_never_followed_and_a_link_target_is_refused(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        for n in range(5):
+            (outside / f"secret{n}.py").write_text("x", encoding="utf-8")
+        self.make("src/a.py")
+        (self.root / "src" / "linked").symlink_to(outside, target_is_directory=True)
+        (self.root / "src" / "file.py").symlink_to(outside / "secret0.py")
+        found = routing.solo_map(self.root)
+        self.assertEqual((found["source_files"], found["links_skipped"], found["mode"]), (1, 2, "solo"))
+        self.assertNotIn("secret", json.dumps(found))
+        with self.assertRaisesRegex(routing.RouteError, "is a link"):
+            routing.solo_map(self.root / "src" / "linked")
+
+    def test_a_reparse_point_is_skipped_like_a_junction(self):
+        self.make("src/a.py", "junction/b.py", "junction/c.py", "junction/d.py")
+        real = osfs.is_link
+        hits = []
+
+        def is_link(info):
+            if info.st_ino == (self.root / "junction").stat().st_ino:
+                hits.append(True)
+                return True  # what an NTFS junction's lstat says through osfs.is_link
+            return real(info)
+        with mock.patch.object(routing.osfs, "is_link", is_link):
+            found = routing.solo_map(self.root)
+        self.assertTrue(hits)
+        self.assertEqual((found["source_files"], found["links_skipped"], found["mode"]), (1, 1, "solo"))
+
+    @unittest.skipUnless(WINDOWS, "a real NTFS junction needs Windows")
+    def test_a_real_windows_junction_is_not_followed(self):
+        import _winapi
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        for n in range(5):
+            (outside / f"x{n}.py").write_text("x", encoding="utf-8")
+        self.make("src/a.py")
+        _winapi.CreateJunction(str(outside), str(self.root / "src" / "junction"))
+        found = routing.solo_map(self.root)
+        self.assertEqual((found["source_files"], found["links_skipped"]), (1, 1))
+
+    def test_errors(self):
+        with self.assertRaisesRegex(routing.RouteError, "no such file"):
+            routing.solo_map(self.root / "missing")
+        code, out, err = capture(routing.main, ["solo", str(self.root / "missing")])
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("no such file", err)
+        code, out, _ = capture(routing.main, ["solo", str(self.root / "missing"), "--json"])
+        self.assertEqual(code, 1)
+        self.assertIn("error", json.loads(out))
+
+    def test_command_text_json_and_the_flag_form(self):
+        self.make("src/a.py", "src/b.py", "src/c.py")
+        code, out, _ = capture(routing.main, ["solo", str(self.root)])
+        self.assertEqual(code, 0)
+        self.assertIn("mode: delegate", out)
+        self.assertIn("src/", out)
+        self.assertNotIn(str(self.root.parent), out)  # only names below the given path
+        for line in out.splitlines():
+            self.assertLessEqual(len(line), 100, line)
+        code, out, _ = capture(routing.main, ["solo", str(self.root / "src" / "a.py"), "--json"])
+        data = json.loads(out)
+        self.assertEqual((data["mode"], data["targets"]), ("solo", ["a.py"]))
+        code, out, _ = capture(routing.main, ["--solo", str(self.root), "--json"])
+        self.assertEqual((code, json.loads(out)["mode"]), (0, "delegate"))
+
+    def test_a_cp1252_console_can_print_any_file_name(self):
+        self.make("src/\u65e5\u672c.py", "src/caf\u00e9.py")
+        stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict", newline="\n")
+        with contextlib.redirect_stdout(stream):
+            code = routing.main(["solo", str(self.root)])
+        stream.flush()
+        self.assertEqual(code, 0)
+        text = stream.buffer.getvalue().decode("cp1252")
+        self.assertIn("\\u65e5\\u672c.py", text)
+        self.assertNotIn("\r\n", text)
 
 
 if __name__ == "__main__":

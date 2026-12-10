@@ -511,6 +511,56 @@ class RunTests(Case):
             self.ask(model="anthropic/claude-haiku-5-5")
         self.assertEqual(len(self.calls()), 1)
 
+    def models_called(self):
+        return [call["args"][call["args"].index("--model") + 1] for call in self.calls()]
+
+    def test_a_capped_first_model_falls_back_to_the_other_provider_and_says_so(self):
+        self.plan([{"error": "Weekly token cap reached", "exit": 1, "session": SIDE}, {"text": "from haiku"}])
+        result = self.ask()
+        self.assertEqual(self.models_called(), ["openai/gpt-6-luna", "anthropic/claude-haiku-5-5"])
+        self.assertEqual((result["actual_model"], result["fallback_from"], result["model_failure_reason"]),
+                         ("anthropic/claude-haiku-5-5", "openai/gpt-6-luna", "weekly_cap"))
+        self.assertTrue(result["fallback"])
+
+    def test_no_fallback_fields_when_the_first_model_answers(self):
+        result = self.ask()
+        self.assertEqual((result["actual_model"], result["fallback_from"], result["model_failure_reason"]),
+                         ("openai/gpt-6-luna", None, None))
+
+    def test_the_second_model_asked_first_falls_back_across_providers_on_a_rate_limit(self):
+        self.plan([{"error": "429 Too Many Requests", "exit": 1, "session": SIDE}, {"text": "from luna"}])
+        result = self.ask(model="anthropic/claude-haiku-5-5")
+        self.assertEqual(self.models_called(), ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"])
+        self.assertEqual((result["model"], result["fallback_from"], result["model_failure_reason"]),
+                         ("openai/gpt-6-luna", "anthropic/claude-haiku-5-5", "rate_limit"))
+
+    def test_a_capped_provider_is_skipped_even_for_the_default_second_model(self):
+        self.plan([{"error": "usage limit reached for this week", "exit": 1, "session": SIDE}, {"text": "mid"}])
+        result = self.ask(model="anthropic/claude-sonnet-5-5")
+        self.assertEqual(self.models_called(), ["anthropic/claude-sonnet-5-5", "openai/gpt-6.2-sol-fast"])
+        self.assertEqual(result["model_failure_reason"], "weekly_cap")
+
+    def test_an_ordinary_failure_keeps_the_default_second_model(self):
+        self.plan([{"error": "nope", "exit": 1, "session": SIDE}, {"text": "from haiku"}])
+        result = self.ask(model="anthropic/claude-sonnet-5-5")
+        self.assertEqual(self.models_called(), ["anthropic/claude-sonnet-5-5", "anthropic/claude-haiku-5-5"])
+        self.assertIsNone(result["model_failure_reason"])
+
+    def test_still_one_fallback_at_most_when_every_model_is_capped(self):
+        self.plan([{"error": "Weekly token cap reached", "exit": 1}])
+        with self.assertRaisesRegex(sidechat.SidechatError, r"failed \(anthropic/claude-haiku-5-5\)"):
+            self.ask()
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_next_model_rules(self):
+        self.assertEqual(sidechat.next_model("openai/gpt-6-luna"), "anthropic/claude-haiku-5-5")
+        self.assertIsNone(sidechat.next_model("anthropic/claude-haiku-5-5"))
+        self.assertEqual(sidechat.next_model("anthropic/claude-haiku-5-5", "weekly_cap"), "openai/gpt-6-luna")
+        self.assertEqual(sidechat.next_model("openai/gpt-6-luna", "unavailable"), "anthropic/claude-haiku-5-5")
+        self.assertEqual(sidechat.next_model("anthropic/claude-sonnet-5-5", "rate_limit"), "openai/gpt-6.2-sol-fast")
+        self.assertEqual(sidechat.next_model("acme/thing-1", "rate_limit"), "anthropic/claude-haiku-5-5")  # no tier: old rule
+        self.assertEqual(sidechat.next_model("anthropic/claude-opus-5-5#high", "weekly_cap"), "openai/gpt-6.2-sol")  # no variant
+
     def test_a_bad_model_name_is_refused(self):
         with self.assertRaises(sidechat.SidechatError):
             sidechat.command(model="no spaces/ allowed", side=None, title="t", tree=set())

@@ -1467,6 +1467,150 @@ class CancelLeavesNothingRunning(Base):
         self.assertTrue(self.wait_until(lambda: not noderun._leftovers(sessions), 10), "the agent process is still running after node cancel")
 
 
+class CommandExecutor(looprun.ScriptedExecutor):
+    """The scripted executor with a command line, as the OpenCode executor builds one: each call records the command it ran."""
+    kind = "scripted"
+
+    def spec(self) -> dict:
+        return {**super().spec(), "kind": self.kind}
+
+    def command(self, agent, session, first, title, auto) -> list[str]:
+        return ["opencode", "run", "--agent", agent, "--session", session]
+
+    def attempt(self, **kw) -> dict:
+        cmd = self.command(kw["agent"], kw["session"], kw["first"], kw["title"], kw["auto"])
+        result = super().attempt(**kw)
+        self.calls[-1]["cmd"] = cmd
+        return result
+
+
+def model_in(call):
+    cmd = call["cmd"]
+    return cmd[cmd.index("--model") + 1] if "--model" in cmd else None
+
+
+CAP = {"error": "Weekly token cap reached for this model", "exit": 1, "cost": 0.0}
+
+
+class ModelFallbackUnit(unittest.TestCase):
+    """noderun.ModelFallback around a scripted executor: no graph, no controller."""
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def wrap(self, script, model="openai/gpt-6-luna", cost_left=5.0, kind="scripted"):
+        inner = CommandExecutor(script)
+        inner.kind = kind
+        return inner, noderun.ModelFallback(inner, self.folder, cost_left=cost_left, model_of=lambda agent: model)
+
+    def turn(self, executor, timeout=30, agent="impl-openai"):
+        return executor.attempt(agent=agent, session="ses_x", first=True, title="t", message="m", timeout=timeout, env={}, cwd=".",
+                                auto=False, poll=lambda: False)
+
+    def log(self):
+        path = self.folder / noderun.FALLBACK_LOG
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_a_capped_model_is_sent_again_on_another_provider_and_the_result_says_so(self):
+        inner, executor = self.wrap([CAP, {"text": "done", "cost": 0.02, "tokens": {"input": 5}}])
+        result = self.turn(executor)
+        self.assertEqual([model_in(call) for call in inner.calls], [None, "anthropic/claude-haiku-5-5"])
+        self.assertEqual(result["outcome"], "returned")
+        self.assertEqual((result["actual_model"], result["fallback_from"], result["model_failure_reason"]),
+                         ("anthropic/claude-haiku-5-5", "openai/gpt-6-luna", "weekly_cap"))
+        self.assertAlmostEqual(result["cost"], 0.02)
+        self.assertEqual(result["tokens"], {"input": 5})
+        self.assertNotIn("command", vars(inner))  # the swap left the executor as it was
+        self.assertEqual(self.log()[0]["fallback"], "anthropic/claude-haiku-5-5")
+        self.assertEqual(self.log()[0]["reason"], "weekly_cap")
+
+    def test_an_ordinary_failure_is_not_swapped_and_the_result_is_untouched(self):
+        inner, executor = self.wrap([{"error": "AssertionError: 3 != 4", "exit": 1, "cost": 0.01}])
+        result = self.turn(executor)
+        self.assertEqual(len(inner.calls), 1)
+        self.assertNotIn("actual_model", result)
+        self.assertEqual(result["error"], "AssertionError: 3 != 4")
+        self.assertEqual(self.log(), [])
+
+    def test_at_most_two_swaps_a_turn(self):
+        inner, executor = self.wrap([CAP, CAP, CAP, CAP])
+        result = self.turn(executor)
+        self.assertEqual([model_in(call) for call in inner.calls], [None, "anthropic/claude-haiku-5-5", "google/gemini-3.5-flash"])
+        self.assertEqual(result["outcome"], "agent_error")
+        self.assertIn("MAX_FALLBACKS", self.log()[-1]["note"])
+
+    def test_no_swap_once_the_cost_limit_is_spent_or_the_turn_has_no_time(self):
+        inner, executor = self.wrap([{**CAP, "cost": 0.5}], cost_left=0.5)
+        self.turn(executor)
+        self.assertEqual(len(inner.calls), 1)
+        self.assertIn("cost limit", self.log()[-1]["note"])
+        inner, executor = self.wrap([CAP])
+        self.turn(executor, timeout=0.5)
+        self.assertEqual(len(inner.calls), 1)
+        self.assertIn("no time left", self.log()[-1]["note"])
+
+    def test_later_turns_of_the_agent_keep_the_model_that_worked(self):
+        inner, executor = self.wrap([CAP, {"text": "one"}, {"text": "two"}])
+        self.turn(executor)
+        result = self.turn(executor)
+        self.assertEqual([model_in(call) for call in inner.calls], [None, "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-5-5"])
+        self.assertEqual(result["fallback_from"], "openai/gpt-6-luna")
+        other = self.turn(executor, agent="reviewer")  # another agent keeps its own model
+        self.assertNotIn("actual_model", other)
+
+    def test_claude_code_and_an_unknown_model_only_record_the_reason(self):
+        inner, executor = self.wrap([CAP], kind="claude")
+        self.turn(executor)
+        self.assertEqual(len(inner.calls), 1)
+        self.assertIn("cannot choose the model", self.log()[-1]["note"])
+        inner, executor = self.wrap([CAP], model=None)
+        self.turn(executor)
+        self.assertEqual(len(inner.calls), 1)
+        self.assertIn("not known", self.log()[-1]["note"])
+
+    def test_the_model_named_in_the_error_is_used_when_the_config_has_none(self):
+        inner, executor = self.wrap([{"error": "Model unavailable: openai/gpt-6.2-sol-fast", "exit": 1}, {"text": "ok"}], model=None)
+        result = self.turn(executor)
+        self.assertEqual(model_in(inner.calls[1]), "anthropic/claude-sonnet-5-5")
+        self.assertEqual(result["model_failure_reason"], "unavailable")
+
+    def test_the_agent_model_is_read_from_the_active_preset(self):
+        config = self.folder / "oh-my-opencode-slim.json"
+        config.write_text(json.dumps({"preset": "p", "presets": {"p": {"impl-openai": {"model": "openai/gpt-6.2-sol", "variant": "xhigh"},
+                                                                       "explorer": {"model": "google/gemini-3.5-flash"}}}}),
+                          encoding="utf-8")
+        self.assertEqual(noderun.agent_model("impl-openai", self.folder), "openai/gpt-6.2-sol#xhigh")
+        self.assertEqual(noderun.agent_model("explorer", self.folder), "google/gemini-3.5-flash")
+        self.assertIsNone(noderun.agent_model("nobody", self.folder))
+        self.assertIsNone(noderun.agent_model("impl-openai", self.folder / "missing"))
+
+    def test_with_model_replaces_or_appends(self):
+        self.assertEqual(noderun._with_model(["x", "--model", "a/b"], "c/d"), ["x", "--model", "c/d"])
+        self.assertEqual(noderun._with_model(["x"], "c/d"), ["x", "--model", "c/d"])
+
+
+class ModelFallbackRun(Base):
+    def test_a_node_run_falls_back_and_the_report_says_so(self):
+        executor = CommandExecutor([{**CAP, "cost": 0.0}, {"text": "done", "cost": 0.01}])
+        with mock.patch.object(noderun, "agent_model", lambda agent, config_dir=None: "openai/gpt-6.2-sol"):
+            run_id, line, = noderun.run(TASK, "n1", directory=self.directory, wait=True, executor=executor, check=TRUE, cost=5.0)
+        self.assertTrue(line.startswith("passed-check attempts=1"), line)
+        self.assertEqual([model_in(call) for call in executor.calls], [None, "anthropic/claude-opus-5-5"])
+        text = (self.project / ".opencode" / "artifacts" / TASK / "n1" / f"node-run-{run_id}.md").read_text(encoding="utf-8")
+        self.assertIn("## Model fallbacks", text)
+        self.assertIn("- impl-openai: openai/gpt-6.2-sol failed (weekly_cap) -> anthropic/claude-opus-5-5", text)
+        (run,) = self.runs()
+        self.assertTrue((run / noderun.FALLBACK_LOG).is_file())
+        self.assertEqual(self.check_graph()[0], 0)
+
+    def test_a_plain_run_writes_no_fallback_log_or_section(self):
+        run_id, line, _ = self.run_node([{}], check=TRUE)
+        (run,) = self.runs()
+        self.assertFalse((run / noderun.FALLBACK_LOG).exists())
+        text = (self.project / ".opencode" / "artifacts" / TASK / "n1" / f"node-run-{run_id}.md").read_text(encoding="utf-8")
+        self.assertNotIn("Model fallbacks", text)
+
+
 def subprocess_kill(run):
     with contextlib.suppress(Exception):
         for pid in noderun._leftovers(looprun.read_run(run).get("sessions") or []):

@@ -30,6 +30,15 @@ A passing check is flagged (`passed-check-flagged`, exit code 2) only when (a) a
 changed during the run, (b) this node's own definition, `check` or `verify` changed in the graph, or (c) a changed file lies outside the node's
 scope, in the scope of no other node that was running meanwhile, and is not ignored by git (a node with no scope is not compared). Anything else
 that changed is listed in the report without a flag.
+
+A worker or verifier turn that fails because its model could not answer (`fallback.is_model_failure`: a weekly cap, a rate limit, an
+unavailable model) is sent again, in the same turn and session, with `--model` set to a same-tier model of another provider first
+(`fallback.fallbacks_for`; a cap or a rate limit rules out the failed provider): at most MAX_FALLBACKS swaps a turn, only while the turn
+has time left and the run has spent less than its cost limit, and later turns of that agent keep the model that worked. The agent's own
+model is read from the active preset of the OpenCode config (else a provider/model the error names). Only an executor that builds a
+command line (OpenCode) can swap; a Claude Code turn only records the reason. Each failure and swap is a line of `model-fallback.jsonl`
+in the run folder (agent, failed model, reason, fallback) and the report's "Model fallbacks" section; the turn's result carries
+`actual_model`, `fallback_from` and `model_failure_reason`, and its cost is the sum of every send.
 """
 from __future__ import annotations
 
@@ -47,7 +56,8 @@ import time
 from pathlib import Path
 
 from . import brief as briefs
-from . import graphedit, hosts, looprun, osproc, outputs, paths, transitions
+from . import fallback as fallbacks
+from . import graphedit, hosts, looprun, osproc, outputs, paths, sources, transitions
 
 DEFAULT_ATTEMPTS = 3
 DEFAULT_ATTEMPT_SECONDS = 1800
@@ -65,6 +75,11 @@ SHOWN = 20  # files named in a flag
 CUT = 60  # characters of the check command in the status line and the evidence
 DEFINITION = ("id", "type", "agent", "goal", "scope", "depends_on", "done_when")  # what a node is, as against how its run went
 _DROP = object()  # in `extra`: take the field out of the node
+
+
+MAX_FALLBACKS = 2  # model swaps in one turn
+FALLBACK_LOG = "model-fallback.jsonl"
+_NAMED_MODEL = re.compile(r"\b(?:anthropic|openai|google)/[A-Za-z0-9._-]+")
 
 
 class NodeRefused(Exception):
@@ -590,6 +605,175 @@ def _record_others(folder: Path, raw: dict, node_id: str) -> None:
             pass
 
 
+# ---- a model that cannot answer: the same turn on a same-tier model of another provider ----
+
+def agent_model(agent: str, config_dir=None) -> str | None:
+    """`provider/model[#variant]` of `agent` in the active preset of the OpenCode config, or None (no file, no such agent)."""
+    path = Path(config_dir if config_dir is not None else sources.CONFIG_DIR) / "oh-my-opencode-slim.json"
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    presets = config.get("presets") if isinstance(config, dict) else None
+    preset = presets.get(config.get("preset")) if isinstance(presets, dict) else None
+    parsed = sources._model_spec(preset.get(agent)) if isinstance(preset, dict) else None
+    if not parsed:
+        return None
+    model, variant = parsed
+    return f"{model}#{variant}" if variant else model
+
+
+def _with_model(cmd: list[str], model: str) -> list[str]:
+    cmd = list(cmd)
+    if "--model" in cmd[:-1]:
+        cmd[cmd.index("--model") + 1] = model
+    else:
+        cmd += ["--model", model]
+    return cmd
+
+
+def _merged(before: dict, after: dict) -> dict:
+    """One turn's result over its sends: the last send's outcome, every send's cost, tokens and seconds. A send whose cost is not known
+    adds nothing (a model that refused the turn billed nothing); the cost is unknown only when no send's is known."""
+    costs = [r.get("cost") for r in (before, after) if isinstance(r.get("cost"), (int, float)) and not isinstance(r.get("cost"), bool)]
+    tokens = None
+    for part in (before.get("tokens"), after.get("tokens")):
+        if isinstance(part, dict):
+            tokens = tokens or {}
+            for name, value in part.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    tokens[name] = tokens.get(name, 0) + value
+    return {**after, "cost": round(sum(costs), 8) if costs else None, "tokens": tokens,
+            "seconds": (before.get("seconds") or 0) + (after.get("seconds") or 0), "sessions": after.get("sessions") or before.get("sessions")}
+
+
+class ModelFallback:
+    """An executor around another: a turn whose model could not answer is sent again with a same-tier model (see the module's text).
+    Everything else is the inner executor's."""
+
+    def __init__(self, inner, folder=None, *, cost_left=None, model_of=None, limit: int = MAX_FALLBACKS):
+        self.inner, self.folder, self.cost_left, self.limit = inner, Path(folder) if folder else None, cost_left, limit
+        self.model_of = model_of or agent_model
+        self.spent = 0.0
+        self.sticky: dict[str, dict] = {}  # agent -> {"model", "from", "reason", "exclude"} once a swap worked or was made
+
+    def __getattr__(self, name):
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+    def can_swap(self) -> bool:
+        if not callable(getattr(self.inner, "command", None)):
+            return False
+        try:
+            return (self.inner.spec() or {}).get("kind") != "claude"  # Claude Code runs Anthropic's models only
+        except Exception:  # noqa: BLE001 - no spec, no swap
+            return False
+
+    def _log(self, line: dict) -> None:
+        if self.folder is None:
+            return
+        try:
+            with open(self.folder / FALLBACK_LOG, "a", encoding="utf-8", newline="\n") as stream:
+                stream.write(json.dumps({"time": round(time.time(), 3), **line}) + "\n")
+        except OSError:
+            pass
+
+    def _send(self, kw: dict, model: str | None) -> dict:
+        if model is None:
+            return self.inner.attempt(**kw)
+        chosen = fallbacks.base(model)  # the variant is not part of `--model`
+        mine = "command" in vars(self.inner)
+        held = vars(self.inner).get("command")
+        original = self.inner.command
+        self.inner.command = lambda *a, **k: _with_model(original(*a, **k), chosen)
+        try:
+            return self.inner.attempt(**kw)
+        finally:
+            if mine:
+                self.inner.command = held
+            else:
+                del self.inner.command
+
+    def _count(self, result: dict) -> None:
+        cost = result.get("cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            self.spent += float(cost)
+
+    def attempt(self, **kw) -> dict:
+        agent = kw.get("agent")
+        held = self.sticky.get(agent)
+        model = held["model"] if held else None
+        origin, reason = (held["from"], held["reason"]) if held else (None, "")
+        exclude = set(held["exclude"]) if held else set()
+        started = time.monotonic()
+        timeout = kw.get("timeout")
+        result = self._send(kw, model)
+        self._count(result)
+        swaps = 0
+        while result.get("outcome") == "agent_error":
+            error = str(result.get("error") or "")
+            failed, why = fallbacks.is_model_failure(error, result.get("exit"))
+            if not failed:
+                break
+            broken = model or self.model_of(agent) or next(iter(_NAMED_MODEL.findall(error)), None)
+            line = {"agent": agent, "session": kw.get("session"), "failed": broken, "reason": why, "fallback": None}
+            if broken is None:
+                self._log({**line, "note": "the agent's model is not known"})
+                break
+            exclude.add(fallbacks.key(broken))
+            if why in fallbacks.PROVIDER_REASONS:
+                exclude.add(fallbacks.provider_of(broken))
+            left = None if not timeout else timeout - (time.monotonic() - started)
+            candidates = fallbacks.fallbacks_for(broken, exclude=sorted(exclude))
+            stop = ("the turn already swapped models MAX_FALLBACKS times" if swaps >= self.limit
+                    else "the executor cannot choose the model" if not self.can_swap()
+                    else "the turn has no time left" if left is not None and left <= 1
+                    else "the run's cost limit is spent" if isinstance(self.cost_left, (int, float)) and self.spent >= self.cost_left
+                    else "no same-tier model is left" if not candidates else "")
+            if stop:
+                self._log({**line, "note": stop})
+                break
+            origin, reason, model, swaps = origin or broken, why, candidates[0], swaps + 1
+            self.sticky[agent] = {"model": model, "from": origin, "reason": why, "exclude": sorted(exclude)}
+            self._log({**line, "fallback": model})
+            again = self._send({**kw, "timeout": left} if left is not None else kw, model)
+            self._count(again)
+            result = _merged(result, again)
+        if model is not None:
+            result = {**result, "actual_model": model, "fallback_from": origin, "model_failure_reason": reason or None}
+        return result
+
+
+def _with_fallback(folder: Path, executor):
+    """The executor the controller is given: the run's own (or `executor`), wrapped in ModelFallback with the run's cost limit."""
+    definition = looprun.read_definition(folder)
+    if executor is None:
+        executor = looprun.make_executor(definition["executor"])
+    limits = (definition.get("settings") or {}).get("limits") or {}
+    return ModelFallback(executor, folder, cost_left=limits.get("cost"))
+
+
+def _fallback_lines(folder: Path) -> list[str]:
+    """The report's lines for `model-fallback.jsonl`: [] when no model failed."""
+    try:
+        raw = (folder / FALLBACK_LOG).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    lines = []
+    for text in raw[:50]:
+        try:
+            item = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        then = f"-> {item['fallback']}" if item.get("fallback") else f"no fallback ({item.get('note') or 'none'})"
+        lines.append(f"- {item.get('agent')}: {item.get('failed') or 'model unknown'} failed ({item.get('reason')}) {then}")
+    return ["## Model fallbacks", ""] + lines + [""] if lines else []
+
+
 def drive(folder, path, task: str, node_id: str, executor=None) -> str | None:
     """The process that runs the controller for a node's run and brings the node up to date: while the run goes (a thread), and at the end."""
     folder, path = Path(folder), Path(path)
@@ -607,7 +791,7 @@ def drive(folder, path, task: str, node_id: str, executor=None) -> str | None:
     thread.start()
     status = None
     try:
-        status = looprun.execute(folder, executor)
+        status = looprun.execute(folder, _with_fallback(folder, executor))
     except looprun.Busy:
         pass  # a controller already holds this run: it is not ours to end
     except Exception as exc:  # noqa: BLE001 - the run must say why it did not start
@@ -925,6 +1109,7 @@ def _report(folder: Path, definition: dict, state: dict, task: str, node_id: str
     if assessment.get("flags"):
         lines += ["## Flagged: the passed check needs a second look" if word == "passed-check-flagged" else "## Flags", ""]
         lines += [f"- {flag}" for flag in assessment["flags"]] + [""]
+    lines += _fallback_lines(folder)
     lines += ["## Rounds", ""]
     for attempt in state.get("attempts") or []:
         lines.append(f"### Round {attempt.get('n')}")

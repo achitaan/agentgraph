@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
+import sys
+import textwrap
 import time
 from bisect import bisect_right
 from contextlib import closing
@@ -438,6 +441,228 @@ def _billing_lines(billing: dict) -> list[str]:
     return lines
 
 
+# ---- `--outliers`: which sessions cost far more than their agent's usual, and why (warn-only) ----
+
+OUTLIER_TIMES = 2.0          # a session at this multiple of its agent's median cost is a cost outlier
+OUTLIER_MIN_SESSIONS = 3     # an agent needs this many priced sessions for a median
+OUTLIER_MIN_COST = 0.10      # dollars: a session under this is never a cost outlier
+HIGH_CONTEXT, HIGH_TURNS = 150_000, 100
+COLD_SHARE, COLD_MIN_CONTEXT = 0.75, 20_000  # a cache share under 75% once the context is past 20k tokens
+DRIFT_COMPACTIONS = 2
+ERROR_STREAK, ERROR_COUNT = 3, 5
+OUTLIER_DAYS = 30            # sessions read from the database: those updated in the last N days
+FLAGS = ("cost_outlier", "high_context", "cold_cache", "prefix_drift", "tool_error_streak")
+_LABEL = re.compile(r"[^A-Za-z0-9._/#:+-]")
+
+
+def _label(value, size: int = 48) -> str:
+    """A model, agent or tool name as it may be printed: ASCII letters, digits and ._/#:+- only, cut to `size`."""
+    text = _LABEL.sub("", value if isinstance(value, str) else "")[:size]
+    return text or "unknown"
+
+
+def _plain_row(item: dict) -> dict | None:
+    """A session as the outliers read it, from a `sessions.jsonl` row or a database row; None without an id."""
+    sid = item.get("session_id") if isinstance(item.get("session_id"), str) else item.get("id")
+    if not isinstance(sid, str) or not sid:
+        return None
+    tokens = item.get("tokens") if isinstance(item.get("tokens"), dict) else {}
+    errors = item.get("tool_error_by_tool") if isinstance(item.get("tool_error_by_tool"), dict) else {}
+    top = max(((name, count) for name, count in errors.items() if isinstance(count, (int, float))), key=lambda pair: pair[1], default=None)
+    share = item.get("cache_share")
+    return {"id": _label(sid, 64), "agent": _label(item.get("agent")), "model": _label(item.get("model"), 64),
+            "cost": _number(item.get("cost")), "turns": int(_number(item.get("turns"))),
+            "peak_context": int(_number(item.get("peak_context"))), "compactions": int(_number(item.get("compactions"))),
+            "cache_share": float(share) if isinstance(share, (int, float)) and not isinstance(share, bool) else None,
+            "tool_errors": int(_number(item.get("tool_errors"))), "tool_error_streak": int(_number(item.get("tool_error_streak"))),
+            "top_tool": _label(top[0], 32) if top else None,
+            "tokens": {name: int(_number(tokens.get(name))) for name in ("input", "output", "reasoning", "cache_read", "cache_write")}}
+
+
+def harvested_rows(home: Path) -> list[dict]:
+    from . import harvest
+    return [row for row in (_plain_row(item) for item in harvest.load_sessions(Path(home))) if row]
+
+
+def database_rows(db_path: Path, days: int = OUTLIER_DAYS, now: float | None = None) -> list[dict]:
+    """The priced sessions of the database updated in the last `days` days, with the counts the harvester keeps (read-only)."""
+    from . import harvest
+    since = (time.time() if now is None else now) - days * 86400
+    rows = []
+    with closing(_connect(db_path)) as db:
+        tables = harvest._tables(db)
+        if "session_v2" not in tables:
+            return []
+        for raw in harvest._session_rows(db):
+            updated = harvest._seconds(raw.get("time_updated"))
+            if updated is None or updated < since or not _number(raw.get("cost")) > 0:
+                continue
+            sid = raw["id"]
+            turns = compactions = peak = 0
+            tools: list[tuple] = []
+            if "session_message" in tables:
+                found = db.execute(harvest._MESSAGES, (sid,)).fetchone()
+                turns, compactions, peak = int(_number(found[0])), int(_number(found[2])), int(_number(found[4]))
+                if "session_part" in tables:
+                    tools += db.execute(harvest._PART_TOOLS, (sid,)).fetchall()
+                tools += db.execute(harvest._CONTENT_TOOLS, (sid,)).fetchall()
+            tools.sort(key=lambda item: (_number(item[0]), _number(item[1])))
+            errors: dict[str, int] = {}
+            streak = longest = 0
+            for _seq, _ordinal, name, state in tools:
+                if state == "error":
+                    name = harvest._tool_name(name)
+                    errors[name] = errors.get(name, 0) + 1
+                    streak += 1
+                    longest = max(longest, streak)
+                else:
+                    streak = 0
+            tokens = {name: int(_number(raw.get(f"tokens_{name}"))) for name in ("input", "output", "reasoning", "cache_read", "cache_write")}
+            context = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
+            row = _plain_row({"id": sid, "agent": harvest._agent(raw.get("agent")), "model": harvest._plain_model(raw.get("model")),
+                              "cost": raw.get("cost"), "turns": turns, "peak_context": peak, "compactions": compactions,
+                              "cache_share": tokens["cache_read"] / context if context else None, "tool_errors": sum(errors.values()),
+                              "tool_error_streak": longest, "tool_error_by_tool": errors, "tokens": tokens})
+            if row:
+                rows.append(row)
+    return rows
+
+
+def _split_shares(tokens: dict) -> dict | None:
+    """Each kind of token's share of the session's priced tokens (cache read 0.1, cache write 1.25, output 5, input 1): an estimate of
+    where its dollars went. None without token counts."""
+    weights = {"cache_read": READ * tokens.get("cache_read", 0), "cache_write": WRITE_5M * tokens.get("cache_write", 0),
+               "output": OUTPUT * (tokens.get("output", 0) + tokens.get("reasoning", 0)), "input": float(tokens.get("input", 0))}
+    total = sum(weights.values())
+    return {name: round(value / total, 3) for name, value in weights.items()} if total > 0 else None
+
+
+def outliers(rows: list[dict], limit: int = 15) -> dict:
+    """Warn-only forensics over sessions: spend by actual model, each agent's median cost, and the sessions that carry a flag
+    (cost_outlier, high_context, cold_cache, prefix_drift, tool_error_streak), the dearest first, at most `limit` of them."""
+    rows = [row for row in rows if row]
+    total = sum(row["cost"] for row in rows)
+    by_model: dict[str, list[dict]] = {}
+    by_agent: dict[str, list[float]] = {}
+    for row in rows:
+        by_model.setdefault(row["model"], []).append(row)
+        if row["cost"] > 0:
+            by_agent.setdefault(row["agent"], []).append(row["cost"])
+    medians = {agent: statistics.median(costs) for agent, costs in by_agent.items() if len(costs) >= OUTLIER_MIN_SESSIONS}
+    models = [{"model": name, "sessions": len(part), "cost": round(sum(r["cost"] for r in part), 4),
+               "share": round(sum(r["cost"] for r in part) / total, 4) if total else 0.0,
+               "median": round(statistics.median(r["cost"] for r in part), 4),
+               "turns": sum(r["turns"] for r in part)}
+              for name, part in sorted(by_model.items(), key=lambda item: -sum(r["cost"] for r in item[1]))]
+    flagged, counts = [], {name: 0 for name in FLAGS}
+    for row in rows:
+        flags, median = [], medians.get(row["agent"])
+        ratio = row["cost"] / median if median else None
+        times = None if ratio is None else round(ratio, 1)
+        if ratio is not None and ratio >= OUTLIER_TIMES and row["cost"] >= OUTLIER_MIN_COST:
+            flags.append("cost_outlier")
+        if row["peak_context"] > HIGH_CONTEXT or row["turns"] > HIGH_TURNS:
+            flags.append("high_context")
+        if row["cache_share"] is not None and row["cache_share"] < COLD_SHARE and row["peak_context"] >= COLD_MIN_CONTEXT:
+            flags.append("cold_cache")
+        if row["compactions"] >= DRIFT_COMPACTIONS:
+            flags.append("prefix_drift")
+        if row["tool_error_streak"] >= ERROR_STREAK or row["tool_errors"] >= ERROR_COUNT:
+            flags.append("tool_error_streak")
+        for name in flags:
+            counts[name] += 1
+        if flags:
+            flagged.append({"id": row["id"], "agent": row["agent"], "model": row["model"], "cost": round(row["cost"], 4),
+                            "agent_median": None if median is None else round(median, 4), "times_median": times,
+                            "split": _split_shares(row["tokens"]), "peak_context": row["peak_context"], "turns": row["turns"],
+                            "cache_share": row["cache_share"], "compactions": row["compactions"], "tool_errors": row["tool_errors"],
+                            "tool_error_streak": row["tool_error_streak"], "top_tool": row["top_tool"], "flags": flags})
+    flagged.sort(key=lambda item: (-item["cost"], item["id"]))
+    return {"sessions": len(rows), "cost": round(total, 4), "by_model": models,
+            "agent_medians": {agent: round(value, 4) for agent, value in sorted(medians.items())}, "counts": counts,
+            "flagged": len(flagged), "flagged_cost": round(sum(item["cost"] for item in flagged), 4), "outliers": flagged[:max(0, limit)],
+            "limits": {"times_median": OUTLIER_TIMES, "min_sessions": OUTLIER_MIN_SESSIONS, "min_cost": OUTLIER_MIN_COST,
+                       "peak_context": HIGH_CONTEXT, "turns": HIGH_TURNS, "cache_share": COLD_SHARE, "compactions": DRIFT_COMPACTIONS,
+                       "tool_error_streak": ERROR_STREAK, "tool_errors": ERROR_COUNT}}
+
+
+def _why(item: dict) -> str:
+    parts = []
+    if "cost_outlier" in item["flags"]:
+        parts.append(f"cost_outlier {item['times_median']:.1f}x median ${item['agent_median']:.2f}")
+    if "high_context" in item["flags"]:
+        parts.append(f"high_context peak {_k(item['peak_context'])}, {item['turns']} turns")
+    if "cold_cache" in item["flags"]:
+        parts.append(f"cold_cache {item['cache_share']:.0%} read")
+    if "prefix_drift" in item["flags"]:
+        parts.append(f"prefix_drift {item['compactions']} compactions")
+    if "tool_error_streak" in item["flags"]:
+        parts.append(f"tool_error_streak {item['tool_error_streak']} in a row, {item['tool_errors']} errors"
+                     + (f" (top {item['top_tool']})" if item.get("top_tool") else ""))
+    return "; ".join(parts)
+
+
+def outliers_text(found: dict, source: str) -> str:
+    """At most 100 columns a line, ASCII only (safe on a cp1252 console)."""
+    lines = [f"Cost outliers (warn-only; nothing is stopped): {found['sessions']} sessions, ${found['cost']:.2f}, from {source}"]
+    if not found["sessions"]:
+        return lines[0] + "\nno sessions to read"
+    lines += ["", "Spend by actual model", f"  {'model':<40}{'sessions':>9}{'cost':>11}{'share':>7}{'median':>9}"]
+    for entry in found["by_model"][:12]:
+        lines.append(f"  {entry['model'][:39]:<40}{entry['sessions']:>9}{'$%.2f' % entry['cost']:>11}{entry['share']:>7.0%}"
+                     f"{'$%.2f' % entry['median']:>9}")
+    if len(found["by_model"]) > 12:
+        lines.append(f"  ... and {len(found['by_model']) - 12} more models")
+    counts = ", ".join(f"{name} {count}" for name, count in found["counts"].items())
+    lines += [""] + textwrap.wrap(f"Flagged: {found['flagged']} sessions, ${found['flagged_cost']:.2f} ({counts})", width=100,
+                                  subsequent_indent="  ", break_on_hyphens=False)
+    if found["outliers"]:
+        lines.append(f"The dearest {len(found['outliers'])} (cost split is estimated from the token counts):")
+    for item in found["outliers"]:
+        split = item["split"]
+        lines.append(f"  {item['id'][:22]:<23}{item['agent'][:16]:<17}{item['model'][:40]:<41}{'$%.2f' % item['cost']:>10}")
+        why = _why(item) + (f"; split in {split['input']:.0%} read {split['cache_read']:.0%} write {split['cache_write']:.0%}"
+                            f" out {split['output']:.0%}" if split else "")
+        lines += textwrap.wrap(why, width=100, initial_indent="      ", subsequent_indent="      ", break_on_hyphens=False)
+    return "\n".join(lines)
+
+
+def outliers_main(args, db_given: bool) -> int:
+    from . import harvest, osfs
+    osfs.utf8_stdout()
+    home = Path(args.home).expanduser() if args.home else None
+    if home is None:
+        try:
+            home = harvest.default_home()
+        except Exception:  # noqa: BLE001 - no home: the database alone
+            home = None
+    rows, used = {}, []
+    if home is not None:
+        found = harvested_rows(home)
+        if found:
+            rows.update((row["id"], row) for row in found)
+            used.append("sessions.jsonl")
+    if db_given or not rows:
+        try:
+            found = database_rows(args.db, OUTLIER_DAYS if args.days is None else args.days)
+        except Exception as exc:  # noqa: BLE001 - a missing or locked database is reported, never a traceback
+            found = []
+            if not rows:
+                print(f"agentgraph cost --outliers: no harvested sessions and the database cannot be read ({type(exc).__name__})",
+                      file=sys.stderr)
+        for row in found:
+            rows.setdefault(row["id"], row)
+        if found:
+            used.append("database")
+    result = outliers(list(rows.values()), args.limit)
+    source = " + ".join(used) or "nothing"
+    if args.json:
+        print(json.dumps({"source": source, **result}))
+    else:
+        print(outliers_text(result, source))
+    return 0
+
+
 def note_current_settings(log_path: Path = SETTINGS_LOG, config_path: Path = CONFIG_PATH) -> bool:
     try:
         when = Path(config_path).stat().st_mtime
@@ -450,7 +675,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agentgraph cost", description=__doc__.split("\n\n")[0])
     parser.add_argument("--session", help="chat to read (default: the root chat used most recently)")
     parser.add_argument("--cap", type=int, default=250_000, help="context size to compact at in the what-if (default 250000)")
-    parser.add_argument("--db", type=Path, default=sources.DB_PATH, help="OpenCode session database")
+    parser.add_argument("--db", type=Path, default=None, help="OpenCode session database")
     parser.add_argument("--json", action="store_true", help="print the numbers as JSON")
     parser.add_argument("--long-turns", type=int, default=LONG_TURNS, help="list worker sessions over this many turns (default 300)")
     parser.add_argument("--long-cost", type=float, default=LONG_COST, help="list worker sessions billed over this many dollars (default 25)")
@@ -459,13 +684,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache", action="store_true", help="cache-read share and cold turns per agent")
     parser.add_argument("--growth", action="store_true", help="where context growth comes from, by turn and by tool")
     parser.add_argument("--trend", action="store_true", help="cost per turn of root chats, split by the cost settings in force")
-    parser.add_argument("--days", type=int, help="with --trend: chats updated in the last N days (default 30); with --check: the recent window (default 7)")
+    parser.add_argument("--days", type=int, help="with --trend: chats updated in the last N days (default 30); with --check: the recent window (default 7); with --outliers: database sessions of the last N days (default 30)")
     parser.add_argument("--check", action="store_true", help="has the cost work paid off: the last 7 days against the baseline before the first recorded change, one verdict a line")
     parser.add_argument("--check-log", type=Path, help="with --check: the log that gets one dated row (default ~/.local/share/agentgraph/cost-check/cost-check.jsonl)")
     parser.add_argument("--rollover-log", type=Path, help="with --check: the rollover plugin's log (default ~/.local/share/agentgraph/rollover/rollover.log)")
     parser.add_argument("--settings-log", type=Path, default=SETTINGS_LOG, help="log of the cost settings over time")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH, help="OpenCode config file")
+    parser.add_argument("--outliers", action="store_true",
+                        help="warn-only forensics: spend by actual model and the sessions far over their agent's median cost, "
+                             "with a large context, a cold cache, repeated compactions or tool error streaks")
+    parser.add_argument("--home", type=Path, help="with --outliers: the memory home whose sessions.jsonl is read "
+                                                   "(default: the active preset's)")
+    parser.add_argument("--limit", type=int, default=15, help="with --outliers: sessions listed at most (default 15)")
     args = parser.parse_args(argv)
+    db_given = args.db is not None
+    args.db = args.db if db_given else sources.DB_PATH
+    if args.outliers:
+        return outliers_main(args, db_given)
     try:
         note_current_settings(args.settings_log, args.config)
     except Exception:
