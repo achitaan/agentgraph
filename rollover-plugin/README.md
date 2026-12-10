@@ -20,12 +20,14 @@ was finished, notes and one short line), then a summary built by `handoff build 
 subagent sessions, the open nodes of the task graphs, then the notes. `chat_ask_at` moves the ask for chats only (90,000 is safer when one step can read 24,000 tokens). The summary header says what to do now (rolled at a finished answer: one line, start nothing; rolled mid-turn: carry on);
 user messages and subagent reports newer than the notes are quoted and marked; chat notes under 300 characters (or naming fewer than 3 of the ask's topics) are asked for again; an unreadable database (exit 5) is a
 one-off model summary, not a switch-off; `unseen_step` in the log marks a step whose end was not seen (the one-step bound). See `docs/ROLLOVER.md`, "Main chats".
+**Task close:** when such a chat runs `agentgraph record` successfully (it closed a task), it is asked for notes and rolled over below `ask_at` once the context is at
+least `chat_task_min` (default 100,000; `0` is off); a smaller chat is left alone. Seen through OpenCode's tool hook; the command text is never logged or saved. See `docs/ROLLOVER.md`, "Task close".
 
 **What it never touches:** `opencode.json`, the lane's code, git, root sessions (unless listed in `chat_agents`), the agents in `skip_agents` (default orchestrator,
 build, plan, side-chat, council) and the hubs, council leads and team leads that `agentgraph handoff leads` prints (read once at start;
 `skip_leads: false` turns that off). It sets a compaction summary only for a compaction it started; any other compaction gets a normal model summary.
 
-**When it rolls:** the ask goes out at the first step end at or above `ask_at` (default 115,000). It tells the lane to finish its tool call and write the
+**When it rolls:** the ask goes out at the first step end at or above `ask_at` (150,000 in the shipped `rollover.json`; 115,000 when the key is missing). It tells the lane to finish its tool call and write the
 notes NOW, because the context is replaced right after. The roll starts at the first step end at or above `ask_at` where the notes cover the context
 (written after the previous step ended, grown past by at most `notes_gap`, default 10,000): normally the step in which the lane wrote them. Notes followed by a
 big read are not coverage; the lane is asked again. There is no `roll_at` any more (an old `rollover.json` that has it still loads; the key is ignored and logged).

@@ -20,6 +20,7 @@
   "only_agents": [],
   "chat_agents": [],
   "chat_ask_at": null,
+  "chat_task_min": 100000,
   "chat_message_chars": 4000,
   "chat_user_chars": 12000,
   "cache_seconds": 300,
