@@ -211,5 +211,58 @@ class Signal(Scratch):
         self.assertEqual(set(report["models"]), {"due", "stored", "now"})
 
 
+class FallbackCommand(unittest.TestCase):
+    """`agentgraph model fallback`: read-only, through the `model` command's own module (agentgraph.setups) too."""
+
+    def run_main(self, function, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = function(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_text_lists_the_tier_and_other_providers_first(self):
+        code, out, _ = self.run_main(models.main, ["fallback", "openai/gpt-6.2-sol#xhigh"])
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "openai/gpt-6.2-sol#xhigh: tier heavy, provider openai, variant xhigh")
+        self.assertEqual(lines[2], "  1. anthropic/claude-opus-5-5#high (anthropic)")
+        self.assertEqual(lines[3], "  2. google/gemini-4-carbon#xhigh (google)")
+        self.assertTrue(all(len(line) <= 100 and line.isascii() for line in lines))
+
+    def test_json_with_exclude_and_available(self):
+        code, out, _ = self.run_main(models.main, ["fallback", "openai/gpt-6-luna", "--exclude", "anthropic", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual((data["tier"], data["provider"], data["exclude"]), ("fast", "openai", ["anthropic"]))
+        self.assertEqual([item["model"] for item in data["fallbacks"]], ["google/gemini-3.5-flash", "google/gemini-3.5-flash-lite"])
+        code, out, _ = self.run_main(models.main, ["fallback", "openai/gpt-6-luna", "--exclude", "google,anthropic/claude-haiku-5-5",
+                                                   "--json"])
+        self.assertEqual(json.loads(out)["fallbacks"], [])
+        code, out, _ = self.run_main(models.main, ["fallback", "openai/gpt-6-luna", "--available", "google/gemini-3.5-flash-lite",
+                                                   "--json"])
+        self.assertEqual([item["model"] for item in json.loads(out)["fallbacks"]], ["google/gemini-3.5-flash-lite"])
+
+    def test_unknown_tier_exits_1_and_a_bad_spec_exits_2(self):
+        code, out, _ = self.run_main(models.main, ["fallback", MODEL_A])
+        self.assertEqual(code, 1)
+        self.assertIn("no known size tier", out)
+        code, _, err = self.run_main(models.main, ["fallback", "bad model name"])
+        self.assertEqual(code, 2)
+        self.assertIn("provider/model", err)
+
+    def test_the_model_command_routes_fallback_and_keeps_set(self):
+        from agentgraph import setups
+        code, out, _ = self.run_main(setups.main, ["model", "fallback", "anthropic/claude-haiku-5-5", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["fallbacks"][0]["model"], "openai/gpt-6-luna")
+        with patch.object(setups, "set_model", side_effect=AssertionError("not reached")):
+            code, _, err = self.run_main(setups.main, ["model", "set"])
+        self.assertEqual(code, 2)  # `model set` still parses as before: its arguments are required
+        self.assertIn("agent", err)
+
+
 if __name__ == "__main__":
     unittest.main()

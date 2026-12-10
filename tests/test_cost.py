@@ -255,6 +255,152 @@ class TrendTests(unittest.TestCase):
         self.assertEqual(period["turns"], 9)   # the old chat is inside this window
 
 
+def session(sid, agent="impl-openai", model="anthropic/claude-sonnet-5-5", dollars=1.0, **extra):
+    """A `sessions.jsonl` row as the harvester writes it (the fields the outliers read)."""
+    row = {"session_id": sid, "updated": 1_800_000_000 + len(sid), "agent": agent, "model": model, "cost": dollars, "turns": 10,
+           "peak_context": 40_000, "compactions": 0, "cache_share": 0.9, "tool_errors": 0, "tool_error_streak": 0,
+           "tool_error_by_tool": {}, "tokens": {"input": 1000, "output": 2000, "reasoning": 0, "cache_read": 90_000, "cache_write": 9000}}
+    row.update(extra)
+    return row
+
+
+SECRET_TEXT = "PROMPT-TEXT-never-printed-7f3a"
+
+
+class OutlierTests(unittest.TestCase):
+    def rows(self):
+        return [
+            session("ses_a1"), session("ses_a2"), session("ses_a3"),
+            session("ses_big", dollars=3.4, tool_error_streak=4, tool_errors=6, tool_error_by_tool={"glob": 5, "read": 1}),
+            session("ses_ctx", agent="impl-claude", model="anthropic/claude-opus-5-5", dollars=5.0, peak_context=160_000),
+            session("ses_turns", agent="impl-claude", model="anthropic/claude-opus-5-5", dollars=5.0, turns=101),
+            session("ses_cold", agent="impl-claude", model="anthropic/claude-opus-5-5", dollars=5.0, cache_share=0.6),
+            session("ses_tiny_cold", agent="explorer", model="openai/gpt-6-luna", dollars=0.01, cache_share=0.1, peak_context=5000),
+            session("ses_drift", agent="explorer", model="openai/gpt-6-luna", dollars=0.01, compactions=2),
+            session("ses_lone", agent="oracle", model="openai/gpt-6.2-sol", dollars=50.0),  # one session: no median, no outlier
+        ]
+
+    def test_flags_medians_and_spend_by_actual_model(self):
+        found = cost.outliers([cost._plain_row(row) for row in self.rows()])
+        by_id = {item["id"]: item for item in found["outliers"]}
+        big = by_id["ses_big"]
+        self.assertEqual(big["flags"], ["cost_outlier", "tool_error_streak"])
+        self.assertEqual((big["times_median"], big["agent_median"], big["top_tool"]), (3.4, 1.0, "glob"))
+        self.assertAlmostEqual(sum(big["split"].values()), 1.0, places=2)
+        self.assertEqual(by_id["ses_ctx"]["flags"], ["high_context"])
+        self.assertEqual(by_id["ses_turns"]["flags"], ["high_context"])
+        self.assertEqual(by_id["ses_cold"]["flags"], ["cold_cache"])
+        self.assertEqual(by_id["ses_drift"]["flags"], ["prefix_drift"])
+        for quiet in ("ses_a1", "ses_lone", "ses_tiny_cold"):
+            self.assertNotIn(quiet, by_id)  # a small context with a cold cache is no sign of anything
+        self.assertEqual(found["agent_medians"], {"impl-claude": 5.0, "impl-openai": 1.0})  # oracle and explorer: under 3 sessions
+        self.assertEqual(found["by_model"][0]["model"], "openai/gpt-6.2-sol")
+        sonnet = next(entry for entry in found["by_model"] if entry["model"] == "anthropic/claude-sonnet-5-5")
+        self.assertEqual((sonnet["sessions"], sonnet["cost"]), (4, 6.4))
+        self.assertEqual(found["counts"], {"cost_outlier": 1, "high_context": 2, "cold_cache": 1, "prefix_drift": 1, "tool_error_streak": 1})
+        self.assertEqual([item["id"] for item in found["outliers"]][:3], ["ses_cold", "ses_ctx", "ses_turns"])  # dearest first
+        self.assertEqual(len(cost.outliers([cost._plain_row(row) for row in self.rows()], limit=2)["outliers"]), 2)
+
+    def test_the_two_times_line_and_the_small_cost_floor(self):
+        rows = [session(f"ses_{n}", dollars=0.01) for n in range(3)] + [session("ses_x", dollars=0.05)]
+        self.assertEqual(cost.outliers([cost._plain_row(row) for row in rows])["counts"]["cost_outlier"], 0)
+        rows = [session(f"ses_{n}", dollars=1.0) for n in range(3)] + [session("ses_x", dollars=1.99), session("ses_y", dollars=2.0)]
+        flagged = [item["id"] for item in cost.outliers([cost._plain_row(row) for row in rows])["outliers"]]
+        self.assertEqual(flagged, ["ses_y"])
+
+    def test_names_are_cleaned_and_nothing_else_is_kept(self):
+        row = cost._plain_row(session("ses_q", agent="impl\u00e9 /x", model="anthropic/claude\u2192opus x", title=SECRET_TEXT,
+                                      directory="SCRATCH-DIR-never-kept"))
+        self.assertTrue(row["agent"].isascii() and row["model"].isascii())
+        self.assertNotIn("title", row)
+        self.assertNotIn("directory", row)
+
+    def command(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cost.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def write_home(self, folder, rows):
+        home = Path(folder) / "memory-x"
+        home.mkdir()
+        lines = [json.dumps({**row, "title": SECRET_TEXT}) for row in rows]
+        (home / "sessions.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        return home
+
+    def test_the_command_reads_the_home_prints_narrow_ascii_and_json_without_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = self.write_home(folder, self.rows())
+            settings_log = Path(folder) / "settings.jsonl"
+            code, out, _ = self.command(["--outliers", "--home", str(home), "--db", str(Path(folder) / "none.db"),
+                                         "--settings-log", str(settings_log)])
+            self.assertEqual(code, 0)
+            self.assertFalse(settings_log.exists())  # --outliers only reads
+            self.assertIn("from sessions.jsonl", out)
+            self.assertIn("cost_outlier 3.4x median $1.00", out)
+            self.assertIn("(top glob)", out)
+            for line in out.splitlines():
+                self.assertLessEqual(len(line), 100, line)
+                line.encode("cp1252")  # a Windows console's code page can print every line
+                self.assertTrue(line.isascii(), line)
+            self.assertNotIn(SECRET_TEXT, out)
+            self.assertNotIn(folder, out)
+            code, out, _ = self.command(["--outliers", "--home", str(home), "--json", "--limit", "3", "--settings-log", str(settings_log)])
+            data = json.loads(out)
+            self.assertEqual((data["source"], data["sessions"], len(data["outliers"])), ("sessions.jsonl", 10, 3))
+            self.assertNotIn(SECRET_TEXT, out)
+            self.assertNotIn(folder, out)
+
+    def test_the_database_is_read_when_no_home_has_sessions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = Path(folder) / "opencode.db"
+            db = sqlite3.connect(db_path)
+            db.execute("CREATE TABLE session_v2 (id TEXT, parent_id TEXT, agent TEXT, model TEXT, title TEXT, cost REAL, time_updated INTEGER, "
+                       "time_created INTEGER, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, "
+                       "tokens_cache_read INTEGER, tokens_cache_write INTEGER)")
+            db.execute("CREATE TABLE session_message (session_id TEXT, type TEXT, seq INTEGER, data TEXT)")
+            now = 1_800_000_000
+            model = json.dumps({"id": "claude-opus-5-5", "providerID": "anthropic"})
+            db.executemany("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+                ("ses_d1", None, "impl-claude", model, SECRET_TEXT, 4.0, now * 1000, now * 1000, 100, 50, 0, 1000, 100_000),
+                ("ses_old", None, "impl-claude", model, "t", 9.0, (now - 90 * 86400) * 1000, 0, 0, 0, 0, 0, 0),
+                ("ses_free", None, "impl-claude", model, "t", 0.0, now * 1000, 0, 0, 0, 0, 0, 0)])
+            seq = 0
+            for kind, data in (("user", {}), ("assistant", {"tokens": {"input": 100, "cache": {"read": 1000, "write": 160_000}},
+                                                            "content": [{"type": "tool", "name": "glob", "state": {"status": "error"}},
+                                                                        {"type": "tool", "name": "glob", "state": {"status": "error"}},
+                                                                        {"type": "tool", "name": "glob", "state": {"status": "error"}}]}),
+                               ("compaction", {}), ("compaction", {})):
+                seq += 1
+                db.execute("INSERT INTO session_message VALUES (?,?,?,?)", ("ses_d1", kind, seq, json.dumps(data)))
+            db.commit()
+            db.close()
+            rows = cost.database_rows(db_path, days=30, now=now)
+            self.assertEqual([row["id"] for row in rows], ["ses_d1"])
+            row = rows[0]
+            self.assertEqual((row["model"], row["turns"], row["compactions"], row["peak_context"], row["tool_error_streak"], row["top_tool"]),
+                             ("anthropic/claude-opus-5-5", 1, 2, 161_100, 3, "glob"))
+            self.assertLess(row["cache_share"], 0.75)
+            found = cost.outliers(rows)
+            self.assertEqual(found["outliers"][0]["flags"], ["high_context", "cold_cache", "prefix_drift", "tool_error_streak"])
+            empty = Path(folder) / "memory-empty"
+            empty.mkdir()
+            code, out, _ = self.command(["--outliers", "--home", str(empty), "--db", str(db_path), "--days", "100000", "--json",
+                                         "--settings-log", str(Path(folder) / "s.jsonl")])
+            self.assertEqual(json.loads(out)["source"], "database")
+            self.assertNotIn(SECRET_TEXT, out)
+
+    def test_nothing_to_read_is_not_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            empty = Path(folder) / "memory-empty"
+            empty.mkdir()
+            code, out, err = self.command(["--outliers", "--home", str(empty), "--db", str(Path(folder) / "none.db"),
+                                           "--settings-log", str(Path(folder) / "s.jsonl")])
+            self.assertEqual(code, 0)
+            self.assertIn("no sessions to read", out)
+            self.assertIn("cannot be read", err)
+
+
 class BillingTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

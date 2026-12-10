@@ -39,8 +39,13 @@ flock; a second `ask` is refused, not queued). A question runs with a timeout; o
 stopped when it passes (on the service route the service ends the turn itself when its client goes away: probed
 with a 2 s timeout, the side session went idle at once, no more cost, and `opencode-cli` has no command to stop a
 turn, so none is called). The model is `openai/gpt-6-luna`; when that run fails (exit code, an error event or no
-text, not a timeout) the same question is asked once more with `anthropic/claude-haiku-5-5`. A standalone run that
-fails with a provider or credential kind of error says so in its one-line error and what to do.
+text, not a timeout) the same question is asked once more with `anthropic/claude-haiku-5-5`. When the failure says the
+model or its provider could not answer (`fallback.is_model_failure`: a weekly cap, a rate limit, an unavailable
+model), the second model is a same-tier one (`fallback.fallbacks_for`), and on a cap or a rate limit never one of the
+provider that failed: the default second model when it qualifies, else the first same-tier model of another
+provider. Still one fallback at most, inside the one time limit. The answer says `actual_model`, `fallback_from` and
+`model_failure_reason`. A standalone run that fails with a provider or credential kind of error says so in its
+one-line error and what to do.
 
 **Never the orchestrator.** The only command this module builds is `command()`; it names one session, the side
 session it created, and only after checking that the id is not in the main session's tree (the main session, its
@@ -79,7 +84,7 @@ import sys
 import tempfile
 import time
 
-from . import agentfiles, chatfeed, osfs, osproc, outputs, skillfiles, skillset, sources
+from . import agentfiles, chatfeed, fallback as fallbacks, osfs, osproc, outputs, skillfiles, skillset, sources
 
 AGENT = "side-chat"
 SKILL = "side-chat"
@@ -832,12 +837,13 @@ def ask(question, *, main, project=None, db_path=None, config_dir=None, session_
         brief = build_brief(question, snapshot, project, main, db_path=db_path, previous=state, full=full)
         message = brief.text(question)
         models = [model or MODELS[0]]
-        if models[0] != MODELS[1]:
-            models.append(MODELS[1])
         title = f"side chat for {main}"
-        total_cost, tokens, attempt, last = 0.0, {}, 0, None
+        total_cost, tokens, attempt, last, reason = 0.0, {}, 0, None, ""
         deadline = time.monotonic() + timeout
-        for index, chosen in enumerate(models):
+        for index in range(2):  # the model asked, and at most one fallback
+            if index >= len(models):
+                break
+            chosen = models[index]
             if cancelled is not None and cancelled():
                 raise SidechatCancelled("the side chat was stopped"
                                         + ("; the other model was not tried" if index else ""))
@@ -864,6 +870,12 @@ def ask(question, *, main, project=None, db_path=None, config_dir=None, session_
                 break
             problem = found["error"] or stderr or (f"it exited with code {code}" if code else "it gave no answer")
             last = None
+            if index == 0:
+                failed, why = fallbacks.is_model_failure(" ".join(part for part in (found["error"], stderr) if part), code)
+                second = next_model(chosen, why if failed else "")
+                if second:
+                    models.append(second)
+                    reason = why if failed else ""
             if index == len(models) - 1:
                 if route == "standalone" and CREDENTIAL.search(problem):
                     problem = f"{problem.rstrip('. ')}. {CREDENTIAL_HINT[0].upper()}{CREDENTIAL_HINT[1:]}"
@@ -872,10 +884,29 @@ def ask(question, *, main, project=None, db_path=None, config_dir=None, session_
         _remember(project, state, main, side, chosen, brief, found, total_cost, done=True)
     spent = session_cost(db_path, side)
     return {"answer": answer, "session": side, "model": chosen, "fallback": fallback, "route": route,
+            "actual_model": chosen, "fallback_from": models[0] if fallback else None,
+            "model_failure_reason": (reason or None) if fallback else None,
             "brief": {"chars": len(message), "full": brief.full, "task": brief.task, "sections": brief.sizes(),
                       "files": len(brief.named)},
             "cost": round(total_cost, 6), "tokens": tokens, "tools": found["tools"],
             "spent": spent, "seconds": round(time.time() - started, 1)}
+
+
+def next_model(failed: str, reason: str = "") -> str | None:
+    """The model to ask after `failed` failed, or None. An ordinary failure (`reason` "") keeps the old rule: the
+    default second model, unless that is the one that failed. A model failure (`reason` from
+    `fallback.is_model_failure`) asks a same-tier model; a weekly cap or a rate limit rules out the failed model's whole
+    provider. The default second model is kept when it qualifies (a same-tier model of a provider not ruled out)."""
+    default = MODELS[1] if fallbacks.key(failed) != fallbacks.key(MODELS[1]) else None
+    if not reason:
+        return default
+    exclude = (fallbacks.provider_of(failed),) if reason in fallbacks.PROVIDER_REASONS else ()
+    candidates = [fallbacks.base(item) for item in fallbacks.fallbacks_for(failed, exclude=exclude)]
+    if default and fallbacks.provider_of(default) not in exclude and (
+            not candidates or fallbacks.key(default) in {fallbacks.key(item) for item in candidates}
+            or fallbacks.tier_of(failed).tier is None):
+        return default
+    return next((item for item in candidates if agentfiles.MODEL.fullmatch(item)), None)
 
 
 def _remember(project, state, main, side, model, brief, found, cost, done: bool = False) -> None:

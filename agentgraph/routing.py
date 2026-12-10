@@ -12,6 +12,15 @@ of the agent's file changes; an empty text takes the setting away.
 agent's skills): agent, group, pool, escalates_to, use_when, skills, the groups it leads or reports to and the drawn
 paths that start at it. `--json` prints every field. Exits 0 on success, 1 when a request is refused, 2 on a usage
 error.
+
+`agentgraph route solo PATH ... [--json]` (or `agentgraph route --solo PATH`) looks at the files a task would touch,
+read-only: a folder map (one line per top-level subfolder: file and source-file counts and its largest source files,
+at most 12 lines) and a hint. `solo` when at most 2 source files are in play: the solo fast path (<= 2 candidate
+files, <= 150 changed lines), edited directly by the main worker with a local check, which saves a subagent's boot
+tax of about 12 to 16k tokens; `delegate` from 3 source files on: parallel lanes on disjoint files behind a frozen
+interface. The walk never follows a link (a symlink, or on Windows a junction or other reparse point:
+`osfs.is_link`), skips `.git`, `node_modules`, `__pycache__`, `.opencode`, `.venv`, `memory*`, `dist` and `build`,
+and stops at depth 3 and 200 files. Only names below the given path are printed, never the path above it.
 """
 from __future__ import annotations
 
@@ -24,6 +33,7 @@ import re
 import secrets
 import stat
 import sys
+import textwrap
 import unicodedata
 from datetime import date
 from pathlib import Path
@@ -370,6 +380,135 @@ def text(found: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+# --- solo or delegate, from the files in play -----------------------------------------------------
+
+SOLO_FILES, SOLO_LINES = 2, 150
+SOLO_DEPTH, SOLO_FILE_LIMIT, SOLO_MAP_LINES, SOLO_KEYS = 3, 200, 12, 3
+SOLO_SKIP = {".git", "node_modules", "__pycache__", ".opencode", ".venv", "dist", "build"}
+SOURCE = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".swift", ".c", ".h", ".cc",
+          ".cpp", ".hpp", ".cs", ".rb", ".php", ".sh", ".ps1", ".lua", ".scala", ".css", ".scss", ".html", ".vue", ".svelte",
+          ".sql"}
+SOLO_HINT = ("solo fast path: <= 2 candidate files and <= 150 changed lines; edit directly in the main worker with a "
+             "local check (saves a subagent's ~12-16k token boot tax)")
+DELEGATE_HINT = "parallel lanes on disjoint files behind a frozen interface are recommended"
+
+
+def _shown(name: str) -> str:
+    """A file or folder name as printed: non-ASCII escaped, so any console (cp1252) can print it."""
+    return name.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _skipped(name: str) -> bool:
+    return name in SOLO_SKIP or name.lower().startswith("memory")
+
+
+def solo_map(targets) -> dict:
+    """{"targets", "mode", "reason", "source_files", "files", "modules", "folders": [{"folder", "files", "source",
+    "keys"}], "candidates", "links_skipped", "truncated", "limits"} for the given files and folders (see the module's
+    text). RouteError for a path that is missing, a link, or neither a file nor a folder."""
+    targets = [targets] if isinstance(targets, (str, os.PathLike)) else list(targets)
+    if not targets:
+        raise RouteError("give a file or folder")
+    found: list[tuple[str, str, int]] = []  # (top-level group, path below the target, size)
+    links, truncated, names = 0, False, []
+
+    def walk(folder: str, prefix: str, group: str | None, depth: int) -> None:
+        nonlocal links, truncated
+        try:
+            with os.scandir(folder) as listing:
+                entries = sorted(listing, key=lambda entry: entry.name)
+        except OSError:
+            return
+        for entry in entries:
+            if len(found) >= SOLO_FILE_LIMIT:
+                truncated = True
+                return
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if osfs.is_link(info):
+                links += 1
+                continue
+            relative = f"{prefix}{entry.name}"
+            if stat.S_ISDIR(info.st_mode):
+                if _skipped(entry.name):
+                    continue
+                if depth >= SOLO_DEPTH:
+                    truncated = True
+                    continue
+                walk(entry.path, relative + "/", group or entry.name, depth + 1)
+            elif stat.S_ISREG(info.st_mode):
+                found.append((group or ".", relative, info.st_size))
+
+    for target in targets:
+        path = Path(target)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            raise RouteError(f"no such file or folder: {_shown(path.name or str(target))}") from None
+        if osfs.is_link(info):
+            raise RouteError(f"{_shown(path.name)} is a link (a symlink or junction); give the real file or folder")
+        names.append(_shown(path.name or "."))
+        if stat.S_ISREG(info.st_mode):
+            found.append((".", path.name, info.st_size))
+        elif stat.S_ISDIR(info.st_mode):
+            walk(str(path), "", None, 1)
+        else:
+            raise RouteError(f"{_shown(path.name)} is neither a file nor a folder")
+    groups: dict[str, list[tuple[str, int]]] = {}
+    for group, relative, size in found:
+        groups.setdefault(group, []).append((relative, size))
+    folders = []
+    for group in sorted(groups, key=lambda name: (name != ".", name)):
+        files = groups[group]
+        source = sorted(((rel, size) for rel, size in files if Path(rel).suffix.lower() in SOURCE), key=lambda item: (-item[1], item[0]))
+        folders.append({"folder": _shown(group), "files": len(files), "source": len(source),
+                        "keys": [_shown(rel.rpartition("/")[2]) for rel, _ in source[:SOLO_KEYS]]})
+    sources_found = sorted(rel for _, rel, _ in found if Path(rel).suffix.lower() in SOURCE)
+    modules = sum(1 for entry in folders if entry["source"])
+    count = len(sources_found)
+    if count <= SOLO_FILES:
+        mode, reason = "solo", (f"{count} source file{'s' if count != 1 else ''} in play; " + SOLO_HINT
+                                if count else "no source file in play; " + SOLO_HINT)
+    else:
+        spread = f" across {modules} top-level modules" if modules > 1 else ""
+        mode, reason = "delegate", f"{count}{'+' if truncated else ''} source files{spread}; {DELEGATE_HINT}"
+    return {"targets": names, "mode": mode, "reason": reason, "source_files": count, "files": len(found),
+            "modules": modules, "folders": folders, "candidates": [_shown(rel) for rel in sources_found] if mode == "solo" else [],
+            "links_skipped": links, "truncated": truncated,
+            "limits": {"solo_files": SOLO_FILES, "solo_lines": SOLO_LINES, "depth": SOLO_DEPTH, "files": SOLO_FILE_LIMIT}}
+
+
+def _count(number: int, word: str) -> str:
+    return f"{number} {word}{'' if number == 1 else 's'}"
+
+
+def solo_text(found: dict) -> str:
+    """At most 100 columns a line, ASCII only."""
+    lines = textwrap.wrap(f"Solo or delegate: {', '.join(found['targets'])} ({_count(found['files'], 'file')}, "
+                          f"{found['source_files']} source)", width=100, subsequent_indent="  ")
+    shown = found["folders"][:SOLO_MAP_LINES - 1] if len(found["folders"]) > SOLO_MAP_LINES else found["folders"]
+    for entry in shown:
+        label = "(top)" if entry["folder"] == "." else entry["folder"] + "/"
+        keys = f": {', '.join(entry['keys'])}" if entry["keys"] else ""
+        lines.append(f"  {label[:30]:<31}{_count(entry['files'], 'file'):>10}, {entry['source']:>3} source{keys}"[:100])
+    if len(found["folders"]) > len(shown):
+        lines.append(f"  ... and {len(found['folders']) - len(shown)} more folders")
+    notes = []
+    if found["links_skipped"]:
+        notes.append(f"{found['links_skipped']} link{'s' if found['links_skipped'] != 1 else ''} not followed")
+    if found["truncated"]:
+        notes.append(f"walk stopped at depth {found['limits']['depth']} or {found['limits']['files']} files")
+    if notes:
+        lines.append("  (" + "; ".join(notes) + ")")
+    lines.append(f"mode: {found['mode']}")
+    lines += textwrap.wrap(f"why: {found['reason']}", width=100, subsequent_indent="  ", break_on_hyphens=False)
+    if found["candidates"]:
+        lines += textwrap.wrap("candidates: " + ", ".join(found["candidates"]), width=100, subsequent_indent="  ")
+    return "\n".join(lines) + "\n"
+
+
 # --- command -------------------------------------------------------------------------------------
 
 def _read_text(source: str) -> str:
@@ -392,7 +531,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--map", type=Path, metavar="PATH", default=skillset.MAP,
                         help="SKILLS.md, for each agent's skills (default: the orchestration's own)")
     parser.add_argument("--json", action="store_true", help='print {"agents": [...]}')
+    parser.add_argument("--solo", metavar="PATH", help="the same as `route solo PATH`")
     commands = parser.add_subparsers(dest="command")
+    solo = commands.add_parser("solo", allow_abbrev=False,
+                               help="solo fast path or delegate, from the files and folders a task would touch")
+    solo.add_argument("paths", nargs="+", metavar="PATH")
+    solo.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print the answer as JSON")
     setting = commands.add_parser("use-when", help="set (or, with an empty text, take away) an agent's use_when",
                                   allow_abbrev=False)
     setting.add_argument("name", metavar="NAME")
@@ -412,6 +556,17 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--map", type=Path, metavar="PATH", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print the answer as JSON")
     args = parser.parse_args(argv)
+    if args.solo is not None or args.command == "solo":
+        try:
+            found = solo_map(args.paths if args.command == "solo" else [args.solo])
+        except RouteError as exc:
+            if args.json:
+                print(json.dumps({"error": str(exc)}))
+            else:
+                print(f"agentgraph route: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(found) if args.json else solo_text(found), end="\n" if args.json else "")
+        return 0
     try:
         if args.command is None:
             found = table(args.structure, args.map)

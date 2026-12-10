@@ -7,12 +7,17 @@ two values are kept, never the map and never anything else of the preset file, a
 `signals` prints one line when today's fingerprint (the baseline's preset, read from the baseline's own config path)
 differs from the last stored one. It is quiet when nothing was stored (no baseline was ever set, so nothing was
 compared), when the preset cannot be read, or when nothing changed; the next recorded improvement stores today's
-fingerprint and so clears it. Missing or unreadable files mean no fingerprint."""
+fingerprint and so clears it. Missing or unreadable files mean no fingerprint.
+
+`agentgraph model fallback provider/model[#variant] [--exclude X ...] [--available M ...] [--json]` (`main`) prints
+the model's size tier and its same-tier fallbacks, other providers first (agentgraph.fallback). It reads no file."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
 PRESET = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -89,3 +94,61 @@ def signal_lines(report: dict) -> list[str]:
     where = f"preset {new}" if old == new else f"preset {old} to {new}"
     return [f"improvement due: models: the models changed since the prompts were last reviewed ({where}); rules "
             "written for the old models may be dead weight: propose one deletion"]
+
+
+# --- `agentgraph model fallback` -----------------------------------------------------------------------------------
+
+def fallback_report(spec: str, exclude=(), available=None) -> dict:
+    """{"model", "tier", "provider", "variant", "exclude", "fallbacks": [{"model", "provider"}]} for `spec`."""
+    from . import fallback
+    found = fallback.tier_of(spec)
+    chosen = fallback.fallbacks_for(spec, exclude=exclude, available=available)
+    return {"model": spec, "tier": found.tier, "provider": found.provider, "variant": found.variant,
+            "exclude": list(exclude), "fallbacks": [{"model": item, "provider": fallback.provider_of(item)} for item in chosen]}
+
+
+def fallback_text(report: dict) -> str:
+    variant = f", variant {report['variant']}" if report["variant"] else ""
+    if report["tier"] is None:
+        return f"{report['model']}: no known size tier (provider {report['provider']}{variant}); no fallback proposed\n"
+    lines = [f"{report['model']}: tier {report['tier']}, provider {report['provider']}{variant}"]
+    if report["exclude"]:
+        lines.append("excluded: " + ", ".join(report["exclude"]))
+    if not report["fallbacks"]:
+        lines.append("no same-tier fallback is left")
+    else:
+        lines.append("same-tier fallbacks, other providers first:")
+        lines += [f"  {index}. {item['model']} ({item['provider']})" for index, item in enumerate(report["fallbacks"], 1)]
+    return "\n".join(lines) + "\n"
+
+
+def _listed(values) -> list[str]:
+    return [part.strip() for value in values or () for part in value.split(",") if part.strip()]
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`fallback SPEC [--exclude X ...] [--available M ...] [--json]`: 0, or 1 when the model has no known tier, 2 on a
+    usage error."""
+    from . import fallback, osfs
+    osfs.utf8_stdout()
+    parser = argparse.ArgumentParser(prog="agentgraph model", allow_abbrev=False,
+                                     description="same-tier, cross-provider model fallbacks")
+    commands = parser.add_subparsers(dest="command", required=True)
+    fall = commands.add_parser("fallback", allow_abbrev=False, help="a model's tier and its same-tier fallbacks")
+    fall.add_argument("model", metavar="provider/model[#variant]")
+    fall.add_argument("--exclude", action="append", default=[], metavar="X",
+                      help="a provider or model already tried (repeatable, or comma separated)")
+    fall.add_argument("--available", action="append", default=None, metavar="M",
+                      help="propose only these models (repeatable, or comma separated)")
+    fall.add_argument("--json", action="store_true", help="print the answer as JSON")
+    args = parser.parse_args(argv)
+    if not fallback.valid_spec(args.model):
+        print("agentgraph model fallback: give the model as provider/model or provider/model#variant", file=sys.stderr)
+        return 2
+    report = fallback_report(args.model, _listed(args.exclude),
+                             None if args.available is None else _listed(args.available))
+    if args.json:
+        print(json.dumps(report))
+    else:
+        print(fallback_text(report), end="")
+    return 0 if report["tier"] is not None else 1
