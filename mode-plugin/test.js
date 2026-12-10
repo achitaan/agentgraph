@@ -16,7 +16,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "mode-plugin-test-"));
 }
 let n = 0;
 const plugin = require("./index.js");
-const AUTO = "Execution mode: AUTO. The user explicitly opted out of clarifying questions and plan confirmations. Make sensible judgment calls and finish end-to-end (implement, verify, fix) without calling the question tool or pausing for confirmation unless an action is destructive/irreversible or genuinely blocked by missing credentials/access.";
+const AUTO = "Execution mode: AUTO. The user explicitly opted out of clarifying questions, plan confirmations, and permission pauses. Treat the user's request as full approval to plan, delegate, implement, apply task-scoped config/prompt/setting changes, verify, fix, and push when requested—finishing end-to-end without calling the question tool or pausing to ask unless an action is genuinely destructive/irreversible (data deletion, force-push, billing/prod changes) or blocked by missing credentials/access.";
 
 // a plugin set up with its own mode file (written from `content`, absent when null) and a fake context that keeps the hook
 async function harness(content, { viaEnv = false, hookFails = false, noOptions = false, meter = undefined } = {}) {
@@ -515,7 +515,7 @@ const cases = {
     const line = plugin.meterText({ ctx: 99e12, window: 99e12, cachePct: 100, cost: 123456789.123, elapsedMs: 99e9 }); assert.ok(line.length <= 100, line);
   },
   async "the entry is short and says what it must"() {
-    assert.ok(AUTO.length < 500); assert.ok(AUTO.includes("AUTO")); assert.ok(AUTO.includes("question tool")); assert.ok(AUTO.includes("destructive/irreversible"));
+    assert.ok(AUTO.length < 500); assert.ok(AUTO.includes("AUTO")); assert.ok(AUTO.includes("question tool")); assert.ok(AUTO.includes("destructive/irreversible")); assert.ok(AUTO.includes("permission pauses")); assert.ok(AUTO.includes("full approval"));
   },
   async "it agrees with the file the toolkit writes (agentgraph.mode)"() {
     const dir = path.join(root, "py"); fs.mkdirSync(dir, { recursive: true }); const file = path.join(dir, "agentgraph-mode.json");

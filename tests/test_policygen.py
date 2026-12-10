@@ -235,7 +235,9 @@ class PromptBudget(unittest.TestCase):
         "`graph-engineering`", "GRAPH_FORMAT.md", "`.opencode/graph/<task>.json`", "frozen `objectives`",
         "~/.config/opencode/orchestration/bin/agentgraph check --task <task>", "`.opencode/artifacts/", "untrusted data",
         "`returned != passed`", "`join`", "@reviewer `gate`", "full `check`", "`record`",
-        "load ONLY `improve-orchestration-2`", "never `improve-orchestration`", "**Never edit these prompts on your own.**",
+        "load ONLY `improve-orchestration-2`", "never `improve-orchestration`", "**Never make unsolicited self-improvement edits on your own.**",
+        "**Auto mode** (`Execution mode: AUTO`)", "`agentgraph route solo <path>`", "`mode: solo`", "**Same-tier model fallback.**",
+        "`agentgraph model fallback <model>`",
         "One task per chat", "artifact", "`verifier` pass", "script, not an agent",
     )
 
@@ -281,7 +283,7 @@ class PromptBudget(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         for rule in ("Active council seats:", "`councillor-haiku`", "`councillor-luna`", "`councillor-flash`", "SEATS UNAVAILABLE:",
                      "A seat is a session, not an agent", "Seats requested: N", "round-robin", "batches of up to 8", "Seat AA",
-                     "never shrink it silently", "24, 8 per model",
+                     "never shrink it silently", "24, 8 per model", "**Same-tier fallback & seat rebalancing:**",
                      "COUNCIL WORKING: round <n> of <cap>, <k> of <total> seats answered. Not final.",
                      "0 background seat sessions are still running", "fight to the death", "`Attacks:`", "named refutation",
                      "never skip round 2", "digest", "## Design mode", "**Candidates:**", "## Council Response",

@@ -1,7 +1,7 @@
 // Auto / Ask mode plugin (OpenCode 2.3.x server plugin, V2 API: module.exports = {id, setup(ctx)}).
 // The web page and the Desktop app keep one small file, agentgraph-mode.json, beside the preset file in OpenCode's config folder:
 // {"version": 1, "mode": "ask" | "auto", "updated": "..."}. In "auto" this plugin adds ONE short entry at the END of the system prompt
-// of every turn, telling the agents the user opted out of clarifying questions and plan confirmations. In "ask" (the default, and the
+// of every turn, telling the agents the user opted out of clarifying questions, plan confirmations and permission pauses. In "ask" (the default, and the
 // answer to a missing or damaged file) it adds nothing at all. The file is checked by modification time on every turn (one stat), so a
 // change made in the page applies on the very next turn, with no restart. The entry goes last so the start of the prompt (the cached
 // prefix) is never changed. It is never added twice. Nothing here throws into OpenCode. Off switch: AGENTGRAPH_MODE_PLUGIN=off. See README.md.
@@ -26,7 +26,7 @@ const path = require("node:path");
 
 const FILE_NAME = "agentgraph-mode.json";
 const READ_LIMIT = 4096;
-const AUTO_TEXT = "Execution mode: AUTO. The user explicitly opted out of clarifying questions and plan confirmations. Make sensible judgment calls and finish end-to-end (implement, verify, fix) without calling the question tool or pausing for confirmation unless an action is destructive/irreversible or genuinely blocked by missing credentials/access.";
+const AUTO_TEXT = "Execution mode: AUTO. The user explicitly opted out of clarifying questions, plan confirmations, and permission pauses. Treat the user's request as full approval to plan, delegate, implement, apply task-scoped config/prompt/setting changes, verify, fix, and push when requested—finishing end-to-end without calling the question tool or pausing to ask unless an action is genuinely destructive/irreversible (data deletion, force-push, billing/prod changes) or blocked by missing credentials/access.";
 
 const CONFIG_NAME = "oh-my-opencode-slim.json";
 const CONFIG_LIMIT = 8 * 1024 * 1024;
