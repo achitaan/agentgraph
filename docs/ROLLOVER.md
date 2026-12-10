@@ -152,7 +152,7 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 | `ask_at`, `hard_at` | 150000, 600000 (code fallback 115000, 160000) | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
 | `boundary_min` | 35000 | tokens of context from which fresh notes with the subtask-boundary marker (see "Subtask boundary") roll the lane over below `ask_at`; `0` is off, otherwise 20,000 or more. Can be set per family |
 | `families` | `{}` | overrides per model family, e.g. `{"opus": {"ask_at": 140000, "hard_at": 170000}}` (`opus`, `sonnet`, `other`) |
-| `skip_agents` | orchestrator, build, plan, side-chat, council | agent names never touched |
+| `skip_agents` | orchestrator, build, plan, side-chat, council | agent names never touched. The shipped `rollover.json` adds the read-only agents (reviewer, verifier, researcher, oracle, oracle-lite): they cannot write handoff notes, so an ask would only interrupt them |
 | `skip_leads` | `true` | also skip the hubs, council leads and team leads that `agentgraph handoff leads` prints (read once at start) |
 | `only_agents` | `[]` | when not empty, act only on these agents |
 | `chat_agents` | `[]` | agents whose **root chat** is covered too (see "Main chats"); empty means root chats stay untouched. Their child sessions follow the rules above |

@@ -9,7 +9,12 @@
     "build",
     "plan",
     "side-chat",
-    "council"
+    "council",
+    "reviewer",
+    "verifier",
+    "researcher",
+    "oracle",
+    "oracle-lite"
   ],
   "skip_leads": true,
   "only_agents": [],
