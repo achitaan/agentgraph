@@ -325,6 +325,16 @@
 .agentgraph .ag-orbit-ring { fill: none; stroke: var(--ag-edge); stroke-width: 1; vector-effect: non-scaling-stroke; opacity: .38; }
 .agentgraph .ag-orbit-ring[data-side="far"] { opacity: .24; stroke-dasharray: 2 4; }
 .agentgraph .ag-orbit-note { color: var(--ag-muted); font-size: 11px; }
+/* 3D craft v2: the layer over the agents holds only what must pass in front of them: the near halves of rings over the sun or their planet,
+   and the sun's near corona. It takes no pointer. */
+.agentgraph .ag-orbit-front, .agentgraph .ag-orbit-front * { pointer-events: none; }
+.agentgraph .ag-orbit-cross { fill: none; stroke: var(--ag-edge); stroke-width: 1; vector-effect: non-scaling-stroke; opacity: .46; }
+.agentgraph .ag-orbit-cross[data-moon-cross] { stroke: var(--ag-muted); stroke-width: 1.2; stroke-dasharray: 2 3; opacity: .5; }
+.agentgraph .ag-sun-corona { fill: none; stroke: var(--ag-sun-glow); stroke-width: 1; vector-effect: non-scaling-stroke; pointer-events: none; }
+.agentgraph .ag-sun-corona[data-side="far"] { opacity: .16; }
+.agentgraph .ag-sun-corona[data-side="near"] { opacity: .34; }
+.agentgraph .ag-sun-corona[data-working="true"][data-side="far"] { opacity: .26; }
+.agentgraph .ag-sun-corona[data-working="true"][data-side="near"] { opacity: .5; }
 /* A line bent round an agent is a <path>: never filled (it showed as a grey wedge in 2D too, and far more in 3D). */
 .agentgraph path.ag-edge, .agentgraph path.ag-flow { fill: none; }
 .agentgraph[data-ag-view="3d"] .ag-viewport, .agentgraph[data-ag-view="3d"] .ag-agent { cursor: grab; }
@@ -337,6 +347,13 @@
 .agentgraph { --ag-sky-star: var(--ag-muted); --ag-sky-run: var(--ag-work); --ag-sun-glow: var(--ag-work); --ag-sphere-hi: #fff2e6; --ag-sphere-mid: #ffe3cb; --ag-sphere-lo: #f2bc98; --ag-sphere-sh1: #7b4840; --ag-sphere-sh2: #3c2928; --ag-sphere-sh3: #21191b; --ag-rim: var(--ag-muted); }
 .agentgraph[data-ag-scheme="dark"] { --ag-sky-star: var(--ag-ink); --ag-rim: #fff2e6; }
 .agentgraph .ag-sky-star { fill: var(--ag-sky-star); stroke: none; }
+/* The deep field: smaller warm specks that drift at .55 of the near ones. */
+.agentgraph { --ag-sky-deep: #a9724a; --ag-phase-night: #21191b; --ag-phase-lit: #ffd9a8; --ag-spec: #fff2e6; }
+.agentgraph[data-ag-scheme="dark"] { --ag-sky-deep: #ffe3cb; }
+.agentgraph .ag-sky-deep-star { fill: var(--ag-sky-deep); stroke: none; }
+.agentgraph .ag-sky-deep-star[data-size="faint"] { opacity: .28; }
+.agentgraph .ag-sky-deep-star[data-size="dim"] { opacity: .38; }
+.agentgraph .ag-sky-deep-star[data-size="bright"] { opacity: .48; }
 .agentgraph .ag-sky-star[data-size="faint"] { opacity: .16; }
 .agentgraph .ag-sky-star[data-size="dim"] { opacity: .22; }
 .agentgraph .ag-sky-star[data-size="bright"] { opacity: .3; }
@@ -351,7 +368,14 @@
 .agentgraph .ag-sky-stop-sh2 { stop-color: var(--ag-sphere-sh2); }
 .agentgraph .ag-sky-stop-sh3 { stop-color: var(--ag-sphere-sh3); }
 .agentgraph .ag-sky-stop-rim { stop-color: var(--ag-rim); }
-.agentgraph .ag-sun-glow, .agentgraph .ag-sphere, .agentgraph .ag-rim, .agentgraph .ag-atmos { pointer-events: none; }
+.agentgraph .ag-sun-glow, .agentgraph .ag-sphere, .agentgraph .ag-rim, .agentgraph .ag-atmos, .agentgraph .ag-phase, .agentgraph .ag-phase *, .agentgraph .ag-spec { pointer-events: none; }
+/* The phase (3D craft v2): the night side the sun leaves a planet at its real place, a warm line along the sunward limb (strongest when it is
+   in front of the sun), and a small catch-light toward the sun in a pane wide enough for it, never on a quiet planet. */
+.agentgraph .ag-phase-night { fill: var(--ag-phase-night); stroke: none; }
+.agentgraph .ag-phase-lit { fill: none; stroke: var(--ag-phase-lit); stroke-width: 1.3px; stroke-linecap: round; }
+.agentgraph .ag-spec { fill: var(--ag-spec); stroke: none; }
+.agentgraph .ag-agent[data-liveness] .ag-spec { display: none; }
+@container (max-width: 439px) { .agentgraph .ag-spec { display: none !important; } }
 /* 3D depth (the terminal's DEPTH_MIX): an agent's colour mixed toward the muted one, farther more. */
 .agentgraph .ag-depth-mix { fill: var(--ag-bg); stroke: none; pointer-events: none; }
 /* The planet's rim: one thin symmetric line, brighter at work, dimmer idle, faintest when quiet. A busy planet has a calm static

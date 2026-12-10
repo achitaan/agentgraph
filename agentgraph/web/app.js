@@ -2690,9 +2690,11 @@
         // A line moves only while work is travelling along it to an agent that is working.
         const moving = edge.active && edge.kind !== 'escalation' && (edge.kind !== 'feedback' || shownAgents.get(edge.to)?.busy > 0);
         pair.flow.style.display = moving ? '' : 'none';
-        queue.push({ from: edge.from, to: edge.to, offset: edge.from < edge.to ? shift : -shift, gaps: [a.r + from, b.r + to], segment: [coordinates.x1, coordinates.y1, coordinates.x2, coordinates.y2],
-          straight: () => { pair.line = shapeAs(pair.line, 'line'); pair.flow = shapeAs(pair.flow, 'line'); [pair.line, pair.flow].forEach(line => Object.entries(coordinates).forEach(([key, value]) => line.setAttribute(key, value))); edgeLinkShape(pair, 'line', coordinates); },
-          curve: d => { pair.line = shapeAs(pair.line, 'path'); pair.flow = shapeAs(pair.flow, 'path'); [pair.line, pair.flow].forEach(line => line.setAttribute('d', d)); edgeLinkShape(pair, 'path', { d }); } });
+        // 3D craft v2: while 3D shows, a line from the sun to an agent at work arches over the plane (bendLines' arch).
+        const arch = orbit.shown && orbit.k > .01 && edge.active && edge.kind === 'handoff' && edge.from === hubName && !senate;
+        queue.push({ from: edge.from, to: edge.to, arch, offset: edge.from < edge.to ? shift : -shift, gaps: [a.r + from, b.r + to], segment: [coordinates.x1, coordinates.y1, coordinates.x2, coordinates.y2],
+          straight: () => { pair.line = shapeAs(pair.line, 'line'); pair.flow = shapeAs(pair.flow, 'line'); if (pair.flow.style.strokeWidth) pair.flow.style.strokeWidth = ''; [pair.line, pair.flow].forEach(line => Object.entries(coordinates).forEach(([key, value]) => line.setAttribute(key, value))); edgeLinkShape(pair, 'line', coordinates); },
+          curve: (d, packet) => { pair.line = shapeAs(pair.line, 'path'); pair.flow = shapeAs(pair.flow, 'path'); pair.flow.style.strokeWidth = packet ? packet : ''; [pair.line, pair.flow].forEach(line => line.setAttribute('d', d)); edgeLinkShape(pair, 'path', { d }); } });
       });
       lines.forEach((pair, key) => { if (!keys.has(key)) { pair.line.remove(); pair.flow.remove(); pair.link?.group.remove(); lines.delete(key); } });
       bendQueue = queue;
@@ -2763,9 +2765,23 @@
       const sx = a.x + (cx - a.x) / out * entry.gaps[0], sy = a.y + (cy - a.y) / out * entry.gaps[0], ex = b.x + (cx - b.x) / back * entry.gaps[1], ey = b.y + (cy - b.y) / back * entry.gaps[1];
       return { d: 'M ' + sx + ' ' + sy + ' Q ' + cx + ' ' + cy + ' ' + ex + ' ' + ey, points: quadPoints(sx, sy, cx, cy, ex, ey) };
     }
+    // An active line from the sun in 3D: its middle lifted ORBIT_ARCH of a ring radius out of the figure's plane (+z, scaled by the morph so
+    // it is straight in 2D), seen through the camera as a quadratic curve; the packets swell with the agent's depth.
+    function archOf(entry, p, q) {
+      const risen = orbit.view?.risen, a = risen?.points.get(entry.from), b = risen?.points.get(entry.to);
+      if (!a || !b || !orbit.view) return null;
+      const camera3d = orbitCamera(orbitFigure(), orbit.view.turn, orbit.view.elevation), mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+      const low = camera3d(mid), high = camera3d([mid[0], mid[1], mid[2] + ORBIT_ARCH * orbit.k * 2]);
+      const cx = (p.x + q.x) / 2 + (high.x - low.x), cy = (p.y + q.y) / 2 + (high.y - low.y);
+      const out = Math.hypot(cx - p.x, cy - p.y) || 1, back = Math.hypot(cx - q.x, cy - q.y) || 1;
+      const sx = p.x + (cx - p.x) / out * entry.gaps[0], sy = p.y + (cy - p.y) / out * entry.gaps[0], ex = q.x + (cx - q.x) / back * entry.gaps[1], ey = q.y + (cy - q.y) / back * entry.gaps[1];
+      return { d: 'M ' + sx.toFixed(2) + ' ' + sy.toFixed(2) + ' Q ' + cx.toFixed(2) + ' ' + cy.toFixed(2) + ' ' + ex.toFixed(2) + ' ' + ey.toFixed(2), packet: (1.5 * (orbit.depth.get(entry.to)?.s || 1)).toFixed(2) + 'px' };
+    }
     function bendLines(entries) {
       const pairs = new Map();
-      entries.forEach(entry => { if (entry.from === entry.to) { entry.straight(); return; } const key = pairKey(entry.from, entry.to); if (!pairs.has(key)) pairs.set(key, []); pairs.get(key).push(entry); });
+      entries.forEach(entry => {
+        if (entry.arch) { const arched = archOf(entry, positions.get(entry.from), positions.get(entry.to)); if (arched) { entry.curve(arched.d, arched.packet); return; } }
+        if (entry.from === entry.to) { entry.straight(); return; } const key = pairKey(entry.from, entry.to); if (!pairs.has(key)) pairs.set(key, []); pairs.get(key).push(entry); });
       pairs.forEach((list, key) => {
         const [first, second] = key.split('\n'), p = positions.get(first), q = positions.get(second);
         if (!p || !q) { list.forEach(entry => entry.straight()); return; }
@@ -8774,15 +8790,23 @@
     const ORBIT_INCLINATIONS = [.9, -1.05, .7, -.8, 1.15, -.6, 1, -.9], ORBIT_MIX_CAP = .5, ORBIT_DEPTH_MIX = [1, .8333, .625, .4167, .2083, 0].map(share => share * ORBIT_MIX_CAP);
     const ORBIT_LOW = 0, ORBIT_HIGH = Math.PI / 2, ORBIT_TURN_PX = .008, ORBIT_TILT_PX = .006, ORBIT_KEY_TURN = Math.PI / 12, ORBIT_KEY_TILT = Math.PI / 24;
     const ORBIT_KEY = POSITIONS_KEY + ':view';
+    // 3D craft v2: a drag lets go with some speed and the view coasts (damped each frame, never with reduced motion or a fixed angle); an
+    // active line from the sun arches over the plane; the deep stars drift at DEEP_RATE of the near ones.
+    const ORBIT_COAST_DAMP = .88, ORBIT_COAST_STOP = .0004, ORBIT_COAST_MIN = .01, ORBIT_COAST_MAX = .12, ORBIT_COAST_FRESH_MS = 90, ORBIT_ARCH = .24, SKY_DEEP_RATE = .55;
     const ORBIT_LOOK_SAID = '3D is for looking: press D to change things in 2D.';
-    const orbit = { want: '2d', shown: false, k: 0, change: null, turn: 0, moon: 0, elevation: ORBIT_ELEVATION, home: ORBIT_ELEVATION, tuned: null, fast: false, polish: null, base: null, saved: null, from3d: null, figure: null, depth: new Map(), order: '', raf: 0, last: 0, pausedUntil: 0, resume: null, waiting: false, holding: false, grab: null, fixed: false, frames: 0, frameMs: [] };
+    const orbit = { want: '2d', shown: false, k: 0, change: null, turn: 0, moon: 0, elevation: ORBIT_ELEVATION, home: ORBIT_ELEVATION, tuned: null, fast: false, polish: null, base: null, saved: null, from3d: null, figure: null, depth: new Map(), order: '', raf: 0, last: 0, pausedUntil: 0, resume: null, waiting: false, holding: false, grab: null, coast: null, fixed: false, frames: 0, frameMs: [] };
     const orbitLayer = svg('g', { class: 'ag-orbits', 'aria-hidden': 'true' });
     stage.insertBefore(orbitLayer, edgeLayer);
+    // The near halves of the rings where they cross the sun or their planet, and the sun's near corona: over the agents, never taking the pointer.
+    const orbitFrontLayer = svg('g', { class: 'ag-orbit-front', 'aria-hidden': 'true' });
+    orbitFrontLayer.style.pointerEvents = 'none';
+    nodeLayer.after(orbitFrontLayer);
+    const orbitCross = new Map(); // 'g:key' / 'm:moon' -> the path drawn over the sun or the planet
     // An <svg> of its own (not a <g>, which would read as the camera's stage), turned by the one layer inside it.
     const orbitSkyBox = svg('svg', { class: 'ag-sky', 'aria-hidden': 'true', focusable: 'false' }), orbitSky = svg('g', { class: 'ag-sky-turn' });
     orbitSkyBox.append(orbitSky);
     drawing.insertBefore(orbitSkyBox, drawing.firstChild);
-    const sky = { size: '', V: 0, W: 0, H: 0, tx: 0, tile: null, streaks: null, defs: null, runs: null, next: 0, timers: new Set() };
+    const sky = { size: '', V: 0, W: 0, H: 0, tx: 0, tile: null, streaks: null, defs: null, deep: null, deepV: 0, runs: null, next: 0, timers: new Set() };
     // The terminal's hashes: hash32 and unit (a number in [0, 1) from two integers) and nameSeed (FNV-1a of a string).
     function skyHash32(a, b) {
       let x = Math.imul((a | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul((b | 0) + 0x632be5ab, 0xc2b2ae35);
@@ -8833,7 +8857,22 @@
       SKY_FIELD.slice(0, count).forEach(star => sky.tile.append(svg('circle', { class: 'ag-sky-star', 'data-size': star.size, cx: (star.u * V).toFixed(1), cy: (star.v * H).toFixed(1), r: SKY_RADIUS[star.size] })));
       sky.streaks = svg('g', { class: 'ag-sky-streaks' });
       orbitSky.replaceChildren(sky.tile, sky.streaks);
+      skyDeepBuild(V, W, H);
       skyRunStars([]);
+    }
+    // The deep field (3D craft v2): a second, sparser layer of small warm specks behind the first, drifting at SKY_DEEP_RATE of its
+    // shift, so a turn or a tilt moves the near and the far stars by different amounts. Its tile is SKY_DEEP_RATE of the near one's
+    // width (so a full turn moves it exactly one tile, as the near one) and repeated to fill the view.
+    function skyDeepBuild(V, W, H) {
+      sky.deep?.remove();
+      const deepV = V * SKY_DEEP_RATE, copies = Math.ceil(W / deepV) + 1, count = clamp(Math.round(deepV * H * (1 + 2 * SKY_MARGIN) / (SKY_DENSITY * 1.5)), 1, 200), seed = SKY_SEED + 7919;
+      const deep = svg('g', { class: 'ag-sky-deep' });
+      for (let i = 0; i < count; i++) {
+        const u = skyUnit(seed + i, 1), v = -SKY_MARGIN + skyUnit(seed + i, 2) * (1 + 2 * SKY_MARGIN), k = skyHash32(seed + i, 3) % 10, size = k < 6 ? 'faint' : k < 9 ? 'dim' : 'bright';
+        for (let j = -1; j < copies - 1; j++) deep.append(svg('circle', { class: 'ag-sky-deep-star', 'data-size': size, cx: ((u + j) * deepV).toFixed(1), cy: (v * H).toFixed(1), r: size === 'faint' ? .45 : size === 'dim' ? .6 : .8 }));
+      }
+      sky.deep = deep; sky.deepV = deepV;
+      orbitSkyBox.insertBefore(deep, orbitSky);
     }
     // The run stars now; `fresh` (runs just finished, 3D shown) each get a shooting star, their stars shown at its end.
     function skyRunStars(fresh) {
@@ -8889,14 +8928,16 @@
       const lift = clamp(-(orbit.view.elevation - orbitHome()) * front * ORBIT_SKY_RATE, -SKY_MARGIN * H, SKY_MARGIN * H);
       sky.tx = (turn / full * sky.V) % sky.V;
       orbitSky.setAttribute('transform', 'translate(' + sky.tx.toFixed(2) + ' ' + lift.toFixed(2) + ')');
+      sky.deep?.setAttribute('transform', 'translate(' + (sky.tx * SKY_DEEP_RATE).toFixed(2) + ' ' + (lift * SKY_DEEP_RATE).toFixed(2) + ')');
       orbitSkyBox.style.opacity = orbit.k < .999 ? orbit.k.toFixed(3) : '';
     }
     // Back in 2D nothing of the sky is left: the stars, the streaks under way, the glow and the shading.
     function skyClear() {
       sky.timers.forEach(id => { clearTimeout(id); timers.delete(id); }); sky.timers.clear();
       orbitSky.replaceChildren(); orbitSky.removeAttribute('transform'); orbitSkyBox.style.opacity = '';
-      sky.defs?.remove(); Object.assign(sky, { size: '', tile: null, streaks: null, defs: null, next: 0, tx: 0 });
-      nodeLayer.querySelectorAll('.ag-sun-glow, .ag-sphere, .ag-depth-mix, .ag-rim, .ag-atmos').forEach(item => item.remove());
+      sky.defs?.remove(); sky.deep?.remove(); Object.assign(sky, { size: '', tile: null, streaks: null, defs: null, deep: null, deepV: 0, next: 0, tx: 0 });
+      nodeLayer.querySelectorAll('.ag-sun-glow, .ag-sphere, .ag-phase, .ag-spec, .ag-sun-corona, .ag-depth-mix, .ag-rim, .ag-atmos').forEach(item => item.remove());
+      orbitFrontLayer.replaceChildren(); orbitFrontLayer.style.opacity = ''; orbitCross.clear();
       flareLayer.querySelectorAll('.ag-flare-glow').forEach(item => { item.style.opacity = ''; });
     }
     // Each snapshot (render's hook): the finished runs per path; the ones new since the last snapshot of this source
@@ -8912,7 +8953,7 @@
     // The sun's glow and the planets' light (orbitNode's part, 3D only). A planet's layers, in paint order: the core, the depth's
     // muted mix, the light and shade (paler as the mix grows, so a far planet dims but keeps its form), the symmetric rim,
     // then its symbols; a busy planet has a calm atmosphere behind the core. Each is made once and only moved when out of place.
-    function orbitLight(node, name, mix = 0) {
+    function orbitLight(node, name, mix = 0, depth = null) {
       const core = node.querySelector(':scope > .ag-core');
       if (!core) return;
       const fade = orbit.k < .999 ? orbit.k.toFixed(3) : '', r = Number(core.getAttribute('r')) || 0;
@@ -8920,6 +8961,7 @@
         let glow = node.querySelector(':scope > .ag-sun-glow');
         if (!glow) { glow = svg('circle', { class: 'ag-sun-glow', fill: 'url(#' + uid + '-sun)' }); node.insertBefore(glow, node.firstChild); }
         glow.setAttribute('r', (r * 2.4).toFixed(1)); glow.style.opacity = fade;
+        orbitCorona(node, r, fade);
         // The flare's own glow gives way to the 3D sun's with the morph (its spikes stay).
         const flareGlow = flareLayer.querySelector('.ag-flare-glow');
         if (flareGlow) flareGlow.style.opacity = (1 - orbit.k).toFixed(3);
@@ -8931,15 +8973,60 @@
       if (!rim) rim = svg('circle', { class: 'ag-rim', fill: 'none', stroke: 'url(#' + uid + '-rim)', 'stroke-width': .8 });
       let air = node.querySelector(':scope > .ag-atmos');
       if (!air) air = svg('circle', { class: 'ag-atmos', fill: 'url(#' + uid + '-air)' });
+      // The phase (3D craft v2): the night side as the sun would leave it for the planet's real place, and a warm line along its
+      // sunward limb; between the light and shade and the rim. The catch-light is over the rim, under the symbols.
+      let phase = node.querySelector(':scope > .ag-phase'), spec = node.querySelector(':scope > .ag-spec');
+      if (!phase) { phase = svg('g', { class: 'ag-phase' }); phase.append(svg('path', { class: 'ag-phase-night' }), svg('path', { class: 'ag-phase-lit' })); }
+      if (!spec) spec = svg('circle', { class: 'ag-spec' });
       const mixer = node.querySelector(':scope > .ag-depth-mix') || core;
       if (mixer.nextElementSibling !== shade) mixer.after(shade);
-      if (shade.nextElementSibling !== rim) shade.after(rim);
+      if (shade.nextElementSibling !== phase) shade.after(phase);
+      if (phase.nextElementSibling !== rim) phase.after(rim);
+      if (rim.nextElementSibling !== spec) rim.after(spec);
       if (core.previousElementSibling !== air) core.before(air);
       const p = positions.get(name), sun = positions.get(hubName);
-      const toward = p && sun && (Math.abs(sun.x - p.x) > .01 || Math.abs(sun.y - p.y) > .01) ? Math.atan2(sun.y - p.y, sun.x - p.x) * 180 / Math.PI + 135 : 0;
-      shade.setAttribute('r', r); shade.setAttribute('transform', 'rotate(' + toward.toFixed(1) + ')'); shade.style.opacity = (orbit.k * (1 - clamp(mix, 0, 1))).toFixed(3);
+      const away = p && sun && (Math.abs(sun.x - p.x) > .01 || Math.abs(sun.y - p.y) > .01), heading = away ? Math.atan2(sun.y - p.y, sun.x - p.x) : 0;
+      const toward = heading * 180 / Math.PI + 135, fresh = 1 - clamp(mix, 0, 1);
+      shade.setAttribute('r', r); shade.setAttribute('transform', 'rotate(' + toward.toFixed(1) + ')'); shade.style.opacity = (orbit.k * fresh).toFixed(3);
       rim.setAttribute('r', Math.max(0, r - .5).toFixed(2)); rim.style.strokeOpacity = fade;
       air.setAttribute('r', (r * 1.4).toFixed(2)); air.style.opacity = (orbit.k * .22).toFixed(3);
+      orbitPhase(phase, spec, p, sun, heading, r, depth?.z ?? 0, fresh);
+    }
+    // One planet's phase from where it really is: its depth `z` (+1 nearest) against the sun's (0) gives how much of the sun's way is
+    // toward the viewer. A planet in front of the sun (z over .25) is backlit: mostly night with a warm crescent along the sunward limb;
+    // across from the sun (|z| .25 or less) it is half lit; behind it (z under -.25) it is nearly all day, with a thin night edge.
+    function orbitPhase(phase, spec, p, sun, heading, r, z, fresh) {
+      const night = phase.firstChild, lit = phase.lastChild, k = orbit.k, R = orbit.figure?.radius || 1;
+      const sx = p && sun ? sun.x - p.x : 0, sy = p && sun ? sun.y - p.y : 0, sz = -z * R * k, length = Math.hypot(sx, sy, sz) || 1, c = sz / length;
+      const tier = z > .25 ? 'back' : z < -.25 ? 'day' : 'half', f = (1 - c) / 2;
+      phase.dataset.phase = tier;
+      const rx = Math.max(.01, r * Math.abs(c)).toFixed(2), rr = r.toFixed(2), deg = (heading * 180 / Math.PI).toFixed(1);
+      phase.setAttribute('transform', 'rotate(' + deg + ')');
+      night.setAttribute('d', 'M0 -' + rr + 'A' + rr + ' ' + rr + ' 0 0 0 0 ' + rr + 'A' + rx + ' ' + rr + ' 0 0 ' + (c > 0 ? 1 : 0) + ' 0 -' + rr + 'Z');
+      night.style.opacity = (k * fresh * (.14 + .46 * f)).toFixed(3);
+      const edge = Math.max(0, r - .6).toFixed(2);
+      lit.setAttribute('d', 'M0 -' + edge + 'A' + edge + ' ' + edge + ' 0 0 1 0 ' + edge);
+      lit.style.opacity = (k * fresh * clamp(-c * 1.5, 0, .9)).toFixed(3);
+      // The catch-light: toward the sun, farther out the nearer the planet is, brighter the more of its day side faces us.
+      const reach = r * (.2 + .14 * (1 - z)), ax = Math.cos(heading) * reach, ay = Math.sin(heading) * reach;
+      spec.setAttribute('cx', ax.toFixed(2)); spec.setAttribute('cy', ay.toFixed(2)); spec.setAttribute('r', Math.max(1.1, r * .12).toFixed(2));
+      spec.style.opacity = (k * fresh * (.12 + .5 * clamp((c + 1) / 2, 0, 1))).toFixed(3);
+    }
+    // The sun's equatorial corona (3D craft v2): two thin rings round it in the figure's plane, seen at the camera's tilt as ellipses; the
+    // far half is in the sun's node (under its disc), the near half in the layer over the agents (over its disc).
+    function orbitCorona(node, r, fade) {
+      const hub = positions.get(hubName), d = orbit.depth.get(hubName);
+      if (!hub || !d) return;
+      const tilt = Math.sin(Math.PI / 2 + (orbit.view.elevation - Math.PI / 2) * orbit.k), ring = (cx, cy, s, flip) => [1.35, 1.85].map(m => {
+        const rx = r * m * s, ry = rx * tilt;
+        return 'M' + (cx - rx).toFixed(2) + ' ' + cy.toFixed(2) + 'A' + rx.toFixed(2) + ' ' + ry.toFixed(2) + ' 0 0 ' + flip + ' ' + (cx + rx).toFixed(2) + ' ' + cy.toFixed(2);
+      }).join('');
+      let far = node.querySelector(':scope > .ag-sun-corona'), near = orbitFrontLayer.querySelector(':scope > .ag-sun-corona');
+      if (!far) { far = svg('path', { class: 'ag-sun-corona', 'data-side': 'far' }); node.querySelector(':scope > .ag-sun-glow').after(far); }
+      if (!near) { near = svg('path', { class: 'ag-sun-corona', 'data-side': 'near' }); orbitFrontLayer.prepend(near); }
+      far.setAttribute('d', ring(0, 0, 1, 1)); far.style.opacity = fade;
+      near.setAttribute('d', ring(hub.x, hub.y, d.s, 0)); near.style.opacity = ''; // (the layer fades with the morph)
+      far.dataset.working = near.dataset.working = String(node.dataset.busy !== undefined && node.dataset.busy !== '0');
     }
     const orbitButton = el('button', 'ag-control ag-orbit-toggle');
     orbitButton.type = 'button'; orbitButton.setAttribute('aria-label', '3D view'); orbitButton.title = '3D view (D)';
@@ -9421,7 +9508,7 @@
         mix = node.dataset.busy && node.dataset.busy !== '0' ? 0 : d.mix;
         mixer.setAttribute('r', core.getAttribute('r')); mixer.style.opacity = mix.toFixed(3);
       }
-      orbitLight(node, name, mix);
+      orbitLight(node, name, mix, d);
       return d.s > 1.0005 ? ' scale(' + d.s.toFixed(4) + ')' : '';
     }
     // A moon's disc and what scales with it (its ring, halo, inner dot, count and alert marks) at the radius it has now
@@ -9457,23 +9544,44 @@
     // The rings: each a thin line, its far half fainter; they rise with the morph and fade in and out with it.
     function orbitRings(project) {
       const figure = orbit.view.risen, shown = new Set();
-      orbitLayer.style.opacity = orbit.k < .999 ? orbit.k.toFixed(3) : '';
+      orbitLayer.style.opacity = orbitFrontLayer.style.opacity = orbit.k < .999 ? orbit.k.toFixed(3) : '';
+      const sun = positions.get(hubName), sunScale = orbit.depth.get(hubName)?.s || 1, sunR = sun ? (Number(sun.r) || 0) * sunScale : 0;
       figure.rings.forEach(ring => {
         shown.add(ring.key);
         let view = [...orbitLayer.children].filter(item => item.dataset.group === ring.key);
         if (view.length !== 2) { view.forEach(item => item.remove()); view = ['near', 'far'].map(side => svg('path', { class: 'ag-orbit-ring', 'data-group': ring.key, 'data-side': side })); orbitLayer.append(...view); }
         const parts = { near: '', far: '' }, steps = 96;
-        let last = null;
+        // The part of the near half over the sun's disc (clear of any other disc) is drawn again over the agents.
+        let last = null, cross = '', pen = false;
         for (let i = 0; i <= steps; i++) {
           const q = project(ring.at(i / steps * 2 * Math.PI)), side = q.depth >= 0 ? 'near' : 'far', xy = q.x.toFixed(1) + ' ' + q.y.toFixed(1);
           if (last && last.side === side) parts[side] += ' L ' + xy;
           else { if (last) parts[last.side] += ' L ' + xy; parts[side] += ' M ' + (last ? last.xy : xy) + (last ? ' L ' + xy : ''); }
           last = { side, xy };
+          if (sunR && side === 'near' && Math.hypot(q.x - sun.x, q.y - sun.y) < sunR && !orbitCovered(q.x, q.y, hubName)) { cross += (pen ? ' L ' : ' M ') + xy; pen = true; } else pen = false;
         }
         view[0].setAttribute('d', parts.near.trim()); view[1].setAttribute('d', parts.far.trim());
+        orbitCrossView('g:' + ring.key, 'ag-orbit-cross', { 'data-group': ring.key }).setAttribute('d', cross.trim());
       });
       [...orbitLayer.children].forEach(item => { if (item.classList.contains('ag-orbit-ring') && !shown.has(item.dataset.group)) item.remove(); });
+      orbitCrossPrune('g:', new Set([...shown].map(key => 'g:' + key)));
       orbitMoonRings();
+    }
+    // The path over the agents for one ring (made once, its `d` set each frame; '' draws nothing).
+    function orbitCrossView(key, name, attrs) {
+      let view = orbitCross.get(key);
+      if (!view) { view = svg('path', { class: name, ...attrs }); orbitFrontLayer.append(view); orbitCross.set(key, view); }
+      return view;
+    }
+    function orbitCrossPrune(prefix, keep) { orbitCross.forEach((view, key) => { if (key.startsWith(prefix) && !keep.has(key)) { view.remove(); orbitCross.delete(key); } }); }
+    // Whether another agent's disc (not `skip`, nor a moon of it) covers this point, so a ring drawn over the sun or a planet leaves it alone.
+    function orbitCovered(x, y, skip) {
+      for (const [name, p] of positions) {
+        if (name === skip || !nodes.has(name)) continue;
+        const d = orbit.depth.get(name); if (!d) continue;
+        if (Math.hypot(x - p.x, y - p.y) < (Number(p.r) || 0) * d.s + 2) return true;
+      }
+      return false;
     }
     // The moons' orbits (n119, n118 ruling 4): one thin line for each moon round its planet, in the moon's own plane and at its
     // own radius, its far half (behind the planet) fainter, from its circle seen from straight above round the planet's 2D
@@ -9489,7 +9597,9 @@
           if (view.length !== 2) { view.forEach(item => item.remove()); view = ['near', 'far'].map(side => svg('path', { class: 'ag-moon-ring', 'data-moons': lead, 'data-moon': orb.name, 'data-side': side })); orbitLayer.append(...view); }
           // Round the planet's 3D place at its size there, as its moons are (orbitProject).
           const size = 1 + .3 * (q.depth + 1) / 2, R = ring.radius * orb.grow, parts = { near: '', far: '' }, steps = 72;
-          let last = null;
+          // The near half where it crosses its planet's disc (never over a moon of it) is drawn again over the agents.
+          const host = positions.get(lead), hostR = host ? (Number(host.r) || 0) * (orbit.depth.get(lead)?.s || 1) : 0, moons = ring.names.map(moon => { const m = positions.get(moon), md = orbit.depth.get(moon); return m && md ? { x: m.x, y: m.y, r: (Number(m.r) || 0) * md.s + 3 } : null; }).filter(Boolean);
+          let last = null, cross = '', pen = false;
           for (let i = 0; i <= steps; i++) {
             const a = i / steps * 2 * Math.PI, v = orbitMoonDir(orb, a), o = orbitAim(v, orbit.view.turn, orbit.view.elevation);
             const flatX = b.x + R * Math.cos(a), flatY = b.y - R * Math.sin(a), x = flatX + (q.x + o.x * R * size - flatX) * e, y = flatY + (q.y - o.up * R * size - flatY) * e;
@@ -9497,12 +9607,15 @@
             if (last && last.side === side) parts[side] += ' L ' + xy;
             else { if (last) parts[last.side] += ' L ' + xy; parts[side] += ' M ' + (last ? last.xy : xy) + (last ? ' L ' + xy : ''); }
             last = { side, xy };
+            if (hostR && side === 'near' && Math.hypot(x - host.x, y - host.y) < hostR && !moons.some(m => Math.hypot(x - m.x, y - m.y) < m.r)) { cross += (pen ? ' L ' : ' M ') + xy; pen = true; } else pen = false;
           }
           view[0].setAttribute('d', parts.near.trim()); view[1].setAttribute('d', parts.far.trim());
+          orbitCrossView('m:' + orb.name, 'ag-orbit-cross', { 'data-moon-host': lead, 'data-moon-cross': orb.name }).setAttribute('d', cross.trim());
           view.forEach(item => { item.dataset.radius = R.toFixed(2); item.dataset.rest = (ring.rest * orb.grow).toFixed(2); });
         });
       });
       [...orbitLayer.children].forEach(item => { if (item.classList.contains('ag-moon-ring') && !shown.has(item.dataset.moon)) item.remove(); });
+      orbitCrossPrune('m:', new Set([...shown].map(key => 'm:' + key)));
     }
     function orbitDraw() {
       const started = performance.now();
@@ -9542,6 +9655,15 @@
       // The moons go round their planets on the same clock as the system turns (one lap in MOON_LAP_MS), and stand
       // still whenever it does (reduced motion, a hidden page, a hand on the view).
       if (orbitSpins()) { orbit.turn += dt * 2 * Math.PI / ORBIT_TURN_MS; if (orbit.figure?.moons.size) orbit.moon = (orbit.moon + dt * 2 * Math.PI / MOON_LAP_MS) % (2 * Math.PI); again = true; }
+      // A coast after a drag (the hand's speed, damped); it holds the self-turn off as the hand did.
+      if (orbit.coast) {
+        const c = orbit.coast, e = orbit.elevation + c.vElev * dt / 16;
+        orbit.turn += c.vTurn * dt / 16; orbit.elevation = clamp(e, ORBIT_LOW, ORBIT_HIGH);
+        if (e !== orbit.elevation) c.vElev = 0;
+        const damp = Math.pow(ORBIT_COAST_DAMP, dt / 16); c.vTurn *= damp; c.vElev *= damp;
+        orbit.pausedUntil = performance.now() + ORBIT_RESUME_MS;
+        if (Math.abs(c.vTurn) < ORBIT_COAST_STOP && Math.abs(c.vElev) < ORBIT_COAST_STOP) orbit.coast = null; else again = true;
+      }
       // A frame only when the camera or the data changed (orbit.dirty: new places from 2D layout code, or entering).
       const angle = orbit.k + ' ' + orbit.turn + ' ' + orbit.elevation + ' ' + orbit.moon;
       if (orbit.dirty || angle !== orbit.drawn) { orbit.dirty = false; orbit.drawn = angle; orbitDraw(); }
@@ -9552,7 +9674,7 @@
       if (!orbit.shown) return;
       if (orbit.raf) { cancelAnimationFrame(orbit.raf); orbit.raf = 0; }
       positions.forEach((p, name) => { const b = orbit.base.get(name); if (b) { p.x = b.x; p.y = b.y; p.r = b.r; } });
-      orbit.shown = false; orbit.k = 0; orbit.change = null; orbit.grab = null; orbit.depth.clear(); orbit.last = 0;
+      orbit.shown = false; orbit.k = 0; orbit.change = null; orbit.grab = null; orbit.coast = null; orbit.depth.clear(); orbit.last = 0;
       labelState.clear(); // the names are placed afresh in 2D, so the 2D view does not depend on where they were in 3D
       if (trail.length && orbit.want === '2d') announce(); // not for 2D's moment inside 3D (a team change)
       const saved = orbit.saved, view = viewport.getBoundingClientRect(), settle = orbit.settle; orbit.settle = null;
@@ -9639,6 +9761,7 @@
     }
     function orbitLeave(animate) {
       orbit.want = '2d'; orbitStore('2d'); orbitMark();
+      orbit.coast = null;
       if (!orbit.shown) return;
       orbit.grab = null;
       if (animate && !reducedMotion() && orbit.k > 0) {
@@ -9669,7 +9792,7 @@
       orbit.resume = later(() => { orbit.resume = null; orbitRequest(); }, ORBIT_RESUME_MS + 20);
       orbitRequest();
     }
-    function orbitReset() { orbit.turn = 0; orbit.home = orbit.elevation = orbitHome(); orbitTurned(); }
+    function orbitReset() { orbit.coast = null; orbit.turn = 0; orbit.home = orbit.elevation = orbitHome(); orbitTurned(); }
     // moveNode's guard: an agent is moved in 2D only.
     function orbitRefuseMove() { if (!orbit.shown) return false; orbitSay(ORBIT_LOOK_SAID); return true; }
     // 3D is for looking, and so is either morph: anything but the flat 2D view (a click there still picks).
@@ -9699,7 +9822,7 @@
       if ((event.key === 'r' || event.key === 'R') && !event.shiftKey && orbitPlainKey(event)) { event.preventDefault(); event.stopImmediatePropagation(); orbitReset(); return; }
       if (event.target === viewport && arrow && !event.shiftKey && orbitPlainKey(event)) {
         event.preventDefault(); event.stopImmediatePropagation();
-        orbit.turn += arrow[0] * ORBIT_KEY_TURN; orbit.elevation = clamp(orbit.elevation + arrow[1] * ORBIT_KEY_TILT, ORBIT_LOW, ORBIT_HIGH);
+        orbit.coast = null; orbit.turn += arrow[0] * ORBIT_KEY_TURN; orbit.elevation = clamp(orbit.elevation + arrow[1] * ORBIT_KEY_TILT, ORBIT_LOW, ORBIT_HIGH);
         orbitTurned();
       }
     }, true);
@@ -9717,15 +9840,21 @@
       if (!held) return;
       if (!orbit.grab || orbit.grab.id !== id) {
         if (Math.hypot(event.clientX - held.startX, event.clientY - held.startY) <= MOVE_PX) return;
-        orbit.grab = { id, x: held.startX, y: held.startY, turn: orbit.turn, elevation: orbit.elevation };
+        orbit.grab = { id, x: held.startX, y: held.startY, turn: orbit.turn, elevation: orbit.elevation, at: performance.now(), vTurn: 0, vElev: 0, moved: 0 };
         if (held === press) { cancelPress(); drag = { id, route: '', member: '', startX: held.startX, startY: held.startY, x: camera.x, y: camera.y, moved: true }; }
         else drag.moved = true;
         clearHold(); suppressClick = true; lastClick = null; viewport.dataset.dragging = 'true';
       }
       event.stopImmediatePropagation();
       pointers.set(id, { x: event.clientX, y: event.clientY });
-      orbit.turn = orbit.grab.turn - (event.clientX - orbit.grab.x) * ORBIT_TURN_PX;
-      orbit.elevation = clamp(orbit.grab.elevation + (event.clientY - orbit.grab.y) * ORBIT_TILT_PX, ORBIT_LOW, ORBIT_HIGH);
+      orbitCoastStop();
+      const before = { turn: orbit.turn, elevation: orbit.elevation }, now = performance.now(), grab = orbit.grab;
+      orbit.turn = grab.turn - (event.clientX - grab.x) * ORBIT_TURN_PX;
+      orbit.elevation = clamp(grab.elevation + (event.clientY - grab.y) * ORBIT_TILT_PX, ORBIT_LOW, ORBIT_HIGH);
+      // The speed of the hand (radians a 16 ms frame), smoothed over the last few moves; what the view coasts on when let go.
+      const span = Math.max(now - grab.at, 4);
+      grab.vTurn = grab.vTurn * .4 + (orbit.turn - before.turn) / span * 16 * .6; grab.vElev = grab.vElev * .4 + (orbit.elevation - before.elevation) / span * 16 * .6;
+      grab.at = now;
       orbitTurned();
     }, true);
     // A click in 3D picks: on an agent it picks that one (a lone armed agent, as a first click in 2D; again lets it go),
@@ -9781,7 +9910,19 @@
       if (event.key === 'Enter' || (event.target.matches('select') && /^(Arrow|Home|End|Page| )/.test(event.key)) || (event.altKey && event.key.startsWith('Arrow'))) orbitRefuse(event);
     }, true);
     // After any press (a click as well as a turn) the self-turn goes on: it stopped while the pointer was down.
-    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(name => listen(viewport, name, event => { if (orbit.grab?.id === event.pointerId) { orbit.grab = null; orbitTurned(); } else orbitRequest(); }, true));
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(name => listen(viewport, name, event => { if (orbit.grab?.id === event.pointerId) { const grab = orbit.grab; orbit.grab = null; orbitTurned(); if (name === 'pointerup') orbitCoastStart(grab); } else orbitRequest(); }, true));
+    // Rotational inertia (3D craft v2): a drag let go at speed goes on turning and tilting, slower each frame (ORBIT_COAST_DAMP a 16 ms frame),
+    // until it is under ORBIT_COAST_STOP. Never with reduced motion or a fixed angle, nor after a slow drag or a hand that rested before letting go;
+    // any new press, the keys, a reset, leaving 3D and closing the view stop it.
+    function orbitCoastStart(grab) {
+      orbit.coast = null;
+      if (orbit.fixed || reducedMotion() || !orbit.shown || performance.now() - grab.at > ORBIT_COAST_FRESH_MS) return;
+      const vTurn = clamp(grab.vTurn, -ORBIT_COAST_MAX, ORBIT_COAST_MAX), vElev = clamp(grab.vElev, -ORBIT_COAST_MAX, ORBIT_COAST_MAX);
+      if (Math.hypot(vTurn, vElev) < ORBIT_COAST_MIN) return;
+      orbit.coast = { vTurn, vElev }; orbit.last = 0; orbitRequest();
+    }
+    function orbitCoastStop() { orbit.coast = null; }
+    listen(viewport, 'pointerdown', orbitCoastStop, true);
     // A double-click on empty space resets the angle in 3D (in 2D it puts the agents back in their places).
     listen(viewport, 'dblclick', event => {
       // On an agent a double-click would make its loop on itself: refused in 3D.
@@ -9790,7 +9931,7 @@
       event.preventDefault(); event.stopImmediatePropagation(); orbitReset();
     }, true);
     listen(document, 'visibilitychange', () => { if (!document.hidden) { orbit.last = 0; orbitRequest(); } });
-    cleanups.push(() => { if (orbit.raf) cancelAnimationFrame(orbit.raf); orbit.raf = 0; });
+    cleanups.push(() => { if (orbit.raf) cancelAnimationFrame(orbit.raf); orbit.raf = 0; orbit.coast = null; });
     // The look-only option (index.html: ?view=3d&turn=DEG&tilt=DEG): 3D held at an angle, nothing turning, nothing stored.
     if (root.dataset.look === '3d') {
       const deg = Number(root.dataset.lookTurn), tilt = Number(root.dataset.lookTilt);

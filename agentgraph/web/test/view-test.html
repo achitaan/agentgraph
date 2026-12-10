@@ -13637,6 +13637,174 @@
         assert(p95 > 0 && p95 <= 16.7 && mean > 0 && mean <= p95 + 1e-6, 'frame times: mean ' + mean + ' ms, p95 ' + p95 + ' ms');
       });
     });
+    // ==== 3D craft v2: phase, front and back rings, arched lines, a deep field, inertia ====
+    const cvFrame = () => new Promise(resolve => requestAnimationFrame(() => resolve()));
+    const cvTurnOf = root => Number(root.dataset.agTurn), cvTiltOf = root => Number(root.dataset.agElevation);
+    const cvTurnTo = async (root, want) => { for (let i = 0; i < 24 && !want(); i++) { press(viewportOf(root), 'ArrowLeft'); await cvFrame(); await cvFrame(); } return want(); };
+    const cvPhaseOf = (root, tier) => tcPlanets(root).filter(node => node.querySelector(':scope > .ag-phase')?.dataset.phase === tier);
+    await test('3d craft v2 1: a planet\'s phase follows its real depth: in front of the sun (backlit) mostly night with a warm sunward line, across from it half lit, behind it nearly all day; the layers stay core, mixer, light and shade, phase, rim, catch-light, symbols; the catch-light only from 440 px; all of it gone in 2D', async () => {
+      for (const width of [300, 360, 440, 900]) await tcMount(width, 'dark', async root => {
+        assert(await cvTurnTo(root, () => cvPhaseOf(root, 'back').length && cvPhaseOf(root, 'day').length), width + ': no angle shows a backlit and a day-lit planet');
+        const planets = tcPlanets(root);
+        planets.forEach(node => {
+          const order = tcOrder(node), at = name => order.findIndex(item => item.split(' ').includes(name));
+          assert(at('ag-sphere') < at('ag-phase') && at('ag-phase') < at('ag-rim') && at('ag-rim') < at('ag-spec'), node.dataset.agent + ': the phase is out of order: ' + order.join(' > '));
+          ['ag-model-mark', 'ag-zone-mark'].forEach(mark => { if (at(mark) >= 0) assert(at('ag-spec') < at(mark), node.dataset.agent + ': the catch-light is over the ' + mark); });
+          const phase = node.querySelector(':scope > .ag-phase'), spec = node.querySelector(':scope > .ag-spec');
+          assert(phase.querySelectorAll('path').length === 2 && getComputedStyle(phase.firstChild).pointerEvents === 'none' && getComputedStyle(spec).pointerEvents === 'none', node.dataset.agent + ': the phase takes the pointer');
+          assert(!chatGreen(getComputedStyle(phase.firstChild).fill) && !chatGreen(getComputedStyle(phase.lastChild).stroke) && !chatGreen(getComputedStyle(spec).fill), 'a green phase');
+        });
+        const calm = tier => cvPhaseOf(root, tier).filter(node => node.dataset.busy === '0' && !node.dataset.liveness);
+        const night = node => Number(node.querySelector(':scope > .ag-phase > .ag-phase-night').style.opacity), line = node => Number(node.querySelector(':scope > .ag-phase > .ag-phase-lit').style.opacity);
+        const back = calm('back'), day = calm('day');
+        if (back.length && day.length) {
+          // (the dark night's fade by depth is the same sum for both, so compare the share of the mix)
+          const share = node => night(node) / (1 - Number(node.querySelector(':scope > .ag-depth-mix').style.opacity));
+          assert(Math.min(...back.map(share)) > Math.max(...day.map(share)) + .05, width + ': the backlit night (' + back.map(share).map(v => v.toFixed(2)) + ') is not deeper than the day side\'s (' + day.map(share).map(v => v.toFixed(2)) + ')');
+          assert(Math.max(...day.map(line)) === 0 && Math.min(...back.map(line)) > .1, width + ': the warm sunward line is not for the backlit alone');
+        }
+        const half = calm('half'); half.forEach(node => assert(night(node) > 0, 'a half lit planet has no night'));
+        const shown = item => getComputedStyle(item).display !== 'none', busy = nodeOf(root, 'impl-openai').querySelector(':scope > .ag-spec');
+        assert(shown(busy) === (width >= 440), width + ': the catch-light ' + (shown(busy) ? 'shows' : 'is hidden') + ' at this width');
+        if (width >= 440) {
+          const core = nodeOf(root, 'impl-openai').querySelector(':scope > .ag-core'), r = Number(core.getAttribute('r'));
+          assert(Math.hypot(Number(busy.getAttribute('cx')), Number(busy.getAttribute('cy'))) < r * .6 && Number(busy.getAttribute('r')) < r * .3, 'the catch-light is not small and inside the planet');
+        }
+        assert(!root.querySelector('filter, mask') && [...root.querySelectorAll('.ag-phase *, .ag-spec')].every(item => getComputedStyle(item).filter === 'none'), 'a filter is used for the phase');
+        const sun = nodeOf(root, 'orchestrator'); assert(!sun.querySelector(':scope > .ag-phase, :scope > .ag-spec'), 'the sun has a phase');
+        press(viewportOf(root), 'd'); assert(await tcUntil(() => root.dataset.agView === '2d' && root.dataset.agBlend === '0'), 'no 2D'); await settled();
+        assert(!root.querySelector('.ag-phase, .ag-spec, .ag-sun-corona, .ag-sky-deep, .ag-orbit-cross') && !root.querySelector('.ag-orbit-front').children.length, width + ': something of the 3D craft is left in 2D');
+      });
+    });
+
+    await test('3d craft v2 2: rings and sun have two sides in depth: the far halves (.24, dashed) stay behind the planets, the near halves (.38) stay where they were, and where a near half crosses the sun or its planet it is drawn again over them in a layer of its own (over the agents, under the sun\'s name, taking no pointer); the sun has two thin equatorial rings, half behind its disc and half over it, flatter as the camera drops; nothing left in 2D', async () => {
+      for (const scheme of ['light', 'dark']) await tcMount(900, scheme, async root => {
+        const front = root.querySelector('.ag-orbit-front'), nodes = root.querySelector('.ag-nodes'), chips = root.querySelector('.ag-chips');
+        assert(front && front.parentNode === nodes.parentNode && (nodes.compareDocumentPosition(front) & Node.DOCUMENT_POSITION_FOLLOWING) && (front.compareDocumentPosition(chips) & Node.DOCUMENT_POSITION_FOLLOWING), 'the front layer is not over the agents and under the chips');
+        assert(getComputedStyle(front).pointerEvents === 'none' && front.getAttribute('aria-hidden') === 'true' && [...front.querySelectorAll('*')].every(item => getComputedStyle(item).pointerEvents === 'none'), 'the front layer takes the pointer');
+        const rings = [...root.querySelectorAll('.ag-orbits .ag-orbit-ring')], near = rings.find(ring => ring.dataset.side === 'near'), far = rings.find(ring => ring.dataset.side === 'far');
+        assert(rings.length >= 10 && rings.every(ring => ring.closest('.ag-orbits')) && Number(getComputedStyle(near).opacity) === .38 && Math.abs(Number(getComputedStyle(far).opacity) - .24) < .006 && getComputedStyle(far).strokeDasharray !== 'none', 'the rings are not as they were');
+        const hub = nodeOf(root, 'orchestrator'), farCorona = hub.querySelector(':scope > .ag-sun-corona'), nearCorona = front.querySelector(':scope > .ag-sun-corona'), core = hub.querySelector(':scope > .ag-core');
+        assert(farCorona && nearCorona && farCorona.dataset.side === 'far' && nearCorona.dataset.side === 'near' && (farCorona.compareDocumentPosition(core) & Node.DOCUMENT_POSITION_FOLLOWING), 'the sun\'s rings are not half behind its disc and half over it');
+        const sub = d => (d.match(/M/g) || []).length, arc = d => d.match(/A([\d.]+) ([\d.]+)/g).map(part => part.slice(1).split(' ').map(Number));
+        assert(sub(farCorona.getAttribute('d')) === 2 && sub(nearCorona.getAttribute('d')) === 2, 'the sun does not have two rings');
+        const [inner, outer] = arc(farCorona.getAttribute('d')), r = Number(core.getAttribute('r'));
+        assert(Math.abs(inner[0] / r - 1.35) < .02 && Math.abs(outer[0] / r - 1.85) < .02 && inner[1] < inner[0] && getComputedStyle(farCorona).fill === 'none', 'the rings are not 1.35 and 1.85 times the core, seen at a tilt');
+        assert(Number(getComputedStyle(nearCorona).opacity) < .6 && Number(getComputedStyle(farCorona).opacity) < Number(getComputedStyle(nearCorona).opacity), 'the near ring is not the stronger');
+        const tall = arc(farCorona.getAttribute('d'))[0][1] / arc(farCorona.getAttribute('d'))[0][0];
+        for (let i = 0; i < 6; i++) { press(viewportOf(root), 'ArrowDown'); await cvFrame(); }
+        const flat = arc(farCorona.getAttribute('d'))[0][1] / arc(farCorona.getAttribute('d'))[0][0];
+        assert(flat < tall - .1, 'the sun\'s rings do not flatten as the camera drops (' + tall.toFixed(2) + ' -> ' + flat.toFixed(2) + ')');
+        press(viewportOf(root), 'ArrowUp'); for (let i = 0; i < 8; i++) press(viewportOf(root), 'ArrowUp');
+        press(viewportOf(root), 'ArrowDown'); for (let i = 0; i < 24; i++) press(viewportOf(root), 'ArrowDown');
+        const crossing = () => [...front.querySelectorAll('.ag-orbit-cross')].filter(item => (item.getAttribute('d') || '').length > 5);
+        assert(await cvTurnTo(root, () => crossing().length > 0), 'no near half crosses the sun or a planet at the side view');
+        crossing().forEach(item => assert(getComputedStyle(item).fill === 'none' && Math.abs(Number(getComputedStyle(item).opacity) - (item.dataset.moonCross ? .5 : .46)) < .006 && getComputedStyle(item).pointerEvents === 'none', 'a crossing is not drawn as a faint line'));
+        assert(root.querySelectorAll('.ag-orbit-ring').length === rings.length, 'the rings were taken out of their layer');
+        press(viewportOf(root), 'd'); assert(await tcUntil(() => root.dataset.agView === '2d' && root.dataset.agBlend === '0'), 'no 2D'); await settled();
+        assert(!root.querySelector('.ag-orbit-cross, .ag-sun-corona, .ag-orbit-ring, .ag-moon-ring') && !front.children.length, 'rings or the sun\'s rings are left in 2D');
+      });
+    });
+
+    await test('3d craft v2 3: in 3D an active line from the sun to a working agent arches over the plane (a curve, lifted toward the top of the screen as the camera is above it), the other lines stay straight, the packets swell with depth, the picking band follows; in 2D every line is straight again', async () => {
+      await tcMount(900, 'dark', async root => {
+        const spokes = () => [...root.querySelectorAll('[data-edge^="orchestrator->"][data-kind="handoff"]')], active = () => spokes().filter(item => item.dataset.active === 'true'), idle = () => spokes().filter(item => item.dataset.active !== 'true');
+        assert(active().length >= 1 && idle().length >= 1, 'the fixture has no active and no idle line from the sun (' + spokes().map(item => item.dataset.edge + item.dataset.active) + ')');
+        active().forEach(item => {
+          const d = item.getAttribute('d') || '', link = root.querySelector('.ag-edge-link[data-edge-link="' + item.dataset.edge + '"] .ag-edge-link-hit, .ag-edge-link .ag-edge-link-hit');
+          assert(item.tagName.toLowerCase() === 'path' && /^M [-\d.]+ [-\d.]+ Q [-\d.]+ [-\d.]+ [-\d.]+ [-\d.]+$/.test(d), item.dataset.edge + ' does not arch: ' + item.tagName + ' ' + d);
+          const [, sx, sy, cx, cy, ex, ey] = /M ([-\d.]+) ([-\d.]+) Q ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+)/.exec(d).map(Number).map((v, i) => i ? v : 0);
+          assert(cy < (sy + ey) / 2 - 3, item.dataset.edge + ': the arch is not lifted (control y ' + cy + ', ends ' + sy + ' and ' + ey + ')');
+          const overlay = root.querySelector('[data-overlay-of="' + item.dataset.edge + '"][data-flow-kind="handoff"]');
+          assert(overlay && overlay.tagName.toLowerCase() === 'path' && overlay.getAttribute('d') === d && parseFloat(overlay.style.strokeWidth) >= 1.5 && parseFloat(overlay.style.strokeWidth) <= 1.95, 'the packets do not follow the arch or swell with depth: ' + overlay?.style.strokeWidth);
+        });
+        idle().forEach(item => assert(item.tagName.toLowerCase() === 'line', item.dataset.edge + ' is not straight'));
+        root.querySelectorAll('.ag-edge-link').forEach(link => { const hit = link.querySelector('.ag-edge-link-hit'), shown = root.querySelector('[data-edge="' + (link.dataset.edgeLink || '') + '"]'); if (shown && hit) assert(hit.tagName === shown.tagName && (hit.tagName !== 'path' || hit.getAttribute('d') === shown.getAttribute('d')), 'the band does not follow its line'); });
+        press(viewportOf(root), 'd'); assert(await tcUntil(() => root.dataset.agView === '2d' && root.dataset.agBlend === '0'), 'no 2D'); await settled();
+        assert([...root.querySelectorAll('[data-edge^="orchestrator->"][data-kind="handoff"]')].every(item => item.tagName.toLowerCase() === 'line' && !item.getAttribute('d')), 'an arch is left in 2D');
+        assert([...root.querySelectorAll('.ag-flow[data-flow-kind="handoff"]')].every(item => item.tagName.toLowerCase() === 'line' && item.style.strokeWidth === ''), 'a packet is still scaled in 2D');
+      }, data => { data.structure = { source: 'folder', flows: [], teams: [] }; ['designer', 'explorer'].forEach(name => { const a = data.agents.find(item => item.name === name); a.busy = 1; a.sessions = [{ id: 's-' + name, title: 'Work', busy: true, model: 'm', cost: 0 }]; }); });
+    });
+
+    await test('3d craft v2 4: a second, deeper field of small warm stars drifts at .55 of the near field\'s shift (turn and tilt), is no run star, never takes the pointer, is no green, and is gone in 2D', async () => {
+      for (const scheme of ['light', 'dark']) for (const width of [300, 440, 1100]) await tcMount(width, scheme, async root => {
+        const box = root.querySelector('.ag-sky'), deep = box.querySelector('.ag-sky-deep'), near = box.querySelector('.ag-sky-turn');
+        assert(deep && deep.children.length >= 4 && !deep.querySelector('.ag-sky-star') && box.children[0] !== near, width + ': no deep field behind the near one');
+        const shift = item => { const m = /translate\(([-\d.]+) ([-\d.]+)\)/.exec(item.getAttribute('transform') || ''); return m ? [Number(m[1]), Number(m[2])] : [0, 0]; };
+        press(viewportOf(root), 'ArrowLeft'); await cvFrame(); await cvFrame(); press(viewportOf(root), 'ArrowDown'); await cvFrame(); await cvFrame();
+        const [nx, ny] = shift(near), [dx, dy] = shift(deep);
+        assert(Math.abs(nx) > 5 && Math.abs(dx - nx * .55) < .05 && Math.abs(ny) > 1 && Math.abs(dy - ny * .55) < .05, width + ': the deep field is not at .55 of the near one (' + [nx, ny, dx, dy] + ')');
+        const stars = [...deep.querySelectorAll('.ag-sky-deep-star')], opacity = star => Number(getComputedStyle(star).opacity);
+        assert(stars.every(star => opacity(star) >= .28 - 1e-3 && opacity(star) <= .48 + 1e-3 && Number(star.getAttribute('r')) < .85 && getComputedStyle(star).pointerEvents === 'none' && !chatGreen(getComputedStyle(star).fill)), width + ': a deep star is out of its look');
+        const hueOf = dsHue(dsRgb(getComputedStyle(stars[0]).fill)); assert(hueOf >= 10 && hueOf <= 45, width + ': the deep stars are not warm (' + hueOf + ')');
+        const wideOf = Math.max(...stars.map(star => Number(star.getAttribute('cx')))); assert(wideOf >= viewportOf(root).clientWidth * .9, width + ': the deep field does not fill the view');
+        press(viewportOf(root), 'd'); assert(await tcUntil(() => root.dataset.agView === '2d' && root.dataset.agBlend === '0'), 'no 2D'); await settled();
+        assert(!root.querySelector('.ag-sky-deep, .ag-sky-deep-star') && root.querySelector('.ag-sky').children.length === 1, width + ': a deep star is left in 2D');
+      });
+    });
+
+    await test('3d craft v2 5: a quick drag let go goes on turning and settles (damped, stopping), a slow drag or a rest before letting go does not; a new press, a key, R and leaving 3D stop it; never with reduced motion or a fixed angle', async () => {
+      const pointer = (type, p) => viewportOf(rootNow).dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: p.x, clientY: p.y }));
+      let rootNow = null;
+      const drag = async (root, { step, count, rest = 0, release = true }) => {
+        rootNow = root; const p = emptySpotAt(root); pointer('pointerdown', p);
+        for (let i = 1; i <= count; i++) { await cvFrame(); pointer('pointermove', { x: p.x + step * i, y: p.y }); }
+        if (rest) await sleep(rest);
+        if (release) pointer('pointerup', { x: p.x + step * count, y: p.y });
+      };
+      const emptySpotAt = root => { const view = viewportOf(root).getBoundingClientRect(); for (let y = view.top + 70; y < view.bottom - 40; y += 23) for (let x = view.left + 30; x < view.right - 60; x += 29) { const under = document.elementFromPoint(x, y); if (under && viewportOf(root).contains(under) && !under.closest('[data-agent], [data-route], [data-team-line], [data-loop-id], [data-work-loop-id], .ag-control, .ag-orbit-dock')) return { x, y }; } throw new Error('no empty spot'); };
+      const turns = async (root, n) => { const seen = [cvTurnOf(root)]; for (let i = 0; i < n; i++) { await cvFrame(); seen.push(cvTurnOf(root)); } return seen; };
+      const live = async (root, options) => { await root.querySelector('.ag-viewport').focus(); press(viewportOf(root), 'd'); assert(await tcUntil(() => in3dNow(root), 4000), 'no 3D'); await settled(); };
+      const in3dNow = root => root.dataset.agView === '3d' && root.dataset.agBlend === '1';
+      await using(trialRoster(), async root => {
+        await live(root);
+        await drag(root, { step: 22, count: 8 }); await cvFrame(); const at = cvTurnOf(root);
+        const seen = await turns(root, 30);
+        assert(Math.abs(seen[8] - at) > .02, 'the view does not go on after a quick drag: ' + at + ' -> ' + seen[8]);
+        const first = Math.abs(seen[4] - seen[1]), last = Math.abs(seen[30] - seen[27]);
+        assert(first > last * 1.3 || last < .002, 'the coast is not damped: ' + first.toFixed(4) + ' then ' + last.toFixed(4));
+        await sleep(1800); const still = cvTurnOf(root); await cvFrame(); await cvFrame(); await sleep(100);
+        assert(Math.abs(cvTurnOf(root) - still) < 1e-9, 'the coast does not stop');
+        // a new press stops it
+        await drag(root, { step: 22, count: 8 }); await cvFrame(); const mid = cvTurnOf(root); await cvFrame(); assert(cvTurnOf(root) !== mid, 'no coast to stop');
+        pointer('pointerdown', emptySpotAt(root)); const held = cvTurnOf(root); await cvFrame(); await cvFrame(); await cvFrame(); assert(Math.abs(cvTurnOf(root) - held) < 1e-9, 'a new press does not stop the coast'); pointer('pointerup', emptySpotAt(root));
+        // a key, R, leaving
+        await drag(root, { step: 22, count: 8 }); await cvFrame(); viewportOf(root).focus(); press(viewportOf(root), 'r'); await cvFrame(); const reset = cvTurnOf(root); await cvFrame(); await cvFrame(); assert(reset === 0 && cvTurnOf(root) === 0, 'R does not stop the coast');
+        // slow and rested drags never coast
+        await drag(root, { step: .5, count: 16 }); await cvFrame(); await cvFrame(); const slow = cvTurnOf(root); await cvFrame(); await cvFrame(); await cvFrame(); assert(Math.abs(cvTurnOf(root) - slow) < 1e-9, 'a slow drag coasts ' + slow + ' -> ' + cvTurnOf(root));
+        await drag(root, { step: 22, count: 8, rest: 250 }); await cvFrame(); await cvFrame(); const rested = cvTurnOf(root); await cvFrame(); await cvFrame(); await cvFrame(); assert(Math.abs(cvTurnOf(root) - rested) < 1e-9, 'a drag held still before letting go coasts');
+        // tilt stays inside its bounds while coasting
+        rootNow = root; const p = emptySpotAt(root); pointer('pointerdown', p); for (let i = 1; i <= 8; i++) { await cvFrame(); pointer('pointermove', { x: p.x, y: p.y + 40 * i }); } pointer('pointerup', { x: p.x, y: p.y + 320 });
+        await sleep(900); assert(cvTiltOf(root) >= 0 && cvTiltOf(root) <= Math.PI / 2 + 1e-3, 'the tilt left its bounds: ' + cvTiltOf(root));
+        await drag(root, { step: 22, count: 8 }); await cvFrame(); press(viewportOf(root), 'd'); await sleep(900); const left = cvTurnOf(root); await sleep(200); assert(root.dataset.agView === '2d' && cvTurnOf(root) === left, 'the coast goes on after leaving 3D');
+      }, { motion: 'full' });
+      await using(trialRoster(), async root => {
+        await live(root); await drag(root, { step: 22, count: 8 }); await cvFrame(); await cvFrame(); const at = cvTurnOf(root); const seen = await turns(root, 12);
+        assert(seen.every(turn => Math.abs(turn - at) < 1e-9), 'the view coasts with reduced motion');
+      }, { motion: 'none' });
+      const fixedRoot = host(); fixedRoot.dataset.look = '3d'; fixedRoot.dataset.lookTurn = '20';
+      const app = AgentGraph.mount(fixedRoot, { fetchSnapshot: async () => stampRevs(trialRoster()), intervalMs: 60000, motion: 'full' });
+      try {
+        await app.refresh(); assert(await tcUntil(() => in3dNow(fixedRoot), 5000), 'no fixed 3D'); await settled();
+        await drag(fixedRoot, { step: 22, count: 8 }); await cvFrame(); await cvFrame(); const at = cvTurnOf(fixedRoot); const seen = await turns(fixedRoot, 12);
+        assert(seen.every(turn => Math.abs(turn - at) < 1e-9), 'a fixed angle coasts');
+      } finally { app.destroy(); fixedRoot.remove(); }
+    });
+
+    await test('3d craft v2 6: the craft stays cheap and clean: a 3D frame while turning is under 10 ms at the 95th percentile, no green in the new 3D parts, and nothing wider than the canvas at 300, 360 and 440 px', async () => {
+      for (const width of [300, 360, 440, 900]) await tcMount(width, 'dark', async root => {
+        for (let i = 0; i < 40; i++) { press(viewportOf(root), i % 2 ? 'ArrowLeft' : 'ArrowRight'); await cvFrame(); }
+        const p95 = Number(root.dataset.agFrameP95); window.n3dFramesV2 = { ...(window.n3dFramesV2 || {}), [width]: p95 };
+        assert(p95 > 0 && p95 < 10, width + ': the 95th percentile frame is ' + p95 + ' ms');
+        const view = viewportOf(root).getBoundingClientRect();
+        for (const item of root.querySelectorAll('.ag-orbit-front *, .ag-sun-corona, .ag-phase *, .ag-spec, .ag-sky-deep-star')) {
+          const style = getComputedStyle(item); assert(!chatGreen(style.fill) && !chatGreen(style.stroke), width + ': a green ' + item.getAttribute('class'));
+        }
+        const hub = root.querySelector('.ag-orbit-front > .ag-sun-corona').getBoundingClientRect();
+        assert(hub.left >= view.left - 2 && hub.right <= view.right + 2 && hub.top >= view.top - 2 && hub.bottom <= view.bottom + 2, width + ': the sun\'s rings leave the canvas');
+        assert(root.scrollWidth <= root.getBoundingClientRect().width + 1, width + ': the view is wider than its frame');
+      });
+    });
     // ==== critique round: the arc in production, the chip clear of it, far planets that recede ====
     await test('critique 1: the context arc draws from what the host really sends (compact_at, no ask_at or hard_at): the fill is context over compact_at, amber near it, and with only a window and no line there is no arc', async () => {
       const make = wear => { const data = teleFixture(teleDays()); data.root = { agent: 'orchestrator', context: wear.context, wear: { summaries: 0, turns: 3, history: [wear.context], ...wear } }; return data; };
