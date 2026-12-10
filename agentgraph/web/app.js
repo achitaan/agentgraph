@@ -5073,10 +5073,13 @@
       const box = el('div', 'ag-diff'); box.tabIndex = 0; box.setAttribute('role', 'region'); box.setAttribute('aria-label', 'Changes to ' + text(file.path));
       if (!lines.length) { box.append(el('p', 'ag-diff-none', file.diff_against === 'backup' ? 'The backup and the new text are the same.' : 'No difference from the file as it is now.')); return box; }
       // Warm syntax colour by the file's kind (the path, or the artifact's own name); a file of a kind not known stays plain.
-      const lang = typeof file.lang === 'string' ? file.lang : synLang(file.path), colour = { block: false }, rows = [];
+      const lang = typeof file.lang === 'string' ? file.lang : synLang(file.path), before = { block: false }, after = { block: false }, rows = [];
       lines.slice(0, DIFF_LINES).forEach(line => {
         const kind = line.startsWith('@@') ? 'hunk' : line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : line[0] === '\\' ? 'note' : 'same';
-        rows.push({ kind, row: diffRow(kind, line, lang, colour) });
+        // An open /* comment belongs to one side: the old text (deleted and context lines) or the new (added and context); a hunk starts both afresh.
+        if (kind === 'hunk') before.block = after.block = false;
+        rows.push({ kind, row: diffRow(kind, line, lang, kind === 'add' ? after : before) });
+        if (kind === 'same') after.block = before.block;
       });
       if (lang) box.dataset.syntax = lang;
       if (mode === 'split') { box.dataset.layout = 'split'; diffSplit(box, rows); } else rows.forEach(item => box.append(item.row));
@@ -8165,13 +8168,15 @@
     const LINE_OWNER = '[data-route], [data-team-line], [data-loop-id], [data-work-loop-id], [data-edge-link]';
     function lineAt(clientX, clientY, fallback) {
       const owners = new Map(), links = new Map();
+      let ringOver = false;
       (document.elementsFromPoint?.(clientX, clientY) || []).forEach(element => {
         if (!element.matches?.('.ag-route-hit, .ag-team-hit, .ag-line-hit, .ag-edge-link-hit') || !viewport.contains(element)) return;
+        if (element.closest('[data-iloop-ring]')) ringOver = true; // an implementer's loop ring keeps its own clicks
         const owner = element.closest(LINE_OWNER);
         if (owner) (owner.matches('[data-edge-link]') ? links : owners).set(element, owner);
       });
       // An edge's band (pack v4) only answers where no flow, loop or group line is under the pointer: those lines keep their clicks.
-      if (!owners.size && links.size) links.forEach((owner, element) => owners.set(element, owner));
+      if (!owners.size && links.size && !ringOver) links.forEach((owner, element) => owners.set(element, owner));
       if (!owners.size) { const owner = fallback?.closest?.(LINE_OWNER); return owner && !fallback.closest('[data-agent]') ? owner : null; }
       let best = null, least = Infinity;
       owners.forEach((owner, element) => {
@@ -8206,7 +8211,8 @@
       if (hoverLine) delete hoverLine.dataset.hover;
       hoverLine = owner && owner.isConnected ? owner : null;
       if (hoverLine) hoverLine.dataset.hover = 'true';
-      stage.dataset.hovering = String(!!hoverLine);
+      // (an edge's own band only lights that edge: it does not dim every flow, loop and group line)
+      stage.dataset.hovering = String(!!hoverLine && !hoverLine.matches('[data-edge-link]'));
     }
     // Opening details touches nothing else: a pending path stays pending.
     function openInfo(target) {
@@ -10868,16 +10874,24 @@
       while (burnSamples.length > 1 && at - burnSamples[0].at > BURN_WINDOW_S) burnSamples.shift();
       if (burnSamples.length > 120) burnSamples.splice(0, burnSamples.length - 120);
     }
-    // Dollars a minute: the run's cost over the run's time so far (the graph's span) once it is over 10 s old, else the cost seen to
-    // grow across the snapshots of the last five minutes; null (shown as —) when neither is known. Never NaN or Infinity.
+    // Dollars a minute: the server's rate when it gives one, else the cost seen to grow across the last five minutes of snapshots, else
+    // (with no chat spend before the graph) the cost over the graph's time so far, once it is over 10 s old; null (shown as —) when neither is known. Never NaN or Infinity.
     function burnRate() {
       const spent = Number(snapshot?.totals?.cost);
       if (!Number.isFinite(spent) || !(spent > 0)) return null;
-      const span = snapshot?.graph && snapshot.graph.status !== 'passed' ? graphSpan() : null, elapsed = span ? span.end - span.start : 0;
-      if (elapsed > BURN_MIN_S) { const rate = spent / (elapsed / 60); if (Number.isFinite(rate) && rate > 0) return rate; }
+      // The server's own burn rate (dollars an hour over 30 minutes) is the first word, so the chip and the Usage figure agree.
+      const served = Number(snapshot?.spend?.rate);
+      if (snapshot?.spend?.rate != null && Number.isFinite(served) && served > 0) return served / 60;
+      // Then the cost seen to grow across the snapshots of the last five minutes.
       if (burnSamples.length > 1) {
         const first = burnSamples[0], last = burnSamples[burnSamples.length - 1], seconds = last.at - first.at, delta = last.cost - first.cost;
-        if (seconds >= BURN_MIN_S && delta > 0) { const rate = delta / (seconds / 60); if (Number.isFinite(rate) && rate > 0) return rate; }
+        if (seconds > BURN_MIN_S && delta > 0) { const rate = delta / (seconds / 60); if (Number.isFinite(rate) && rate > 0) return rate; }
+      }
+      // Last, the whole cost over the graph's time so far, only when no chat came before the graph (that spend is not the graph's).
+      const chat = Number(snapshot?.spend?.chat);
+      if (snapshot?.graph && snapshot.graph.status !== 'passed' && !(Number.isFinite(chat) && chat > 0)) {
+        const span = graphSpan(), elapsed = span ? span.end - span.start : 0;
+        if (elapsed > BURN_MIN_S) { const rate = spent / (elapsed / 60); if (Number.isFinite(rate) && rate > 0) return rate; }
       }
       return null;
     }
@@ -10900,7 +10914,16 @@
       try { positionStore()?.setItem(CHIME_KEY, chimeOn ? 'on' : 'off'); } catch (_) { /* kept for this visit only */ }
       detailScroll.querySelectorAll('[data-chime-pick]').forEach(button => button.setAttribute('aria-pressed', String((button.dataset.chimePick === 'on') === chimeOn)));
       detailScroll.querySelector('[data-chime-group]')?.setAttribute('aria-label', 'Alert chime: ' + (chimeOn ? 'On' : 'Off'));
+      if (chimeOn) chimeWarm(); // inside the click: a strict autoplay policy lets the context start here, and not later from a pill
       noteInStatus('Alert chime ' + (chimeOn ? 'on' : 'off'));
+    }
+    function chimeWarm() {
+      try {
+        if (typeof options.onChime === 'function') return;
+        const Audio = window.AudioContext || window.webkitAudioContext; if (!Audio) return;
+        if (!chimeCtx) chimeCtx = new Audio();
+        if (chimeCtx.state === 'suspended' && typeof chimeCtx.resume === 'function') Promise.resolve(chimeCtx.resume()).catch(() => {});
+      } catch (_) { /* silent */ }
     }
     // Two soft notes (about 440 and 554 Hz, 180 ms in all, a gain of .06). Nothing plays unless the chime is on; a page that blocks or lacks
     // audio is left in silence, never an error.
@@ -10908,9 +10931,7 @@
       if (!chimeOn || !alive) return;
       try {
         if (typeof options.onChime === 'function') { options.onChime(); return; }
-        const Audio = window.AudioContext || window.webkitAudioContext; if (!Audio) return;
-        if (!chimeCtx) chimeCtx = new Audio();
-        if (chimeCtx.state === 'suspended' && typeof chimeCtx.resume === 'function') Promise.resolve(chimeCtx.resume()).catch(() => {});
+        chimeWarm(); if (!chimeCtx) return;
         const t0 = chimeCtx.currentTime;
         [[440, 'sine', 0], [554.37, 'triangle', .09]].forEach(([hertz, shape, delay]) => {
           const tone = chimeCtx.createOscillator(), gain = chimeCtx.createGain(), start = t0 + delay, end = start + .09;
