@@ -5,15 +5,16 @@ import contextlib
 import io
 import itertools
 import json
+import os
 import random
 import re
 import tempfile
 import unittest
 from pathlib import Path
-
+from types import SimpleNamespace
 from unittest import mock
 
-from agentgraph import check, flowrun, osfs, roster, routing, snapshot_json, sources, structure, teams
+from agentgraph import check, flowrun, roster, routing, snapshot_json, sources, structure, teams
 from tests.test_structure import graph as graph_of, make_structure, node, tree
 from tests.winskip import WINDOWS, needs_symlinks
 
@@ -556,15 +557,39 @@ class SoloTests(unittest.TestCase):
 
     def test_a_reparse_point_is_skipped_like_a_junction(self):
         self.make("src/a.py", "junction/b.py", "junction/c.py", "junction/d.py")
-        real = osfs.is_link
+        real_scandir = os.scandir
         hits = []
 
-        def is_link(info):
-            if info.st_ino == (self.root / "junction").stat().st_ino:
-                hits.append(True)
-                return True  # what an NTFS junction's lstat says through osfs.is_link
-            return real(info)
-        with mock.patch.object(routing.osfs, "is_link", is_link):
+        class ReparseEntry:
+            def __init__(self, inner):
+                self._inner = inner
+                self.name = inner.name
+                self.path = inner.path
+
+            def stat(self, *, follow_symlinks=True):
+                info = self._inner.stat(follow_symlinks=follow_symlinks)
+                if self.name == "junction":
+                    hits.append(True)
+                    # Synthetic NTFS mount-point reparse data; avoids DirEntry.stat().st_ino (0 on Windows).
+                    return SimpleNamespace(
+                        st_mode=info.st_mode,
+                        st_size=info.st_size,
+                        st_file_attributes=0x400,
+                        st_reparse_tag=0xA0000003,
+                    )
+                return info
+
+        class ScandirWrap:
+            def __init__(self, ctx):
+                self._ctx = ctx
+
+            def __enter__(self):
+                return [ReparseEntry(entry) for entry in self._ctx.__enter__()]
+
+            def __exit__(self, *exc):
+                return self._ctx.__exit__(*exc)
+
+        with mock.patch.object(routing.os, "scandir", side_effect=lambda folder: ScandirWrap(real_scandir(folder))):
             found = routing.solo_map(self.root)
         self.assertTrue(hits)
         self.assertEqual((found["source_files"], found["links_skipped"], found["mode"]), (1, 1, "solo"))
