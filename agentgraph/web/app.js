@@ -600,6 +600,9 @@
     const edgeLayer = svg('g', { class: 'ag-edges', 'aria-hidden': 'true' });
     const spokeLayer = svg('g'), escalationLayer = svg('g'), flowLayer = svg('g');
     edgeLayer.append(spokeLayer, escalationLayer, flowLayer);
+    // The edges' pointer bands (pack v4): a wide invisible stroke on every handoff and task-graph edge that takes the hover, the click and
+    // the keyboard (the drawn edges themselves stay inert under aria-hidden). Moved with their edge; opens the edge inspector.
+    const edgeHitLayer = svg('g', { class: 'ag-edge-links' });
     const nodeLayer = svg('g', { class: 'ag-nodes' });
     // A council's senate (renderSenates): its benches and the seats of its seats' further sessions, under the agents.
     const senateLayer = svg('g', { class: 'ag-senates' });
@@ -629,7 +632,7 @@
     // hidden then): nothing is ever drawn over the chip's text.
     const chipLayer = svg('g', { class: 'ag-chips', 'aria-hidden': 'true' });
     chipLayer.style.pointerEvents = 'none';
-    stage.append(flareLayer, edgeLayer, teamLayer, loopLayer, routeLayer, trailLayer, wire, sideBack, senateLayer, nodeLayer, sideLayer, chipLayer, draftLayer); drawing.append(defs, stage);
+    stage.append(flareLayer, edgeLayer, edgeHitLayer, teamLayer, loopLayer, routeLayer, trailLayer, wire, sideBack, senateLayer, nodeLayer, sideLayer, chipLayer, draftLayer); drawing.append(defs, stage);
     const teamLines = new Map(); // "id\nmember" -> { group, hit, line, team, member }
     const empty = el('div', 'ag-empty', 'Loading');
     viewport.append(drawing, empty);
@@ -749,8 +752,13 @@
       usageTokens.textContent = amount(snapshot.totals?.tokens_in) + '↑ ' + amount(snapshot.totals?.tokens_out) + '↓';
       const info = wearOf(snapshot.root);
       usageContext.hidden = !info && !snapshot.root?.context;
-      if (info) { renderWear(info); usage.title = wearTip(info); }
-      else { delete usageContext.dataset.level; usage.removeAttribute('title'); usageContext.textContent = snapshot.root?.context ? 'ctx ' + amount(snapshot.root.context) : ''; }
+      let tip = '';
+      if (info) { renderWear(info); tip = wearTip(info); }
+      else { delete usageContext.dataset.level; usageContext.textContent = snapshot.root?.context ? 'ctx ' + amount(snapshot.root.context) : ''; }
+      // The burn rate and the time to the cap, one line (only when there is something to say: a rate, or a cap).
+      const burn = burnLine(); usage.dataset.burn = burn;
+      if (burn !== 'Burn —') tip = tip ? tip + '\n' + burn : burn;
+      if (tip) usage.title = tip; else usage.removeAttribute('title');
       fitFigures();
     }
     // The figures keep one row in the pane the details leave (beside or above them), never overlapping: what does not
@@ -2437,13 +2445,14 @@
         if (!node) {
           node = svg('g', { class: 'ag-agent', 'data-agent': agent.name, role: 'button', tabindex: 0 });
           node.style.setProperty('--ag-order', String(nodes.size)); node.style.setProperty('--ag-phase', (-(nodes.size * 1.37) % 7).toFixed(2) + 's');
-          node.append(svg('circle', { class: 'ag-ping' }), svg('circle', { class: 'ag-halo' }), svg('circle', { class: 'ag-quiet-ring' }), svg('circle', { class: 'ag-hub-wake' }), svg('circle', { class: 'ag-hub-orbit' }), contextRing(), svg('circle', { class: 'ag-core' }), svg('circle', { class: 'ag-hub-progress', transform: 'rotate(-90)' }), svg('circle', { class: 'ag-spark' }));
+          node.append(svg('title'), svg('circle', { class: 'ag-ping' }), svg('circle', { class: 'ag-halo' }), svg('circle', { class: 'ag-quiet-ring' }), svg('circle', { class: 'ag-hub-wake' }), svg('circle', { class: 'ag-hub-orbit' }), contextRing(), svg('circle', { class: 'ag-core' }), svg('circle', { class: 'ag-hub-progress', transform: 'rotate(-90)' }), svg('circle', { class: 'ag-spark' }));
           node.append(svg('text', { class: 'ag-agent-name', 'text-anchor': 'middle' }));
           // What the agent has spent, dim, on the line of its name (drawn only above one cent, and not for the orchestrator).
           node.append(svg('text', { class: 'ag-agent-cost', 'text-anchor': 'start', 'aria-hidden': 'true' }));
           // The only text on an agent is its name, and a count of its sessions working now when there are two or more.
           node.append(svg('text', { class: 'ag-busy-count', 'data-busy-count': agent.name, 'text-anchor': 'middle', 'dominant-baseline': 'central' }));
-          node.append(svg('circle', { class: 'ag-learn-track' }), svg('g', { class: 'ag-learn-beads' }), svg('circle', { class: 'ag-learn-hit', 'data-learning': '', role: 'button', tabindex: 0, 'aria-label': 'Learning' }), svg('circle', { class: 'ag-alert', r: 4 }), svg('title'));
+          node.append(svg('circle', { class: 'ag-learn-track' }), svg('g', { class: 'ag-learn-beads' }), svg('circle', { class: 'ag-learn-hit', 'data-learning': '', role: 'button', tabindex: 0, 'aria-label': 'Learning' }), svg('circle', { class: 'ag-alert', r: 4 }));
+          node.querySelector('.ag-learn-hit').append(svg('title'));
           nodes.set(agent.name, node); nodeLayer.append(node);
         }
         const active = busySteps(agent), isHub = agent.name === hubName;
@@ -2495,7 +2504,10 @@
         else delete node.dataset.liveness;
         // The outer loop sits round the centre: one bead for each thing the user said, filled until a prompt change answers it.
         const learn = isHub ? snapshot.learning : null, reach = p.r + 27, from = 158, sweep = 224, round = 2 * Math.PI * reach;
-        node.dataset.outer = learn ? learn.due ? 'due' : 'on' : 'off';
+        // The hub always wears its ring: a faint resting track while the ledger is empty or missing (a fresh install, a PC with no notes yet), the
+        // full ring once there are notes. Its hover text and accessible name say what the ledger holds.
+        node.dataset.outer = !isHub ? 'off' : learn && learn.due ? 'due' : learn && countOf(learn.total) > 0 ? 'on' : 'rest';
+        if (isHub) { const said = learningRingSummary(); const hit = node.querySelector('.ag-learn-hit'); hit.setAttribute('aria-label', said); const tip = hit.querySelector('title'); if (tip && tip.textContent !== said) tip.textContent = said; }
         [node.querySelector('.ag-learn-track'), node.querySelector('.ag-learn-hit')].forEach(ring => { ring.setAttribute('r', reach); ring.setAttribute('stroke-dasharray', (round * sweep / 360) + ' ' + round); ring.setAttribute('transform', 'rotate(' + from + ')'); });
         const beads = node.querySelector('.ag-learn-beads'), count = learn ? Math.min(40, Number(learn.total) || 0) : 0, fresh = learn ? Math.min(count, Number(learn.pending) || 0) : 0;
         if (beads.dataset.stamp !== count + ':' + fresh + ':' + reach) {
@@ -2559,7 +2571,7 @@
         // Beside its name a planet dims what it has spent (an implementer's stage, round and spend are in its details only).
         const loopNow = implLoopOf(agent.name), spent = loopNow || isHub ? '' : liveSpent(agent), costLabel = node.querySelector(':scope > .ag-agent-cost');
         if (costLabel.textContent !== '· ' + spent && (spent || costLabel.textContent)) costLabel.textContent = spent ? '· ' + spent : '';
-        node.querySelector('title').textContent = flowErrors.get(agent.name) || fullName(agent);
+        node.querySelector(':scope > title').textContent = flowErrors.get(agent.name) || fullName(agent);
         node.dataset.armed = String(!trailPending && trail.at(-1) === agent.name);
         node.dataset.trail = String(trail.includes(agent.name));
         const writes = (rosterAction ? (canAddAgent() ? ' N' : '') + (removableOf(agent.name).ok ? ' Delete' : '') : '');
@@ -2656,9 +2668,12 @@
           layer.append(line, flow); pair = { line, flow, edge }; lines.set(key, pair);
         }
         pair.edge = edge;
+        if (!pair.link && !(edge.relation === 'membership' && b.seat)) pair.link = edgeLinkNew();
+        if (pair.link) edgeLinkPaint(pair.link, key, edge);
         pair.line.dataset.relation = edge.relation || '';
         { const done = edge.kind === 'handoff' && implLoopOf(edge.to)?.stage === 'done'; if (done) { pair.line.dataset.loop = 'done'; pair.line.setAttribute('marker-start', 'url(#' + uid + '-back)'); } else if (pair.line.dataset.loop) { delete pair.line.dataset.loop; pair.line.removeAttribute('marker-start'); } }
         pair.line.dataset.local = String(visibleAgents.some(a => a.name === edge.from && a.group === 'build') && visibleAgents.some(a => a.name === edge.to && a.group === 'build'));
+        if (pair.link) pair.link.group.dataset.local = pair.line.dataset.local;
         const distance = Math.hypot(b.x - a.x, b.y - a.y) || 1;
         const ux = (b.x - a.x) / distance, uy = (b.y - a.y) / distance;
         const work = edge.kind === 'data' || edge.kind === 'feedback';
@@ -2676,10 +2691,10 @@
         const moving = edge.active && edge.kind !== 'escalation' && (edge.kind !== 'feedback' || shownAgents.get(edge.to)?.busy > 0);
         pair.flow.style.display = moving ? '' : 'none';
         queue.push({ from: edge.from, to: edge.to, offset: edge.from < edge.to ? shift : -shift, gaps: [a.r + from, b.r + to], segment: [coordinates.x1, coordinates.y1, coordinates.x2, coordinates.y2],
-          straight: () => { pair.line = shapeAs(pair.line, 'line'); pair.flow = shapeAs(pair.flow, 'line'); [pair.line, pair.flow].forEach(line => Object.entries(coordinates).forEach(([key, value]) => line.setAttribute(key, value))); },
-          curve: d => { pair.line = shapeAs(pair.line, 'path'); pair.flow = shapeAs(pair.flow, 'path'); [pair.line, pair.flow].forEach(line => line.setAttribute('d', d)); } });
+          straight: () => { pair.line = shapeAs(pair.line, 'line'); pair.flow = shapeAs(pair.flow, 'line'); [pair.line, pair.flow].forEach(line => Object.entries(coordinates).forEach(([key, value]) => line.setAttribute(key, value))); edgeLinkShape(pair, 'line', coordinates); },
+          curve: d => { pair.line = shapeAs(pair.line, 'path'); pair.flow = shapeAs(pair.flow, 'path'); [pair.line, pair.flow].forEach(line => line.setAttribute('d', d)); edgeLinkShape(pair, 'path', { d }); } });
       });
-      lines.forEach((pair, key) => { if (!keys.has(key)) { pair.line.remove(); pair.flow.remove(); lines.delete(key); } });
+      lines.forEach((pair, key) => { if (!keys.has(key)) { pair.line.remove(); pair.flow.remove(); pair.link?.group.remove(); lines.delete(key); } });
       bendQueue = queue;
       updateTeamLines();
       updateLoops();
@@ -2821,7 +2836,7 @@
         view.group.dataset.state = loop.state; view.group.dataset.active = String(!!loop.active);
         view.group.dataset.moving = String(!!loop.active && [loop.worker, loop.evaluator].some(name => shownAgents.get(name)?.busy > 0));
         view.group.setAttribute('aria-label', loop.worker + ' and ' + loop.evaluator + ', review loop, ' + loop.rounds + (loop.rounds === 1 ? ' round, ' : ' rounds, ') + named(LOOP_STATES, loop.state));
-        view.title.textContent = loop.worker + ' ↔ ' + loop.evaluator;
+        view.title.textContent = edgeTitle(loop.worker, loop.evaluator);
         const geometry = reviewGeometry(a, b);
         view.geometry = geometry;
         view.forward.setAttribute('d', geometry.forward); view.back.setAttribute('d', geometry.back);
@@ -3072,10 +3087,12 @@
         view.group.dataset.selected = String(marked); view.group.setAttribute('aria-pressed', String(marked));
         view.group.dataset.related = String(chosenFlow ? chosenFlow === id : selecting && view.flow.path.includes(selected.key));
       });
-      edgeLayer.dataset.selecting = String(selecting);
-      lines.forEach(pair => {
-        const related = selecting && (pair.edge.from === selected.key || pair.edge.to === selected.key);
+      const chosenEdge = selected?.type === 'edge' ? selected.key : '';
+      edgeLayer.dataset.selecting = String(selecting || !!chosenEdge);
+      lines.forEach((pair, key) => {
+        const related = (selecting && (pair.edge.from === selected.key || pair.edge.to === selected.key)) || (!!chosenEdge && key === chosenEdge);
         pair.line.dataset.related = String(!!related); pair.flow.dataset.related = String(!!related);
+        if (pair.link) { pair.link.group.dataset.selected = String(!!chosenEdge && key === chosenEdge); pair.link.group.setAttribute('aria-pressed', String(!!chosenEdge && key === chosenEdge)); }
       });
       loopLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry', 'stream'].includes(selected.type));
       loopViews.forEach((view, id) => {
@@ -3832,7 +3849,11 @@
         else {
           head.append(el('span', 'ag-diff-revs', from && to ? from + ' → ' + to : 'Changes'), el('span', 'ag-diff-count ag-diff-count-add', '+' + added), el('span', 'ag-diff-count ag-diff-count-del', '−' + removed));
           head.setAttribute('aria-label', added + ' added, ' + removed + ' removed');
-          item.append(head, diffBox({ diff: revisionDiffText(reply.lines), path: 'the output' }));
+          // Unified (the default) or Split: Split only where the drawer is wide enough for two columns; narrower it is Unified, whatever was chosen.
+          const wide = splitRoom(), chosen = diffModes.get(key) || 'unified', layout = chosen === 'split' && wide ? 'split' : 'unified';
+          head.append(diffModeBar(key, chosen, wide)); item.dataset.diffLayout = layout;
+          const entry = (() => { try { const [task, node, artifact] = JSON.parse(key); return outputEntry(task, node, artifact); } catch (_) { return null; } })();
+          item.append(head, diffBox({ diff: revisionDiffText(reply.lines), path: 'the output', lang: synLang(entry?.path) || synLang(entry?.id) || synLang(reply.path) }, layout));
           if (reply.truncated === true) item.append(el('p', 'ag-form-reason ag-diff-cut', 'The diff is cut short.'));
         }
       }
@@ -3905,7 +3926,7 @@
       const holder = detailScroll.querySelector('[data-output-section]'), agent = selected?.type === 'agent' ? agentsByName.get(selected.key) : null, task = snapshot?.graph?.task;
       if (!holder || !agent || holder.dataset.outputSection !== agent.name || typeof task !== 'string') return;
       const focused = holder.contains(document.activeElement) ? document.activeElement : null;
-      const again = focused?.dataset.outputDiff !== undefined ? '[data-output-diff="' + CSS.escape(focused.dataset.outputDiff) + '"]' : focused?.dataset.outputOpen !== undefined ? '[data-output-open="' + CSS.escape(focused.dataset.outputOpen) + '"]' : focused?.dataset.outputSave !== undefined ? '[data-output-save="' + CSS.escape(focused.dataset.outputSave) + '"]' : '';
+      const again = focused?.dataset.diffMode !== undefined ? '[data-diff-key="' + CSS.escape(focused.dataset.diffKey) + '"][data-diff-mode="' + focused.dataset.diffMode + '"]' : focused?.dataset.outputDiff !== undefined ? '[data-output-diff="' + CSS.escape(focused.dataset.outputDiff) + '"]' : focused?.dataset.outputOpen !== undefined ? '[data-output-open="' + CSS.escape(focused.dataset.outputOpen) + '"]' : focused?.dataset.outputSave !== undefined ? '[data-output-save="' + CSS.escape(focused.dataset.outputSave) + '"]' : '';
       holder.replaceChildren(holder.querySelector('h3') || el('h3', '', 'Outputs in ' + task));
       fillOutputs(holder, agent, task);
       if (again) holder.querySelector(again)?.focus({ preventScroll: true });
@@ -4930,7 +4951,7 @@
         head.append(back, copy, meta); parts.push(head);
         if (view.loading) parts.push(el('p', 'ag-file-note', 'Loading…'));
         else if (view.error) { const note = el('p', 'ag-file-note ag-form-error', view.error); note.setAttribute('role', 'alert'); parts.push(note); }
-        else { const pre = el('pre', 'ag-file-view', view.text); pre.tabIndex = 0; pre.setAttribute('aria-label', 'Contents of ' + view.path); parts.push(pre); }
+        else { const pre = el('pre', 'ag-file-view'); if (!synFill(pre, view.text, synLang(view.path))) pre.textContent = view.text; pre.tabIndex = 0; pre.setAttribute('aria-label', 'Contents of ' + view.path); parts.push(pre); }
       } else {
         const tree = () => { const box = el('div', 'ag-file-tree'); box.setAttribute('role', 'group'); box.setAttribute('aria-label', 'Files'); box.dataset.filesRootShown = files.root; filesTree(box, files.root, '', 0); return box; };
         const row = el('div', 'ag-files-filter'), box = el('input', 'ag-input'), clear = el('button', 'ag-pill-btn', 'Clear'), shown = tree();
@@ -5046,17 +5067,19 @@
     }
     const passes = pair => Array.isArray(pair) && Number(pair[1]) > 0 ? Number(pair[0]) + ' / ' + Number(pair[1]) : '—';
     // The unified diff as rows with a sign in a gutter (+ added, - removed), so colour is never the only difference.
-    function diffBox(file) {
+    function diffBox(file, mode = 'unified') {
       const lines = String(file.diff || '').split('\n'); if (lines[lines.length - 1] === '') lines.pop();
       if (lines[0]?.startsWith('--- ') && lines[1]?.startsWith('+++ ')) lines.splice(0, 2);
       const box = el('div', 'ag-diff'); box.tabIndex = 0; box.setAttribute('role', 'region'); box.setAttribute('aria-label', 'Changes to ' + text(file.path));
       if (!lines.length) { box.append(el('p', 'ag-diff-none', file.diff_against === 'backup' ? 'The backup and the new text are the same.' : 'No difference from the file as it is now.')); return box; }
+      // Warm syntax colour by the file's kind (the path, or the artifact's own name); a file of a kind not known stays plain.
+      const lang = typeof file.lang === 'string' ? file.lang : synLang(file.path), colour = { block: false }, rows = [];
       lines.slice(0, DIFF_LINES).forEach(line => {
         const kind = line.startsWith('@@') ? 'hunk' : line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : line[0] === '\\' ? 'note' : 'same';
-        const row = el('div', 'ag-diff-line'); row.dataset.kind = kind;
-        row.append(el('span', 'ag-diff-sign', kind === 'add' ? '+' : kind === 'del' ? '-' : ''), el('span', 'ag-diff-text', kind === 'hunk' || kind === 'note' ? line : line.slice(1)));
-        box.append(row);
+        rows.push({ kind, row: diffRow(kind, line, lang, colour) });
       });
+      if (lang) box.dataset.syntax = lang;
+      if (mode === 'split') { box.dataset.layout = 'split'; diffSplit(box, rows); } else rows.forEach(item => box.append(item.row));
       if (lines.length > DIFF_LINES) box.append(el('p', 'ag-diff-none', '+' + (lines.length - DIFF_LINES) + ' more lines not shown.' + (file.proposal ? ' The whole diff: agentgraph improve show ' + text(file.proposal) : '')));
       return box;
     }
@@ -6746,6 +6769,7 @@
       const rate = known(snapshot.spend?.rate);
       cells(detailScroll, [['Spent', cost(snapshot.totals?.cost)], ['Burn $/hr (30m)', rate === null ? '—' : cost(rate)], ['Cache %', lastCache === null ? '—' : percent(lastCache)], ['Sessions 14d', harvest ? String(countOf(harvest.total_14d)) : '—']]);
       detailScroll.lastElementChild.classList.add('ag-tele-kpi');
+      { const burn = burnLine(), line = el('p', 'ag-burn-line', burn); line.dataset.burn = ''; line.dataset.state = burn === 'Over cap' ? 'over' : burn === 'At cap' ? 'at' : burn === 'Burn —' ? 'unknown' : 'ok'; line.title = 'Dollars a minute over the run so far, and how long until the spend limit at that rate'; detailScroll.append(line); }
       // The 14 days.
       const chart = el('section', 'ag-detail-section ag-tele'); chart.dataset.tele = 'days';
       const head = el('div', 'ag-tele-head'), pills = el('div', 'ag-tele-pills'); pills.setAttribute('role', 'group'); pills.setAttribute('aria-label', 'Chart');
@@ -6918,6 +6942,7 @@
         section(body, 'Warnings', snapshot.warnings.length ? snapshot.warnings : 'None');
         section(body, 'Usage', snapshot.totals.sessions + ' sessions · ' + cost(snapshot.totals.cost) + '\n' + snapshot.totals.tokens_in.toLocaleString() + ' input tokens · ' + snapshot.totals.tokens_out.toLocaleString() + ' output tokens');
       });
+      renderChimeBlock(); // pack v4: Alert chime Off | On (a preference, last of the run details)
     }
     // Lines under an agent's name after a change to it, then its own controls: Add agent on the orchestrator (or why
     // the roster cannot be written), Delete agent (or why it cannot go).
@@ -7819,7 +7844,12 @@
           if (answered.length) rows(section(detailScroll, 'Answered'), answered);
           if (learning.lessons?.length) section(detailScroll, 'Lessons', learning.lessons);
           renderProposals(); // n24
-        } else detailScroll.append(el('p', 'ag-detail-intro', 'None'));
+        } else {
+          // The resting ring opens here with nothing in the ledger yet: a calm empty line and the heartbeat's own empty state.
+          const line = el('p', 'ag-detail-intro ag-learning-line', 'No notes yet'); line.dataset.due = 'false'; line.dataset.empty = ''; detailScroll.append(line);
+          cells(detailScroll, [['Notes', '0'], ['New', '0'], ['Applied', '0'], ['Runs', '0']]);
+          renderHarvestDetail(null);
+        }
       } else if (selected.type === 'flow') {
         const flow = routeById(selected.key);
         eyebrow.textContent = 'Flow';
@@ -7846,6 +7876,7 @@
       else if (selected.type === 'skill') renderSkill(selected.key);
       else if (selected.type === 'telemetry') renderTelemetry();
       else if (selected.type === 'stream') renderStream();
+      else if (selected.type === 'edge') renderEdgeDetail();
       else if (selected.type === 'work-loop') {
         eyebrow.textContent = 'Loop';
         detailScroll.append(el('h2', 'ag-detail-title', workLoop ? workLoop.agent : 'Unavailable'));
@@ -7868,6 +7899,7 @@
           section(detailScroll, 'Evaluator', loop.evaluator);
           section(detailScroll, 'Step pairs', loop.pairs, false, pair => pair[0] + ' → ' + pair[1] + ' → ' + pair[0]);
           section(detailScroll, 'Artifacts sent back', loop.artifacts.length ? loop.artifacts : 'None');
+          renderEdgeBody(loop.worker, loop.evaluator, 'review', null);
         }
       } else if (selected.type === 'iloop') {
         // An implementer's loop: implement, debug (the same implementer session sent the verifier's findings), verify (the verifier
@@ -8031,7 +8063,7 @@
       if (hovered && nodes.get(hovered)) nodes.get(hovered).dataset.target = 'true';
     }
     function setTitle(name) {
-      const title = nodes.get(name)?.querySelector('title');
+      const title = nodes.get(name)?.querySelector(':scope > title');
       if (title) title.textContent = flowErrors.get(name) || name;
     }
     function markArmed() {
@@ -8093,6 +8125,13 @@
       return true;
     }
     function clearHold() { if (hold?.timer) { clearTimeout(hold.timer); timers.delete(hold.timer); } hold = null; }
+    // The learning ring under the pointer. The resting ring (no notes yet) is a thin band that gives way to a flow, loop or group line there.
+    function learningRingHit(event) {
+      const ring = event.target.closest?.('[data-learning]');
+      if (!ring) return null;
+      if (ring.closest('[data-agent]')?.dataset.outer === 'rest' && event.clientX !== undefined) { const line = lineAt(event.clientX, event.clientY, null); if (line && !line.matches('[data-edge-link]')) return null; }
+      return ring;
+    }
     // What a right-click, a long press or `i` opens: a node (the hub's learning ring opens learning), a drawn flow,
     // a review loop or a work loop. Anything else (empty canvas, the controls) is not a target.
     function infoTarget(element) {
@@ -8112,6 +8151,8 @@
       if (route) return { type: 'flow', key: route.dataset.route, origin: route };
       const member = element.closest('[data-team-line]');
       if (member) return { type: 'team-line', key: member.dataset.teamLine, origin: member };
+      const link = element.closest('[data-edge-link]');
+      if (link && edgeHitLayer.contains(link) && lines.has(link.dataset.edgeLink)) return { type: 'edge', key: link.dataset.edgeLink, origin: link };
       const work = element.closest('[data-work-loop-id]');
       if (work) return { type: 'work-loop', key: work.dataset.workLoopId, origin: work };
       const loop = element.closest('[data-loop-id]');
@@ -8121,14 +8162,16 @@
     // The line under the pointer. Every flow, loop and group line has a band LINE_BAND screen px wide that takes the
     // click, the right-click and the hover; where bands overlap, the line nearest the pointer wins. Returns the
     // line's group (a flow, a group line, a review or work loop) or null.
-    const LINE_OWNER = '[data-route], [data-team-line], [data-loop-id], [data-work-loop-id]';
+    const LINE_OWNER = '[data-route], [data-team-line], [data-loop-id], [data-work-loop-id], [data-edge-link]';
     function lineAt(clientX, clientY, fallback) {
-      const owners = new Map();
+      const owners = new Map(), links = new Map();
       (document.elementsFromPoint?.(clientX, clientY) || []).forEach(element => {
-        if (!element.matches?.('.ag-route-hit, .ag-team-hit, .ag-line-hit') || !viewport.contains(element)) return;
+        if (!element.matches?.('.ag-route-hit, .ag-team-hit, .ag-line-hit, .ag-edge-link-hit') || !viewport.contains(element)) return;
         const owner = element.closest(LINE_OWNER);
-        if (owner) owners.set(element, owner);
+        if (owner) (owner.matches('[data-edge-link]') ? links : owners).set(element, owner);
       });
+      // An edge's band (pack v4) only answers where no flow, loop or group line is under the pointer: those lines keep their clicks.
+      if (!owners.size && links.size) links.forEach((owner, element) => owners.set(element, owner));
       if (!owners.size) { const owner = fallback?.closest?.(LINE_OWNER); return owner && !fallback.closest('[data-agent]') ? owner : null; }
       let best = null, least = Infinity;
       owners.forEach((owner, element) => {
@@ -9737,7 +9780,7 @@
     listen(viewport, 'dblclick', event => {
       // On an agent a double-click would make its loop on itself: refused in 3D.
       if (orbitLooking() && (event.target.closest?.('[data-agent]') || agentAt(event.clientX, event.clientY))) { orbitRefuse(event); return; }
-      if (!orbit.shown || event.target.closest?.('[data-agent], [data-route], [data-team-line], [data-loop-id], [data-work-loop-id], [data-learning], button') || agentAt(event.clientX, event.clientY)) return;
+      if (!orbit.shown || event.target.closest?.('[data-agent], [data-route], [data-team-line], [data-loop-id], [data-work-loop-id], [data-edge-link], [data-learning], button') || agentAt(event.clientX, event.clientY)) return;
       event.preventDefault(); event.stopImmediatePropagation(); orbitReset();
     }, true);
     listen(document, 'visibilitychange', () => { if (!document.hidden) { orbit.last = 0; orbitRequest(); } });
@@ -10379,13 +10422,14 @@
       tools.append(feed, copy); return tools;
     }
 
-    // ---- 6. needs-attention toasts: a quiet pill when something turns bad, never at load, never a sound ----
+    // ---- 6. needs-attention toasts: a quiet pill when something turns bad, never at load; a sound only if the user turned the chime on (pack v4) ----
     const toastBox = el('div', 'ag-toasts'); toastBox.setAttribute('role', 'status'); toastBox.setAttribute('aria-live', 'polite');
     network.append(toastBox);
     const toasts = [], TOAST_MAX = 3;
     let toastMem = null;
     function toastDrop(toast) { const at = toasts.indexOf(toast); if (at >= 0) toasts.splice(at, 1); toast.element.remove(); }
     function toastPush(kind, id, said) {
+      if (kind !== 'passed') chimeDue = true; // a sticky pill (stalled, stuck, failed, needs you) rings once for the whole scan when the chime is on
       const key = kind + ':' + id, old = toasts.find(toast => toast.key === key);
       if (old) toastDrop(old);
       const element = el('div', 'ag-toast'); element.dataset.toast = kind; element.dataset.toastFor = id;
@@ -10420,6 +10464,7 @@
         if (now.needs && !was.needs) toastPush('needs', step.id, step.id + ' needs you');
       });
       if (!before.passed && graph.status === 'passed') toastPush('passed', '', 'Graph passed · ' + graph.progress.passed + '/' + graph.progress.total);
+      if (chimeDue) { chimeDue = false; chimePlay(); }
     }
     cleanups.push(() => { toasts.length = 0; toastBox.replaceChildren(); });
 
@@ -10442,6 +10487,7 @@
       add('Views & toggles', 'Open Usage & Telemetry', cost(snapshot?.totals?.cost), () => select('telemetry', '', telemetryButton), { keys: 'usage cost spend' });
       add('Views & toggles', 'Toggle Blocker Lens (!)', attentionAgents().size ? '! ' + attentionAgents().size : 'nothing blocked', () => { if (attentionAgents().size) setLens(!blockerLens); else noteInStatus('Nothing needs attention'); }, { keys: 'attention blocked' });
       add('Views & toggles', 'Switch Auto / Ask Mode', modeWord, () => { if (modeAction) pickMode(modeNow() === 'auto' ? 'ask' : 'auto'); else noteInStatus('The mode cannot be changed here'); }, { keys: 'mode execution' });
+      add('Views & toggles', 'Toggle Alert Chime', chimeOn ? 'on' : 'off', () => setChime(!chimeOn), { keys: 'sound alert audio mute chime' });
       add('Views & toggles', 'Copy ASCII Live Graph', '', () => copyAscii(), { keys: 'copy text graph' });
       add('Views & toggles', 'Fit View', '', () => { glideStop(); setSpotlight(false, false); reseat(); visibleAgents.forEach(agent => positionNode(agent.name)); updateEdges(); fitView(true); }, { keys: 'fit zoom reset' });
       add('Views & toggles', 'Open Run details', '', () => select('run', '', runDetails), { keys: 'run' });
@@ -10559,6 +10605,333 @@
       if (event.target.closest('[data-open-stream]')) { select('stream', '', runDetails); return; }
     });
     // ==== end Desktop UI Pack v3 ================================================================================================
+    // ==== Desktop UI Pack v4 ====================================================================================================
+    // The learning ring's resting words, the edge and handoff inspector, warm syntax colour with a Unified | Split diff, and the live
+    // burn rate with an off-by-default alert chime. Everything is drawn with textContent and attributes (no word the host or a file
+    // sent is ever made into markup), and the colours are the warm palette only.
+
+    // ---- 1. the learning ring: what the ledger holds, as one line for the hover text and the accessible name ----
+    function learningRingSummary() {
+      const learn = snapshot?.learning && typeof snapshot.learning === 'object' ? snapshot.learning : null;
+      const total = countOf(learn?.total), pending = Math.min(total, countOf(learn?.pending)), answered = Math.max(0, total - pending);
+      const harvest = learn?.harvest && typeof learn.harvest === 'object' && !Array.isArray(learn.harvest) ? learn.harvest : null;
+      const triggers = harvest?.triggers && typeof harvest.triggers === 'object' ? Object.values(harvest.triggers).filter(item => item && typeof item === 'object' && item.due === true).length : 0;
+      const due = triggers || (harvest?.due === true && Array.isArray(harvest.due_reasons) ? harvest.due_reasons.filter(item => typeof item === 'string' && item).length : 0);
+      const parts = [];
+      if (!total) parts.push('no notes yet');
+      else { if (pending) parts.push(pending + ' pending'); if (answered) parts.push(answered + ' answered'); }
+      if (due) parts.push(due + (due === 1 ? ' trigger due' : ' triggers due'));
+      if (!total && !due) parts.push('click to inspect');
+      return 'Learning · ' + parts.join(' · ');
+    }
+
+    // ---- 2. the edge and handoff inspector: a click, Enter or Space on a drawn edge opens the two ends, the steps between them, their rounds and artifacts ----
+    const edgeIndex = { snap: null, map: new Map() };
+    const EDGE_RULES = {
+      handoff: (a, b, edge) => edge?.relation === 'membership' ? b + ' sits in the council of ' + a + '.' : a + ' hands work to ' + b + ' and gets the result back.',
+      escalation: (a, b) => 'When ' + a + ' cannot pass a step, the work moves up to ' + b + '.',
+      data: (a, b) => b + ' reads what ' + a + ' produces.',
+      feedback: (a, b) => a + ' sends the work back to ' + b + ' when it does not pass.',
+      review: (a, b) => a + ' works, ' + b + ' checks it and sends it back until it passes.'
+    };
+    const edgePair = (a, b) => [a, b].sort().join('\n');
+    // Every step relation (depends_on, feedback_to) between two different agents, indexed by the pair once for each snapshot.
+    function edgeRelations(a, b) {
+      if (edgeIndex.snap !== snapshot) {
+        const map = new Map(), add = (x, y, row) => { if (!x || !y || x === y) return; const key = edgePair(x, y); if (!map.has(key)) map.set(key, []); map.get(key).push(row); };
+        (Array.isArray(snapshot?.graph?.nodes) ? snapshot.graph.nodes : []).forEach(step => {
+          const owner = nodeOwners.get(step.id); if (!owner) return;
+          (Array.isArray(step.depends_on) ? step.depends_on : []).forEach(dep => add(nodeOwners.get(dep), owner, { rel: 'depends_on', from: dep, to: step.id, ids: [dep, step.id] }));
+          (Array.isArray(step.feedback_to) ? step.feedback_to : []).forEach(target => add(owner, nodeOwners.get(target), { rel: 'feedback_to', from: step.id, to: target, ids: [step.id, target] }));
+        });
+        edgeIndex.snap = snapshot; edgeIndex.map = map;
+      }
+      return edgeIndex.map.get(edgePair(a, b)) || [];
+    }
+    function edgeSteps(a, b) {
+      const seen = new Set(), list = [];
+      edgeRelations(a, b).forEach(row => row.ids.forEach(id => { const step = stepsById.get(id); if (step && !seen.has(id)) { seen.add(id); list.push(step); } }));
+      return list;
+    }
+    // "impl-claude ↔ verifier · n1 r2 · PASSED": the pair, the step that matters most (one running, else the newest) with its round and status.
+    function edgeTitle(a, b) {
+      const steps = edgeSteps(a, b), main = steps.find(step => step.status === 'running') || steps[steps.length - 1];
+      const rounds = main && Number(main.attempts) > 0 ? ' r' + Math.floor(Number(main.attempts)) : '';
+      return a + ' ↔ ' + b + (main ? ' · ' + text(main.id) + rounds + ' · ' + state(main.status).toUpperCase() : '');
+    }
+    const EDGE_KIND_WORDS = { handoff: 'handoff', escalation: 'escalation route', data: 'data flow', feedback: 'feedback flow' };
+    function edgeLinkNew() {
+      const group = svg('g', { class: 'ag-edge-link', role: 'button', tabindex: 0 });
+      const glow = svg('line', { class: 'ag-edge-link-glow' }), hit = svg('line', { class: 'ag-edge-link-hit' }), title = svg('title');
+      group.append(glow, hit, title); edgeHitLayer.append(group);
+      return { group, glow, hit, title };
+    }
+    function edgeLinkPaint(link, key, edge) {
+      const said = edgeTitle(edge.from, edge.to);
+      link.group.dataset.edgeLink = key; link.group.dataset.kind = edge.kind; link.group.dataset.active = String(!!edge.active);
+      if (link.title.textContent !== said) link.title.textContent = said;
+      link.group.setAttribute('aria-label', said + ', ' + (EDGE_KIND_WORDS[edge.kind] || 'edge'));
+    }
+    function edgeLinkShape(pair, tag, attrs) {
+      const link = pair.link; if (!link) return;
+      link.hit = shapeAs(link.hit, tag); link.glow = shapeAs(link.glow, tag);
+      [link.hit, link.glow].forEach(shape => Object.entries(attrs).forEach(([name, value]) => shape.setAttribute(name, value)));
+    }
+    // An active session of one end that a session of the other end started (when the snapshot says whose child it is).
+    function edgeSessions(a, b) {
+      const ends = [shownAgents.get(a), shownAgents.get(b)], found = [];
+      [[0, 1], [1, 0]].forEach(([p, c]) => {
+        const parents = new Map((Array.isArray(ends[p]?.sessions) ? ends[p].sessions : []).filter(item => item && typeof item.id === 'string').map(item => [item.id, item]));
+        (Array.isArray(ends[c]?.sessions) ? ends[c].sessions : []).forEach(item => {
+          const up = parents.get(item?.parent_id ?? item?.parent);
+          if (item && item.busy && up) found.push({ parent: up, child: item, from: p === 0 ? a : b, to: p === 0 ? b : a });
+        });
+      });
+      return found;
+    }
+    function edgeEnd(name) {
+      const agent = agentsByName.get(name), button = el('button', 'ag-edge-end'); button.type = 'button'; button.dataset.edgeJump = name;
+      const glyph = svg('svg', { class: 'ag-edge-glyph', viewBox: '-7 -7 14 14', 'aria-hidden': 'true', focusable: 'false' });
+      glyph.append(modelGlyph(modelProvider(modelOfAgent(agent)), 5.5));
+      button.append(glyph, el('span', 'ag-edge-end-name', text(name)));
+      button.dataset.provider = modelProvider(modelOfAgent(agent));
+      button.setAttribute('aria-label', 'Open ' + name);
+      if (!agent) button.disabled = true; else button.addEventListener('click', () => focusAgent(name));
+      return button;
+    }
+    const edgeRounds = step => { const n = Math.max(0, Math.floor(Number(step.attempts) || 0)); return n === 0 ? 'not started' : n <= 4 ? Array.from({ length: n }, (_, i) => 'r' + (i + 1)).join(' → ') : 'r1 → … → r' + n; };
+    function edgeStepCard(step) {
+      const card = el('div', 'ag-edge-step'); card.dataset.edgeStep = text(step.id); card.dataset.status = text(step.status);
+      const head = el('div', 'ag-edge-step-head'), jump = el('button', 'ag-edge-step-id', text(step.id)); jump.type = 'button'; jump.dataset.edgeStepJump = text(step.id);
+      jump.setAttribute('aria-label', 'Open step ' + text(step.id)); jump.addEventListener('click', () => { if (!focusStep(step.id)) select('run', '', runDetails); });
+      head.append(jump, el('span', 'ag-edge-chip', state(step.status).toUpperCase()));
+      if (step.verdict) { const verdict = el('span', 'ag-edge-chip ag-edge-verdict', text(step.verdict).toUpperCase()); verdict.dataset.verdict = text(step.verdict).toLowerCase(); head.append(verdict); }
+      card.append(head);
+      if (step.goal) card.append(el('p', 'ag-edge-goal', cut(step.goal, 110)));
+      const rounds = el('p', 'ag-edge-rounds'); rounds.append(el('span', 'ag-edge-label', 'Rounds'), el('span', 'ag-edge-round-list', edgeRounds(step))); card.append(rounds);
+      const arts = (Array.isArray(step.artifacts) ? step.artifacts : []).filter(item => item && typeof item === 'object' && (item.id || item.path)).slice(0, 8);
+      if (arts.length) {
+        const row = el('p', 'ag-edge-artifacts'); row.append(el('span', 'ag-edge-label', 'Artifacts'));
+        arts.forEach(item => { const pill = el('span', 'ag-edge-pill', cut(item.id || item.path, 28) + (item.revision != null ? ' r' + text(item.revision) : '')); pill.dataset.revision = text(item.revision ?? ''); row.append(pill); });
+        card.append(row);
+      }
+      if (step.evidence) { const evidence = el('p', 'ag-edge-evidence', cut(step.evidence, 200)); evidence.title = text(step.evidence); card.append(evidence); }
+      return card;
+    }
+    // The body of the inspector: ends, the contract between them, then the round history. `edge` is the drawn edge (null for a review loop).
+    function renderEdgeBody(a, b, kind, edge) {
+      const ends = section(detailScroll, 'Endpoints'); ends.classList.add('ag-edge-section'); ends.dataset.edgeSection = 'ends';
+      const row = el('div', 'ag-edge-ends'); row.append(edgeEnd(a), el('span', 'ag-edge-arrow', kind === 'review' ? '↔' : '→'), edgeEnd(b)); ends.append(row);
+      const relations = edgeRelations(a, b), sessions = edgeSessions(a, b), steps = edgeSteps(a, b);
+      const contract = section(detailScroll, 'Contract & edges'); contract.classList.add('ag-edge-section'); contract.dataset.edgeSection = 'contract';
+      const rule = (routes().find(flow => flow.path.some((name, i) => (name === a && flow.path[i + 1] === b) || (name === b && flow.path[i + 1] === a))) || {}).text;
+      if (relations.length || sessions.length) {
+        const list = el('ul', 'ag-edge-list');
+        relations.slice(0, 20).forEach(rel => list.append(el('li', 'ag-edge-rel', rel.from + (rel.rel === 'feedback_to' ? ' ⟲ ' : ' → ') + rel.to + ' · ' + rel.rel)));
+        sessions.slice(0, 10).forEach(item => list.append(el('li', 'ag-edge-rel', 'delegated · ' + cut(item.parent.title || item.parent.id, 28) + ' → ' + cut(item.child.title || item.child.id, 28))));
+        contract.append(list);
+      }
+      if (rule) { const text1 = el('p', 'ag-edge-rule', cut(rule, 300)); contract.append(text1); }
+      if (!relations.length && !sessions.length) contract.append(el('p', 'ag-edge-rule ag-edge-empty', (EDGE_RULES[kind] || EDGE_RULES.handoff)(a, b, edge)));
+      const history = section(detailScroll, 'Round history & artifacts'); history.classList.add('ag-edge-section'); history.dataset.edgeSection = 'history';
+      if (steps.length) appendList(history, steps, step => history.append(edgeStepCard(step)));
+      else history.append(el('p', 'ag-run-empty ag-edge-none', 'No task steps run between these two yet.'));
+    }
+    function renderEdgeDetail() {
+      const pair = lines.get(selected.key), edge = pair?.edge;
+      eyebrow.textContent = 'Handoff';
+      if (!edge) { detailScroll.append(el('h2', 'ag-detail-title', 'Unavailable')); return; }
+      detailScroll.append(el('h2', 'ag-detail-title ag-edge-title', edge.from + ' → ' + edge.to));
+      const steps = edgeSteps(edge.from, edge.to), intro = el('p', 'ag-detail-intro ag-edge-intro', [EDGE_KIND_WORDS[edge.kind] || 'edge', edge.active ? 'moving now' : 'quiet', plural(steps.length, 'step', 'steps')].join(' · '));
+      intro.dataset.active = String(!!edge.active); detailScroll.append(intro);
+      renderEdgeBody(edge.from, edge.to, edge.kind, edge);
+    }
+
+    // ---- 3. warm syntax colour: a small line scanner that makes spans of text, never markup ----
+    // Only warm colours (see the style sheet): keywords rose, strings sand, numbers gold, comments dim, names ink. A line over SYN_LINE
+    // characters or a file over SYN_LINES lines stays plain text, so the view is never slowed by a huge input.
+    const SYN_LINE = 2000, SYN_LINES = 1500;
+    const SYN_LANGS = { py: 'py', js: 'js', cjs: 'js', mjs: 'js', ts: 'js', json: 'json', md: 'md', css: 'css', sh: 'sh', yml: 'yml', yaml: 'yml' };
+    const SYN_WORDS = {
+      js: 'async await break case catch class const continue default delete do else export extends false finally for from function if import in instanceof let new null of return static super switch this throw true try typeof undefined var void while yield',
+      py: 'None True False and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return self try while with yield',
+      sh: 'case do done elif else esac exit export fi for function if in local return set source then unset until while',
+      json: 'false null true', yml: 'false no null true yes off on', css: 'important inherit initial none auto', md: ''
+    };
+    const SYN_SETS = Object.fromEntries(Object.entries(SYN_WORDS).map(([lang, words]) => [lang, new Set(words.split(' ').filter(Boolean))]));
+    function synLang(path) { const match = /\.([A-Za-z0-9]+)$/.exec(String(path || '')); return match && Object.hasOwn(SYN_LANGS, match[1].toLowerCase()) ? SYN_LANGS[match[1].toLowerCase()] : ''; }
+    // One line as [class, text] pieces (class '' is plain). `state.block` carries an open /* comment from one line to the next.
+    function synTokens(line, lang, state) {
+      const out = []; let plain = '', i = 0; const n = line.length, words = SYN_SETS[lang];
+      const flush = () => { if (plain) { out.push(['', plain]); plain = ''; } };
+      const push = (cls, value) => { flush(); out.push([cls, value]); };
+      if (lang === 'md') {
+        if (/^\s*(```|~~~)/.test(line)) { push('com', line); return out; }
+        if (/^\s{0,3}#{1,6}(\s|$)/.test(line)) { push('kw', line); return out; }
+        if (/^\s*>/.test(line)) { push('com', line); return out; }
+        const mark = /^(\s*(?:[-*+]|\d{1,3}[.)])\s)/.exec(line); if (mark) { push('num', mark[1]); i = mark[1].length; }
+        while (i < n) { const tick = line.indexOf('`', i), close = tick < 0 ? -1 : line.indexOf('`', tick + 1); if (tick < 0 || close < 0) { plain += line.slice(i); break; } plain += line.slice(i, tick); push('str', line.slice(tick, close + 1)); i = close + 1; }
+        flush(); return out;
+      }
+      const lineMark = lang === 'js' ? '//' : lang === 'py' || lang === 'sh' || lang === 'yml' ? '#' : '', blocks = lang === 'js' || lang === 'css';
+      const word = lang === 'css' || lang === 'yml' || lang === 'sh' ? /[A-Za-z_$][\w$-]*/y : /[A-Za-z_$][\w$]*/y, number = /(?:0[xX][0-9a-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)/y, hex = /#[0-9a-fA-F]{3,8}\b/y;
+      const after = at => { let k = at; while (k < n && (line[k] === ' ' || line[k] === '\t')) k++; return line[k] || ''; };
+      while (i < n) {
+        if (state.block) { const end = line.indexOf('*/', i); if (end < 0) { push('com', line.slice(i)); i = n; } else { push('com', line.slice(i, end + 2)); i = end + 2; state.block = false; } continue; }
+        const c = line[i];
+        if (blocks && c === '/' && line[i + 1] === '*') { const end = line.indexOf('*/', i + 2); if (end < 0) { push('com', line.slice(i)); state.block = true; i = n; } else { push('com', line.slice(i, end + 2)); i = end + 2; } continue; }
+        if (lineMark && line.startsWith(lineMark, i) && (lineMark === '//' || i === 0 || /\s/.test(line[i - 1]))) { push('com', line.slice(i)); i = n; continue; }
+        if (c === '"' || c === "'" || (c === '`' && lang === 'js')) {
+          let j = i + 1; while (j < n && line[j] !== c) { if (line[j] === '\\') j++; j++; }
+          const end = Math.min(n, j + 1), key = (lang === 'json' || lang === 'yml') && after(end) === ':';
+          push(key ? 'key' : 'str', line.slice(i, end)); i = end; continue;
+        }
+        if (lang === 'css' && c === '#') { hex.lastIndex = i; const found = hex.exec(line); if (found) { push('num', found[0]); i += found[0].length; continue; } }
+        if (lang === 'css' && c === '@') { word.lastIndex = i + 1; const found = word.exec(line); if (found) { push('kw', '@' + found[0]); i += 1 + found[0].length; continue; } }
+        if (c >= '0' && c <= '9' && !/[\w$]/.test(line[i - 1] || '')) { number.lastIndex = i; const found = number.exec(line); if (found) { push('num', found[0]); i += found[0].length; continue; } }
+        if (/[A-Za-z_$]/.test(c)) {
+          word.lastIndex = i; const found = word.exec(line)[0], next = after(i + found.length);
+          push(words && words.has(found) ? 'kw' : (lang === 'css' || lang === 'yml') && next === ':' ? 'key' : next === '(' ? 'fn' : 'id', found); i += found.length; continue;
+        }
+        plain += c; i++;
+      }
+      flush(); return out;
+    }
+    // A line of text into `parent`: coloured spans when the language is known and the line is not huge, else the plain text.
+    function synLine(parent, line, lang, state) {
+      if (!lang || line.length > SYN_LINE) { parent.append(line); return; }
+      synTokens(line, lang, state).forEach(([cls, value]) => { if (cls) parent.append(el('span', 'ag-tok ag-tok-' + cls, value)); else parent.append(value); });
+    }
+    // A whole file into a <pre>: false (nothing drawn) when it is not coloured, so the caller sets it as plain text.
+    function synFill(parent, body, lang) {
+      const all = String(body ?? '').split('\n');
+      if (!lang || all.length > SYN_LINES) return false;
+      const state = { block: false };
+      all.forEach((line, i) => { if (i) parent.append('\n'); synLine(parent, line, lang, state); });
+      parent.dataset.syntax = lang; return true;
+    }
+    // The diff of an output as unified rows or as two columns (Split, only where the drawer is wide enough to hold both).
+    const SPLIT_FROM = 520;
+    // An open diff is drawn again when the drawer crosses the width Split needs (so it never clips narrow, and comes back wide).
+    function diffFit() {
+      const open = detailScroll.querySelector('.ag-output-diff[data-diff-layout]');
+      if (!open) return;
+      const wide = splitRoom();
+      if ([...detailScroll.querySelectorAll('.ag-output-diff[data-diff-layout]')].some(item => (item.dataset.diffLayout === 'split') !== (wide && diffModes.get(item.dataset.outputDiffView) === 'split'))) refillOutputs();
+    }
+    const diffModes = new Map();
+    const splitRoom = () => !detail.hidden && detail.clientWidth >= SPLIT_FROM;
+    function diffRow(kind, line, lang, state) {
+      const row = el('div', 'ag-diff-line'); row.dataset.kind = kind;
+      const body = el('span', 'ag-diff-text'), shown = kind === 'hunk' || kind === 'note' ? line : line.slice(1);
+      if (kind === 'hunk' || kind === 'note') body.append(shown); else synLine(body, shown, lang, state);
+      row.append(el('span', 'ag-diff-sign', kind === 'add' ? '+' : kind === 'del' ? '-' : ''), body);
+      return row;
+    }
+    // Deleted and added lines that sit together are paired side by side; a context line stands on both sides.
+    function diffSplit(box, rows) {
+      const pair = (left, right, whole) => { const item = el('div', 'ag-diff-pair'); if (whole) item.dataset.whole = ''; item.append(left, right); box.append(item); };
+      const blank = () => { const cell = el('div', 'ag-diff-line'); cell.dataset.kind = 'empty'; cell.setAttribute('aria-hidden', 'true'); return cell; };
+      for (let i = 0; i < rows.length;) {
+        const { kind, row } = rows[i];
+        if (kind === 'hunk' || kind === 'note') { const note = row; pair(note, el('div', 'ag-diff-line ag-diff-spare'), true); i++; continue; }
+        if (kind === 'same') { const copy = row.cloneNode(true); copy.setAttribute('aria-hidden', 'true'); pair(row, copy); i++; continue; }
+        const dels = [], adds = [];
+        while (i < rows.length && rows[i].kind === 'del') dels.push(rows[i++].row);
+        while (i < rows.length && rows[i].kind === 'add') adds.push(rows[i++].row);
+        if (!dels.length && !adds.length) { i++; continue; }
+        for (let k = 0; k < Math.max(dels.length, adds.length); k++) pair(dels[k] || blank(), adds[k] || blank());
+      }
+    }
+    function diffModeBar(key, mode, wide) {
+      const bar = el('span', 'ag-seg ag-diff-mode'); bar.setAttribute('role', 'group'); bar.setAttribute('aria-label', 'Diff layout'); bar.dataset.diffModeBar = key;
+      [['unified', 'Unified'], ['split', 'Split']].forEach(([name, label]) => {
+        const button = el('button', 'ag-seg-btn', label); button.type = 'button'; button.dataset.diffMode = name; button.dataset.diffKey = key;
+        const on = name === 'split' ? mode === 'split' && wide : !(mode === 'split' && wide);
+        button.setAttribute('aria-pressed', String(on));
+        if (name === 'split' && !wide) { button.disabled = true; button.title = 'Split needs a drawer ' + SPLIT_FROM + ' px wide or more'; button.dataset.narrow = ''; }
+        button.addEventListener('click', () => { if (button.disabled || diffModes.get(key) === name || (!diffModes.has(key) && name === 'unified')) return; diffModes.set(key, name); refillOutputs(); });
+        bar.append(button);
+      });
+      return bar;
+    }
+
+    // ---- 4. the live burn rate, the time to the cap, and the alert chime (off until the user turns it on) ----
+    const BURN_WINDOW_S = 300, BURN_MIN_S = 10, CHIME_KEY = 'agentgraph.chime.v1';
+    const burnSamples = [];
+    function burnSample() {
+      const spent = Number(snapshot?.totals?.cost);
+      if (!Number.isFinite(spent)) return;
+      const at = packNow(), last = burnSamples[burnSamples.length - 1];
+      if (last && (spent < last.cost - 1e-9 || at < last.at - 1)) burnSamples.length = 0; // a new run or a clock that went back: start again
+      if (burnSamples.length && burnSamples[burnSamples.length - 1].at === at) burnSamples[burnSamples.length - 1].cost = spent; else burnSamples.push({ at, cost: spent });
+      while (burnSamples.length > 1 && at - burnSamples[0].at > BURN_WINDOW_S) burnSamples.shift();
+      if (burnSamples.length > 120) burnSamples.splice(0, burnSamples.length - 120);
+    }
+    // Dollars a minute: the run's cost over the run's time so far (the graph's span) once it is over 10 s old, else the cost seen to
+    // grow across the snapshots of the last five minutes; null (shown as —) when neither is known. Never NaN or Infinity.
+    function burnRate() {
+      const spent = Number(snapshot?.totals?.cost);
+      if (!Number.isFinite(spent) || !(spent > 0)) return null;
+      const span = snapshot?.graph && snapshot.graph.status !== 'passed' ? graphSpan() : null, elapsed = span ? span.end - span.start : 0;
+      if (elapsed > BURN_MIN_S) { const rate = spent / (elapsed / 60); if (Number.isFinite(rate) && rate > 0) return rate; }
+      if (burnSamples.length > 1) {
+        const first = burnSamples[0], last = burnSamples[burnSamples.length - 1], seconds = last.at - first.at, delta = last.cost - first.cost;
+        if (seconds >= BURN_MIN_S && delta > 0) { const rate = delta / (seconds / 60); if (Number.isFinite(rate) && rate > 0) return rate; }
+      }
+      return null;
+    }
+    const burnWords = rate => rate === null ? '—' : rate < .005 ? '<$0.01/min' : '$' + (rate >= 10 ? rate.toFixed(1) : rate.toFixed(2)) + '/min';
+    const capWords = minutes => { if (minutes < 1) return '<1m'; if (minutes >= 600) return '>10h'; const whole = Math.round(minutes); return '~' + (whole < 60 ? whole + 'm' : Math.floor(whole / 60) + 'h ' + (whole % 60) + 'm'); };
+    // "Burn $0.42/min · ~18m to cap", "Burn $0.42/min" (no cap), "Burn —" (rate unknown) or "Over cap".
+    function burnLine() {
+      const found = limitState(), rate = burnRate();
+      if (found.state === 'over') return 'Over cap';
+      if (found.state === 'at') return 'At cap';
+      const base = 'Burn ' + burnWords(rate);
+      if (found.state === 'none' || rate === null) return base;
+      const left = found.limit - found.spent;
+      return left > 0 ? base + ' · ' + capWords(left / rate) + ' to cap' : 'At cap';
+    }
+    let chimeOn = (() => { try { return positionStore()?.getItem(CHIME_KEY) === 'on'; } catch (_) { return false; } })();
+    let chimeDue = false, chimeCtx = null;
+    function setChime(on) {
+      chimeOn = !!on;
+      try { positionStore()?.setItem(CHIME_KEY, chimeOn ? 'on' : 'off'); } catch (_) { /* kept for this visit only */ }
+      detailScroll.querySelectorAll('[data-chime-pick]').forEach(button => button.setAttribute('aria-pressed', String((button.dataset.chimePick === 'on') === chimeOn)));
+      detailScroll.querySelector('[data-chime-group]')?.setAttribute('aria-label', 'Alert chime: ' + (chimeOn ? 'On' : 'Off'));
+      noteInStatus('Alert chime ' + (chimeOn ? 'on' : 'off'));
+    }
+    // Two soft notes (about 440 and 554 Hz, 180 ms in all, a gain of .06). Nothing plays unless the chime is on; a page that blocks or lacks
+    // audio is left in silence, never an error.
+    function chimePlay() {
+      if (!chimeOn || !alive) return;
+      try {
+        if (typeof options.onChime === 'function') { options.onChime(); return; }
+        const Audio = window.AudioContext || window.webkitAudioContext; if (!Audio) return;
+        if (!chimeCtx) chimeCtx = new Audio();
+        if (chimeCtx.state === 'suspended' && typeof chimeCtx.resume === 'function') Promise.resolve(chimeCtx.resume()).catch(() => {});
+        const t0 = chimeCtx.currentTime;
+        [[440, 'sine', 0], [554.37, 'triangle', .09]].forEach(([hertz, shape, delay]) => {
+          const tone = chimeCtx.createOscillator(), gain = chimeCtx.createGain(), start = t0 + delay, end = start + .09;
+          tone.type = shape; tone.frequency.value = hertz;
+          gain.gain.setValueAtTime(0.0001, start); gain.gain.linearRampToValueAtTime(.06, start + .012); gain.gain.exponentialRampToValueAtTime(0.0001, end);
+          tone.connect(gain); gain.connect(chimeCtx.destination); tone.start(start); tone.stop(end + .02);
+        });
+      } catch (_) { /* silent */ }
+    }
+    cleanups.push(() => { chimeDue = false; try { chimeCtx?.close?.(); } catch (_) { /* nothing to close */ } chimeCtx = null; });
+    function renderChimeBlock() {
+      const block = runSection('Alert chime', 'chime'), seg = el('div', 'ag-seg'); seg.dataset.chimeGroup = '';
+      seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', 'Alert chime: ' + (chimeOn ? 'On' : 'Off'));
+      [['off', 'Off'], ['on', 'On']].forEach(([mode, label]) => {
+        const button = setupButton(label, { chimePick: mode }, () => setChime(mode === 'on'), 'ag-seg-btn');
+        button.setAttribute('aria-pressed', String((mode === 'on') === chimeOn)); button.title = mode === 'on' ? 'A soft two-note tone when a lane stalls or fails or a gate needs you' : 'No sound';
+        seg.append(button);
+      });
+      block.title = 'A soft tone for a stall, a failure or a gate that needs you. Off until you turn it on.'; block.append(seg);
+    }
+    // ==== end Desktop UI Pack v4 ================================================================================================
     function keysClose(refocus) {
       if (keysSheet.hidden) return;
       keysSheet.hidden = true;
@@ -10775,8 +11148,9 @@
       zoomAt(camera.scale * Math.exp(-clamp(event.deltaY, -160, 160) * .007), event.clientX - rect.left, event.clientY - rect.top);
     }, { passive: false });
     listen(nodeLayer, 'click', event => {
-      const ring = event.target.closest('[data-learning]');
+      const ring = learningRingHit(event);
       if (ring) { select('learning', '', ring); return; }
+      if (event.target.closest('[data-learning]')) return; // (a resting ring that gave way to a line)
       const node = event.target.closest('[data-agent]');
       // A left click builds (with actions.flow); it never opens details, which a right-click does.
       if (node && !suppressClick && flowAction) pressAgent(node.dataset.agent);
@@ -10829,6 +11203,8 @@
       if (route && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); select('flow', route.dataset.route, route); return; }
       const member = event.target.closest('[data-team-line]');
       if (member && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openInfo(infoTarget(member)); return; }
+      const edgeLink = event.target.closest('[data-edge-link]');
+      if (edgeLink && edgeHitLayer.contains(edgeLink) && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); const target = infoTarget(edgeLink); if (target) openInfo(target); return; }
       // `g` opens a focused or picked path's details at its goal box, to run it.
       if (event.key.toLowerCase() === 'g' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && canRun()) {
         const id = route ? route.dataset.route : event.target === viewport ? pickedFlow : '';
@@ -10890,7 +11266,9 @@
       // While an agent is pressed or dragged, a second pointer is ignored.
       if (press && press.id !== event.pointerId) return;
       swallowClick = false; swallowDouble = false;
-      if (event.target.closest('[data-learning]')) return;
+      if (learningRingHit(event)) return;
+      // A resting ring that gives way to a line is not the planet it sits on: the press is the line's.
+      const ringYields = !!event.target.closest('[data-learning]');
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       clearHold();
       // Touch: a press held still opens the details of what it is on; one that moves first is a drag or a pan.
@@ -10906,7 +11284,7 @@
         drag = null; suppressClick = true;
         if (press?.moved) finishMove(press.before);
         cancelPress(); clearHold();
-      } else if (pointers.size === 1 && event.target.closest('[data-agent]')) {
+      } else if (pointers.size === 1 && !ringYields && event.target.closest('[data-agent]')) {
         // On an agent a press is a click, whatever its length; once it moves past MOVE_PX it moves the agent
         // instead, and then it never arms, selects, starts or finishes a path.
         const node = event.target.closest('[data-agent]'), key = node.dataset.agent, p = positions.get(key);
@@ -10915,7 +11293,7 @@
         node.focus({ preventScroll: true });
       } else if (pointers.size === 1) {
         const seat = event.target.closest?.('[data-seat-agent]'), loop = seat ? null : lineAt(event.clientX, event.clientY, event.target);
-        drag = { id: event.pointerId, route: loop?.dataset.route || '', member: loop?.dataset.teamLine || '', seat: seat && senateLayer.contains(seat) ? seat : null, startX: event.clientX, startY: event.clientY, x: camera.x, y: camera.y, moved: false };
+        drag = { id: event.pointerId, route: loop?.dataset.route || '', member: loop?.dataset.teamLine || '', edge: loop?.dataset.edgeLink || '', seat: seat && senateLayer.contains(seat) ? seat : null, startX: event.clientX, startY: event.clientY, x: camera.x, y: camera.y, moved: false };
         suppressClick = false;
         if (loop) loop.focus({ preventScroll: true });
       }
@@ -10983,6 +11361,7 @@
       if (event.type === 'pointerup' && drag && !drag.moved && !pinch && !held) {
         if (drag.seat) openSenateSeat(drag.seat);
         else if (trail.length) dropTrail();
+        else if (drag.edge && lines.get(drag.edge)?.link) { pickFlow(''); select('edge', drag.edge, lines.get(drag.edge).link.group); }
         else if (drag.member && teamLines.has(drag.member)) pickMember(drag.member);
         else pickFlow(drag.route && routeById(drag.route) ? drag.route : '');
       }
@@ -11003,7 +11382,7 @@
       if (swallowDouble) { swallowDouble = false; event.preventDefault(); loneCancel = ''; return; }
       if (cleanPresses < 2) { loneCancel = ''; return; }
       const name = event.target.closest?.('[data-agent]')?.dataset.agent || agentAt(event.clientX, event.clientY);
-      if (!name && !event.target.closest?.('[data-route], [data-team-line], [data-loop-id], [data-work-loop-id], [data-learning], button')) { event.preventDefault(); resetMoves(); return; }
+      if (!name && !event.target.closest?.('[data-route], [data-team-line], [data-loop-id], [data-work-loop-id], [data-edge-link], [data-learning], button')) { event.preventDefault(); resetMoves(); return; }
       if (!flowAction || trailPending) return;
       const step = name && standIn(name);
       if (!step) return;
@@ -11023,6 +11402,7 @@
       // The host's answer stands for an agent's skills only until a snapshot shows the same list.
       skillOverride.forEach((list, name) => { const agent = (data.agents || []).find(item => item?.name === name); if (!agent || JSON.stringify(agent.skills) === JSON.stringify(list)) skillOverride.delete(name); });
       indexSteps();
+      burnSample();
       chatSync();
       sideSync();
       if (activeTeam !== previousTeam) { rememberTeam(previousTeam); restoreTeam(activeTeam); }
@@ -11076,6 +11456,7 @@
         READABLE = readableFor(root.clientWidth);
         updateDetailSpace();
         fitFigures();
+        diffFit();
         const rect = viewport.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
         const next = root.clientWidth <= 650 ? 'compact' : 'wide';
@@ -11198,7 +11579,7 @@
       arrangement = root.clientWidth > 0 && root.clientWidth <= 650 ? 'compact' : 'wide';
       visibleAgents = []; hubName = ''; openSteps.clear(); openFolds.clear(); teamViews.clear(); positions.clear(); nodes.clear(); lines.clear(); loopViews.clear(); workLoopViews.clear();
       agentsByName.clear(); stepsByAgent.clear(); stepsById.clear(); nodeOwners.clear(); shownAgents.clear();
-      nodeLayer.replaceChildren(); spokeLayer.replaceChildren(); escalationLayer.replaceChildren(); flowLayer.replaceChildren(); loopLayer.replaceChildren(); routeLayer.replaceChildren(); teamLayer.replaceChildren(); trailLayer.replaceChildren();
+      nodeLayer.replaceChildren(); spokeLayer.replaceChildren(); escalationLayer.replaceChildren(); flowLayer.replaceChildren(); edgeHitLayer.replaceChildren(); loopLayer.replaceChildren(); routeLayer.replaceChildren(); teamLayer.replaceChildren(); trailLayer.replaceChildren();
       detailScroll.replaceChildren(); detail.hidden = true; root.classList.remove('ag-details-open'); telemetryPaint(); chat.choice.clear(); chat.drafts.clear(); chatSync();
       root.style.removeProperty('--ag-sheet-height');
       delete root.dataset.team; root.dataset.state = 'loading';
