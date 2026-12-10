@@ -1789,5 +1789,127 @@ class Telemetry(unittest.TestCase):
         self.assertTrue(all(ch < "\x7f" for row in rows for ch in row))
 
 
+class ParityTelemetry(unittest.TestCase):
+    """The CLI parity pack's envelope parts: the read-only Auto / Ask mode with the preset, and the spend figures
+    (the 30-minute $/hr rate, the limit and the spend), each read on its own interval and never fatal."""
+
+    def setUp(self):
+        self.mono = [1000.0]
+        self.settings_calls = 0
+        self.spend_calls = 0
+
+    def make(self, settings=None, spender=None):
+        def read_settings():
+            self.settings_calls += 1
+            return settings if settings is not None else {"mode": "auto", "preset": "normal"}
+
+        def read_spend(snap):
+            self.spend_calls += 1
+            return spender(snap) if spender is not None else {"limit": 20.0, "warn": 18.0, "rate": 25.2,
+                                                               "chat": 2.0, "workers": 5.36, "spent": 7.36}
+
+        return cli._Telemetry(home=None, learning=lambda: {}, heartbeat=lambda home, now: {},
+                              clock=lambda: self.mono[0], wall=lambda: 1795000000.0, activity=lambda snap: {},
+                              settings=read_settings, spender=read_spend)
+
+    def test_envelope_carries_mode_preset_and_spend(self):
+        tel = self.make()
+        self.assertIsNone(tel.envelope()["mode"])  # nothing read yet
+        self.assertIsNone(tel.envelope()["spend"])
+        tel.after_read(demo_snapshot(float(AT)), True)
+        envelope = tel.envelope()
+        self.assertEqual(envelope["mode"], {"mode": "auto", "preset": "normal"})
+        self.assertEqual(envelope["spend"]["rate"], 25.2)
+        self.assertEqual(envelope["spend"]["spent"], 7.36)
+
+    def test_each_part_is_read_on_its_own_interval(self):
+        tel = self.make()
+        snap = demo_snapshot(float(AT))
+        tel.after_read(snap, True)
+        for _ in range(4):  # data reads every second: neither file nor database is read again yet
+            self.mono[0] += 1
+            tel.after_read(snap, True)
+        self.assertEqual((self.settings_calls, self.spend_calls), (1, 1))
+        self.mono[0] += cli.SETTINGS_SECONDS
+        tel.after_read(snap, True)
+        self.assertEqual((self.settings_calls, self.spend_calls), (2, 1))
+        self.mono[0] += cli.SPEND_SECONDS
+        tel.after_read(snap, True)
+        self.assertEqual((self.settings_calls, self.spend_calls), (3, 2))
+        for _ in range(50):  # frames read nothing
+            tel.envelope()
+        self.assertEqual((self.settings_calls, self.spend_calls), (3, 2))
+
+    def test_failures_and_junk_are_left_out(self):
+        def boom(*args):
+            raise RuntimeError("locked")
+
+        tel = cli._Telemetry(home=None, learning=lambda: {}, heartbeat=lambda home, now: {}, clock=lambda: self.mono[0],
+                             activity=lambda snap: {}, settings=boom, spender=boom)
+        tel.after_read(demo_snapshot(float(AT)), True)
+        self.assertIsNone(tel.envelope()["mode"])
+        self.assertIsNone(tel.envelope()["spend"])
+        junk = self.make(settings={"mode": "sometimes"}, spender=lambda snap: "junk")
+        junk.after_read(demo_snapshot(float(AT)), True)
+        self.assertIsNone(junk.envelope()["mode"])
+        self.assertIsNone(junk.envelope()["spend"])
+        no_snap = self.make()
+        self.spend_calls = 0
+        no_snap.after_read(None, False, "live data unavailable")
+        self.assertEqual(self.spend_calls, 0)  # no snapshot, no spend read
+
+    def test_default_readers_are_read_only_and_never_raise(self):
+        from agentgraph import mode, setups, spend
+        with mock.patch.object(mode, "read_mode", return_value={"mode": "auto", "updated": None}), \
+                mock.patch.object(setups, "show_preset", return_value={"preset": "fast", "effective": "normal"}), \
+                mock.patch.object(mode, "set_mode", side_effect=AssertionError("never written")):
+            self.assertEqual(cli._read_settings(), {"mode": "auto", "preset": "normal"})
+        with mock.patch.object(mode, "read_mode", side_effect=OSError("gone")), \
+                mock.patch.object(setups, "show_preset", side_effect=ValueError("bad")):
+            self.assertEqual(cli._read_settings(), {"mode": None, "preset": None})
+        figures = {"limit": 10.0, "warn": 9.0, "rate": 4.2, "chat": 1.5, "workers": 2.25}
+        with mock.patch.object(spend, "figures", return_value=figures) as called:
+            doc = cli._read_spend(demo_snapshot(float(AT)))
+        self.assertEqual(doc["spent"], 3.75)
+        self.assertEqual(doc["rate"], 4.2)
+        self.assertEqual(called.call_count, 1)
+        with mock.patch.object(spend, "figures", side_effect=RuntimeError("db")):
+            self.assertIsNone(cli._read_spend(demo_snapshot(float(AT))))
+        with mock.patch.object(spend, "figures", return_value={"rate": None, "chat": "x", "workers": 1.0}):
+            self.assertNotIn("spent", cli._read_spend(demo_snapshot(float(AT))))
+
+    def test_frames_show_the_badge_and_the_burn_from_a_real_envelope(self):
+        tel = self.make()
+        tel.after_read(demo_snapshot(float(AT)), True)
+        _, rows = cli._safe_frame(demo_snapshot(float(AT)), 140, 30, "live", FOOTER_HINT, ViewState(), False,
+                                  tel.envelope(), False)
+        self.assertIn("[Auto·normal]", rows[0])
+        self.assertIn("≈$0.42/min · cap ~30m", rows[1])
+        _, usage = cli._safe_frame(demo_snapshot(float(AT)), 110, 40, "live", FOOTER_HINT, ViewState(focus="usage"),
+                                   False, tel.envelope(), True)
+        text = "\n".join(usage)
+        self.assertIn("Burn (last 30m)  ~$0.42/min . cap ~30m", text)  # --ascii
+        self.assertTrue(all(ch < "\x7f" for row in usage for ch in row))
+        idle = self.make(spender=lambda snap: {"limit": None, "rate": 0.0, "chat": 0.0, "workers": 0.0, "spent": 0.0})
+        idle.after_read(demo_snapshot(float(AT)), True)
+        _, rows = cli._safe_frame(demo_snapshot(float(AT)), 140, 30, "live", FOOTER_HINT, ViewState(focus="usage"),
+                                  False, idle.envelope(), False)
+        self.assertIn("Burn (last 30m)  —", "\n".join(rows))
+        self.assertNotIn("≈", rows[1])
+
+    def test_t_and_d_reach_the_state_in_the_live_loop(self):
+        page = 10
+        state, quit_, asked = cli._live_keys(ViewState(focus="tasks", scroll=4), ["t"], page, lambda at: False)
+        self.assertEqual((state.tasks_timeline, state.scroll, quit_, asked), (True, 4, False, False))
+        state, _, _ = cli._live_keys(state, ["enter", "d"], page, lambda at: False)
+        self.assertEqual((state.inspect, state.split_diff), (True, True))
+        state, _, _ = cli._live_keys(state, ["d", "esc"], page, lambda at: False)
+        self.assertEqual((state.inspect, state.split_diff, state.tasks_timeline), (False, False, True))
+        self.assertEqual(cli._live_keys(state, ["t", "q", "t"], page, lambda at: False)[:2],
+                         (dataclasses.replace(state, tasks_timeline=False), True))
+        self.assertIn("t timeline", cli.KEY_HELP)  # the --help epilog lists the keys
+        self.assertIn("d split diff", cli.KEY_HELP)
+
+
 if __name__ == "__main__":
     unittest.main()
