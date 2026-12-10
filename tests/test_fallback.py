@@ -36,15 +36,24 @@ class TierTests(unittest.TestCase):
         self.assertEqual((unknown.tier, unknown.provider), (None, "other"))
         self.assertEqual(fallback.tier_of("opencode/claude-haiku-5-5").provider, "anthropic")  # read by its family
 
+    def test_mini_and_nano_are_whole_tokens_only(self):
+        for spec in ("google/gemini-3-pro", "google/gemini-5-ultra", "google/gemini-9"):
+            self.assertIsNone(fallback.tier_of(spec).tier, spec)  # "gemini" holds "mini"
+        for spec in ("openai/gpt-5-mini", "openai/gpt-5-nano", "openai/mini_2", "acme/nano"):
+            self.assertEqual(fallback.tier_of(spec).tier, "fast", spec)
+
 
 class FailureTests(unittest.TestCase):
     def test_model_failures_are_named(self):
         cases = {
-            "Weekly token cap reached for gpt-6.2-sol": "weekly_cap", "usage limit exceeded, try again Monday": "weekly_cap",
+            "Weekly token cap reached for gpt-6.2-sol": "weekly_cap", "API usage limit exceeded, try again Monday": "weekly_cap",
+            "You have hit your usage limit": "weekly_cap", "usage_limit_reached": "weekly_cap",
+            "usage limit reached for this week": "weekly_cap",
             "error: request_refused": "weekly_cap", "token cap hit": "weekly_cap",
             "HTTP 429": "rate_limit", "Rate limit exceeded": "rate_limit", "Too Many Requests": "rate_limit",
             "insufficient_quota": "rate_limit", "rate-limited": "rate_limit", "429 too many requests": "rate_limit",
             "error 429": "rate_limit", "quota exceeded for this project": "rate_limit",
+            "ProviderModelNotFoundError: claude-x": "unavailable", "rate_limit_error": "rate_limit",
             "Model unavailable: openai/gpt-6-luna": "unavailable", "model gpt-9 not found": "unavailable",
             "overloaded_error": "unavailable", "503 Service Unavailable": "unavailable", "status 529": "unavailable",
         }
@@ -56,7 +65,10 @@ class FailureTests(unittest.TestCase):
                      "test_rate_limiter_returns_4290 failed", "", None, "blocked_service_tier", "auth header is required",
                      "the model returned 4010 tokens", "cancelled by user", "KeyboardInterrupt",
                      "expected 429 items, got 3", "assert len(rows) == 503", "test_x.py FAILED: 503 != 500",
-                     "TypeError: 529 is not iterable", "AssertionError: quota must be positive"):
+                     "TypeError: 529 is not iterable", "AssertionError: quota must be positive",
+                     "accurate limit", "generate limit", "separate limit", "memory usage over limit", "disk usage limit",
+                     "disk usage limit exceeded on /tmp",
+                     "model.py not found", "models/x.json not found", "FileNotFoundError: model.json not found"):
             self.assertEqual(fallback.is_model_failure(text), (False, ""), text)
 
     def test_a_cancellation_exit_code_wins(self):
@@ -100,6 +112,26 @@ class FallbackTests(unittest.TestCase):
         self.assertIn(NEON, mid)  # never neon#high in the mid tier: that would be a heavy model
         self.assertNotIn(NEON + "#high", mid)
         self.assertEqual(fallback.fallbacks_for(SOL_FAST + "#medium")[0], SONNET)  # Anthropic has no medium: dropped
+
+
+class BareSameTierTests(unittest.TestCase):
+    """For a caller that can pass only `--model provider/model`: bare models, each in the tier as sent."""
+
+    def test_heavy_never_falls_back_to_a_bare_neon(self):
+        for spec in (SOL, SOL + "#xhigh", OPUS, OPUS + "#max", CARBON, NEON + "#high", ASTRA, FABLE):
+            chain = fallback.fallbacks_for(spec, bare_same_tier=True)
+            self.assertTrue(chain, spec)
+            self.assertNotIn(NEON, chain, spec)
+            for item in chain:
+                self.assertNotIn("#", item, (spec, item))
+                self.assertEqual(fallback.tier_of(item).tier, "heavy", (spec, item))
+        self.assertEqual(fallback.fallbacks_for(SOL + "#xhigh", bare_same_tier=True), [OPUS, CARBON, FABLE, ASTRA])
+        self.assertEqual(fallback.fallbacks_for(NEON + "#high", bare_same_tier=True), [OPUS, SOL, FABLE, ASTRA, CARBON])
+
+    def test_mid_and_fast_chains_are_bare(self):
+        self.assertEqual(fallback.fallbacks_for(SONNET + "#high", bare_same_tier=True), [SOL_FAST, NEON, GPT61])
+        self.assertEqual(fallback.fallbacks_for(LUNA, bare_same_tier=True, exclude=("anthropic",)), [FLASH, FLASH_LITE])
+        self.assertIn(NEON + "#high", fallback.fallbacks_for(SOL))  # without the flag the variant is still proposed
 
 
 class SeatTests(unittest.TestCase):

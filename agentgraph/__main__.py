@@ -309,14 +309,29 @@ def _read_settings() -> dict:
     return found
 
 
-def _read_spend(snap) -> dict | None:
+def _spend_project(graph_dir=None) -> Path:
+    """The project whose spend limit applies: the one that holds the watched graph folder (`--dir`), else the
+    working folder. `<project>/.opencode/graph` gives `<project>`, `<project>/.opencode` gives `<project>`, any
+    other folder its parent (itself at the top of the file system)."""
+    if graph_dir is None:
+        return Path.cwd()
+    folder = Path(graph_dir)
+    if folder.name == "graph" and folder.parent.name == ".opencode":
+        return folder.parent.parent
+    if folder.name == ".opencode":
+        return folder.parent
+    return folder.parent if folder.parent != folder else folder
+
+
+def _read_spend(snap, graph_dir=None) -> dict | None:
     """{"limit", "warn", "rate", "chat", "workers", "spent"} for the snapshot's session tree (spend.figures: the
-    project's limit and the 30-minute $/hr rate); None when it cannot be read. Read only; never raises."""
+    limit of the watched project, `_spend_project(graph_dir)`, and the 30-minute $/hr rate); None when it cannot be
+    read. Read only; never raises."""
     try:
         from . import spend
         from .sources import DB_PATH
         sessions = [s for s in (snap.sessions or []) if s is not None]
-        doc = spend.figures(Path.cwd(), snap.root, sessions, DB_PATH, getattr(snap, "now", None))
+        doc = spend.figures(_spend_project(graph_dir), snap.root, sessions, DB_PATH, getattr(snap, "now", None))
     except Exception:  # noqa: BLE001
         return None
     if not isinstance(doc, dict):
@@ -515,7 +530,7 @@ class _Telemetry:
             return
         self.spend_at = now
         try:
-            found = self._spender(snap) if self._spender is not None else _read_spend(snap)
+            found = self._spender(snap) if self._spender is not None else _read_spend(snap, self._graph_dir)
         except Exception:  # noqa: BLE001 - the burn rate is a dash
             found = None
         self.spend = found if isinstance(found, dict) else None

@@ -1498,14 +1498,14 @@ class ModelFallbackUnit(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-    def wrap(self, script, model="openai/gpt-6-luna", cost_left=5.0, kind="scripted"):
+    def wrap(self, script, model="openai/gpt-6-luna", cost_left=5.0, kind="scripted", **options):
         inner = CommandExecutor(script)
         inner.kind = kind
-        return inner, noderun.ModelFallback(inner, self.folder, cost_left=cost_left, model_of=lambda agent: model)
+        return inner, noderun.ModelFallback(inner, self.folder, cost_left=cost_left, model_of=lambda agent: model, **options)
 
-    def turn(self, executor, timeout=30, agent="impl-openai"):
+    def turn(self, executor, timeout=30, agent="impl-openai", poll=lambda: False):
         return executor.attempt(agent=agent, session="ses_x", first=True, title="t", message="m", timeout=timeout, env={}, cwd=".",
-                                auto=False, poll=lambda: False)
+                                auto=False, poll=poll)
 
     def log(self):
         path = self.folder / noderun.FALLBACK_LOG
@@ -1584,6 +1584,71 @@ class ModelFallbackUnit(unittest.TestCase):
         self.assertIsNone(noderun.agent_model("nobody", self.folder))
         self.assertIsNone(noderun.agent_model("impl-openai", self.folder / "missing"))
 
+    def test_a_heavy_fallback_never_sends_a_bare_neon_and_logs_what_was_sent(self):
+        gone = {"error": "Model unavailable", "exit": 1, "cost": 0.0}
+        inner, executor = self.wrap([gone] * 8, model="openai/gpt-6.2-sol#xhigh", limit=10)
+        result = self.turn(executor)
+        sent = [model_in(call) for call in inner.calls]
+        self.assertEqual(sent, [None, "anthropic/claude-opus-5-5", "google/gemini-4-carbon", "anthropic/claude-fable-5-2",
+                                "openai/gpt-6.2-astra"])  # with a variant, neon#high would come next; sent bare it is mid-tier
+        self.assertNotIn("google/gemini-4-neon", sent)
+        self.assertEqual(result["actual_model"], sent[-1])
+        logged = [line["fallback"] for line in self.log() if line.get("fallback")]
+        self.assertEqual(logged, sent[1:])  # the log names exactly the bare models that were sent
+        self.assertIn("no same-tier model", self.log()[-1]["note"])
+
+    def test_actual_model_is_the_bare_model_sent(self):
+        inner, executor = self.wrap([CAP, {"text": "ok"}], model="google/gemini-4-neon#high")
+        result = self.turn(executor)
+        self.assertEqual(model_in(inner.calls[1]), "anthropic/claude-opus-5-5")
+        self.assertEqual((result["actual_model"], result["fallback_from"]), ("anthropic/claude-opus-5-5", "google/gemini-4-neon#high"))
+        self.assertNotIn("#", result["actual_model"])
+        self.assertEqual(executor.sticky["impl-openai"]["model"], "anthropic/claude-opus-5-5")
+
+    def test_a_cancel_as_the_first_send_fails_starts_no_second_send(self):
+        inner, executor = self.wrap([CAP, {"text": "never"}])
+        result = self.turn(executor, poll=lambda: True)
+        self.assertEqual(len(inner.calls), 1)
+        self.assertEqual(result["outcome"], "agent_error")
+        self.assertIn("cancelled", self.log()[-1]["note"])
+
+    def test_spend_counts_from_what_the_run_had_spent(self):
+        inner, executor = self.wrap([CAP, {"text": "never"}], cost_left=1.0, spent=1.0)
+        self.turn(executor)
+        self.assertEqual(len(inner.calls), 1)
+        self.assertIn("cost limit", self.log()[-1]["note"])
+
+    def test_with_fallback_starts_from_the_run_totals_and_resolves_the_project_preset(self):
+        definition = {"executor": {"kind": "scripted", "attempts": []}, "settings": {"limits": {"cost": 2.0}}, "project": "PROJECT"}
+        with mock.patch.object(looprun, "read_definition", lambda folder: definition), \
+                mock.patch.object(looprun, "read_run", lambda folder: {"totals": {"cost": 1.25}}), \
+                mock.patch.object(noderun, "agent_model", lambda agent, config_dir=None, project=None: f"{agent}@{project}"):
+            wrapped = noderun._with_fallback(self.folder, CommandExecutor([]))
+        self.assertEqual((wrapped.spent, wrapped.cost_left), (1.25, 2.0))
+        with mock.patch.object(noderun, "agent_model", lambda agent, config_dir=None, project=None: f"{agent}@{project}"):
+            self.assertEqual(wrapped.model_of("impl-openai"), "impl-openai@PROJECT")
+
+    def test_a_model_lookup_that_raises_is_no_crash(self):
+        inner = CommandExecutor([CAP])
+        executor = noderun.ModelFallback(inner, self.folder, model_of=lambda agent: 1 / 0)
+        result = self.turn(executor)
+        self.assertEqual((len(inner.calls), result["outcome"]), (1, "agent_error"))
+        self.assertIn("not known", self.log()[-1]["note"])
+
+    def test_agent_model_follows_the_preset_opencode_will_use(self):
+        from agentgraph import setups
+        config = self.folder / "oh-my-opencode-slim.json"
+        config.write_text(json.dumps({"preset": "p", "presets": {"p": {"impl-openai": {"model": "openai/gpt-6.2-sol"}},
+                                                                 "q": {"impl-openai": {"model": "anthropic/claude-opus-5-5"}}}}),
+                          encoding="utf-8")
+        with mock.patch.dict(os.environ, {setups.ENV: "q"}):
+            self.assertEqual(noderun.agent_model("impl-openai", self.folder), "anthropic/claude-opus-5-5")
+        with mock.patch.dict(os.environ, {setups.ENV: "missing"}):
+            self.assertEqual(noderun.agent_model("impl-openai", self.folder), "openai/gpt-6.2-sol")  # no such preset: the default
+        with mock.patch.dict(os.environ, {}), mock.patch.object(setups, "show_preset", side_effect=ValueError("unreadable")):
+            os.environ.pop(setups.ENV, None)
+            self.assertEqual(noderun.agent_model("impl-openai", self.folder), "openai/gpt-6.2-sol")
+
     def test_with_model_replaces_or_appends(self):
         self.assertEqual(noderun._with_model(["x", "--model", "a/b"], "c/d"), ["x", "--model", "c/d"])
         self.assertEqual(noderun._with_model(["x"], "c/d"), ["x", "--model", "c/d"])
@@ -1592,7 +1657,7 @@ class ModelFallbackUnit(unittest.TestCase):
 class ModelFallbackRun(Base):
     def test_a_node_run_falls_back_and_the_report_says_so(self):
         executor = CommandExecutor([{**CAP, "cost": 0.0}, {"text": "done", "cost": 0.01}])
-        with mock.patch.object(noderun, "agent_model", lambda agent, config_dir=None: "openai/gpt-6.2-sol"):
+        with mock.patch.object(noderun, "agent_model", lambda agent, config_dir=None, project=None: "openai/gpt-6.2-sol"):
             run_id, line, = noderun.run(TASK, "n1", directory=self.directory, wait=True, executor=executor, check=TRUE, cost=5.0)
         self.assertTrue(line.startswith("passed-check attempts=1"), line)
         self.assertEqual([model_in(call) for call in executor.calls], [None, "anthropic/claude-opus-5-5"])

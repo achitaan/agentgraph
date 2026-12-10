@@ -394,8 +394,10 @@ DELEGATE_HINT = "parallel lanes on disjoint files behind a frozen interface are 
 
 
 def _shown(name: str) -> str:
-    """A file or folder name as printed: non-ASCII escaped, so any console (cp1252) can print it."""
-    return name.encode("ascii", "backslashreplace").decode("ascii")
+    """A file or folder name as printed: every character that is not printable ASCII escaped (non-ASCII, and control
+    characters such as ESC, CR and DEL that would drive the terminal), so any console (cp1252) prints it as text."""
+    return "".join(ch if 32 <= ord(ch) < 127 and ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+                   for ch in name)
 
 
 def _skipped(name: str) -> bool:

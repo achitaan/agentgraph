@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 import sys
@@ -461,6 +462,17 @@ def _label(value, size: int = 48) -> str:
     return text or "unknown"
 
 
+def _finite(value, default: float = 0.0) -> float:
+    """`value` as a finite float; `default` for anything else (None, text, a bool, NaN or Infinity from a JSON line)."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
+
+
 def _plain_row(item: dict) -> dict | None:
     """A session as the outliers read it, from a `sessions.jsonl` row or a database row; None without an id."""
     sid = item.get("session_id") if isinstance(item.get("session_id"), str) else item.get("id")
@@ -468,15 +480,15 @@ def _plain_row(item: dict) -> dict | None:
         return None
     tokens = item.get("tokens") if isinstance(item.get("tokens"), dict) else {}
     errors = item.get("tool_error_by_tool") if isinstance(item.get("tool_error_by_tool"), dict) else {}
-    top = max(((name, count) for name, count in errors.items() if isinstance(count, (int, float))), key=lambda pair: pair[1], default=None)
-    share = item.get("cache_share")
+    counted = [(name, _finite(count)) for name, count in errors.items()]
+    top = max(((name, count) for name, count in counted if count > 0), key=lambda pair: pair[1], default=None)
+    share = _finite(item.get("cache_share"), None)
     return {"id": _label(sid, 64), "agent": _label(item.get("agent")), "model": _label(item.get("model"), 64),
-            "cost": _number(item.get("cost")), "turns": int(_number(item.get("turns"))),
-            "peak_context": int(_number(item.get("peak_context"))), "compactions": int(_number(item.get("compactions"))),
-            "cache_share": float(share) if isinstance(share, (int, float)) and not isinstance(share, bool) else None,
-            "tool_errors": int(_number(item.get("tool_errors"))), "tool_error_streak": int(_number(item.get("tool_error_streak"))),
-            "top_tool": _label(top[0], 32) if top else None,
-            "tokens": {name: int(_number(tokens.get(name))) for name in ("input", "output", "reasoning", "cache_read", "cache_write")}}
+            "cost": _finite(item.get("cost")), "turns": int(_finite(item.get("turns"))),
+            "peak_context": int(_finite(item.get("peak_context"))), "compactions": int(_finite(item.get("compactions"))),
+            "cache_share": share, "tool_errors": int(_finite(item.get("tool_errors"))),
+            "tool_error_streak": int(_finite(item.get("tool_error_streak"))), "top_tool": _label(top[0], 32) if top else None,
+            "tokens": {name: int(_finite(tokens.get(name))) for name in ("input", "output", "reasoning", "cache_read", "cache_write")}}
 
 
 def harvested_rows(home: Path) -> list[dict]:
@@ -495,18 +507,18 @@ def database_rows(db_path: Path, days: int = OUTLIER_DAYS, now: float | None = N
             return []
         for raw in harvest._session_rows(db):
             updated = harvest._seconds(raw.get("time_updated"))
-            if updated is None or updated < since or not _number(raw.get("cost")) > 0:
+            if updated is None or updated < since or not _finite(raw.get("cost")) > 0:
                 continue
             sid = raw["id"]
             turns = compactions = peak = 0
             tools: list[tuple] = []
             if "session_message" in tables:
                 found = db.execute(harvest._MESSAGES, (sid,)).fetchone()
-                turns, compactions, peak = int(_number(found[0])), int(_number(found[2])), int(_number(found[4]))
+                turns, compactions, peak = int(_finite(found[0])), int(_finite(found[2])), int(_finite(found[4]))
                 if "session_part" in tables:
                     tools += db.execute(harvest._PART_TOOLS, (sid,)).fetchall()
                 tools += db.execute(harvest._CONTENT_TOOLS, (sid,)).fetchall()
-            tools.sort(key=lambda item: (_number(item[0]), _number(item[1])))
+            tools.sort(key=lambda item: (_finite(item[0]), _finite(item[1])))
             errors: dict[str, int] = {}
             streak = longest = 0
             for _seq, _ordinal, name, state in tools:
@@ -517,7 +529,7 @@ def database_rows(db_path: Path, days: int = OUTLIER_DAYS, now: float | None = N
                     longest = max(longest, streak)
                 else:
                     streak = 0
-            tokens = {name: int(_number(raw.get(f"tokens_{name}"))) for name in ("input", "output", "reasoning", "cache_read", "cache_write")}
+            tokens = {name: int(_finite(raw.get(f"tokens_{name}"))) for name in ("input", "output", "reasoning", "cache_read", "cache_write")}
             context = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
             row = _plain_row({"id": sid, "agent": harvest._agent(raw.get("agent")), "model": harvest._plain_model(raw.get("model")),
                               "cost": raw.get("cost"), "turns": turns, "peak_context": peak, "compactions": compactions,
@@ -540,7 +552,7 @@ def _split_shares(tokens: dict) -> dict | None:
 def outliers(rows: list[dict], limit: int = 15) -> dict:
     """Warn-only forensics over sessions: spend by actual model, each agent's median cost, and the sessions that carry a flag
     (cost_outlier, high_context, cold_cache, prefix_drift, tool_error_streak), the dearest first, at most `limit` of them."""
-    rows = [row for row in rows if row]
+    rows = [{**row, "cost": _finite(row.get("cost"))} for row in rows if row]  # a NaN or Infinity never reaches a median
     total = sum(row["cost"] for row in rows)
     by_model: dict[str, list[dict]] = {}
     by_agent: dict[str, list[float]] = {}

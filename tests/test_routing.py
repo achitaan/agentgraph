@@ -606,6 +606,29 @@ class SoloTests(unittest.TestCase):
         code, out, _ = capture(routing.main, ["--solo", str(self.root), "--json"])
         self.assertEqual((code, json.loads(out)["mode"]), (0, "delegate"))
 
+    def test_control_characters_never_reach_the_terminal(self):
+        for name in ("a\x1b[2Jb.py", "x\ry.py", "t\x1b]0;title\x07.py", "d\x7fe.py", "c\x9bf.py", "n\nl.py", "tab\t.py"):
+            shown = routing._shown(name)
+            self.assertTrue(all(32 <= ord(ch) < 127 for ch in shown), repr(shown))
+        self.assertEqual(routing._shown("a\x1b[2Jb.py"), "a\\x1b[2Jb.py")
+        self.assertEqual(routing._shown("x\ry.py"), "x\\ry.py")
+        self.assertEqual(routing._shown("plain-name_1.py"), "plain-name_1.py")
+        found = {"targets": [routing._shown("t\x1b[2J")], "files": 1, "source_files": 1, "mode": "solo", "reason": "r",
+                 "folders": [{"folder": routing._shown("f\r\x1b"), "files": 1, "source": 1, "keys": [routing._shown("k\x1b.py")]}],
+                 "candidates": [routing._shown("k\x1b.py")], "links_skipped": 0, "truncated": False, "limits": {}}
+        text = routing.solo_text(found)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\r", text)
+
+    @unittest.skipIf(WINDOWS, "Windows file names cannot hold control characters")
+    def test_a_file_name_with_escape_codes_is_printed_escaped(self):
+        self.make("src/a\x1b[2J\rb.py", "src/ok.py")
+        code, out, _ = capture(routing.main, ["solo", str(self.root)])
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\r", out)
+        self.assertIn("a\\x1b[2J\\rb.py", out)
+
     def test_a_cp1252_console_can_print_any_file_name(self):
         self.make("src/\u65e5\u672c.py", "src/caf\u00e9.py")
         stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict", newline="\n")

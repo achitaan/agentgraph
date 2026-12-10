@@ -1723,9 +1723,13 @@ def _burn_words(burn) -> str:
     return text + (" · " + _cap_text(burn["cap"]) if burn["cap"] is not None else "")
 
 
+_GATE_WAITING = ("pending", "blocked", "running", "returned", "open", "")  # a human gate still waiting for someone
+
+
 def _urgent(ctx: _Ctx) -> list:
     """[(node, word, colour)]: the steps that need someone now, in graph order: stalled, failed, and a human gate
-    whose dependencies have all passed (NEEDS YOU). Many attempts alone are not urgent."""
+    that still waits (not passed, skipped or cancelled) and whose dependencies have all passed (NEEDS YOU). Many
+    attempts alone are not urgent."""
     g = ctx.graph
     if g is None:
         return []
@@ -1737,7 +1741,8 @@ def _urgent(ctx: _Ctx) -> list:
             out.append((n, "STALLED", FAIL))
         elif n.status == "failed":
             out.append((n, "FAILED", FAIL))
-        elif n.type == "human" and all(g.by_id.get(d) is None or g.by_id[d].status == "passed" for d in n.deps):
+        elif (n.type == "human" and n.status in _GATE_WAITING
+              and all(g.by_id.get(d) is None or g.by_id[d].status == "passed" for d in n.deps)):
             out.append((n, "NEEDS YOU", WARN))
     return out
 

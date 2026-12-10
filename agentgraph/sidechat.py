@@ -901,7 +901,8 @@ def next_model(failed: str, reason: str = "") -> str | None:
     if not reason:
         return default
     exclude = (fallbacks.provider_of(failed),) if reason in fallbacks.PROVIDER_REASONS else ()
-    candidates = [fallbacks.base(item) for item in fallbacks.fallbacks_for(failed, exclude=exclude)]
+    # `--model` takes no variant: bare models that are in the tier as sent (what is sent is what `actual_model` says)
+    candidates = fallbacks.fallbacks_for(failed, exclude=exclude, bare_same_tier=True)
     if default and fallbacks.provider_of(default) not in exclude and (
             not candidates or fallbacks.key(default) in {fallbacks.key(item) for item in candidates}
             or fallbacks.tier_of(failed).tier is None):

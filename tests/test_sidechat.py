@@ -560,6 +560,12 @@ class RunTests(Case):
         self.assertEqual(sidechat.next_model("anthropic/claude-sonnet-5-5", "rate_limit"), "openai/gpt-6.2-sol-fast")
         self.assertEqual(sidechat.next_model("acme/thing-1", "rate_limit"), "anthropic/claude-haiku-5-5")  # no tier: old rule
         self.assertEqual(sidechat.next_model("anthropic/claude-opus-5-5#high", "weekly_cap"), "openai/gpt-6.2-sol")  # no variant
+        for failed in ("anthropic/claude-opus-5-5", "openai/gpt-6.2-sol#xhigh", "google/gemini-4-carbon", "google/gemini-4-neon#high"):
+            for reason in ("weekly_cap", "unavailable"):
+                chosen = sidechat.next_model(failed, reason)
+                self.assertNotIn("#", chosen)
+                self.assertNotEqual(chosen, "google/gemini-4-neon")  # sent bare, neon is mid-tier
+                self.assertEqual(sidechat.fallbacks.tier_of(chosen).tier, "heavy", (failed, reason, chosen))
 
     def test_a_bad_model_name_is_refused(self):
         with self.assertRaises(sidechat.SidechatError):

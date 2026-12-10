@@ -1867,6 +1867,23 @@ class NeedsAttention(unittest.TestCase):
                     self.assertNotIn("press !", row)
                     self.assertNotIn(" ! ", row)
 
+    def test_quiet_for_a_skipped_or_cancelled_human_gate(self):
+        for status in ("skipped", "cancelled", "passed"):
+            with self.subTest(status=status):
+                snap = attention_snapshot(human=True)
+                gate = next(n for n in snap.graphs[0].nodes if n.id == "hu")
+                gate.status = status
+                self.assertEqual(view._urgent(view._context(snap, "", "", ViewState())), [])
+                for state in (ViewState(), ViewState(focus="tasks")):
+                    row = self.strip(snap, state=state)
+                    self.assertNotIn("press !", row)
+                    self.assertNotIn("NEEDS YOU", row)
+        for status in ("pending", "blocked", "running", "returned", "open", ""):  # still waiting: it needs you
+            with self.subTest(status=status):
+                snap = attention_snapshot(human=True)
+                next(n for n in snap.graphs[0].nodes if n.id == "hu").status = status
+                self.assertIn("hu NEEDS YOU", self.strip(snap))
+
     def test_the_demo_names_its_stalled_and_failed_steps(self):
         row = self.strip(demo_snapshot(AT))
         self.assertIn("n6 STALLED · n9 FAILED · press !", row)

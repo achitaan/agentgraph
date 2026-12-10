@@ -1858,6 +1858,27 @@ class ParityTelemetry(unittest.TestCase):
         no_snap.after_read(None, False, "live data unavailable")
         self.assertEqual(self.spend_calls, 0)  # no snapshot, no spend read
 
+    def test_spend_reads_the_watched_project_not_the_launch_folder(self):
+        from agentgraph import spend
+        base = Path(tempfile.gettempdir()) / "parity-project"
+        cases = ((base / ".opencode" / "graph", base), (base / ".opencode", base), (base / "graphs", base),
+                 (None, Path.cwd()))
+        for graph_dir, project in cases:
+            with self.subTest(graph_dir=graph_dir):
+                self.assertEqual(cli._spend_project(graph_dir), project)
+                with mock.patch.object(spend, "figures", return_value={"chat": 0.0, "workers": 0.0}) as called:
+                    cli._read_spend(demo_snapshot(float(AT)), graph_dir)
+                self.assertEqual(called.call_args[0][0], project)
+        # the live telemetry passes its own --dir through
+        with mock.patch.object(spend, "figures", return_value={"chat": 1.0, "workers": 2.0}) as called:
+            tel = cli._Telemetry(home=None, learning=lambda: {}, heartbeat=lambda home, now: {},
+                                 clock=lambda: self.mono[0], activity=lambda snap: {}, settings=lambda: {},
+                                 graph_dir=base / ".opencode" / "graph")
+            tel.after_read(demo_snapshot(float(AT)), True)
+        self.assertEqual(called.call_args[0][0], base)
+        self.assertEqual(tel.envelope()["spend"]["spent"], 3.0)
+        self.assertNotEqual(base, Path.cwd())
+
     def test_default_readers_are_read_only_and_never_raise(self):
         from agentgraph import mode, setups, spend
         with mock.patch.object(mode, "read_mode", return_value={"mode": "auto", "updated": None}), \

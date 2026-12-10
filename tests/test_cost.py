@@ -390,6 +390,30 @@ class OutlierTests(unittest.TestCase):
             self.assertEqual(json.loads(out)["source"], "database")
             self.assertNotIn(SECRET_TEXT, out)
 
+    def test_nan_and_infinity_in_the_jsonl_never_crash_or_reach_a_median(self):
+        nan, inf = float("nan"), float("inf")
+        rows = [session("ses_a1"), session("ses_a2"), session("ses_a3"),
+                session("ses_nan", dollars=nan, turns=nan, peak_context=inf, cache_share=nan, compactions=-inf,
+                        tool_errors=nan, tool_error_streak=inf, tool_error_by_tool={"glob": nan, "read": 2},
+                        tokens={"input": nan, "output": inf, "cache_read": 1, "cache_write": None}),
+                session("ses_inf", dollars=inf)]
+        found = cost.outliers([cost._plain_row(row) for row in rows])
+        self.assertEqual(found["agent_medians"], {"impl-openai": 1.0})
+        self.assertEqual(found["cost"], 3.0)
+        plain = cost._plain_row(rows[3])
+        self.assertEqual((plain["cost"], plain["turns"], plain["peak_context"], plain["cache_share"], plain["top_tool"]),
+                         (0.0, 0, 0, None, "read"))
+        self.assertEqual(cost.outliers([{**cost._plain_row(rows[0]), "cost": nan}])["cost"], 0.0)  # rows given directly
+        with tempfile.TemporaryDirectory() as folder:
+            home = self.write_home(folder, rows)  # json.dumps writes NaN and Infinity, as a broken harvester line could
+            self.assertIn("NaN", (home / "sessions.jsonl").read_text(encoding="utf-8"))
+            for flag in ([], ["--json"]):
+                code, out, _ = self.command(["--outliers", "--home", str(home), "--settings-log", str(Path(folder) / "s.jsonl"), *flag])
+                self.assertEqual(code, 0)
+                self.assertNotIn("NaN", out)
+                self.assertNotIn("Infinity", out)
+            json.loads(out, parse_constant=lambda name: self.fail(f"{name} in the JSON"))
+
     def test_nothing_to_read_is_not_an_error(self):
         with tempfile.TemporaryDirectory() as folder:
             empty = Path(folder) / "memory-empty"

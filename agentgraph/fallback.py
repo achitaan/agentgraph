@@ -49,16 +49,23 @@ _SPEC = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._:-]+)?(?:#[A-Za-z0-9._-]+)?"
 # (reason, patterns): the first that matches names the failure. Bounded gaps keep a long log line from matching
 # words that are far apart.
 _FAILURES = (
-    ("weekly_cap", (r"weekly\W+(?:\w+\W+){0,4}?(?:cap|limit)", r"usage\W+(?:\w+\W+){0,3}?limit", r"usage_limit",
+    # "usage limit" alone is common in ordinary output (disk, memory): it needs an account or provider word, or a
+    # person being told they reached it
+    ("weekly_cap", (r"weekly\W+(?:\w+\W+){0,4}?(?:cap|limit)",
+                    r"\b(?:token|api|weekly|monthly|daily|account|plan|provider|model)\W+(?:\w+\W+){0,2}?usage\W+limit",
+                    r"\b(?:reached|hit|exceeded)\W+(?:\w+\W+){0,2}?usage\W+limit",
+                    r"\busage\W+limit\W+(?:\w+\W+){0,4}?(?:week|month|day|plan|account)", r"\busage_limit",
                     r"tokens?\W+(?:\w+\W+){0,3}?cap\b", r"token_cap", r"request_refused")),
     # a bare status number or the word quota is common in test output: each needs the words a provider error carries
-    ("rate_limit", (r"\b(?:http|status|error|code)\W{0,3}429\b", r"\b429\W+too\W+many\W+requests", r"rate.?limit(?!er)",
+    ("rate_limit", (r"\b(?:http|status|error|code)\W{0,3}429\b", r"\b429\W+too\W+many\W+requests", r"\brate[\s_-]?limit(?!er)",
                     r"too many requests", r"(?:insufficient|exceeded|exhausted|reached)[\W_]+quota",
                     r"quota[\W_]+(?:exceeded|exhausted|reached|limit)")),
-    ("unavailable", (r"\bmodel\b.{0,80}?\b(?:not\W+found|unavailable|does\W+not\W+exist|is\W+not\W+supported)",
-                     r"model_not_found", r"overloaded", r"\b(?:http|status|error|code)\W{0,3}(?:50[23]|529)\b",
+    # "model" as a word, not a file or module name (model.py, models/): "model.py not found" is a code failure
+    ("unavailable", (r"\bmodel(?![./\w]).{0,80}?\b(?:not\W+found|unavailable|does\W+not\W+exist|is\W+not\W+supported)",
+                     r"model_not_found", r"modelnotfound", r"overloaded", r"\b(?:http|status|error|code)\W{0,3}(?:50[23]|529)\b",
                      r"\b50[23]\W+service\W+unavailable", r"\b529\W+overloaded", r"service\W+unavailable")),
 )
+_SMALL = re.compile(r"(?:^|[-_])(?:nano|mini)(?:[-_]|$)")  # whole tokens only: "gemini" holds "mini"
 _CANCELLED = re.compile(r"\b(?:cancel(?:l)?ed by (?:the )?user|keyboardinterrupt|interrupted by (?:the )?user)\b", re.I)
 CANCEL_CODES = (130, -2)  # Ctrl-C: the person stopped it
 PROVIDER_REASONS = ("weekly_cap", "rate_limit")  # the whole provider (the account) is out: skip its other models too
@@ -124,7 +131,7 @@ def _tier(name: str, variant: str | None) -> str | None:
         return "heavy"
     if "sonnet" in name:
         return "mid"
-    if any(word in name for word in ("haiku", "luna", "flash", "nano", "mini")):
+    if any(word in name for word in ("haiku", "luna", "flash")) or _SMALL.search(name):
         return "fast"
     return None
 
@@ -179,11 +186,13 @@ def _excluded(exclude) -> tuple[set[str], set[str]]:
     return providers, models
 
 
-def fallbacks_for(model_spec: str, *, exclude=(), available=None) -> list[str]:
+def fallbacks_for(model_spec: str, *, exclude=(), available=None, bare_same_tier: bool = False) -> list[str]:
     """The same-tier alternatives to `model_spec`, best first: other providers before the model's own (taken in turn,
     so each other provider's first choice comes before any second choice), then the model's own provider's other
     models. `exclude` holds providers (`openai`) and models (`openai/gpt-6-luna`, any variant) already tried;
-    `available`, when given, is the only models that may be proposed (compared without the variant). [] when the
+    `available`, when given, is the only models that may be proposed (compared without the variant). With
+    `bare_same_tier` (for a caller that can pass only `--model provider/model`, no variant) every answer is a bare
+    model, and only one that is in the tier without its variant: never `gemini-4-neon` for a heavy model. [] when the
     tier is unknown or nothing is left."""
     found = tier_of(model_spec)
     if found.tier is None:
@@ -202,6 +211,12 @@ def fallbacks_for(model_spec: str, *, exclude=(), available=None) -> list[str]:
     for target in ordered:
         name = key(target)
         if name in models or name in seen or (allowed is not None and name not in allowed):
+            continue
+        if bare_same_tier:
+            if tier_of(base(target)).tier != found.tier:
+                continue
+            seen.add(name)
+            result.append(split(target)[0])
             continue
         seen.add(name)
         result.append(_carry(found.variant, target, found.tier))

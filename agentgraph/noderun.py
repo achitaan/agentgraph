@@ -33,9 +33,11 @@ that changed is listed in the report without a flag.
 
 A worker or verifier turn that fails because its model could not answer (`fallback.is_model_failure`: a weekly cap, a rate limit, an
 unavailable model) is sent again, in the same turn and session, with `--model` set to a same-tier model of another provider first
-(`fallback.fallbacks_for`; a cap or a rate limit rules out the failed provider): at most MAX_FALLBACKS swaps a turn, only while the turn
-has time left and the run has spent less than its cost limit, and later turns of that agent keep the model that worked. The agent's own
-model is read from the active preset of the OpenCode config (else a provider/model the error names). Only an executor that builds a
+(`fallback.fallbacks_for`; a cap or a rate limit rules out the failed provider). `--model` takes no variant, so only a model that is in
+the tier without one is chosen, and the bare model that was sent is the one logged. At most MAX_FALLBACKS swaps a turn, only while the turn
+has time left, it was not cancelled, and the run (counted from what it had spent when this controller started) has spent less than its cost
+limit; later turns of that agent keep the model that worked. The agent's own model is read from the preset OpenCode will use
+(setups.show_preset: an environment or project override first; else a provider/model the error names). Only an executor that builds a
 command line (OpenCode) can swap; a Claude Code turn only records the reason. Each failure and swap is a line of `model-fallback.jsonl`
 in the run folder (agent, failed model, reason, fallback) and the report's "Model fallbacks" section; the turn's result carries
 `actual_model`, `fallback_from` and `model_failure_reason`, and its cost is the sum of every send.
@@ -607,15 +609,26 @@ def _record_others(folder: Path, raw: dict, node_id: str) -> None:
 
 # ---- a model that cannot answer: the same turn on a same-tier model of another provider ----
 
-def agent_model(agent: str, config_dir=None) -> str | None:
-    """`provider/model[#variant]` of `agent` in the active preset of the OpenCode config, or None (no file, no such agent)."""
+def agent_model(agent: str, config_dir=None, project=None) -> str | None:
+    """`provider/model[#variant]` of `agent` in the preset OpenCode will use (setups.show_preset: an environment or project
+    override wins over the file's default; the file's default when that cannot be read), or None (no file, no such agent)."""
     path = Path(config_dir if config_dir is not None else sources.CONFIG_DIR) / "oh-my-opencode-slim.json"
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     presets = config.get("presets") if isinstance(config, dict) else None
-    preset = presets.get(config.get("preset")) if isinstance(presets, dict) else None
+    if not isinstance(presets, dict):
+        return None
+    name = config.get("preset")
+    try:
+        from . import setups
+        effective = setups.show_preset(project=project, config=path).get("effective")
+        if isinstance(effective, str) and isinstance(presets.get(effective), dict):
+            name = effective
+    except Exception:  # noqa: BLE001 - an unreadable override: the file's own default
+        pass
+    preset = presets.get(name)
     parsed = sources._model_spec(preset.get(agent)) if isinstance(preset, dict) else None
     if not parsed:
         return None
@@ -651,10 +664,10 @@ class ModelFallback:
     """An executor around another: a turn whose model could not answer is sent again with a same-tier model (see the module's text).
     Everything else is the inner executor's."""
 
-    def __init__(self, inner, folder=None, *, cost_left=None, model_of=None, limit: int = MAX_FALLBACKS):
+    def __init__(self, inner, folder=None, *, cost_left=None, model_of=None, limit: int = MAX_FALLBACKS, spent=0.0):
         self.inner, self.folder, self.cost_left, self.limit = inner, Path(folder) if folder else None, cost_left, limit
         self.model_of = model_of or agent_model
-        self.spent = 0.0
+        self.spent = float(spent) if isinstance(spent, (int, float)) and not isinstance(spent, bool) and spent > 0 else 0.0
         self.sticky: dict[str, dict] = {}  # agent -> {"model", "from", "reason", "exclude"} once a swap worked or was made
 
     def __getattr__(self, name):
@@ -683,7 +696,7 @@ class ModelFallback:
     def _send(self, kw: dict, model: str | None) -> dict:
         if model is None:
             return self.inner.attempt(**kw)
-        chosen = fallbacks.base(model)  # the variant is not part of `--model`
+        chosen = fallbacks.split(model)[0]  # `--model` takes no variant: candidates are bare already (bare_same_tier)
         mine = "command" in vars(self.inner)
         held = vars(self.inner).get("command")
         original = self.inner.command
@@ -695,6 +708,13 @@ class ModelFallback:
                 self.inner.command = held
             else:
                 del self.inner.command
+
+    def _configured(self, agent) -> str | None:
+        try:
+            found = self.model_of(agent)
+        except Exception:  # noqa: BLE001 - a config that cannot be read: the model the error names, or none
+            return None
+        return found if isinstance(found, str) and found else None
 
     def _count(self, result: dict) -> None:
         cost = result.get("cost")
@@ -717,7 +737,7 @@ class ModelFallback:
             failed, why = fallbacks.is_model_failure(error, result.get("exit"))
             if not failed:
                 break
-            broken = model or self.model_of(agent) or next(iter(_NAMED_MODEL.findall(error)), None)
+            broken = model or self._configured(agent) or next(iter(_NAMED_MODEL.findall(error)), None)
             line = {"agent": agent, "session": kw.get("session"), "failed": broken, "reason": why, "fallback": None}
             if broken is None:
                 self._log({**line, "note": "the agent's model is not known"})
@@ -726,12 +746,16 @@ class ModelFallback:
             if why in fallbacks.PROVIDER_REASONS:
                 exclude.add(fallbacks.provider_of(broken))
             left = None if not timeout else timeout - (time.monotonic() - started)
-            candidates = fallbacks.fallbacks_for(broken, exclude=sorted(exclude))
+            # `--model` carries no variant: only a model that is in the tier as it is sent (never a heavy `neon#high`
+            # sent as a mid-tier bare `neon`)
+            candidates = fallbacks.fallbacks_for(broken, exclude=sorted(exclude), bare_same_tier=True)
+            poll = kw.get("poll")
             stop = ("the turn already swapped models MAX_FALLBACKS times" if swaps >= self.limit
                     else "the executor cannot choose the model" if not self.can_swap()
                     else "the turn has no time left" if left is not None and left <= 1
                     else "the run's cost limit is spent" if isinstance(self.cost_left, (int, float)) and self.spent >= self.cost_left
-                    else "no same-tier model is left" if not candidates else "")
+                    else "no same-tier model is left" if not candidates
+                    else "the turn was cancelled" if callable(poll) and poll() else "")
             if stop:
                 self._log({**line, "note": stop})
                 break
@@ -752,7 +776,13 @@ def _with_fallback(folder: Path, executor):
     if executor is None:
         executor = looprun.make_executor(definition["executor"])
     limits = (definition.get("settings") or {}).get("limits") or {}
-    return ModelFallback(executor, folder, cost_left=limits.get("cost"))
+    try:  # a resumed run has spent some of its limit already
+        spent = (looprun.read_run(folder).get("totals") or {}).get("cost")
+    except (looprun.LoopError, OSError, ValueError):
+        spent = None
+    project = definition.get("project")
+    return ModelFallback(executor, folder, cost_left=limits.get("cost"), spent=spent or 0.0,
+                         model_of=lambda agent: agent_model(agent, project=project))
 
 
 def _fallback_lines(folder: Path) -> list[str]:
