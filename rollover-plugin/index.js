@@ -98,13 +98,27 @@ const ACTIVE = Symbol.for("agentgraph.rollover.active");
 // -m agentgraph.ledger / agentgraph.cli, and its first word that is not an option (--home takes a value) must be `record`. A quoted string is one
 // word, so `echo "agentgraph record"` or `grep 'agentgraph record'` is no close. Neither is a run with --help / -h (nothing is recorded) or with
 // --abandoned (a task given up, not finished: the chat may well go on with the same work).
-// the text a shell result shows: result.output.output (OpenCode 2.5.1: the combined stdout and stderr), else the text parts of result.content; "" when neither is text
+// the text a shell result shows: result.output.output (OpenCode 2.5.1: the combined stdout and stderr), else the text parts of result.content; null when neither is text
 const RECORDED_LINE = /^[ \t]*recorded /m;
 function outputText(result) {
   if (typeof result.output.output === "string") return result.output.output;
   const parts = typeof result.content === "string" ? [result.content] : Array.isArray(result.content)
     ? result.content.filter((p) => p && typeof p === "object" && p.type === "text" && typeof p.text === "string").map((p) => p.text) : [];
-  return parts.join("\n");
+  return parts.length ? parts.join("\n") : null;
+}
+// why a shell run of `agentgraph record` is not a task close: one fixed code word (the only thing about it that reaches the log), or null for a close.
+// unexpected_shape: the exit code or the output is not where OpenCode 2.5.1 puts it, so a host change that would silently turn the feature off shows in the log
+function closeVerdict(event) {
+  if (event.status !== "completed") return "not_completed";
+  const result = event.result;
+  if (!isObj(result) || !isObj(result.output)) return "unexpected_shape";
+  const out = result.output;
+  if (out.shellID !== undefined) return "backgrounded";
+  if (out.exitCode === null || (typeof out.exitCode === "number" && out.exitCode !== 0)) return "exit_not_zero";
+  if (out.exitCode !== 0) return "unexpected_shape";
+  const text = outputText(result);
+  if (text === null) return "unexpected_shape";
+  return RECORDED_LINE.test(text) ? null : "no_recorded_line";
 }
 const PREFIX_WORDS = new Set(["env", "exec", "command", "time", "nohup", "!", "{", "if", "then", "else", "elif", "do", "while", "until"]);
 function simpleCommands(text) {
@@ -774,9 +788,11 @@ module.exports = {
 
     // ---- a task closed: a listed chat ran `agentgraph record` and it succeeded (OpenCode's `execute.after` tool hook) ----
     // Only the time is kept (state file: taskClosedAt); the command is matched here and never logged, saved or sent.
-    const onTaskClosed = async (s) => {
+    // `why` (a code word of closeVerdict) is a run that is not counted: one task_close_skipped row and nothing else, under the same gating
+    const onTaskClosed = async (s, why = null) => {
       if (disposed || !(await inScope(s))) return;
       if (!isChat(s) || !(num(limits(s).chat_task_min) > 0)) return;     // chats only; chat_task_min 0 = off
+      if (why) { log(s, "task_close_skipped", { reason: why }); return; }
       s.taskClosedAt = Date.now(); saveState(s);
       log(s, "task_closed");
     };
@@ -784,16 +800,13 @@ module.exports = {
     // status "error"; a non-zero exit is still "completed" (exitCode != 0), a backgrounded command has a shellID and no exit code yet: neither is a close.
     // `agentgraph record` exits 0 also when it records nothing (`skipped <task>: unfinished (running)`), so the run's own output must have a line that
     // starts with `recorded ` (result.output.output, the combined stdout and stderr; else the text parts of result.content). No such line, or no
-    // output as text: no close. The output, like the command, is matched here in memory only
+    // output as text: no close. The output, like the command, is matched here in memory only; a record run that is not counted logs only a code word
     const onToolAfter = (event) => {
       try {
         if (!active() || !isObj(event) || !validId(event.sessionID) || (event.tool !== "shell" && event.tool !== "bash")) return;
-        if (event.status !== "completed" || !isObj(event.result) || !isObj(event.result.output)) return;
-        const out = event.result.output;
-        if (out.exitCode !== 0 || out.shellID !== undefined || !isObj(event.input) || !recordsTask(event.input.command)) return;
-        if (!RECORDED_LINE.test(outputText(event.result))) return;
-        const sid = event.sessionID;
-        enqueue(sid, "task close", () => onTaskClosed(state(sid)));
+        if (!isObj(event.input) || !recordsTask(event.input.command)) return;
+        const why = closeVerdict(event), sid = event.sessionID;
+        enqueue(sid, why ? "task close skipped" : "task close", () => onTaskClosed(state(sid), why));
       } catch { /* nothing here throws into OpenCode */ }
     };
 
@@ -821,18 +834,14 @@ module.exports = {
     const timer = setInterval(sweep, 3600000);
     if (timer.unref) timer.unref();
 
-    // an OpenCode without tool hooks (older, or a host that refuses them): the task-close rollover is off, everything else works as before
     let toolReg = null;
-    try {
-      if (ctx.tool && typeof ctx.tool.hook === "function") toolReg = await ctx.tool.hook("execute.after", onToolAfter);
-    } catch (e) { log(null, "error", { reason: "tool hook not registered: " + shortError(e) + "; the task-close rollover is off" }); }
-
+    const endReg = (reg) => { try { if (reg && typeof reg.dispose === "function") reg.dispose(); } catch { /* best effort */ } };
     const stop = new AbortController();
     const registry = globalThis[ACTIVE] instanceof Map ? globalThis[ACTIVE] : (globalThis[ACTIVE] = new Map());
     const key = ctxDir ? `${homeDir()}\0${ctxDir}\0${ctxWorkspace}` : null;   // no location given: no instance is replaced (e.g. two processes in one test)
     const dispose = () => {
       disposed = true; stop.abort(); clearInterval(timer);
-      try { if (toolReg && typeof toolReg.dispose === "function") toolReg.dispose(); } catch { /* best effort */ }
+      endReg(toolReg);
       if (key && registry.get(key) === dispose) registry.delete(key);
     };
     if (key) {
@@ -843,6 +852,15 @@ module.exports = {
     void (async () => {
       try { for await (const ev of ctx.event.subscribe({ signal: stop.signal })) { if (disposed) break; dispatch(ev); } } catch { /* the subscription ended */ }
     })();
+    // the tool hook is registered after the subscription and not waited for: a host whose registration never settles cannot stall setup. One that
+    // settles after dispose is ended at once. An OpenCode without tool hooks (older, or a host that refuses them): the task-close rollover is off,
+    // everything else works as before
+    const hookFailed = (e) => log(null, "error", { reason: "tool hook not registered: " + shortError(e) + "; the task-close rollover is off" });
+    try {
+      if (ctx.tool && typeof ctx.tool.hook === "function") {
+        Promise.resolve(ctx.tool.hook("execute.after", onToolAfter)).then((reg) => { if (disposed) endReg(reg); else toolReg = reg; }, hookFailed);
+      }
+    } catch (e) { hookFailed(e); }
     dispose.sweep = sweep;     // the hourly memory sweep, so a test can run it
     // resolves when the leads are read and every queued event has been handled (a test waits for this instead of a fixed time)
     dispose.idle = async () => { await leadsRead; while (chains.size) await Promise.all([...chains.values()]); await new Promise((r) => setImmediate(r)); };

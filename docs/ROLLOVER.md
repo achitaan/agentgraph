@@ -198,7 +198,7 @@ left alone (the context right after a rollover was about 9,000 tokens, most of i
 files are not deleted; delete `.opencode/handoff/` when you want them gone.
 
 **Audit a rollover.** `agentgraph handoff log` prints the decision log as a table (`--session ID` for one session, `--last N`):
-asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, compaction_skipped, gave_up, task_closed, task_close_dropped, settings_invalid, state_reloaded, instance_replaced, leads_unreadable, log_cut, error; each with the
+asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, compaction_skipped, gave_up, task_closed, task_close_dropped, task_close_skipped, settings_invalid, state_reloaded, instance_replaced, leads_unreadable, log_cut, error; each with the
 session, the context size, the time and a reason, never message text. `agentgraph handoff check --session ID` says whether a lane's
 notes are fresh; `handoff path` and `handoff build` are what the plugin calls. To see exactly what a rollover put into the lane,
 read `<project>/.opencode/handoff/<session id>.md` (the lane's own words) and run `handoff build` by hand for the same session
@@ -292,7 +292,9 @@ at or above `ask_at` the chat is asked and rolled exactly as before.
   success is status `completed` with `result.output.exitCode` 0 (a non-zero exit is also `completed`), the session is `sessionID`, and the command's
   text output is `result.output.output` (the combined stdout and stderr as one string; when that is not a string, the `text` parts of `result.content`,
   whose first part is the same output). A host with no
-  `tool.hook` (older OpenCode) or one that refuses it turns this off and nothing else changes (one `error` line when registering fails).
+  `tool.hook` (older OpenCode) or one that refuses it turns this off and nothing else changes (one `error` line when registering fails). Setup
+  does not wait for the registration: the events are subscribed first, so a registration that never settles cannot stall the plugin; one that
+  settles late works from then on, and one that settles after the plugin was stopped is ended at once.
 - **What counts.** A simple command of the shell line (split at `;`, `&&`, `||`, `|`, new lines) whose program is named `agentgraph` (any folder;
   `agentgraph.cmd` on Windows) or is `python -m agentgraph.ledger`, with `record` as its first word that is not an option (`--home DIR` may come
   first), **and** a line in the run's output that starts with `recorded ` (after optional spaces or tabs): the line `agentgraph record` prints for
@@ -303,6 +305,21 @@ at or above `ask_at` the chat is asked and rolled exactly as before.
   either: a failed or backgrounded run, `--help` / `-h`, `--abandoned` (a task given up, not finished: the chat may well go on with the same work),
   the words inside quotes (`echo "agentgraph record"`, `grep 'agentgraph record'`), a comment or a here-document body. The command text and the
   output are matched in memory only: neither is ever logged, saved or sent.
+- **A record run that is not counted is logged** (`task_close_skipped`), so a feature that a host change has quietly turned off shows in the log.
+  It is written when a listed chat with the feature on (the same rules as `task_closed`: chats only, `chat_task_min` above 0, in this location)
+  runs a shell line that the command rule above accepts but the run is not a close. Its `reason` is one fixed code word and nothing else; nothing of
+  the command or the output is kept:
+
+  | code word | the run |
+  |---|---|
+  | `not_completed` | the tool event's status is not `completed` (an error) |
+  | `exit_not_zero` | `result.output.exitCode` is a number other than 0, or `null` (killed or timed out) |
+  | `backgrounded` | the command went to the background (`shellID`): its exit is not known yet |
+  | `no_recorded_line` | the output is text but has no line starting `recorded ` (a skipped record, no output) |
+  | `unexpected_shape` | the exit code or the output is not where OpenCode 2.5 puts it: no `result`, `result.output` not an object (a plain string), the exit code missing or not a number, or no output as text |
+
+  Rows of `unexpected_shape` after an OpenCode update mean the event changed and the task close is off until the plugin reads the new shape. A lane,
+  an unlisted root chat, or `chat_task_min: 0` writes no such row.
 - **How long a close stays pending.** Until the rollover (which clears it) or a step end below `chat_task_min` (which drops it). A chat that never
   writes notes is not asked forever: the task-close asks count toward `max_asks` like any other ask in the cycle, and after that no more asks go out
   until a rollover (OpenCode's own compaction remains the backstop). A second close while one is pending only moves its time.

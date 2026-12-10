@@ -142,15 +142,24 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
       compact: async (a) => { calls.compact.push(a); if (delays.compact) await sleep(delays.compact); if (failures.has("compact")) throw new Error("boom"); },
       hook: async (name, fn) => { hooks[name] = fn; },
     },
+    // toolHook: true (registers at once), "throws" (refuses), "never" (a promise that never settles), "late" (settles when the test calls h.settleHook())
     ...(toolHook ? { tool: { hook: async (name, fn) => {
       if (toolHook === "throws") throw new Error("no tool hooks here");
-      toolHooks[name] = fn; const reg = { name, disposed: false, dispose() { reg.disposed = true; } }; toolRegs.push(reg); return reg;
+      if (toolHook === "never") return new Promise(() => {});
+      toolHooks[name] = fn; const reg = { name, disposed: false, dispose() { reg.disposed = true; } };
+      if (toolHook === "late") await new Promise((r) => { settleHook = () => { toolRegs.push(reg); r(); }; });
+      else toolRegs.push(reg);
+      return reg;
     } } } : {}),
   };
+  let settleHook = null;
   const fresh = require(path.join(dir, "plugin", "index.js"));
-  const dispose = await fresh.setup(fakeCtx);
+  let setupTimer = null;      // setup must not wait on the tool hook: a host whose hook never settles fails here instead of hanging the run
+  const dispose = await Promise.race([fresh.setup(fakeCtx), new Promise((_, no) => { setupTimer = setTimeout(() => no(new Error("setup did not finish within 3 s")), 3000); })])
+    .finally(() => clearTimeout(setupTimer));
   await dispose.idle();   // `agentgraph handoff leads` is read once at start; events wait for it
-  const h = { dir, home, main, sid: main.sid, work: main.work, calls, hooks, toolHooks, toolRegs, dispose, fail: (k) => failures.add(k), add, argsFile, settingsFile };
+  const h = { dir, home, main, sid: main.sid, work: main.work, calls, hooks, toolHooks, toolRegs, dispose, fail: (k) => failures.add(k), add, argsFile, settingsFile,
+    settleHook: async () => { settleHook(); await new Promise((r) => setImmediate(r)); } };
   // `wait` is a fixed time in ms (only where a test needs one session to be still busy); by default the plugin is waited for until it is idle
   h.emit = async (type, data, { sid = main.sid, wait = null } = {}) => {
     queue.push({ type, data: { sessionID: sid, ...data } }); if (wake) { const w = wake; wake = null; w(); }
@@ -174,16 +183,19 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
   // input.command, success is status "completed" with result.output.exitCode 0, a backgrounded command has a shellID and no exit code yet
   // the shell result of OpenCode 2.5.1: result.output = {output: the combined stdout and stderr (a string), exitCode, wallTimeSeconds, ...};
   // result.content = [{type: "text", text: that output, or "(no output, exit code 0)" when it is empty}, ...notices]. `output: null` leaves the
-  // string out of result.output (content keeps its text); `contentOnly` puts the text in content alone
+  // string out of result.output (content keeps its text); `contentOnly` puts the text in content alone. An event whose status is not "completed" carries
+  // an error, and a result too with `withResult`; `result` replaces the built result as it is (a host shape this plugin does not know)
   h.tool = async (command, { sid = main.sid, exitCode = 0, tool = "shell", status = "completed", background = false, agent = "orchestrator",
-    output: text = "recorded demo: 2/2 nodes passed\n", contentOnly = false } = {}) => {
-    const event = { tool, codemode: false, sessionID: sid, agent, messageID: "msg_x", id: "call_x", input: { command } };
-    if (status === "completed") {
+    output: text = "recorded demo: 2/2 nodes passed\n", contentOnly = false, withResult = false, result: raw } = {}) => {
+    const event = { tool, codemode: false, sessionID: sid, agent, messageID: "msg_x", id: "call_x", input: { command }, status };
+    if (status === "completed" || withResult) {
       const output = background ? { exitCode: null, status: "running", shellID: "sh_x" } : { exitCode, status: exitCode === 0 ? "completed" : "failed", wallTimeSeconds: 0.1 };
       if (typeof text === "string" && !contentOnly && !background) output.output = text;
       const shown = typeof text === "string" && text ? text : exitCode === 0 ? "(no output, exit code 0)" : "(no output)";
-      Object.assign(event, { status, result: { output, content: [{ type: "text", text: shown }], metadata: { status: output.status } } });
-    } else Object.assign(event, { status, error: { message: "tool failed" } });
+      event.result = { output, content: [{ type: "text", text: shown }], metadata: { status: output.status } };
+    }
+    if (raw !== undefined) event.result = raw;
+    if (status !== "completed") event.error = { message: "tool failed" };
     if (toolHooks["execute.after"]) await toolHooks["execute.after"](event);
     await new Promise((r) => setImmediate(r)); await dispose.idle();
     return event;
@@ -1347,6 +1359,72 @@ const cases = {
     assert.equal(armed(), count, "the line is matched in the output, not traced to a command (documented)");
     h.stop();
   },
+  async "task close: an error event that still carries exit code 0 and a recorded line does not arm it"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const ev = await h.tool("agentgraph record --task demo", { sid: c.sid, status: "error", withResult: true });
+    assert.equal(ev.result.output.exitCode, 0); assert.match(ev.result.output.output, /^recorded /);
+    await h.step(150000, "stop", c.sid);
+    assert.ok(!h.has("task_closed"), "status error: no close"); assert.equal(h.state(c.sid).taskClosedAt, 0); assert.equal(h.calls.synthetic.length, 0);
+    h.stop();
+  },
+  async "task close: a recorded-task command that is not counted writes one task_close_skipped row with a fixed code word, one per cause"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const cmd = "agentgraph record --task demo";
+    const cases = [
+      ["not_completed", { status: "error" }], ["not_completed", { status: "error", withResult: true }],
+      ["exit_not_zero", { exitCode: 1 }], ["exit_not_zero", { exitCode: null }],
+      ["backgrounded", { background: true }],
+      ["no_recorded_line", { output: "skipped demo: unfinished (running)\n" }], ["no_recorded_line", { output: null }], ["no_recorded_line", { output: "" }],
+      ["unexpected_shape", { result: null }],                                                               // completed with no result
+      ["unexpected_shape", { result: { output: "recorded demo: 1/1 nodes passed\n", content: [] } }],       // result.output a plain string
+      ["unexpected_shape", { result: { output: { output: "recorded demo: 1/1 nodes passed\n" } } }],      // no exit code
+      ["unexpected_shape", { result: { output: { exitCode: "0", output: "recorded demo\n" } } }],         // the exit code not a number
+      ["unexpected_shape", { result: { output: { exitCode: 0, output: 42 }, content: [{ type: "image" }] } }],   // no output as text
+      ["unexpected_shape", { result: "recorded demo: 1/1 nodes passed" }],
+    ];
+    let n = 0;
+    for (const [word, o] of cases) {
+      await h.tool(cmd, { sid: c.sid, ...o });
+      n += 1;
+      const rows = h.logRows().filter((r) => r.event === "task_close_skipped");
+      assert.equal(rows.length, n, "one row for " + JSON.stringify(o)); assert.equal(rows[n - 1].reason, word, JSON.stringify(o));
+    }
+    assert.ok(!h.has("task_closed"), "nothing was armed");
+    const words = new Set(h.logRows().filter((r) => r.event === "task_close_skipped").map((r) => r.reason));
+    assert.deepEqual([...words].sort(), ["backgrounded", "exit_not_zero", "no_recorded_line", "not_completed", "unexpected_shape"]);
+    // a command that is not a record, another tool, a counted close: no skipped row
+    await h.tool("ls -la", { sid: c.sid, exitCode: 1 }); await h.tool(cmd, { sid: c.sid, tool: "read", status: "error" }); await h.tool(cmd, { sid: c.sid });
+    assert.equal(h.logRows().filter((r) => r.event === "task_close_skipped").length, n); assert.ok(h.has("task_closed"));
+    h.stop();
+  },
+  async "task close: a lane, an unlisted root chat or chat_task_min 0 writes no task_close_skipped row"() {
+    const h = await harness(TC, { toolHook: true });     // the main session is a lane
+    await h.step(140000); await h.tool("agentgraph record --task demo", { agent: "impl-openai", output: "skipped demo: unfinished (running)\n" });
+    await h.tool("agentgraph record --task demo", { agent: "impl-openai", exitCode: 1 });
+    assert.ok(!h.has("task_close_skipped"), "a lane writes nothing"); assert.ok(!h.state().taskClosedAt); h.stop();
+    const r = await harness({ ask_at: 300000, hard_at: 600000 }, { toolHook: true }); const o = r.add("ses_root", { parent: null, agent: "orchestrator" });
+    await r.step(140000, "tool-calls", o.sid); await r.tool("agentgraph record", { sid: o.sid, exitCode: 1 });
+    assert.ok(!r.has("task_close_skipped"), "an unlisted root chat writes nothing"); r.stop();
+    const z = await harness({ ...TC, chat_task_min: 0 }, { toolHook: true }); const d = z.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await z.step(140000, "tool-calls", d.sid); await z.tool("agentgraph record", { sid: d.sid, exitCode: 1 });
+    assert.ok(!z.has("task_close_skipped"), "the feature off: nothing"); z.stop();
+  },
+  async "task close: setup does not wait on the tool hook: one that never settles still sets up and steps work; one that settles late works and is ended by dispose"() {
+    const h = await harness(TC, { toolHook: "never" }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(300000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "the chat is asked at ask_at as before");
+    h.notes(c.sid, 0, 400); await h.step(301000, "stop", c.sid); assert.equal(h.calls.compact.length, 1, "and rolled"); h.stop();
+    const l = await harness(TC, { toolHook: "late" }); const d = l.add("ses_chat", { parent: null, agent: "orchestrator" });
+    assert.equal(l.toolRegs.length, 0, "not settled yet"); await l.step(140000, "tool-calls", d.sid);
+    await l.settleHook(); assert.equal(l.toolRegs.length, 1);
+    await l.tool("agentgraph record", { sid: d.sid }); assert.ok(l.has("task_closed"), "a registration that settles late works");
+    l.stop(); assert.ok(l.toolRegs[0].disposed, "and dispose ends it");
+    const e = await harness(TC, { toolHook: "late" }); const f = e.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await e.step(140000, "tool-calls", f.sid); e.stop(); await e.settleHook();
+    assert.equal(e.toolRegs.length, 1); assert.ok(e.toolRegs[0].disposed, "a registration that settles after dispose is ended at once");
+    await e.tool("agentgraph record", { sid: f.sid }); assert.ok(!e.has("task_closed"));
+  },
   async "task close: the command text is matched in memory only: it is in no log line, no state file and nothing sent"() {
     const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
     const secret = "TaskNameSecret42";
@@ -1360,6 +1438,14 @@ const cases = {
       JSON.stringify(h.calls), h.buildArgs().join("\n")].join("\n");
     assert.ok(!all.includes(secret) && !/agentgraph record/.test(all), "the command text is nowhere");
     assert.ok(!all.includes(outSecret) && !/nodes passed/.test(all), "the output text is nowhere");
+    // a run that is not counted writes one task_close_skipped row: the usual fields and a fixed code word, nothing of the command or the output
+    await h.tool(`agentgraph record --task ${secret}`, { sid: c.sid, output: `skipped ${outSecret}: unfinished (running)\n` });
+    await h.tool(`agentgraph record --task ${secret}`, { sid: c.sid, exitCode: 3, output: `${outSecret} failed\n` });
+    const again = [fs.readFileSync(path.join(h.home, "rollover.log"), "utf8"), ...fs.readdirSync(stateDir).map((f) => fs.readFileSync(path.join(stateDir, f), "utf8"))].join("\n");
+    assert.ok(!again.includes(secret) && !again.includes(outSecret) && !/agentgraph record|unfinished|failed/.test(again), "nothing of a skipped run is kept");
+    const skipped = h.logRows().filter((r) => r.event === "task_close_skipped");
+    assert.deepEqual(skipped.map((r) => r.reason), ["no_recorded_line", "exit_not_zero"]);
+    for (const r of skipped) assert.deepEqual(Object.keys(r).sort(), ["agent", "context", "event", "reason", "session", "t"], "the usual fields and the code word");
     const row = h.logRows().find((r) => r.event === "task_closed");
     assert.equal(row.session, c.sid); assert.deepEqual(Object.keys(row).sort(), ["agent", "context", "event", "session", "t"], "an event name and the session (with the usual context and agent)");
     h.stop();
