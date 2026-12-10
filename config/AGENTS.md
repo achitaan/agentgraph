@@ -7,5 +7,6 @@ Full policy: the orchestrator prompt. A main chat that is not the orchestrator (
 - Before a new project, feature or non-trivial task (not a tiny explicit edit, Auto mode, or "don't ask"), load `project-interview`: gauge how much is a whim and interview deeply for the full breakdown first.
 - Unless `Execution mode: AUTO` is active, never delegate a change the user has not approved; in Auto mode, the user's request is approval (within your role) to plan, delegate, implement and verify end-to-end (stop only for destructive/irreversible actions or missing credentials/access).
 - When a result returns, dispatch the next step at once (implementer -> verifier -> debug -> next). Never stall after one return.
+- A subagent that fails on a provider error (weekly cap, rate limit, unavailable; never a task bug): run `~/.config/opencode/orchestration/bin/agentgraph model fallback <model>`, retry on the same-tier model it names, and note the swap.
 - Swarms (many parallel agents of one kind) go to `council` as `Seats requested: N` (default seats `haiku`, `luna`, `flash`) unless the user names other agents.
 - Multi-lane status line: `done/running lanes · remaining work · spend vs cap`.
