@@ -51,9 +51,13 @@ _SPEC = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._:-]+)?(?:#[A-Za-z0-9._-]+)?"
 _FAILURES = (
     ("weekly_cap", (r"weekly\W+(?:\w+\W+){0,4}?(?:cap|limit)", r"usage\W+(?:\w+\W+){0,3}?limit", r"usage_limit",
                     r"tokens?\W+(?:\w+\W+){0,3}?cap\b", r"token_cap", r"request_refused")),
-    ("rate_limit", (r"\b429\b", r"rate.?limit(?!er)", r"too many requests", r"quota")),
+    # a bare status number or the word quota is common in test output: each needs the words a provider error carries
+    ("rate_limit", (r"\b(?:http|status|error|code)\W{0,3}429\b", r"\b429\W+too\W+many\W+requests", r"rate.?limit(?!er)",
+                    r"too many requests", r"(?:insufficient|exceeded|exhausted|reached)[\W_]+quota",
+                    r"quota[\W_]+(?:exceeded|exhausted|reached|limit)")),
     ("unavailable", (r"\bmodel\b.{0,80}?\b(?:not\W+found|unavailable|does\W+not\W+exist|is\W+not\W+supported)",
-                     r"model_not_found", r"overloaded", r"\b50[23]\b", r"\b529\b", r"service\W+unavailable")),
+                     r"model_not_found", r"overloaded", r"\b(?:http|status|error|code)\W{0,3}(?:50[23]|529)\b",
+                     r"\b50[23]\W+service\W+unavailable", r"\b529\W+overloaded", r"service\W+unavailable")),
 )
 _CANCELLED = re.compile(r"\b(?:cancel(?:l)?ed by (?:the )?user|keyboardinterrupt|interrupted by (?:the )?user)\b", re.I)
 CANCEL_CODES = (130, -2)  # Ctrl-C: the person stopped it

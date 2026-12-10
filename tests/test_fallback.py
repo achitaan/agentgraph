@@ -43,7 +43,8 @@ class FailureTests(unittest.TestCase):
             "Weekly token cap reached for gpt-6.2-sol": "weekly_cap", "usage limit exceeded, try again Monday": "weekly_cap",
             "error: request_refused": "weekly_cap", "token cap hit": "weekly_cap",
             "HTTP 429": "rate_limit", "Rate limit exceeded": "rate_limit", "Too Many Requests": "rate_limit",
-            "insufficient_quota": "rate_limit", "rate-limited": "rate_limit",
+            "insufficient_quota": "rate_limit", "rate-limited": "rate_limit", "429 too many requests": "rate_limit",
+            "error 429": "rate_limit", "quota exceeded for this project": "rate_limit",
             "Model unavailable: openai/gpt-6-luna": "unavailable", "model gpt-9 not found": "unavailable",
             "overloaded_error": "unavailable", "503 Service Unavailable": "unavailable", "status 529": "unavailable",
         }
@@ -52,8 +53,10 @@ class FailureTests(unittest.TestCase):
 
     def test_task_failures_never_swap_the_model(self):
         for text in ("AssertionError: 3 != 4", "SyntaxError: invalid syntax", "FAILED (failures=2)", "Traceback ...",
-                     "test_rate_limiter_returns_4290 failed", "", None, "blocked_service_tier", "x-api-key header is required",
-                     "the model returned 4010 tokens", "cancelled by user", "KeyboardInterrupt"):
+                     "test_rate_limiter_returns_4290 failed", "", None, "blocked_service_tier", "auth header is required",
+                     "the model returned 4010 tokens", "cancelled by user", "KeyboardInterrupt",
+                     "expected 429 items, got 3", "assert len(rows) == 503", "test_x.py FAILED: 503 != 500",
+                     "TypeError: 529 is not iterable", "AssertionError: quota must be positive"):
             self.assertEqual(fallback.is_model_failure(text), (False, ""), text)
 
     def test_a_cancellation_exit_code_wins(self):
