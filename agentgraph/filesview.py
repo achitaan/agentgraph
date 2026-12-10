@@ -154,6 +154,15 @@ def list_dir(root_kind, rel_path="", *, toolkit_root=None, project_root=None) ->
             "entries": entries[:LIST_LIMIT], "truncated": len(entries) > LIST_LIMIT}
 
 
+def _plain_folder(path: Path) -> bool:
+    """Whether `path` itself (not followed) is a folder that is no symlink, junction or other reparse point."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not (stat.S_ISLNK(info.st_mode) or osfs.is_link(info))
+
+
 def read_file(root_kind, rel_path, *, toolkit_root=None, project_root=None) -> dict:
     root = _root(root_kind, toolkit_root, project_root)
     parts = _clean(rel_path)
@@ -163,6 +172,8 @@ def read_file(root_kind, rel_path, *, toolkit_root=None, project_root=None) -> d
     try:
         fd = osfs.open(target, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK)
     except OSError:
+        if _plain_folder(target):  # Windows will not open a folder at all; POSIX opens it and fstat says so below
+            raise FilesError("that is a folder or a special file, not a text file") from None
         raise FilesError("the file cannot be read", 403) from None
     try:
         info = os.fstat(fd)

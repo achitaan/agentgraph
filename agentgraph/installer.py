@@ -141,7 +141,7 @@ def toolkit_files(source: Path, commands: list[str]) -> list[tuple[str, Path]]:
             raise InstallError(f"missing toolkit command: {name}")
         found.append((f"commands/{name}.md", path))
     skills = source / "skills"
-    for skill in sorted(skills.iterdir()) if skills.is_dir() else []:
+    for skill in sorted(skills.iterdir(), key=lambda path: path.name) if skills.is_dir() else []:
         if skill.is_dir() and skill.name != "licenses":
             found += _tree(skill, f"skills/{skill.name}")
     found += _tree(source / "config" / "oh-my-opencode-slim", "oh-my-opencode-slim")
@@ -173,7 +173,8 @@ def _walk(folder: Path, *, links: bool) -> list[Path]:
                 pending.append(Path(entry.path))
             elif stat.S_ISREG(info.st_mode):
                 found.append(Path(entry.path))
-    return sorted(found)
+    return sorted(found, key=lambda path: path.parts)  # by name, case and all, on every system (a WindowsPath
+    # compares without case, so `sorted(found)` put deep/ before SKILL.md there and after it on POSIX)
 
 
 def _tree(folder: Path, rel: str) -> list[tuple[str, Path]]:
@@ -183,7 +184,7 @@ def _tree(folder: Path, rel: str) -> list[tuple[str, Path]]:
         parts = path.relative_to(folder).parts
         if not SKIP_NAMES.intersection(parts):
             found.append((f"{rel}/{'/'.join(parts)}", path))
-    return found
+    return sorted(found, key=lambda item: item[0].split("/"))
 
 
 class Installer:
@@ -392,8 +393,8 @@ def backups(target: Path) -> list[Path]:
     root = target.resolve() / "backups"
     if not root.is_dir() or is_link(root):
         return []
-    return sorted(p for p in root.iterdir() if p.is_dir() and not is_link(p)
-                  and any(mark in p.name for mark in RESTORABLE))
+    return sorted((p for p in root.iterdir() if p.is_dir() and not is_link(p)
+                   and any(mark in p.name for mark in RESTORABLE)), key=lambda path: path.name)
 
 
 def _files(folder: Path) -> list[Path]:

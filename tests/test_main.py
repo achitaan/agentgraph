@@ -502,7 +502,7 @@ class FakeCanvas:
         if page is not None:
             self.page = page
 
-    def rows_ansi(self, color=True):
+    def rows_ansi(self, color=True, depth="truecolor"):
         return list(self.rows)
 
 
@@ -1031,6 +1031,7 @@ def _stderr_fd():
 
 
 def _cli(*args, **options):
+    options.setdefault("encoding", "utf-8")  # the CLI writes UTF-8; Windows' locale default would not read it
     return subprocess.run([sys.executable, "-m", "agentgraph", *args], cwd=PROJECT,
                           capture_output=True, text=True, timeout=30, **options)
 

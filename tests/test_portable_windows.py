@@ -247,6 +247,25 @@ class JunctionTests(unittest.TestCase):
         with self.scandir_with({"deep": CLOUD}):  # a cloud-files placeholder is no link
             self.assertEqual(len(names()), 2)
 
+    def test_the_installer_lists_files_in_one_order_whatever_the_path_type_compares(self):
+        # a WindowsPath compares without case: sorting paths put deep/ before SKILL.md there, after it on POSIX
+        class Caseless(type(Path())):
+            def __lt__(self, other):
+                return str(self).lower() < str(other).lower()
+
+            def __gt__(self, other):
+                return str(self).lower() > str(other).lower()
+
+        skill = self.dir / "kit" / "skills" / "demo"
+        (skill / "deep" / "inside").mkdir(parents=True)
+        (skill / "SKILL.md").write_text("plain\n")
+        (skill / "deep" / "inside" / "elsewhere.md").write_text("deep\n")
+        (skill / "a-b.md").write_text("dash\n")
+        expected = ["skills/demo/SKILL.md", "skills/demo/a-b.md", "skills/demo/deep/inside/elsewhere.md"]
+        self.assertEqual([rel for rel, _ in installer._tree(skill, "skills/demo")], expected)
+        with mock.patch.object(installer, "Path", Caseless):
+            self.assertEqual([rel for rel, _ in installer._tree(skill, "skills/demo")], expected)
+
     def test_restore_refuses_a_backup_with_a_junction_in_it(self):
         target = self.dir / "config"
         backup = target / "backups" / "2026-01-01-000000-pre-toolkit.abc"

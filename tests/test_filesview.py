@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from agentgraph import cli, filesview
 from tests.winskip import needs_symlinks
@@ -175,6 +176,23 @@ class FilesViewTests(unittest.TestCase):
 
     def test_a_folder_is_not_read(self):
         self.refused(lambda: self.read("project", "src"), 400)
+
+    def test_a_folder_the_system_will_not_open_is_still_a_folder(self):
+        # Windows refuses to open a folder at all, where POSIX opens it and fstat tells
+        def refuse(*args, **kwargs):
+            raise PermissionError(13, "Permission denied")
+        with mock.patch.object(filesview.osfs, "open", refuse):
+            self.refused(lambda: self.read("project", "src"), 400)
+            self.refused(lambda: self.read("project", "README.md"), 403)  # a file that cannot be opened stays 403
+            self.refused(lambda: self.read("project", "nothing.txt"), 404)
+
+    @needs_symlinks
+    def test_a_link_to_a_folder_is_never_a_plain_folder(self):
+        os.symlink(self.outside, self.project / "link-dir")
+        self.assertTrue(filesview._plain_folder(self.project / "src"))
+        self.assertFalse(filesview._plain_folder(self.project / "link-dir"))
+        self.assertFalse(filesview._plain_folder(self.project / "README.md"))
+        self.assertFalse(filesview._plain_folder(self.project / "nothing"))
 
     def test_binary_and_non_utf8_files_are_refused(self):
         (self.project / "blob.bin").write_bytes(b"abc\x00def")
