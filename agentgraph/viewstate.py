@@ -21,7 +21,7 @@ PAGE = 10  # lines moved by a page key when the caller gives no page size
 # The whole keymap: the ? help overlay and the command line epilog.
 KEY_HELP = ("1 agents  2 tasks  3 loops  4 events (stream)  5 issues  6 usage  7 graph  0 dashboard  "
             "u usage  v graph  ! blocker  enter inspect  esc back  j/k move  "
-            "f active  z zoom  s sidechat  ? help  q quit")
+            "f active  z zoom  s sidechat  t timeline  d split diff  ? help  q quit")
 # The footer hint: short enough (<= 50 columns) that "q quit" survives an 80-column footer.
 FOOTER_HINT = "1-7 tabs  v graph  ! jump  ↵ open  ? help  q quit"
 # The Graph tab's zoom levels, in the order `z` cycles them: the delegation tree with the DAG, the DAG alone, and
@@ -39,6 +39,8 @@ class ViewState:
     inspect: bool = False  # the detail drawer for the selected agent, step or loop is open
     active_only: bool = False  # Graph tab (`f`): only working, quiet or stuck agents and open or troubled steps
     graph_mode: str = "both"  # Graph tab (`z`): one of GRAPH_MODES
+    tasks_timeline: bool = False  # Tasks tab (`t`): the parallel-lanes timeline instead of the list (needs 100 columns)
+    split_diff: bool = False  # inspect drawer (`d`): an output's diff side by side (old | new) instead of unified
 
 
 def handle_key(state: ViewState, key: str, page: int = PAGE) -> ViewState:
@@ -83,6 +85,10 @@ def handle_key(state: ViewState, key: str, page: int = PAGE) -> ViewState:
         return replace(state, focus=PANELS[(PANELS.index(focus) - 1) % len(PANELS)], scroll=0, jump=0, inspect=False)
     if key == "?":
         return replace(state, help=not state.help)
+    if key == "t" and focus == "tasks" and not state.help:  # list <-> timeline; the selection stays
+        return replace(state, tasks_timeline=not state.tasks_timeline)
+    if key == "d" and state.inspect and not state.help:  # unified <-> split diff in the open drawer
+        return replace(state, split_diff=not state.split_diff)
     if focus == "graph" and not state.help:
         if key == "f":  # the active-only spotlight
             return replace(state, active_only=not state.active_only, scroll=0)

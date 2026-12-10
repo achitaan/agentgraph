@@ -88,7 +88,7 @@ _ASCII = {
     "▁": ".", "▂": ":", "▃": "=", "▄": "+", "▅": "*", "▆": "#", "▇": "%",
     "✳": "A", "⬡": "H", "✦": "+", "◌": "c", "↵": "<", "↑": "^", "↓": "v", "✎": "e", "❯": ">",
     "⌕": "?", "▪": "#", "»": ">", "▏": "|", "▰": "#", "▱": ".", "−": "-",
-    "▸": ">", "⇄": "=", "↺": "&",
+    "▸": ">", "⇄": "=", "↺": "&", "≈": "~", "╌": "-",
 }
 
 
@@ -693,6 +693,7 @@ class _N:
     artifacts: list = None      # [(id, path, revision)] the outputs it keeps
     started: float | None = None
     feedback_to: list = None    # the steps a check sends its findings back to (rework edges, not dependencies)
+    inputs: list = None         # [(from node, artifact id, revision)] the outputs it reads
 
 
 @dataclass
@@ -794,7 +795,9 @@ def _node(raw, index: int) -> _N:
               started=_time_or_none(getattr(raw, "started", None)),
               feedback_to=[t for t in (_s(x) for x in _seq(getattr(raw, "feedback_to", None))) if t],
               artifacts=[(_s(getattr(a, "id", "")), _s(getattr(a, "path", "")), _int(getattr(a, "revision", 1), 1))
-                         for a in _seq(getattr(raw, "artifacts", None)) if a is not None])
+                         for a in _seq(getattr(raw, "artifacts", None)) if a is not None],
+              inputs=[(_s(getattr(i, "from_node", "")), _s(getattr(i, "artifact", "")), _int(getattr(i, "revision", 1), 1))
+                      for i in _seq(getattr(raw, "inputs", None)) if i is not None])
 
 
 def _event(raw) -> _E:
@@ -926,7 +929,7 @@ def _record_stamp(record, fields):
 _NODE_FIELDS = ("id", "type", "agent", "goal", "status", "depends_on", "scope", "done_when",
                 "attempts", "tiers", "evidence", "session", "started", "finished", "baseline",
                 "outputs", "changed_paths", "failure_kind", "stalled", "verdict", "artifacts",
-                "feedback_to")
+                "feedback_to", "inputs")
 
 
 def _graph_stamp(graph) -> tuple:
@@ -1638,6 +1641,148 @@ def _issue_count(ctx: _Ctx) -> tuple[int, int]:
     return len(ctx.warnings), len(problems)
 
 
+# --- read only: the execution mode, the preset, the burn rate and what needs attention now ---------------
+
+
+def _mode_info(ctx: _Ctx):
+    """(mode, preset): "ask" or "auto" and the active preset's name, as the envelope carries them (`mode` is
+    `{"mode", "preset"}` or the bare word); (None, None) when it has no mode. Nothing here can change either."""
+    raw = ctx.telemetry.get("mode")
+    word = raw.get("mode") if isinstance(raw, dict) else raw
+    word = _flat(word).lower() if isinstance(word, str) else ""
+    if word not in ("ask", "auto"):
+        return None, None
+    preset = raw.get("preset") if isinstance(raw, dict) else None
+    if not isinstance(preset, str) or not _flat(preset):
+        preset = _get(ctx.telemetry, "setup", "preset")
+    preset = _flat(preset) if isinstance(preset, str) else ""
+    return word, (_short(preset, 16) or None)
+
+
+def _mode_badge(ctx: _Ctx, width: int) -> list:
+    """The top chrome's read-only badge: `[Ask·normal]` from 110 columns, `[Ask]` from 80, nothing narrower or
+    without a mode (`[Ask]` too when the preset is not known)."""
+    mode, preset = _mode_info(ctx)
+    if mode is None or width < 80:
+        return []
+    segs = [("[", FAINT), ("Auto" if mode == "auto" else "Ask", WORK if mode == "auto" else MUTED, True)]
+    if width >= 110 and preset:
+        segs += [("·", FAINT), (preset, MUTED)]
+    return segs + [("]", FAINT)]
+
+
+def _burn(ctx: _Ctx):
+    """The envelope's `spend` read against its limit: {per_min, limit, spent, over, cap} or None without one.
+    `per_min` is the 30-minute rate ($/hr) over 60, only for a finite rate above zero (else None, never NaN or
+    infinity); `cap` the minutes left to the limit at that rate; `over` once the spend has reached the limit."""
+    spend = ctx.telemetry.get("spend")
+    if not isinstance(spend, dict):
+        return None
+    rate = _number_or_none(spend.get("rate"))
+    per_min = rate / 60.0 if rate is not None and rate > 0 else None
+    if per_min is not None and not (math.isfinite(per_min) and per_min > 0):
+        per_min = None
+    limit = _number_or_none(spend.get("limit"))
+    limit = limit if limit is not None and limit > 0 else None
+    spent = next((v for v in (_number_or_none(spend.get(k)) for k in ("spent", "total")) if v is not None), None)
+    if spent is None:
+        chat, workers = _number_or_none(spend.get("chat")), _number_or_none(spend.get("workers"))
+        spent = chat + workers if chat is not None and workers is not None else sum(s.cost for s in ctx.sessions)
+    over = limit is not None and spent >= limit
+    cap = (limit - spent) / per_min if limit is not None and per_min is not None and not over else None
+    if cap is not None and not math.isfinite(cap):
+        cap = None
+    return {"per_min": per_min, "limit": limit, "spent": spent, "over": over, "cap": cap}
+
+
+def _per_min_text(per_min: float) -> str:
+    """`≈$0.42/min`: approximate, because the recorded cost undercounts cache writes."""
+    if per_min < 0.005:
+        return "≈<$0.01/min"
+    return f"≈${per_min:,.1f}/min" if per_min >= 10 else f"≈${per_min:.2f}/min"
+
+
+def _cap_text(minutes: float) -> str:
+    if minutes < 1:
+        return "cap <1m"
+    if minutes >= 600:
+        return "cap >10h"
+    whole = int(round(minutes))
+    return f"cap ~{whole}m" if whole < 60 else f"cap ~{whole // 60}h {whole % 60:02}m"
+
+
+def _burn_words(burn) -> str:
+    """`≈$0.42/min · cap ~18m`, `≈$0.42/min` (no limit), `over cap`, or a dash when the rate is not known."""
+    if burn is None:
+        return GAP
+    if burn["over"]:
+        return "over cap"
+    if burn["per_min"] is None:
+        return GAP
+    text = _per_min_text(burn["per_min"])
+    return text + (" · " + _cap_text(burn["cap"]) if burn["cap"] is not None else "")
+
+
+def _urgent(ctx: _Ctx) -> list:
+    """[(node, word, colour)]: the steps that need someone now, in graph order: stalled, failed, and a human gate
+    whose dependencies have all passed (NEEDS YOU). Many attempts alone are not urgent."""
+    g = ctx.graph
+    if g is None:
+        return []
+    out = []
+    for n in g.flat:
+        if n.status == "passed":
+            continue
+        if n.stalled:
+            out.append((n, "STALLED", FAIL))
+        elif n.status == "failed":
+            out.append((n, "FAILED", FAIL))
+        elif n.type == "human" and all(g.by_id.get(d) is None or g.by_id[d].status == "passed" for d in n.deps):
+            out.append((n, "NEEDS YOU", WARN))
+    return out
+
+
+def _alert_variants(items: list) -> list:
+    """The needs-attention chip from the richest to the most compact: every item, then fewer with `+N`, then a count."""
+    chips = [[(n.id + " ", INK, True), (word, colour, True)] for n, word, colour in items]
+    head, tail = [(" ! ", FAIL, True, True), (" ", FAIL)], [(" · ", FAINT), ("press !", MUTED)]
+    out = []
+    for k in range(len(chips), 0, -1):
+        body = []
+        for i, chip in enumerate(chips[:k]):
+            body += ([(" · ", FAINT)] if i else []) + chip
+        if k < len(chips):
+            body += [(" · ", FAINT), (f"+{len(chips) - k}", FAIL, True)]
+        out.append(head + body + tail)
+    count = [(f"{len(chips)} urgent", FAIL, True)]
+    out += [head + count + tail, head + count, [(" ! ", FAIL, True, True)]]
+    return [[(" ", FAINT)] + variant + [(" ", FAINT)] for variant in out]
+
+
+def _draw_alert(c: Canvas, ctx: _Ctx, y: int = 2) -> None:
+    """The quiet needs-attention strip on the body's top border (`! n6 STALLED · n9 FAILED · press !`): the richest
+    variant that fits whole in the longest bare stretch of border, so it never covers a title or a note."""
+    items = _urgent(ctx)
+    if not items or not 0 <= y < c.height:
+        return
+    row, runs, start = c.rows[y], [], None
+    for x in range(c.width + 1):
+        dash = x < c.width and row[x].ch == "─"
+        if dash and start is None:
+            start = x
+        elif not dash and start is not None:
+            runs.append((start, x))
+            start = None
+    if not runs:
+        return
+    a, b = max(runs, key=lambda run: (run[1] - run[0], run[0]))
+    for segs in _alert_variants(items):
+        size = _width(segs)
+        if size + 2 <= b - a:
+            c.border_text(b - 1 - size, y, segs, row[a].bg)
+            return
+
+
 # --- chrome: the tab strip, the KPI strip and the footer -------------------------------------
 
 TABS = (("all", "Overview"), ("agents", "Agents"), ("tasks", "Tasks"), ("loops", "Loops"),
@@ -1684,7 +1829,12 @@ def _tab_strip(ctx: _Ctx, width: int):
         rights += [[(clock, MUTED)], [(clock[:5], MUTED)]]
     rights.append([])
     full, short = [(" ◆ ", WORK, True), ("AGENTGRAPH", INK, True)], [(" ◆", WORK, True)]
-    candidates = [(full, _tab_segs(focus, style), right) for style in ("pill", "tight") for right in rights[:2]]
+    badge = _mode_badge(ctx, width)  # read only; left out whole when it does not fit
+    marked = [badge + ([("  ", MUTED)] + right if right else []) for right in rights] if badge else []
+    # With a badge, the tabs fall back to their keys before it goes; the live state and the clock stay beside it.
+    candidates = [(full, _tab_segs(focus, style), right) for style in ("pill", "tight") for right in marked[:3]]
+    candidates += [(full, _tab_segs(focus, "digits"), right) for right in marked[:-1]]
+    candidates += [(full, _tab_segs(focus, style), right) for style in ("pill", "tight") for right in rights[:2]]
     candidates += [(full, _tab_segs(focus, "digits"), right) for right in rights]
     candidates += [(short, _tab_segs(focus, "digits"), right) for right in rights[1:]]
     for brand, tabs, right in candidates:
@@ -1716,6 +1866,13 @@ def _kpi_chips(ctx: _Ctx, width: int):
     else:
         chips.append((0, 0, [("no active graph", MUTED)]))
     chips.append((4, 4, [(_money(cost), INK, True)]))
+    burn = _burn(ctx)
+    if burn is not None and burn["over"]:
+        chips.append((4.1, 1, [(" over cap ", FAIL, True, True)]))
+    elif burn is not None and burn["per_min"] is not None:
+        chips.append((4.1, 3, [(_per_min_text(burn["per_min"]), WORK, True)]))
+        if burn["cap"] is not None and width >= 108:  # a 110-column terminal: the strip is two columns narrower
+            chips.append((4.2, 6, [(_cap_text(burn["cap"]), WARN if burn["cap"] < 15 else MUTED)]))
     chips.append((5, 8, [(f"{_tok(tin)}↑ {_tok(tout)}↓", MUTED)]))
     chips.append((6, 2, [("loop ", FAINT), (loop or GAP, {"stalled": FAIL, "active": WORK}.get(loop, MUTED),
                                                    loop == "stalled")]))
@@ -1877,6 +2034,172 @@ def _task_row(ctx: _Ctx, n: _N, cols: dict, width: int, jump=None):
 
 def _task_items(ctx: _Ctx) -> list:
     return list(ctx.graph.flat) if ctx.graph is not None else []
+
+
+# --- the tasks timeline: parallel lanes on one time axis, with the critical path ---------------
+
+TIMELINE_FROM = 100  # terminal columns the Tasks timeline (`t`) needs; a narrower terminal keeps the list
+LEAD_GAP = 15.0      # seconds between a step's last dependency ending and its start, drawn as a dashed lead-in
+_TIMELINE_MIN_BAR = 16
+
+
+def _last_events(g: _G) -> dict:
+    out: dict = {}
+    for e in g.events:
+        if e.time is not None and e.node:
+            out[e.node] = max(out.get(e.node, e.time), e.time)
+    return out
+
+
+def _node_span(ctx: _Ctx, n: _N, last_event: dict):
+    """(start, end) of a step on the timeline: from `started` to `finished`, now while it runs, else its last
+    event; None when it never started."""
+    if n.started is None:
+        return None
+    end = n.finished
+    if end is None:
+        end = ctx.now if n.status == "running" else last_event.get(n.id, n.started)
+    return n.started, max(n.started, end)
+
+
+def _critical_path(g: _G, spans: dict) -> list:
+    """The critical path, first step to last: from the step that ends last (the deepest wave without timestamps),
+    back through the dependency that ended last each time. Only `depends_on` edges are walked, never
+    `feedback_to`, and a visited set ends a malformed dependency cycle."""
+    timed = bool(spans)
+    if timed:
+        pool = [n for n in g.flat if id(n) in spans]
+        key = lambda n: (spans[id(n)][1], -spans[id(n)][0], -n.index)  # noqa: E731
+    else:
+        pool = list(g.flat)
+        key = lambda n: (n.wave, -n.index)  # noqa: E731
+    if not pool:
+        return []
+    path, seen, n = [], set(), max(pool, key=key)
+    while n is not None and id(n) not in seen:
+        seen.add(id(n))
+        path.append(n)
+        deps = [g.by_id[d] for d in n.deps if d in g.by_id]
+        deps = [m for m in deps if id(m) not in seen and (not timed or id(m) in spans)]
+        n = max(deps, key=key) if deps else None
+    return path[::-1]
+
+
+def _path_caption(path: list, spans: dict, width: int) -> list:
+    """`Critical path · 12m (n1 → n3 → n6)`: the whole chain, a shortened chain, or the length alone, whichever fits."""
+    if not path:
+        return []
+    if spans:
+        length = _ago(spans[id(path[-1])][1] - spans[id(path[0])][0])
+    else:
+        length = f"{len(path)} wave{'s' if len(path) != 1 else ''}"
+    ids = [n.id for n in path]
+    chains = [ids]
+    if len(ids) > 5:
+        chains.append(ids[:2] + ["…"] + ids[-2:])
+    head = [("Critical path", WORK, True), (" · ", FAINT), (length, INK, True)]
+    for chain in chains:
+        segs = head + [(" (", FAINT), (" → ".join(chain), WORK), (")", FAINT)]
+        if _width(segs) <= width:
+            return segs
+    return head if _width(head) <= width else []
+
+
+def _cells_segments(cells: list) -> list:
+    """(character, colour, bold) cells joined into segments, one per run of one style."""
+    segs = []
+    for ch, colour, bold in cells:
+        if segs and segs[-1][1] == colour and segs[-1][2] == bold:
+            segs[-1] = (segs[-1][0] + ch, colour, bold)
+        else:
+            segs.append((ch, colour, bold))
+    return segs
+
+
+def _timeline(ctx: _Ctx, width: int):
+    """(header, rows, caption) of the Tasks timeline at `width`, one row per step in list order (so j, k and enter
+    work as in the list), or None when the bars would have too little room. Each row is its wave, glyph and id,
+    a bar from its start to its end (or now) on one axis from the first start to the last end, a dashed lead-in
+    for a dispatch lag over LEAD_GAP, and its round when it was reworked. The critical path is drawn in solid
+    amber. Without any timestamps each wave is one equal column."""
+    g = ctx.graph
+    items = list(g.flat) if g is not None else []
+    if not items:
+        return None
+    last_event = _last_events(g)
+    spans = {}
+    for n in items:
+        span = _node_span(ctx, n, last_event)
+        if span is not None:
+            spans[id(n)] = span
+    id_w = max(4, min(10, max(len(n.id) for n in items)))
+    bar_w = width - 5 - 3 - id_w - 2 - 5
+    if bar_w < _TIMELINE_MIN_BAR:
+        return None
+    path = _critical_path(g, spans)
+    on_path = {id(n) for n in path}
+    if spans:
+        t0 = min(span[0] for span in spans.values())
+        total = max(1.0, max(span[1] for span in spans.values()) - t0)
+
+        def col(t):
+            return min(bar_w - 1, max(0, int((t - t0) / total * (bar_w - 1) + 0.5)))
+    waves = max(n.wave for n in items)
+    slot = bar_w / max(1, waves)
+    rows, anchor = [], {}  # anchor: the last column each step reaches, so a waiting step sits after its dependencies
+    for n in items:
+        cells = [(" ", MUTED, False)] * bar_w
+        critical = id(n) in on_path
+        fill = ("█", WORK, True) if critical else ("━", _status_colour(n), False)
+        end = None
+        if spans:
+            span = spans.get(id(n))
+            ends = [spans[id(m)][1] for m in (g.by_id.get(d) for d in n.deps) if m is not None and id(m) in spans]
+            ready = max(ends) if ends else None
+            if span is not None:
+                a, end = col(span[0]), col(span[1])
+                if ready is not None and span[0] - ready > LEAD_GAP:
+                    for x in range(col(ready), a):
+                        cells[x] = ("╌", FAINT, False)
+                for x in range(a, end + 1):
+                    cells[x] = fill
+                anchor[id(n)] = end
+            else:  # not started: three faint dots after its dependencies
+                after = [anchor[id(m)] + 1 for m in (g.by_id.get(d) for d in n.deps) if m is not None and id(m) in anchor]
+                at = min(bar_w - 3, max(after, default=0))
+                for x in range(at, at + 3):
+                    cells[x] = ("·", FAINT, False)
+                anchor[id(n)] = at + 2
+        else:
+            a = min(bar_w - 1, int((n.wave - 1) * slot))
+            end = max(a, min(bar_w - 1, int(n.wave * slot) - 2))
+            for x in range(a, end + 1):
+                cells[x] = fill if n.status != "pending" else ("·", FAINT, False)
+        if n.attempts > 1 and end is not None and end + 12 <= bar_w:
+            for i, ch in enumerate("(reworked)"):
+                cells[end + 2 + i] = (ch, WARN, False)
+        segs = [(f"W{n.wave:02}" if n.pos == 0 else "   ", MUTED, True), ("  ", MUTED),
+                (_glyph(n, ctx.now), _status_colour(n), True), ("  ", MUTED),
+                (_fit(n.id, id_w), FAIL if _alarm(n) else INK, True), ("  ", MUTED)]
+        segs += _cells_segments(cells)
+        segs += [("  ", MUTED), (_fit(f"r{n.attempts}" if n.attempts > 1 else "", 3), _try_colour(n), True)]
+        rows.append(segs)
+    axis = [("┈", RULE, False)] * bar_w
+    if spans:
+        labels = [(0, "t0"), (bar_w // 2, _ago(total / 2)), (bar_w, _ago(total))]
+    else:
+        labels = [(int((w - 1) * slot), f"W{w:02}") for w in range(1, waves + 1)]
+    taken = -1
+    for x, text in labels:
+        x = min(max(0, x if x < bar_w else bar_w - len(text)), bar_w - len(text))
+        if x <= taken or x < 0:
+            continue
+        for i, ch in enumerate(text):
+            axis[x + i] = (ch, FAINT, False)
+        taken = x + len(text)
+    header = [("wave ", FAINT), ("   ", FAINT), (_fit("step", id_w), FAINT), ("  ", FAINT)]
+    header += _cells_segments(axis) + [("  ", FAINT), ("try", FAINT)]
+    return header, rows, _path_caption(path, spans, width)
 
 
 # --- the agents table ------------------------------------------------------------------------
@@ -2075,6 +2398,181 @@ def _diff_doc(ctx: _Ctx, n: _N):
     return artifact, (doc if isinstance(doc, dict) else None)
 
 
+def _shrink(chip: list, room: int) -> list:
+    """A chip of segments shortened with an ellipsis to at most `room` columns."""
+    out, used = [], 0
+    for seg in chip:
+        text = _s(seg[0])
+        left = room - used
+        if left <= 0:
+            break
+        if len(text) > left:
+            text = _short(text, left)
+        out.append((text,) + tuple(seg[1:]))
+        used += len(text)
+    return out
+
+
+def _chip_rows(label: str, chips: list, width: int, empty: str = GAP, cap: int = 12) -> list:
+    """Whole chips laid out under a 10-column label, two spaces apart, wrapping between chips (never inside one);
+    at most `cap` chips, then `+N more`."""
+    lead = f"{label:<10}"
+    room = max(8, width - len(lead))
+    chips = list(chips) or [[(empty, FAINT)]]
+    if len(chips) > cap:
+        chips = chips[:cap] + [[(f"+{len(chips) - cap} more", FAINT)]]
+    lines, line, used = [], [], 0
+    for chip in chips:
+        if _width(chip) > room:
+            chip = _shrink(chip, room)
+        size = _width(chip)
+        if line and used + 2 + size > room:
+            lines.append(line)
+            line, used = [], 0
+        if line:
+            line.append(("  ", MUTED))
+            used += 2
+        line += chip
+        used += size
+    lines.append(line)
+    return [[(lead if i == 0 else " " * len(lead), FAINT)] + segs for i, segs in enumerate(lines)]
+
+
+def _step_chip(ctx: _Ctx, m: _N, prefix=None) -> list:
+    """`✓ n1 (explorer)`: a step's glyph, id and agent, with its round when it was reworked."""
+    chip = [prefix] if prefix else []
+    chip += [(_glyph(m, ctx.now), _status_colour(m), True), (" " + m.id, FAIL if _alarm(m) else INK, True)]
+    if m.agent:
+        chip.append((f" ({m.agent})", MUTED))
+    if m.attempts > 1:
+        chip.append((f" r{m.attempts}", _try_colour(m)))
+    return chip
+
+
+def _rounds_chip(attempts: int) -> list:
+    """`r1 → r2 → r3`, the newest bold; a long run keeps its first and last rounds."""
+    if attempts <= 0:
+        return [("not started", FAINT)]
+    names = [f"r{i}" for i in range(1, attempts + 1)]
+    if attempts > 5:
+        names = names[:1] + ["…"] + names[-3:]
+    segs = []
+    for i, name in enumerate(names):
+        if i:
+            segs.append((" → ", FAINT))
+        segs.append((name, WORK if i == len(names) - 1 else MUTED, i == len(names) - 1))
+    return segs
+
+
+def _handoff_rows(ctx: _Ctx, n: _N, width: int) -> list:
+    """The drawer's Handoff & Contracts block: the steps it needs (`depends_on`) and the outputs it reads, the steps
+    that wait for it, its feedback loop (a check that sends findings back to it ⇄, and where its own findings go ↺),
+    and its rounds with the verdict and its outputs' revisions."""
+    g = ctx.graph
+    rows = [_section("Handoff & Contracts", width)]
+    if g is None:
+        return rows + [[("no task graph", FAINT)]]
+    inputs = []
+    for d in n.deps:
+        m = g.by_id.get(d)
+        inputs.append(_step_chip(ctx, m) if m is not None else [("○ ", FAINT), (d, FAINT), (" (not in the graph)", FAINT)])
+    rows += _chip_rows("inputs", inputs, width, "none: it starts the work")
+    if n.inputs:
+        rows += _chip_rows("reads", [[(f"{fn}:{aid}" if fn else aid, MUTED), (f" r{rev}", WORK, True)]
+                                     for fn, aid, rev in n.inputs], width)
+    feeds = [m for m in g.flat if n.id in m.deps and m is not n]
+    rows += _chip_rows("feeds", [_step_chip(ctx, m) for m in feeds], width, "nothing waits for it")
+    loop = []
+    checkers = [m for m in g.flat if n.id in (m.feedback_to or []) and m is not n]
+    for m in checkers:
+        chip = _step_chip(ctx, m, ("⇄ ", WARN, True))
+        if m.verdict:
+            name, colour = _verdict(m)
+            chip += [(" · ", FAINT), (name, colour, True)]
+        loop.append(chip)
+    for target in n.feedback_to or []:
+        m = g.by_id.get(target)
+        loop.append([("↺ → ", WARN, True), (target, INK, True)] + ([(f" ({m.agent})", MUTED)] if m is not None and m.agent else []))
+    rows += _chip_rows("feedback", loop, width, "no feedback loop")
+    rounds = [_rounds_chip(n.attempts)]
+    verdict = n if n.verdict else next((m for m in reversed(checkers) if m.verdict), None)
+    if verdict is not None:
+        name, colour = _verdict(verdict)
+        rounds.append([(name, colour, True)] + ([(f" by {verdict.id}", FAINT)] if verdict is not n else []))
+    rounds += [[("out ", FAINT), (aid or "output", INK), (f" r{rev}", WORK, True)] for aid, _path, rev in n.artifacts or []]
+    rows += _chip_rows("rounds", rounds, width)
+    return rows
+
+
+SPLIT_FROM = 60  # drawer columns inside the border a side-by-side diff needs; a narrower drawer stays unified
+
+
+def _diff_header(title: str, width: int, split: bool, narrow: bool) -> list:
+    """`── Diff r1→r2 limiter  [Unified] · d split`: the section title and the `d` toggle on one row when they fit,
+    else on two."""
+    if split and not narrow:
+        toggle = [("[Split]", WORK, True), (" · d unified", FAINT)]
+    else:
+        toggle = [("[Unified]", INK, True), (" · d split", FAINT)]
+        if split:
+            toggle.append(("  (unified: narrow)", FAINT))
+    one = [("── ", RULE), (title, WORK, True), ("  ", MUTED)] + toggle
+    if _width(one) <= width:
+        return [one]
+    return [_section(title, width), toggle]
+
+
+def _split_diff_rows(lines: list, width: int) -> list:
+    """The diff side by side: each run of removed lines beside the added lines that follow it (old │ new), context
+    on both sides and a hunk header across. Long lines wrap inside their own column, never cut."""
+    half = (width - 3) // 2
+    body = max(1, half - 2)
+    style = {"del": ("- ", FAIL), "add": ("+ ", WORK), "ctx": ("  ", FAINT)}
+
+    def wrap(text):
+        return textwrap.wrap(text, body, break_long_words=True, break_on_hyphens=False) or [""]
+
+    def side(entry, j, pad):
+        if entry is None:
+            return [(" " * half, MUTED)] if pad else []
+        kind, text = entry
+        mark, colour = style.get(kind, style["ctx"])
+        parts = wrap(text)
+        if j >= len(parts):
+            return [(" " * half, MUTED)] if pad else []
+        return [(mark if j == 0 else "  ", colour, True), (_fit(parts[j], body) if pad else parts[j], colour)]
+
+    pairs, i = [], 0
+    while i < len(lines):
+        kind, text = lines[i]
+        if kind == "hunk":
+            pairs.append(("hunk", text))
+            i += 1
+            continue
+        if kind not in ("del", "add"):
+            pairs.append((("ctx", text), ("ctx", text)))
+            i += 1
+            continue
+        dels, adds = [], []
+        while i < len(lines) and lines[i][0] == "del":
+            dels.append(lines[i])
+            i += 1
+        while i < len(lines) and lines[i][0] == "add":
+            adds.append(lines[i])
+            i += 1
+        for k in range(max(len(dels), len(adds))):
+            pairs.append((dels[k] if k < len(dels) else None, adds[k] if k < len(adds) else None))
+    rows = []
+    for left, right in pairs:
+        if left == "hunk":
+            rows.append([(_short(right, width), MUTED)])
+            continue
+        height = max(len(wrap(left[1])) if left else 1, len(wrap(right[1])) if right else 1)
+        for j in range(height):
+            rows.append(side(left, j, True) + [(" │ ", RULE)] + side(right, j, False))
+    return rows
+
+
 def _task_inspect_rows(ctx: _Ctx, n: _N, width: int):
     colour = _status_colour(n)
     rows = [[(_glyph(n, ctx.now), colour, True), (" ", MUTED), (n.id, FAIL if _alarm(n) else INK, True),
@@ -2105,6 +2603,8 @@ def _task_inspect_rows(ctx: _Ctx, n: _N, width: int):
     rows.append(_section("Goal", width))
     rows += [[(line, INK)] for line in textwrap.wrap(n.goal or "—", max(8, width))]
     rows.append([])
+    rows += _handoff_rows(ctx, n, width)
+    rows.append([])
     rows.append(_section("Evidence", width))
     rows += _loop_fields(n, width - 2, False)
     artifact, doc = _diff_doc(ctx, n)
@@ -2123,16 +2623,20 @@ def _task_inspect_rows(ctx: _Ctx, n: _N, width: int):
             rows.append(_section(f"Diff {head} {artifact[0]}", width))
             rows.append([(_s(doc.get("error")) or f"no r{prev} on disk to compare", FAINT)])
         else:
-            rows.append(_section(f"Diff {head} {artifact[0]}", width))
+            split = bool(getattr(ctx.state, "split_diff", False))
+            narrow = width < SPLIT_FROM
+            rows += _diff_header(f"Diff {head} {artifact[0]}", width, split, narrow)
             rows.append([(f"+{_int(doc.get('added'))}", INK, True), ("  ", MUTED),
                          (f"−{_int(doc.get('removed'))}", FAIL, True),
                          ("  (first lines)" if doc.get("truncated") else "", FAINT)])
-            for line in _seq(doc.get("lines")):
-                if not isinstance(line, dict):
-                    continue
-                kind, text = _s(line.get("kind")), _flat(line.get("text"))
-                mark, fg = {"add": ("+ ", INK), "del": ("- ", FAIL), "hunk": ("", MUTED)}.get(kind, ("  ", FAINT))
-                rows.append([(mark, fg, True), (_short(text, max(1, width - len(mark))), fg)])
+            lines = [(_s(line.get("kind")), _flat(line.get("text"))) for line in _seq(doc.get("lines"))
+                     if isinstance(line, dict)]
+            if split and not narrow:
+                rows += _split_diff_rows(lines, width)
+            else:
+                for kind, text in lines:
+                    mark, fg = {"add": ("+ ", INK), "del": ("- ", FAIL), "hunk": ("", MUTED)}.get(kind, ("  ", FAINT))
+                    rows.append([(mark, fg, True), (_short(text, max(1, width - len(mark))), fg)])
     if n.scope:
         rows.append([])
         rows.append(_section("Scope", width))
@@ -2144,6 +2648,61 @@ def _task_inspect_rows(ctx: _Ctx, n: _N, width: int):
     for aid, path, revision in n.artifacts or []:
         rows.append([(f"r{revision} ", WORK, True), (aid, INK, True), ("  ", MUTED),
                      (_short(path, max(4, width - len(aid) - 6)), FAINT)])
+    return rows
+
+
+def _edge_colour(m: _N) -> Color:
+    if _alarm(m):
+        return FAIL
+    if _moves(m) or m.status == "returned":
+        return WORK
+    return FAINT if m.status == "pending" else MUTED
+
+
+def _agent_handoffs(ctx: _Ctx, a: _A):
+    """(incoming, outgoing) chips: the hand-offs between this agent's steps and other agents' steps. Incoming: a step
+    of another agent it depends on (←), a check that sends findings back to it (⇄). Outgoing: a step of another agent
+    that waits for it (→), a step its own check sends findings back to (↺)."""
+    g = ctx.graph
+    if g is None:
+        return [], []
+    incoming, outgoing, seen = [], [], set()
+
+    def add(where, arrow, m):
+        key = (arrow, m.agent, m.id)  # one chip per edge kind and step, however many of this agent's steps share it
+        if key in seen:
+            return
+        seen.add(key)
+        badge = m.id + (f" r{m.attempts}" if m.attempts > 1 else "")
+        where.append([(arrow + " ", _edge_colour(m), True), (m.agent, INK, True), (f" ({badge})", MUTED)])
+
+    mine = [n for n in g.flat if n.agent == a.name]
+    for n in mine:
+        for d in n.deps:
+            m = g.by_id.get(d)
+            if m is not None and m.agent and m.agent != a.name:
+                add(incoming, "←", m)
+        for m in g.flat:
+            if not m.agent or m.agent == a.name:
+                continue
+            if n.id in (m.feedback_to or []):
+                add(incoming, "⇄", m)
+            if n.id in m.deps:
+                add(outgoing, "→", m)
+        for target in n.feedback_to or []:
+            m = g.by_id.get(target)
+            if m is not None and m.agent and m.agent != a.name:
+                add(outgoing, "↺", m)
+    return incoming, outgoing
+
+
+def _agent_handoff_rows(ctx: _Ctx, a: _A, width: int) -> list:
+    rows = [_section("Handoffs", width)]
+    if ctx.graph is None:
+        return rows + [[("no task graph, so no hand-offs", FAINT)]]
+    incoming, outgoing = _agent_handoffs(ctx, a)
+    rows += _chip_rows("incoming", incoming, width, "none")
+    rows += _chip_rows("outgoing", outgoing, width, "none")
     return rows
 
 
@@ -2162,6 +2721,8 @@ def _agent_inspect_rows(ctx: _Ctx, a: _A, width: int):
     busy = sum(1 for s in a.sessions if s.busy)
     rows += _field("spend", f"{_money(_agent_cost(a))} · {_tok(tin)}↑ {_tok(tout)}↓", INK, width)
     rows += _field("sessions", f"{len(a.sessions)} ({busy} busy)", MUTED, width)
+    rows.append([])
+    rows += _agent_handoff_rows(ctx, a, width)
     rows.append([])
     rows.append(_section("Recent actions", width))
     ids = {s.id for s in a.sessions}
@@ -3484,6 +4045,7 @@ def _list_screen(c: Canvas, ctx: _Ctx, focus: str) -> None:
     inner = lw - 4
     jump = _jump_target(ctx) if focus == "tasks" else None
     header, rows, items, where = [], [], [], ""
+    note, caption = "", []  # the title's note and the timeline's critical-path caption
     if focus == "agents":
         items = _roster_list(ctx)
         cols = _agent_cols(items, inner - 2, wide=True)
@@ -3503,7 +4065,14 @@ def _list_screen(c: Canvas, ctx: _Ctx, focus: str) -> None:
         where = f"{len(items)} agents  {busy} busy"
     elif focus == "tasks":
         items = _task_items(ctx)
-        if ctx.graph is not None and items:
+        timeline = None
+        if getattr(ctx.state, "tasks_timeline", False) and ctx.graph is not None and items:
+            timeline = _timeline(ctx, inner - 2) if width >= TIMELINE_FROM else None
+            note = "timeline" if timeline is not None else (
+                "List (timeline >=100 cols)" if width < TIMELINE_FROM else "List (timeline: no room)")
+        if timeline is not None:
+            header, rows, caption = timeline
+        elif ctx.graph is not None and items:
             cols = _task_cols(ctx.graph, inner - 2)
             rows = [_task_row(ctx, n, cols, inner - 2, jump) for n in items]
             head = ([("wave ", FAINT)] if cols["wave"] else []) + [("   ", FAINT), (_fit("step", cols["id"]), FAINT),
@@ -3532,7 +4101,7 @@ def _list_screen(c: Canvas, ctx: _Ctx, focus: str) -> None:
             header.append(("tiers and evidence" if rest >= 18 else ("evidence" if rest >= 8 else ""), FAINT))
         g = ctx.graph
         where = f"{len(g.loops)} in the loop" if g is not None else ""
-    capacity = max(1, h - 3)
+    capacity = max(1, h - 3 - (1 if caption and h >= 6 else 0))
     count = len(items)
     selected = min(_int(ctx.state.scroll), max(0, count - 1))
     if jump is not None and jump in items:
@@ -3542,11 +4111,15 @@ def _list_screen(c: Canvas, ctx: _Ctx, focus: str) -> None:
     c.page = capacity
     c.scroll = selected
     foot = f"{selected + 1}/{count}" if count else ""
-    c.box(0, top, lw, h, f"{PANELS.index(focus)} {TAB_TITLE[focus]}", _FOCUS_ACCENT[focus], PANEL,
-          right=where, edge=RULE, foot=foot)
+    title = f"{PANELS.index(focus)} {TAB_TITLE[focus]}"
+    if note:  # the note is shown whole, shortened to its first word, or left out
+        title = next((t for t in (f"{title} · {note}", f"{title} · {note.split()[0]}", title) if len(t) + 8 <= lw), title)
+    c.box(0, top, lw, h, title, _FOCUS_ACCENT[focus], PANEL, right=where, edge=RULE, foot=foot)
     c.region(1, top + 1, lw - 2, h - 2)
     if header:
         _draw_segments(c, 3, top + 1, _clip_segments(header, inner - 2), PANEL)
+    if caption and h >= 6:
+        _draw_segments(c, 3, top + h - 2, _clip_segments(caption, inner - 2), PANEL)
     if not rows:
         empty = {"agents": ("No roster available", "No configured agents, running sessions or graph-named agents. "
                             "No root session selected."),
@@ -3848,7 +4421,13 @@ def _usage_parts(ctx: _Ctx, width: int, chart_h: int, col_w: int):
             trig_rows.append([("due         " if i == 0 else " " * 12, FAINT), (line, FAIL, True)])
     else:
         trig_rows.append([("due         ", FAINT), ("nothing", MUTED)])
-    return _wrap_rows([beat, host_row, totals], width), charts, by_agent, trig_rows
+    burn = _burn(ctx)
+    words = _burn_words(burn)
+    burn_row = [("Burn (last 30m)  ", FAINT),
+                (words, FAIL if words == "over cap" else (MUTED if words == GAP else WORK), words != GAP)]
+    if burn is not None and burn["limit"] is not None:
+        burn_row.append((f" · {_money(burn['spent'])} of {_money(burn['limit'])} limit", MUTED))
+    return _wrap_rows([beat, host_row, totals, burn_row], width), charts, by_agent, trig_rows
 
 
 def _usage_rows(ctx: _Ctx, width: int, capacity: int = 0):
@@ -3892,10 +4471,16 @@ def _help_rows(width: int):
              [("z zoom      ", INK, True), ("Graph tab: the tree and the DAG, the DAG alone, then the 2D topology "
                                              "(the hub, its agents and a council's seats in Braille)", MUTED)],
              [("s sidechat  ", INK, True), ("Graph tab: ask the side chat about the selected agent or step; the "
-                                             "answer shows in the drawer", MUTED)]]
+                                             "answer shows in the drawer", MUTED)],
+             [("t timeline  ", INK, True), ("Tasks tab: the steps as parallel lanes on one time axis, the critical "
+                                             "path in solid amber (100 columns or more; narrower keeps the list)", MUTED)],
+             [("d split     ", INK, True), ("inspect drawer: an output's diff side by side, old beside new (a drawer "
+                                             "60 columns wide or more); d again goes back to unified", MUTED)]]
     rows += [[], [("KPI strip", WORK, True)],
-             [("task  status · steps N/M · obj N/M · elapsed · cost · tokens in↑ out↓ · loop active|stalled|idle · "
-               "blocked N · harvest alive|stale|err; — means not known", INK)],
+             [("task  status · steps N/M · obj N/M · elapsed · cost · ≈$/min burn · cap ~Nm · tokens in↑ out↓ · "
+               "loop active|stalled|idle · blocked N · harvest alive|stale|err; — means not known", INK)],
+             [("Top right: [Ask] or [Auto] and the preset, read only. A ! strip on the top border names the stalled, "
+               "failed and NEEDS YOU steps; ! jumps to them. ≈ because recorded cost undercounts cache writes.", MUTED)],
              [("Badges on a step: STALLED (tries repeat without new evidence), QUIET or STUCK (its session went "
                "quiet or stopped mid-stream), blocks N (pending steps it holds up), lag Xm (ready, waiting since "
                "its last dependency finished), CONFIRMED or REFUTED (a gate's verdict).", MUTED)]]
@@ -3942,8 +4527,8 @@ def render(snapshot: Snapshot, width: int = 160, height: int = 50, source: str =
     """One frame. The same snapshot, size, state, telemetry and time always give the same frame.
     `state` selects the Overview (the default) or one tab, a selection or scroll position, the inspect
     drawer, or help. `telemetry` is the optional envelope the CLI builds (data age, loop health, harvest
-    heartbeat, hosts, the 14-day series, recent tool actions and a read-only diff reader); anything it
-    lacks is drawn as a dash. `ascii` maps every glyph to ASCII, for a terminal without UTF-8."""
+    heartbeat, hosts, the 14-day series, recent tool actions, the read-only Auto / Ask mode and preset, the
+    spend figures and a read-only diff reader); anything it lacks is drawn as a dash or left out. `ascii` maps every glyph to ASCII, for a terminal without UTF-8."""
     width, height = max(1, int(width)), max(1, int(height))
     state = state if isinstance(state, ViewState) else ViewState()
     if state.focus not in PANELS:
@@ -3965,6 +4550,8 @@ def render(snapshot: Snapshot, width: int = 160, height: int = 50, source: str =
         _draw_focus(c, ctx)
     else:
         _overview(c, ctx)
+    if not state.help and (state.focus == "all" or (state.focus == "tasks" and not state.jump)):
+        _draw_alert(c, ctx)  # after `!` the Tasks title names the trouble step itself
     _footer_row(c, ctx, height - 1)
     return c
 

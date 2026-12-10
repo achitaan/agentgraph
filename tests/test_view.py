@@ -1663,5 +1663,516 @@ class Polish(unittest.TestCase):
         self.assertTrue(set(near) <= {view.WORK, view.PACKET}, near)  # an idle spoke never paints over a busy one
 
 
+# --- the CLI parity pack: mode badge, needs-attention strip, burn rate, hand-offs, timeline, split diff ------------
+
+PARITY_WIDTHS = (40, 56, 79, 80, 99, 100, 109, 110, 125, 140)
+SPEND = {"rate": 25.2, "limit": 20.0, "spent": 7.36}  # $25.20/hr -> $0.42/min; $12.64 left -> about 30 minutes
+PARITY = {**RICH, "mode": {"mode": "auto", "preset": "normal"}, "spend": SPEND, "diff": lambda *a: DIFF,
+          "activity": ACTIVITY}
+
+
+def parity_rows(snap, width, state=ViewState(), telemetry=PARITY, height=30, ascii=False):
+    return view.render(snap, width, height, source="live", hint=FOOTER_HINT, state=state, telemetry=telemetry,
+                       ascii=ascii).rows_ansi(color=False)
+
+
+def timed_snapshot():
+    """A small graph with timestamps: two parallel lanes after a plan, one reworked, one dispatched late, a check
+    that sends findings back to the reworked lane, and a join. Every step is owned by its own agent."""
+    t0 = NOW - 1200
+
+    def node(nid, agent, status, deps=(), start=None, end=None, attempts=1, **extra):
+        n = Node(id=nid, type=extra.pop("type", "implement"), agent=agent, goal=f"goal of {nid}", status=status,
+                 depends_on=list(deps), attempts=attempts, started=None if start is None else t0 + start,
+                 finished=None if end is None else t0 + end)
+        for key, value in extra.items():
+            setattr(n, key, value)
+        return n
+
+    nodes = [node("p1", "orchestrator", "passed", (), 0, 60, type="decision"),
+             node("a1", "impl-claude", "passed", ("p1",), 62, 700, attempts=3,
+                  artifacts=[Artifact("spec", "out/a1/r2/spec.md", 2)]),
+             node("b1", "impl-openai", "passed", ("p1",), 300, 500),
+             node("v1", "verifier", "passed", ("a1",), 710, 800, attempts=3, type="gate", verdict="confirmed",
+                  feedback_to=["a1"]),
+             node("j1", "orchestrator", "running", ("v1", "b1"), 805, None, type="join"),
+             node("h1", "user", "pending", ("j1",), type="human")]
+    graph = TaskGraph(path="g.json", task="timed", goal="g", status="running", created=t0, updated=NOW - 5, nodes=nodes)
+    return Snapshot(now=NOW, root=None, sessions=[], graphs=[graph])
+
+
+def untimed_snapshot():
+    nodes = [Node(id="a", type="implement", agent="x", goal="first", status="passed"),
+             Node(id="b", type="implement", agent="y", goal="second", status="running", depends_on=["a"]),
+             Node(id="c", type="check", agent="z", goal="third", status="pending", depends_on=["b"], feedback_to=["a"])]
+    graph = TaskGraph(path="g.json", task="plain", goal="g", status="running", created=None, updated=None, nodes=nodes)
+    return Snapshot(now=NOW, root=None, sessions=[], graphs=[graph])
+
+
+def cycle_snapshot():
+    """A malformed graph: c1 and c2 depend on each other; c2 also sends feedback to c1."""
+    nodes = [Node(id="c1", type="implement", agent="x", goal="one", status="running", depends_on=["c2"],
+                  started=NOW - 300),
+             Node(id="c2", type="implement", agent="y", goal="two", status="passed", depends_on=["c1"],
+                  started=NOW - 600, finished=NOW - 400, feedback_to=["c1"])]
+    graph = TaskGraph(path="g.json", task="loop", goal="g", status="running", created=NOW - 700, updated=NOW, nodes=nodes)
+    return Snapshot(now=NOW, root=None, sessions=[], graphs=[graph])
+
+
+def attention_snapshot(**kinds):
+    """One step of each kind asked for: stalled, failed, a ready human gate, or a busy step on its fifth try."""
+    nodes = [Node(id="ok", type="implement", agent="impl", goal="done", status="passed")]
+    if kinds.get("stalled"):
+        nodes.append(Node(id="st", type="implement", agent="impl", goal="loops", status="running", stalled=True))
+    if kinds.get("failed"):
+        nodes.append(Node(id="fa", type="check", agent="impl", goal="broke", status="failed"))
+    if kinds.get("human"):
+        nodes.append(Node(id="hu", type="human", agent="user", goal="approve", status="pending", depends_on=["ok"]))
+    if kinds.get("blocked_human"):
+        nodes.append(Node(id="hb", type="human", agent="user", goal="later", status="pending", depends_on=["wip"]))
+        nodes.append(Node(id="wip", type="implement", agent="impl", goal="wip", status="running"))
+    if kinds.get("retries"):
+        nodes.append(Node(id="re", type="implement", agent="impl", goal="again", status="running", attempts=5))
+    graph = TaskGraph(path="g.json", task="t", goal="g", status="running", created=NOW - 900, updated=NOW, nodes=nodes)
+    return Snapshot(now=NOW, root=None, sessions=[], graphs=[graph])
+
+
+def ctx_with(telemetry, snap=None):
+    return view._context(snap or demo_snapshot(AT), "live", FOOTER_HINT, ViewState(), telemetry)
+
+
+class BurnRate(unittest.TestCase):
+    def test_rate_over_sixty_and_the_minutes_to_the_cap(self):
+        burn = view._burn(ctx_with({"spend": SPEND}))
+        self.assertAlmostEqual(burn["per_min"], 0.42)
+        self.assertAlmostEqual(burn["cap"], (20.0 - 7.36) / 0.42)
+        self.assertFalse(burn["over"])
+        self.assertEqual(view._burn_words(burn), "≈$0.42/min · cap ~30m")
+        self.assertEqual(view._burn_words(view._burn(ctx_with({"spend": {"rate": 25.2}}))), "≈$0.42/min")
+
+    def test_zero_missing_or_impossible_rates_are_none_never_nan(self):
+        for rate in (0, 0.0, -3.0, None, "4.2", True, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(rate=rate):
+                burn = view._burn(ctx_with({"spend": {"rate": rate, "limit": 20.0, "spent": 1.0}}))
+                self.assertIsNone(burn["per_min"])
+                self.assertIsNone(burn["cap"])
+                self.assertEqual(view._burn_words(burn), "—")
+        self.assertIsNone(view._burn(ctx_with({})))
+        self.assertIsNone(view._burn(ctx_with({"spend": "junk"})))
+
+    def test_over_cap_once_the_spend_reaches_the_limit(self):
+        for spend in ({"rate": 6.0, "limit": 5.0, "spent": 5.0}, {"rate": None, "limit": 5.0, "total": 9.0},
+                      {"rate": 1.0, "limit": 5.0, "chat": 3.0, "workers": 2.5}):
+            with self.subTest(spend=spend):
+                burn = view._burn(ctx_with({"spend": spend}))
+                self.assertTrue(burn["over"])
+                self.assertEqual(view._burn_words(burn), "over cap")
+        # no limit (or a zero one) is never over; the spend falls back to the sessions' own cost
+        self.assertFalse(view._burn(ctx_with({"spend": {"rate": 6.0, "limit": 0, "spent": 99.0}}))["over"])
+        self.assertAlmostEqual(view._burn(ctx_with({"spend": {"rate": 6.0, "limit": 100.0}}))["spent"], 7.36, places=2)
+
+    def test_time_to_cap_words(self):
+        self.assertEqual(view._cap_text(0.4), "cap <1m")
+        self.assertEqual(view._cap_text(18.2), "cap ~18m")
+        self.assertEqual(view._cap_text(65), "cap ~1h 05m")
+        self.assertEqual(view._cap_text(900), "cap >10h")
+        self.assertEqual(view._per_min_text(0.001), "≈<$0.01/min")
+        self.assertEqual(view._per_min_text(12.345), "≈$12.3/min")
+
+    def test_kpi_strip_shows_the_rate_and_the_cap_by_width(self):
+        wide = parity_rows(demo_snapshot(AT), 140)[1]
+        self.assertIn("≈$0.42/min · cap ~30m", wide)
+        mid = parity_rows(demo_snapshot(AT), 100)[1]
+        self.assertIn("≈$0.42/min", mid)
+        self.assertNotIn("cap ~", mid)
+        over = parity_rows(demo_snapshot(AT), 80, telemetry={**PARITY, "spend": {"rate": 1.0, "limit": 5.0, "spent": 6.0}})
+        self.assertIn("over cap", over[1])
+        self.assertNotIn("≈", over[1])
+        self.assertNotIn("≈", parity_rows(demo_snapshot(AT), 140, telemetry=TELEMETRY)[1])
+        self.assertNotIn("≈", parity_rows(demo_snapshot(AT), 140, telemetry={**PARITY, "spend": {"rate": 0}})[1])
+
+    def test_burn_chips_are_whole_at_every_width(self):
+        ctx = view._context(demo_snapshot(AT), "live", FOOTER_HINT, ViewState(), PARITY)
+        whole = {"".join(view._seg(seg)[0] for seg in chip[2]).strip() for chip in view._kpi_chips(ctx, 140)}
+        for width in PARITY_WIDTHS:
+            with self.subTest(width=width):
+                strip = parity_rows(demo_snapshot(AT), width)[1]
+                self.assertLessEqual(len(strip), width)
+                for piece in (p.strip() for p in strip.strip().split(" · ")):
+                    self.assertIn(piece, whole, strip)
+
+    def test_usage_summary_says_the_burn_or_a_dash(self):
+        text = "\n".join(parity_rows(demo_snapshot(AT), 110, ViewState(focus="usage"), height=40))
+        self.assertIn("Burn (last 30m)  ≈$0.42/min · cap ~30m · $7.36 of $20.00 limit", text)
+        for telemetry in (None, RICH, {**RICH, "spend": {"rate": 0, "limit": None}}):
+            with self.subTest(telemetry=telemetry is None):
+                dash = "\n".join(parity_rows(demo_snapshot(AT), 110, ViewState(focus="usage"), telemetry, height=40))
+                self.assertIn("Burn (last 30m)  —", dash)
+        over = "\n".join(parity_rows(demo_snapshot(AT), 110, ViewState(focus="usage"),
+                                     {**RICH, "spend": {"rate": 3.0, "limit": 5.0, "spent": 6.0}}, height=40))
+        self.assertIn("Burn (last 30m)  over cap · $6.00 of $5.00 limit", over)
+
+
+class ModeBadge(unittest.TestCase):
+    def test_full_badge_from_110_short_from_80_none_below(self):
+        for width in PARITY_WIDTHS:
+            with self.subTest(width=width):
+                top = parity_rows(demo_snapshot(AT), width, ViewState(focus="tasks"))[0]
+                self.assertLessEqual(len(top), width)
+                self.assertIn("Tasks", top)  # the active tab keeps its name
+                if width >= 110:
+                    self.assertIn("[Auto·normal]", top)
+                elif width >= 80:
+                    self.assertIn("[Auto]", top)
+                    self.assertNotIn("normal", top)
+                else:
+                    self.assertNotIn("[", top)
+                if width >= 80:
+                    self.assertIn("LIVE", top)  # the live state stays beside the badge
+
+    def test_ask_unknown_preset_and_no_mode(self):
+        ask = parity_rows(demo_snapshot(AT), 140, telemetry={**PARITY, "mode": {"mode": "ask"}})[0]
+        self.assertIn("[Ask]", ask)
+        self.assertIn("[Ask·fast]", parity_rows(demo_snapshot(AT), 140, telemetry={**PARITY, "mode": "ask",
+                                                                                      "setup": {"preset": "fast"}})[0])
+        for mode in (None, "junk", {"mode": "maybe"}, 3):
+            with self.subTest(mode=mode):
+                self.assertNotIn("[", parity_rows(demo_snapshot(AT), 140, telemetry={**PARITY, "mode": mode})[0])
+        self.assertNotIn("[", parity_rows(demo_snapshot(AT), 140, telemetry=None)[0])
+
+    def test_badge_is_read_only_and_ascii(self):
+        rows = parity_rows(demo_snapshot(AT), 110, ascii=True)
+        self.assertIn("[Auto.normal]", rows[0])
+        self.assertFalse(hasattr(view, "set_mode"))
+
+
+class NeedsAttention(unittest.TestCase):
+    def strip(self, snap, width=110, state=ViewState()):
+        return parity_rows(snap, width, state, telemetry=TELEMETRY)[2]
+
+    def test_fires_on_stalled_failed_and_a_ready_human_gate(self):
+        for kind, word in (("stalled", "st STALLED"), ("failed", "fa FAILED"), ("human", "hu NEEDS YOU")):
+            with self.subTest(kind=kind):
+                for state in (ViewState(), ViewState(focus="tasks")):
+                    row = self.strip(attention_snapshot(**{kind: True}), state=state)
+                    self.assertIn(" ! ", row)
+                    self.assertIn(word, row)
+                    self.assertIn("press !", row)
+
+    def test_quiet_for_retries_alone_and_for_a_gate_that_is_not_ready(self):
+        for kinds in ({"retries": True}, {"blocked_human": True}, {}):
+            with self.subTest(kinds=kinds):
+                for state in (ViewState(), ViewState(focus="tasks")):
+                    row = self.strip(attention_snapshot(**kinds), state=state)
+                    self.assertNotIn("press !", row)
+                    self.assertNotIn(" ! ", row)
+
+    def test_the_demo_names_its_stalled_and_failed_steps(self):
+        row = self.strip(demo_snapshot(AT))
+        self.assertIn("n6 STALLED · n9 FAILED · press !", row)
+        self.assertTrue(row.startswith("╭─ Live Graph"))  # the title and the right note stay whole
+        self.assertIn("v full graph", row)
+        alert = view._urgent(view._context(demo_snapshot(AT), "", "", ViewState()))
+        self.assertEqual([(n.id, word) for n, word, _ in alert], [("n6", "STALLED"), ("n9", "FAILED")])
+
+    def test_the_strip_fits_whole_at_every_width_and_only_where_it_belongs(self):
+        snap = attention_snapshot(stalled=True, failed=True, human=True)
+        texts = {"".join(view._seg(seg)[0] for seg in variant).strip()
+                 for variant in view._alert_variants(view._urgent(view._context(snap, "", "", ViewState())))}
+        for width in PARITY_WIDTHS:
+            for state in (ViewState(), ViewState(focus="tasks"), ViewState(inspect=True)):
+                with self.subTest(width=width, state=state):
+                    row = self.strip(snap, width, state)
+                    self.assertLessEqual(len(row), width)
+                    if "!" in row:
+                        found = [t for t in texts if t in row]
+                        self.assertTrue(found, row)
+        for state in (ViewState(focus="usage"), ViewState(focus="tasks", jump=1), ViewState(help=True)):
+            with self.subTest(state=state):
+                self.assertNotIn("press !", self.strip(snap, 140, state))
+
+    def test_strip_colours_are_crimson_and_sand(self):
+        canvas = view.render(attention_snapshot(stalled=True, human=True), 140, 30, source="live", hint=FOOTER_HINT,
+                             state=ViewState(), telemetry=TELEMETRY)
+        row = canvas.rows[2]
+        text = "".join(cell.ch for cell in row)
+        self.assertEqual(row[text.index("STALLED")].fg, view.FAIL)
+        self.assertEqual(row[text.index("NEEDS YOU")].fg, view.WARN)
+        self.assertEqual(row[text.index(" ! ") + 1].bg, view.FAIL)
+
+
+class Handoffs(unittest.TestCase):
+    def drawer(self, snap, state, width=140, height=60, telemetry=None):
+        return "\n".join(parity_rows(snap, width, state, telemetry if telemetry is not None else TELEMETRY, height))
+
+    def test_task_drawer_shows_inputs_feeds_feedback_and_rounds(self):
+        items = [n.id for n in view._task_items(view._context(demo_snapshot(AT), "", "", ViewState()))]
+        text = self.drawer(demo_snapshot(AT), ViewState(focus="tasks", scroll=items.index("n6"), inspect=True))
+        self.assertIn("Handoff & Contracts", text)
+        self.assertIn("inputs    ✓ n3 (oracle)", text)
+        self.assertRegex(text, r"reads     n3:decision r1  n9:findings r1")
+        self.assertIn("feeds     ○ n8 (orchestrator)", text)
+        self.assertIn("feedback  ⇄ ✗ n9 (reviewer) · REFUTED", text)
+        self.assertIn("rounds    r1 → r2 → r3 → r4 → r5  REFUTED by n9", text)
+        self.assertLess(text.index("Handoff & Contracts"), text.index("── Evidence"))  # right above the evidence
+        n3 = self.drawer(demo_snapshot(AT), ViewState(focus="tasks", scroll=items.index("n3"), inspect=True))
+        self.assertIn("inputs    ✓ n1 (explorer)  ✓ n2 (researcher)", n3)
+        self.assertIn("↺ → n1 (explorer)", n3)
+        self.assertIn("out decision r1", n3)
+
+    def test_rounds_verdicts_and_artifact_revisions(self):
+        snap = timed_snapshot()
+        items = [n.id for n in view._task_items(view._context(snap, "", "", ViewState()))]
+        a1 = self.drawer(snap, ViewState(focus="tasks", scroll=items.index("a1"), inspect=True))
+        self.assertIn("feedback  ⇄ ✓ v1 (verifier) r3 · CONFIRMED", a1)
+        self.assertIn("rounds    r1 → r2 → r3  CONFIRMED by v1  out spec r2", a1)
+        v1 = self.drawer(snap, ViewState(focus="tasks", scroll=items.index("v1"), inspect=True))
+        self.assertIn("↺ → a1 (impl-claude)", v1)
+        self.assertIn("rounds    r1 → r2 → r3  CONFIRMED", v1)
+        p1 = self.drawer(snap, ViewState(focus="tasks", scroll=items.index("p1"), inspect=True))
+        self.assertIn("inputs    none: it starts the work", p1)
+        self.assertIn("feeds     ✓ a1 (impl-claude) r3  ✓ b1 (impl-openai)", p1)
+        long = view._rounds_chip(9)
+        self.assertEqual("".join(seg[0] for seg in long), "r1 → … → r7 → r8 → r9")
+        self.assertEqual(view._rounds_chip(0)[0][0], "not started")
+
+    def test_agent_drawer_lists_incoming_and_outgoing_handoffs_once(self):
+        roster = [a.name for a in view._roster_list(view._context(demo_snapshot(AT), "", "", ViewState()))]
+        text = self.drawer(demo_snapshot(AT), ViewState(focus="agents", scroll=roster.index("impl-openai"),
+                                                         inspect=True))
+        self.assertIn("── Handoffs", text)
+        self.assertIn("incoming  ← oracle (n3)  ⇄ reviewer (n9)", text)
+        self.assertIn("outgoing  → orchestrator (n8)", text)
+        self.assertEqual(text.count("← oracle (n3)"), 1)
+        hub = self.drawer(demo_snapshot(AT), ViewState(focus="agents", scroll=0, inspect=True))
+        self.assertIn("← impl-openai (n4 r3)", hub)
+        self.assertIn("→ reviewer (n9)", hub)
+        verifier = self.drawer(timed_snapshot(), ViewState(focus="agents", scroll=[
+            a.name for a in view._roster_list(view._context(timed_snapshot(), "", "", ViewState()))].index("verifier"),
+            inspect=True))
+        self.assertIn("← impl-claude (a1 r3)", verifier)
+        self.assertIn("↺ impl-claude (a1 r3)", verifier)
+        self.assertIn("→ orchestrator (j1)", verifier)
+        empty = self.drawer(Snapshot(now=NOW, roster=[Agent(name="orchestrator", model="m", effort="", group="hub")],
+                                     root=None, sessions=[], graphs=[]), ViewState(focus="agents", inspect=True))
+        self.assertIn("no task graph, so no hand-offs", empty)
+
+    def test_chips_wrap_whole_in_a_narrow_drawer(self):
+        snap = demo_snapshot(AT)
+        items = [n.id for n in view._task_items(view._context(snap, "", "", ViewState()))]
+        text = self.drawer(snap, ViewState(focus="tasks", scroll=items.index("n8"), inspect=True), width=44)
+        block = text[text.index("Handoff & Contracts"): text.index("── Evidence")]
+        for chip in ("✓ n4 (impl-openai) r3", "◎ n5 (impl-openai)", "▶ n6 (impl-claude) r5", "▶ n7 (designer)"):
+            self.assertIn(chip, block)
+
+
+def first_bar(row):
+    return min(i for i, ch in enumerate(row) if ch in "━█")
+
+
+class Timeline(unittest.TestCase):
+    def rows(self, snap, width=140, height=30, **state):
+        return parity_rows(snap, width, ViewState(focus="tasks", tasks_timeline=True, **state), TELEMETRY, height)
+
+    def test_parallel_lanes_on_one_axis_at_110_and_140(self):
+        for width in (110, 140):
+            with self.subTest(width=width):
+                rows = self.rows(demo_snapshot(AT), width)
+                text = "\n".join(rows)
+                self.assertIn("╭─ 2 Tasks · timeline", rows[2])
+                self.assertIn("t0", rows[3])
+                self.assertIn("12m", rows[3])  # the axis runs to now: 13 minutes minus the 10 s before n1 started
+                self.assertIn("Critical path · 12m (n2 → n3 → n6)", text)
+                n4, n5, n6, n7 = (row_of(text, n) for n in ("n4", "n5", "n6", "n7"))
+                self.assertEqual(first_bar(n4), first_bar(n5))  # the wave runs in parallel from the same start
+                self.assertEqual(first_bar(n4), first_bar(n6))
+                self.assertIn("█", n6)  # on the critical path
+                self.assertNotIn("━", n6)
+                self.assertIn("r5", n6)
+                self.assertIn("━", n4)
+                self.assertIn("(reworked)", n4)
+                self.assertIn("r3", n4)
+                self.assertIn("╌", n7)  # dispatched 2 minutes after its dependency ended
+                self.assertNotIn("╌", n5)  # dispatched 5 s after: no lead-in
+                self.assertIn("···", row_of(text, "n8"))  # not started yet
+                self.assertGreater(first_bar(n7), first_bar(n4))
+
+    def test_rows_stay_selectable_and_inspectable(self):
+        rows = self.rows(demo_snapshot(AT), 140, scroll=5)
+        text = "\n".join(rows)
+        self.assertTrue(row_of(text, "n6").startswith("│┃"))
+        inspect = "\n".join(self.rows(demo_snapshot(AT), 140, height=40, scroll=5, inspect=True))
+        self.assertIn("2 Tasks · timeline", inspect)
+        self.assertIn("Inspect n6", inspect)
+        jump = "\n".join(self.rows(demo_snapshot(AT), 140, jump=1))
+        self.assertIn("trouble 1/2 · n6 · ! next", jump)
+        self.assertTrue(row_of(jump, "n6").startswith("│┃"))  # `!` selects the trouble step in the timeline too
+
+    def test_critical_path_walks_depends_on_only(self):
+        ctx = view._context(timed_snapshot(), "", "", ViewState())
+        spans = {id(n): view._node_span(ctx, n, view._last_events(ctx.graph)) for n in ctx.graph.flat}
+        spans = {k: v for k, v in spans.items() if v is not None}
+        self.assertEqual([n.id for n in view._critical_path(ctx.graph, spans)], ["p1", "a1", "v1", "j1"])
+        text = "\n".join(self.rows(timed_snapshot(), 140))
+        self.assertIn("Critical path · 20m (p1 → a1 → v1 → j1)", text)  # j1 still runs: the path ends now
+        # a step whose check sends it findings is never reached through feedback_to
+        snap = timed_snapshot()
+        nodes = snap.graphs[0].nodes
+        nodes[1].finished = NOW  # a1, reworked after its check, ends last; v1 (feedback_to a1) must not join it
+        nodes[4].status, nodes[4].started = "pending", None
+        ctx = view._context(snap, "", "", ViewState())
+        spans = {id(n): s for n in ctx.graph.flat if (s := view._node_span(ctx, n, {})) is not None}
+        self.assertEqual([n.id for n in view._critical_path(ctx.graph, spans)], ["p1", "a1"])
+
+    def test_a_dependency_cycle_cannot_loop(self):
+        ctx = view._context(cycle_snapshot(), "", "", ViewState())
+        spans = {id(n): s for n in ctx.graph.flat if (s := view._node_span(ctx, n, {})) is not None}
+        path = view._critical_path(ctx.graph, spans)
+        self.assertEqual(sorted(n.id for n in path), ["c1", "c2"])
+        self.assertEqual([n.id for n in view._critical_path(ctx.graph, {})], ["c2", "c1"][: len(path)] or [])
+        text = "\n".join(self.rows(cycle_snapshot(), 120))
+        self.assertIn("Critical path", text)
+
+    def test_without_timestamps_each_wave_is_a_column(self):
+        text = "\n".join(self.rows(untimed_snapshot(), 120))
+        self.assertIn("W01", line_with(text, "step  W01"))
+        self.assertIn("Critical path · 3 waves (a → b → c)", text)
+        a, b, c = (row_of(text, n) for n in ("a", "b", "c"))
+        self.assertLess(first_bar(a), first_bar(b))
+        self.assertIn("···", c)  # pending: dots in its wave's column
+
+    def test_narrow_terminals_keep_the_list_with_a_note(self):
+        for width in (40, 56, 80, 99):
+            with self.subTest(width=width):
+                rows = self.rows(demo_snapshot(AT), width)
+                self.assertNotIn("timeline ─", rows[2])
+                self.assertNotIn("Critical path", "\n".join(rows))
+                if width >= 46:
+                    self.assertIn("2 Tasks · List", rows[2])
+                if width == 99:
+                    self.assertIn("2 Tasks · List (timeline >=100 cols)", rows[2])
+                    self.assertIn("status", rows[3])
+        self.assertIn("2 Tasks · timeline", self.rows(demo_snapshot(AT), 100)[2])
+
+    def test_timeline_colours(self):
+        canvas = view.render(demo_snapshot(AT), 140, 30, source="live", hint=FOOTER_HINT,
+                             state=ViewState(focus="tasks", tasks_timeline=True), telemetry=TELEMETRY)
+        solid = {cell.fg for row in canvas.rows for cell in row if cell.ch == "█"}
+        self.assertEqual(solid, {view.WORK})
+        lead = {cell.fg for row in canvas.rows for cell in row if cell.ch == "╌"}
+        self.assertEqual(lead, {view.FAINT})
+        for row in canvas.rows:
+            for cell in row:
+                for colour in (cell.fg, cell.bg):
+                    self.assertGreaterEqual(colour[0], colour[1], colour)
+                    self.assertGreaterEqual(colour[0], colour[2], colour)
+
+
+class SplitDiff(unittest.TestCase):
+    def drawer(self, width, split=True, focus="tasks", height=60, diff=DIFF):
+        canvas = view.render(demo_with_revision(), width, height, source="live", hint=FOOTER_HINT,
+                             state=ViewState(focus=focus, scroll=3, inspect=True, split_diff=split),
+                             telemetry={**RICH, "diff": lambda *a: diff})
+        return canvas, text_of(canvas)
+
+    def test_unified_by_default_with_the_toggle_in_the_header(self):
+        _, text = self.drawer(140, split=False)
+        self.assertIn("Diff r1→r2 limiter  [Unified] · d split", text)
+        self.assertIn("- bucket size 10", line_with(text, "- bucket"))
+        self.assertNotIn("+ bucket size 20", line_with(text, "- bucket"))
+
+    def test_split_pairs_removed_and_added_lines_side_by_side(self):
+        for width in (140, 64, 80):  # a split drawer at 140; the drawer takes the screen below 100
+            with self.subTest(width=width):
+                canvas, text = self.drawer(width)
+                self.assertIn("Diff r1→r2 limiter  [Split] · d unified", text)
+                pair = line_with(text, "- bucket size 10")
+                self.assertRegex(pair, r"- bucket size 10\s+│ \+ bucket size 20")
+                alone = line_with(text, "+ refill one token a second")
+                self.assertRegex(alone, r"│\s+│ \+ refill one token a second")
+                self.assertRegex(line_with(text, "# Limiter"), r"# Limiter\s+│   # Limiter")
+                self.assertIn("@@ -1,2 +1,3 @@", text)
+                y = text.splitlines().index(pair)
+                row = canvas.rows[y]
+                line = "".join(cell.ch for cell in row)
+                self.assertEqual(row[line.index("bucket size 10")].fg, view.FAIL)
+                self.assertEqual(row[line.index("bucket size 20")].fg, view.WORK)
+
+    def test_long_lines_wrap_in_their_own_column(self):
+        long = {**DIFF, "lines": DIFF["lines"] + [{"kind": "del", "text": "an old line long enough to wrap inside "
+                                                                         "its own column of the split view"}]}
+        _, text = self.drawer(140, diff=long)
+        joined = " ".join(line.split("│")[-3].strip() for line in text.splitlines()
+                          if line.count("│") >= 4 and ("old line" in line or "own column" in line or "split view" in line))
+        self.assertIn("an old line long enough to wrap inside its own column of the split view",
+                      re.sub(r"^- ", "", joined).replace("  ", " "))
+
+    def test_narrow_drawers_fall_back_to_unified_with_a_note(self):
+        for width in (56, 63, 110):  # 110 splits the screen: the drawer is 57 columns inside
+            with self.subTest(width=width):
+                _, text = self.drawer(width)
+                self.assertIn("(unified: narrow)", text)
+                self.assertNotIn("[Split]", text)
+                self.assertNotIn("+ bucket size 20", line_with(text, "- bucket size 10"))
+
+    def test_split_is_left_alone_without_a_diff(self):
+        _, text = self.drawer(140, diff={"has_diff": False, "error": "diff not available: missing"})
+        self.assertIn("diff not available: missing", text)
+        self.assertNotIn("[Split]", text)
+
+
+class ParityFit(unittest.TestCase):
+    """No new mode ever has to cut text at draw time, and --ascii stays pure ASCII."""
+
+    SNAPS = {"demo": demo_with_revision, "trouble": trouble_snapshot, "nested": nested_snapshot, "timed": timed_snapshot,
+             "untimed": untimed_snapshot, "cycle": cycle_snapshot,
+             "attention": lambda: attention_snapshot(stalled=True, failed=True, human=True),
+             "empty": lambda: Snapshot(now=NOW, root=None, sessions=[], graphs=[])}
+    STATES = [ViewState(), ViewState(inspect=True, split_diff=True), ViewState(focus="usage"),
+              ViewState(focus="tasks", tasks_timeline=True), ViewState(focus="tasks", tasks_timeline=True, scroll=4),
+              ViewState(focus="tasks", tasks_timeline=True, scroll=3, inspect=True, split_diff=True),
+              ViewState(focus="tasks", scroll=3, inspect=True, split_diff=True),
+              ViewState(focus="tasks", tasks_timeline=True, jump=1), ViewState(focus="agents", scroll=1, inspect=True),
+              ViewState(focus="agents", scroll=0, inspect=True), ViewState(help=True)]
+    TELEMETRIES = (None, PARITY, {**PARITY, "spend": {"rate": 1.0, "limit": 2.0, "spent": 9.0},
+                                  "mode": {"mode": "ask", "preset": "a-rather-long-preset-name"}})
+
+    def test_no_new_mode_cuts_text_at_any_width(self):
+        original = view._clip_segments
+        cut = []
+
+        def spy(segs, width):
+            text = "".join(view._s(seg[0]) for seg in segs)
+            if len(text) > width and text[width:].strip():
+                cut.append((width, text))
+            return original(segs, width)
+
+        widths = sorted(set(range(40, 141, 10)) | {56, 79, 99, 109})  # 40..140, and each side of every break
+        with mock.patch.object(view, "_clip_segments", spy):
+            for width in widths:
+                for height in (12, 30):
+                    for name, make in self.SNAPS.items():
+                        for state in self.STATES:
+                            for telemetry in (self.TELEMETRIES if name == "demo" else self.TELEMETRIES[:2]):
+                                rows = view.render(make(), width, height, source="live", hint=FOOTER_HINT, state=state,
+                                                   telemetry=telemetry).rows_ansi(color=False)
+                                self.assertTrue(all(len(row) <= width for row in rows))
+        self.assertEqual(cut[:3], [])
+
+    def test_ascii_is_pure_for_every_new_mode(self):
+        for width in (40, 64, 80, 100, 110, 140):
+            for name, make in self.SNAPS.items():
+                for state in self.STATES:
+                    with self.subTest(width=width, snap=name, state=state):
+                        canvas = view.render(make(), width, 30, source="live", hint=FOOTER_HINT, state=state,
+                                             telemetry=PARITY, ascii=True)
+                        out = "\n".join(canvas.rows_ansi(color=False))
+                        self.assertEqual(len(out.encode("utf-8")), len(out))
+                        canvas.ascii = False  # the same cells in Unicode: every "?" must be the data's own
+                        self.assertEqual(out.count("?"), "\n".join(canvas.rows_ansi(color=False)).count("?"))
+        self.assertEqual(view._ascii("≈"), "~")
+        self.assertEqual(view._ascii("╌"), "-")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -224,5 +224,74 @@ class GraphKeys(unittest.TestCase):
         self.assertTrue(FOOTER_HINT.endswith("q quit"))
 
 
+class ParityKeys(unittest.TestCase):
+    """The CLI parity pack: `t` (Tasks timeline) and `d` (split diff in the drawer); every other key as before."""
+
+    def test_new_fields_default_off_and_old_states_compare_equal(self):
+        self.assertEqual(ViewState(), ViewState(focus="all", scroll=0, help=False, jump=0, inspect=False,
+                                                active_only=False, graph_mode="both"))
+        self.assertFalse(ViewState().tasks_timeline)
+        self.assertFalse(ViewState().split_diff)
+
+    def test_t_toggles_the_timeline_on_the_tasks_tab_only_and_keeps_the_selection(self):
+        state = handle_key(ViewState(focus="tasks", scroll=4, inspect=True), "t")
+        self.assertEqual((state.focus, state.scroll, state.inspect, state.tasks_timeline), ("tasks", 4, True, True))
+        self.assertFalse(handle_key(state, "t").tasks_timeline)
+        for focus in PANELS:
+            if focus == "tasks":
+                continue
+            with self.subTest(focus=focus):
+                start = ViewState(focus=focus, scroll=2)
+                self.assertEqual(handle_key(start, "t"), start)
+        under_help = ViewState(focus="tasks", help=True)
+        self.assertEqual(handle_key(under_help, "t"), under_help)
+
+    def test_the_timeline_survives_a_trip_to_another_tab_and_moving(self):
+        state = handle_key(ViewState(focus="tasks"), "t")
+        state = handle_key(handle_key(state, "3"), "2")
+        self.assertTrue(state.tasks_timeline)
+        state = handle_key(handle_key(state, "j"), "enter")
+        self.assertEqual((state.scroll, state.inspect, state.tasks_timeline), (1, True, True))
+
+    def test_d_toggles_the_split_diff_only_with_the_drawer_open(self):
+        for focus in ("all", "agents", "tasks", "loops", "graph"):
+            with self.subTest(focus=focus):
+                start = ViewState(focus=focus, scroll=3, inspect=True)
+                state = handle_key(start, "d")
+                self.assertEqual(state, replace(start, split_diff=True))
+                self.assertEqual(handle_key(state, "d"), start)
+        for start in (ViewState(focus="tasks", scroll=3), ViewState(), ViewState(focus="usage"),
+                      ViewState(focus="tasks", inspect=True, help=True)):
+            with self.subTest(start=start):
+                self.assertEqual(handle_key(start, "d"), start)
+
+    def test_every_existing_key_still_does_what_it_did(self):
+        start = ViewState(focus="tasks", scroll=5, tasks_timeline=True, split_diff=True)
+        self.assertEqual(handle_key(start, "j").scroll, 6)
+        self.assertEqual(handle_key(start, "k").scroll, 4)
+        self.assertEqual(handle_key(start, "g").scroll, 0)
+        self.assertEqual(handle_key(start, "G").scroll, 10**9)
+        self.assertEqual(handle_key(start, "u").focus, "usage")
+        self.assertEqual(handle_key(start, "v").focus, "graph")
+        self.assertEqual(handle_key(start, "!").jump, 1)
+        self.assertTrue(handle_key(start, "?").help)
+        self.assertTrue(handle_key(start, "enter").inspect)
+        self.assertEqual(handle_key(replace(start, inspect=True), "esc").inspect, False)
+        self.assertEqual(handle_key(start, "backspace").focus, "all")
+        for key, panel in NUMBER_KEYS.items():
+            self.assertEqual(handle_key(start, key).focus, panel)
+        graph = ViewState(focus="graph")
+        self.assertTrue(handle_key(graph, "f").active_only)
+        self.assertEqual(handle_key(graph, "z").graph_mode, GRAPH_MODES[1])
+        self.assertEqual(handle_key(start, "s"), start)  # the live loop owns s; the state does not change
+
+    def test_the_keymap_names_t_and_d_and_the_footer_still_fits(self):
+        self.assertIn("t timeline", KEY_HELP)
+        self.assertIn("d split diff", KEY_HELP)
+        self.assertTrue(KEY_HELP.endswith("q quit"))
+        self.assertLessEqual(len(FOOTER_HINT), 50)
+        self.assertTrue(FOOTER_HINT.endswith("q quit"))
+
+
 if __name__ == "__main__":
     unittest.main()

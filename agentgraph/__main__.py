@@ -20,10 +20,13 @@ Colour is truecolor when COLORTERM says so, else 256 or 16 colours; NO_COLOR or
 frame falls back to ASCII only for a terminal whose encoding is not UTF-8, or
 when --ascii asks for it. Live data also feeds an optional telemetry envelope
 (data age, loop health, harvest heartbeat, hosts, the 14-day series and the
-agents' recent tool actions, plus a read-only reader of an output's r(N-1) to
-r(N) diff): the heartbeat and the actions are polled at each data read, the
-14-day rollup at most every ROLLUP_SECONDS and only when sessions.jsonl changed,
-and a diff is read once, when the inspect drawer first shows it.
+agents' recent tool actions, the Auto / Ask mode and preset, the spend limit
+and 30-minute rate, plus a read-only reader of an output's r(N-1) to r(N)
+diff): the heartbeat and the actions are polled at each data read, the mode
+and preset at most every SETTINGS_SECONDS, the spend at most every
+SPEND_SECONDS, the 14-day rollup at most every ROLLUP_SECONDS and only when
+sessions.jsonl changed, and a diff is read once, when the inspect drawer first
+shows it. Nothing here writes the mode, the preset or the limit.
 
 --once into a pipe whose reader leaves early (`| head`) stops quietly with
 status 141 (128 + SIGPIPE, what a standard tool killed by SIGPIPE reports).
@@ -71,6 +74,8 @@ ACTIONS_KEPT = 200         # recent tool actions the telemetry keeps for the Str
 DIFFS_KEPT = 32            # artifact diffs the telemetry keeps
 ACTIVITY_SECONDS = 2.0     # the busy sessions' tool calls (SQLite) are read at most this often
 DIFF_RETRY_SECONDS = 5.0   # a diff that could not be read is tried again after this long
+SETTINGS_SECONDS = 5.0     # the Auto / Ask mode and the active preset (two small files) are read at most this often
+SPEND_SECONDS = 10.0       # the spend limit and the 30-minute rate (one indexed SQLite read) at most this often
 # Absolute or ~ paths in a message, shortened to … wherever they are shown. A path starts a word (so a URL's host and
 # path, `https://host/a/b`, and prose such as `and/or this/that` are left whole). A Windows path (a drive, or a
 # backslash first; "/" or "\", or the "\\" of a repr, between its parts) may have spaces in a folder name when the
@@ -284,6 +289,44 @@ def _loop_health(snap, now: float):
         return None
 
 
+def _read_settings() -> dict:
+    """{"mode": "ask"|"auto", "preset": str|None}: the execution mode (mode.read_mode) and the active preset
+    (setups.show_preset), read only. A part that cannot be read is None; never raises."""
+    found = {"mode": None, "preset": None}
+    try:
+        from . import mode
+        word = mode.read_mode().get("mode")
+        found["mode"] = word if word in ("ask", "auto") else None
+    except Exception:  # noqa: BLE001 - no config folder: the badge is left out
+        pass
+    try:
+        from . import setups
+        shown = setups.show_preset()
+        preset = shown.get("effective") or shown.get("preset")
+        found["preset"] = preset if isinstance(preset, str) and preset else None
+    except Exception:  # noqa: BLE001 - no preset file: the badge shows the mode alone
+        pass
+    return found
+
+
+def _read_spend(snap) -> dict | None:
+    """{"limit", "warn", "rate", "chat", "workers", "spent"} for the snapshot's session tree (spend.figures: the
+    project's limit and the 30-minute $/hr rate); None when it cannot be read. Read only; never raises."""
+    try:
+        from . import spend
+        from .sources import DB_PATH
+        sessions = [s for s in (snap.sessions or []) if s is not None]
+        doc = spend.figures(Path.cwd(), snap.root, sessions, DB_PATH, getattr(snap, "now", None))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(doc, dict):
+        return None
+    parts = [doc.get("chat"), doc.get("workers")]
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in parts):
+        doc = {**doc, "spent": round(float(parts[0]) + float(parts[1]), 6)}
+    return doc
+
+
 def _agent_of_sessions(snap) -> dict:
     """Session id -> agent name for every session of a snapshot (the root's agent defaults to the orchestrator)."""
     names = {}
@@ -303,10 +346,13 @@ class _Telemetry:
     last successful snapshot read, not the frame clock. The envelope's `diff` reads an output's r(N-1)->r(N) diff
     (read only, never waiting for the graph folder's lock) the first time a frame asks for it and keeps it, so a
     frame never reads the same diff twice; a diff that could not be read is kept only for DIFF_RETRY_SECONDS.
-    The busy sessions' tool calls are read at most every `activity_interval` seconds (the first read always)."""
+    The busy sessions' tool calls are read at most every `activity_interval` seconds (the first read always); the
+    Auto / Ask mode with the preset at most every SETTINGS_SECONDS and the spend figures at most every
+    SPEND_SECONDS, read only."""
 
     def __init__(self, home=None, learning=None, heartbeat=None, clock=None, wall=None, activity=None,
-                 differ=None, graph_dir=None, activity_interval: float = ACTIVITY_SECONDS):
+                 differ=None, graph_dir=None, activity_interval: float = ACTIVITY_SECONDS, settings=None,
+                 spender=None):
         self._home = home          # the ledger home; looked up lazily when None
         self._home_known = home is not None
         self._learning = learning  # () -> learning_document() (tests pass a fake)
@@ -334,6 +380,12 @@ class _Telemetry:
         self.activity_at = None    # monotonic time of the last activity read
         self.activity_reads = 0
         self.sidechat = None       # the live loop's _SideChat: the `s` key's latest question and answer
+        self._settings = settings  # () -> {"mode", "preset"} (tests pass a fake); read only, never written
+        self._spender = spender    # (snapshot) -> spend figures (tests pass a fake); read only
+        self.settings = None       # the newest {"mode", "preset"}, or None
+        self.settings_at = None
+        self.spend = None          # the newest spend figures, or None
+        self.spend_at = None
 
     def home(self):
         if not self._home_known:
@@ -444,6 +496,30 @@ class _Telemetry:
                 del self.calls[key]
         self.actions = sorted(self.calls.values(), key=lambda record: record["time"])
 
+    def _poll_settings(self) -> None:
+        """The Auto / Ask mode and the preset, at most every SETTINGS_SECONDS (the first read always). Read only."""
+        now = self._clock()
+        if self.settings_at is not None and now - self.settings_at < SETTINGS_SECONDS:
+            return
+        self.settings_at = now
+        try:
+            found = self._settings() if self._settings is not None else _read_settings()
+        except Exception:  # noqa: BLE001 - the badge is left out
+            found = None
+        self.settings = found if isinstance(found, dict) and found.get("mode") in ("ask", "auto") else None
+
+    def _poll_spend(self, snap) -> None:
+        """The spend limit and the 30-minute rate, at most every SPEND_SECONDS (the first read always). Read only."""
+        now = self._clock()
+        if self.spend_at is not None and now - self.spend_at < SPEND_SECONDS:
+            return
+        self.spend_at = now
+        try:
+            found = self._spender(snap) if self._spender is not None else _read_spend(snap)
+        except Exception:  # noqa: BLE001 - the burn rate is a dash
+            found = None
+        self.spend = found if isinstance(found, dict) else None
+
     def _read_diff(self, task, node, artifact):
         if self._differ is None:
             from .outputs import diff_output, graph_dirs
@@ -489,8 +565,10 @@ class _Telemetry:
         self._poll_heartbeat()
         self._refresh_rollup()
         self.loop = _loop_health(snap, self._wall()) if snap is not None else None
+        self._poll_settings()
         if snap is not None:
             self._poll_activity(snap)
+            self._poll_spend(snap)
 
     def envelope(self) -> dict:
         """The envelope for one frame: cheap, no file is read here (the diff reader runs only when a frame
@@ -499,7 +577,8 @@ class _Telemetry:
         return {"stale_seconds": age, "stale": bool(self.error) or (age is not None and age > STALE_AFTER),
                 "read_error": self.error or None, "loop": self.loop,
                 "harvest": _harvest_view(self.rollup, self.beat),
-                "activity": self.activity, "actions": self.actions, "diff": self.diff}
+                "activity": self.activity, "actions": self.actions, "diff": self.diff,
+                "mode": self.settings, "spend": self.spend}
 
 
 SIDE_REPLY_CHARS = 2000   # the most of a side chat reply the drawer keeps
