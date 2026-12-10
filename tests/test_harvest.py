@@ -582,6 +582,24 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(report["hosts"], {"opencode": 0, "claude": 0})
         self.assertEqual(harvest.signal_lines(report), [])
 
+    def test_days_before_1970_never_reach_gmtime(self):
+        # Windows' gmtime refuses a moment before 1970; a window that ends near a small `now` reaches one
+        def refuse(*args):
+            raise OSError(22, "Invalid argument")
+        with unittest.mock.patch.object(harvest.time, "gmtime", refuse), \
+                unittest.mock.patch.object(harvest.time, "localtime", refuse):
+            self.assertEqual(harvest._day(-1_200_000), "1969-12-18")
+            self.assertEqual(harvest._day(-0.5), "1969-12-31")
+            self.assertEqual(harvest._day(86399.9), "1970-01-01")  # whole seconds, as gmtime counted them
+            for odd in (float("nan"), float("inf"), float("-inf"), 1e300, -1e300):
+                self.assertRegex(harvest._day(odd), r"^\d{4}-\d{2}-\d{2}$")
+            report = harvest.session_signals(self.home, 10, [])
+        days = [entry["day"] for entry in report["daily"]]
+        self.assertEqual(len(days), 14)
+        self.assertEqual((days[0], days[-1]), ("1969-12-19", "1970-01-01"))
+        for day in days:
+            self.assertRegex(day, r"^\d{4}-\d{2}-\d{2}$")
+
     def test_tool_errors_trigger_and_silencing(self):
         rows = [row(f"e{i}", "impl-claude", NOW - (i + 1) * 3600, tool_error_streak=3, tool_errors=3,
                     tool_error_by_tool={"shell": 3}) for i in range(2)]

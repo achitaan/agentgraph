@@ -14,6 +14,7 @@ signals and a 14-day daily series; `--status` prints them. Standard library only
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import hashlib
 import json
 import math
@@ -938,8 +939,25 @@ def _median(values: list[float]) -> float | None:
     return statistics.median(values) if values else None
 
 
+_EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
+_FIRST_DAY = (_dt.datetime(1, 1, 1, tzinfo=_dt.timezone.utc) - _EPOCH).total_seconds()
+_LAST_DAY = (_dt.datetime(9999, 12, 31, tzinfo=_dt.timezone.utc) - _EPOCH).total_seconds()
+
+
 def _day(ts: float) -> str:
-    return time.strftime("%Y-%m-%d", time.gmtime(ts))
+    """The UTC day of a timestamp. Plain datetime arithmetic, not time.gmtime: on
+    Windows gmtime refuses a moment before 1970 (a short window near a small `now`).
+    A value outside the dates datetime can hold is clamped; one that is not a number
+    is the epoch day."""
+    try:
+        seconds = float(ts)
+    except (TypeError, ValueError, OverflowError):
+        seconds = 0.0
+    if math.isnan(seconds):
+        seconds = 0.0
+    seconds = min(max(seconds, _FIRST_DAY), _LAST_DAY)
+    moment = _EPOCH + _dt.timedelta(seconds=math.floor(seconds))  # whole seconds, as gmtime
+    return f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}"
 
 
 def _top(counter: Counter) -> tuple[str | None, int]:

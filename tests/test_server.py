@@ -251,11 +251,11 @@ class ModeAndFilesEndpointTests(unittest.TestCase):
         self.toolkit = self.root / "toolkit"
         self.project = self.root / "project"
         (self.toolkit / "docs").mkdir(parents=True)
-        (self.toolkit / "docs" / "a.md").write_text("doc\n", encoding="utf-8")
-        (self.toolkit / "README.md").write_text("readme\n", encoding="utf-8")
+        (self.toolkit / "docs" / "a.md").write_text("doc\n", encoding="utf-8", newline="\n")
+        (self.toolkit / "README.md").write_text("readme\n", encoding="utf-8", newline="\n")
         (self.project / "src").mkdir(parents=True)
-        (self.project / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
-        (self.project / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (self.project / "src" / "app.py").write_text("print(1)\n", encoding="utf-8", newline="\n")
+        (self.project / ".env").write_text("SECRET=1\n", encoding="utf-8", newline="\n")
         self.live = self.enterContext(patch.object(server, "build_snapshot", side_effect=AssertionError("live read")))
         self.enterContext(patch.object(server, "DB_PATH", self.root / "no-sessions.db"))
         self.httpd = self.serve()
