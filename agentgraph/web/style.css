@@ -9,6 +9,12 @@
   --ag-loop: #857487;
   --ag-work-loop: #81728c;
   --ag-danger: #b83a38;
+  --ag-syn-kw: #a24a64;
+  --ag-syn-str: #7f6b43;
+  --ag-syn-num: #a8590f;
+  --ag-syn-com: #7d726b;
+  --ag-syn-key: #8c5a3c;
+  --ag-syn-fn: #7a5c80;
   --ag-zone-files: #a38558;
   --ag-zone-terminal: #66709a;
   --ag-zone-search: #5f7d93;
@@ -105,6 +111,12 @@
   --ag-loop: #b39bb8;
   --ag-work-loop: #b39bb8;
   --ag-danger: #f27a72;
+  --ag-syn-kw: #e39db1;
+  --ag-syn-str: #d4bb8c;
+  --ag-syn-num: #e7a95c;
+  --ag-syn-com: #a39690;
+  --ag-syn-key: #e0a487;
+  --ag-syn-fn: #c3a6cc;
   --ag-zone-files: #cdb27c;
   --ag-zone-terminal: #a2abd6;
   --ag-zone-search: #9bbdd3;
@@ -703,6 +715,11 @@
 .agentgraph .ag-agent[data-outer="due"] .ag-learn-track { stroke: var(--ag-work); opacity: .55; }
 .agentgraph .ag-learn-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; outline: none; }
 .agentgraph .ag-learn-hit:hover, .agentgraph .ag-learn-hit:focus-visible { stroke: var(--ag-activity-glow); }
+/* At rest (no notes yet, or no ledger): the same arc as a faint warm hairline, so every machine shows the same ring. */
+.agentgraph .ag-agent[data-outer="rest"] .ag-learn-hit { stroke-width: 10px; }
+.agentgraph .ag-agent[data-outer="rest"] .ag-learn-track { stroke: var(--ag-membership); opacity: .5; stroke-linecap: round; }
+.agentgraph .ag-agent[data-outer="rest"]:has(.ag-learn-hit:hover) .ag-learn-track, .agentgraph .ag-agent[data-outer="rest"]:has(.ag-learn-hit:focus-visible) .ag-learn-track { stroke: var(--ag-work); opacity: .8; }
+.agentgraph .ag-learn-hit:focus-visible { stroke: var(--ag-activity-glow); outline: none; }
 .agentgraph .ag-learn-bead { fill: var(--ag-bg); stroke: var(--ag-idle); stroke-width: 1; pointer-events: none; }
 .agentgraph .ag-learn-bead[data-fresh="true"] { fill: var(--ag-work); stroke: var(--ag-work); }
 .agentgraph .ag-note-row { margin: 0 0 8px; }
@@ -745,6 +762,13 @@
    is dimmed, and an agent whose change was refused shakes once. */
 .agentgraph .ag-route-step, .agentgraph .ag-trail-step { fill: none; stroke: var(--ag-loop); stroke-width: 1.6; opacity: .7; stroke-linecap: round; pointer-events: none; }
 .agentgraph .ag-route-hit, .agentgraph .ag-team-hit, .agentgraph .ag-line-hit { fill: none; stroke: transparent; stroke-width: 16px; vector-effect: non-scaling-stroke; stroke-linecap: round; pointer-events: stroke; cursor: pointer; }
+.agentgraph .ag-edge-links { pointer-events: none; }
+.agentgraph .ag-edge-link { outline: none; pointer-events: none; }
+.agentgraph .ag-edge-link-hit { fill: none; stroke: transparent; stroke-width: 12px; vector-effect: non-scaling-stroke; stroke-linecap: round; pointer-events: stroke; cursor: pointer; }
+.agentgraph .ag-edge-link-glow { fill: none; stroke: var(--ag-work); stroke-width: 3px; vector-effect: non-scaling-stroke; stroke-linecap: round; opacity: 0; pointer-events: none; transition: opacity .15s ease; }
+.agentgraph .ag-edge-link[data-hover="true"] .ag-edge-link-glow, .agentgraph .ag-edge-link:focus-visible .ag-edge-link-glow { opacity: .38; }
+.agentgraph .ag-edge-link[data-selected="true"] .ag-edge-link-glow { opacity: .55; }
+.agentgraph .ag-edge-link[data-kind="escalation"][data-local="false"], .agentgraph[data-ag-view="3d"] .ag-edge-links { display: none; }
 .agentgraph .ag-route { outline: none; }
 .agentgraph .ag-route[data-hover="true"] .ag-route-step, .agentgraph .ag-route:focus-visible .ag-route-step, .agentgraph .ag-route[data-related="true"] .ag-route-step { opacity: 1; stroke-width: 2.2; }
 .agentgraph .ag-route[data-selected="true"] .ag-route-step { stroke: var(--ag-work); opacity: 1; stroke-width: 2.4; }
@@ -1045,10 +1069,24 @@
 .agentgraph .ag-diff-line { display: flex; }
 .agentgraph .ag-diff-sign { flex: 0 0 2.2em; text-align: center; color: var(--ag-muted); border-right: 1px solid var(--ag-line); user-select: none; }
 .agentgraph .ag-diff-text { flex: 1; min-width: 0; padding: 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.agentgraph .ag-diff-line[data-kind="add"] { background: var(--ag-highlight); }
-.agentgraph .ag-diff-line[data-kind="add"] .ag-diff-sign { color: var(--ag-ink); font-weight: 700; }
-.agentgraph .ag-diff-line[data-kind="del"] { background: var(--ag-badge-bg); color: var(--ag-muted); }
-.agentgraph .ag-diff-line[data-kind="del"] .ag-diff-sign { color: var(--ag-work); font-weight: 700; }
+.agentgraph .ag-diff-line[data-kind="add"] { background: color-mix(in srgb, var(--ag-work) 13%, var(--ag-paper)); box-shadow: inset 2px 0 0 var(--ag-work); }
+.agentgraph .ag-diff-line[data-kind="add"] .ag-diff-sign { color: var(--ag-work); font-weight: 700; }
+.agentgraph .ag-diff-line[data-kind="del"] { background: color-mix(in srgb, var(--ag-danger) 11%, var(--ag-paper)); box-shadow: inset 2px 0 0 var(--ag-danger); }
+.agentgraph .ag-diff-line[data-kind="del"] .ag-diff-sign { color: var(--ag-danger); font-weight: 700; }
+.agentgraph .ag-diff-line[data-kind="empty"] { background: color-mix(in srgb, var(--ag-line) 28%, var(--ag-paper)); }
+.agentgraph .ag-diff-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.agentgraph .ag-diff-pair > .ag-diff-line { min-width: 0; }
+.agentgraph .ag-diff-pair > .ag-diff-line + .ag-diff-line { border-left: 1px solid var(--ag-line); }
+.agentgraph .ag-diff-pair[data-whole] { grid-template-columns: minmax(0, 1fr); }
+.agentgraph .ag-diff-pair[data-whole] > .ag-diff-spare { display: none; }
+/* Warm syntax colour (pack v4): rose keywords, sand strings, gold numbers, dim comments, plum calls, terracotta keys; names stay ink. */
+.agentgraph .ag-tok-kw { color: var(--ag-syn-kw); }
+.agentgraph .ag-tok-str { color: var(--ag-syn-str); }
+.agentgraph .ag-tok-num { color: var(--ag-syn-num); }
+.agentgraph .ag-tok-com { color: var(--ag-syn-com); font-style: italic; }
+.agentgraph .ag-tok-key { color: var(--ag-syn-key); }
+.agentgraph .ag-tok-fn { color: var(--ag-syn-fn); }
+.agentgraph .ag-tok-id { color: var(--ag-ink); }
 .agentgraph .ag-diff-line[data-kind="hunk"], .agentgraph .ag-diff-line[data-kind="note"] { color: var(--ag-muted); font-style: italic; }
 .agentgraph .ag-diff-none { margin: 0; padding: 4px 8px; font: 11px/1.45 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--ag-muted); white-space: normal; }
 .agentgraph .ag-proposal-backup { margin: 0 0 8px; font-size: 11px; color: var(--ag-muted); white-space: normal; overflow-wrap: anywhere; }
@@ -1430,7 +1468,7 @@
 /* The revision diff, shown under the output's row. */
 .agentgraph .ag-output-diff-button { margin-left: auto; padding: 0 6px; font-size: 11px; }
 .agentgraph .ag-output-diff { margin: 4px 0 6px; }
-.agentgraph .ag-diff-head { display: flex; align-items: baseline; gap: 8px; margin: 0 0 4px; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--ag-muted); }
+.agentgraph .ag-diff-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0 0 4px; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--ag-muted); }
 .agentgraph .ag-diff-revs { margin-right: auto; }
 .agentgraph .ag-diff-count { font-weight: 700; }
 .agentgraph .ag-diff-count-add { color: var(--ag-ink); }
@@ -1593,3 +1631,39 @@
 .agentgraph .ag-palette-none { padding: 12px 14px; color: var(--ag-muted); font-size: 12px; }
 .agentgraph .ag-palette-foot { display: flex; gap: 12px; padding: 6px 14px; border-top: 1px solid var(--ag-divider); color: var(--ag-muted); font-size: 11px; white-space: nowrap; overflow: hidden; }
 .agentgraph .ag-palette-foot kbd { font: inherit; font-weight: 600; color: var(--ag-ink); }
+
+/* ---- Desktop UI Pack v4: edge inspector, Unified | Split, burn line, alert chime ---- */
+.agentgraph .ag-diff-mode { display: inline-flex; flex: 0 0 auto; width: auto; padding: 1px; gap: 1px; border-radius: 6px; }
+.agentgraph .ag-diff-mode .ag-seg-btn { flex: 0 0 auto; padding: 1px 8px; font-size: 10.5px; line-height: 1.5; border-radius: 5px; }
+.agentgraph .ag-edge-ends { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.agentgraph .ag-edge-arrow { color: var(--ag-muted); }
+.agentgraph .ag-edge-end { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; box-sizing: border-box; padding: 2px 9px 2px 6px; border: 1px solid var(--ag-control-border); border-radius: 999px; background: var(--ag-control-bg); color: var(--ag-ink); font: inherit; font-size: 11px; line-height: 1.5; cursor: pointer; }
+.agentgraph .ag-edge-end:hover:not(:disabled) { background: var(--ag-control-hover); border-color: var(--ag-control-hover-border); }
+.agentgraph .ag-edge-end:disabled { cursor: default; opacity: .65; }
+.agentgraph .ag-edge-end:focus-visible, .agentgraph .ag-edge-step-id:focus-visible { outline: 2px solid var(--ag-work); outline-offset: 1px; }
+.agentgraph .ag-edge-end-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agentgraph .ag-edge-glyph { display: block; flex: 0 0 13px; width: 13px; height: 13px; overflow: visible; }
+.agentgraph .ag-edge-glyph .ag-model-glyph { stroke: var(--ag-muted); stroke-width: 1.2; }
+.agentgraph .ag-edge-glyph .ag-model-glyph :is(.f, .g) { fill: var(--ag-muted); }
+.agentgraph .ag-edge-list { margin: 0 0 4px; padding-left: 16px; }
+.agentgraph .ag-edge-rel { overflow-wrap: anywhere; font-size: 11px; }
+.agentgraph .ag-edge-rule { margin: 4px 0 0; color: var(--ag-muted); font-size: 11px; overflow-wrap: anywhere; white-space: normal; }
+.agentgraph .ag-edge-step { min-width: 0; box-sizing: border-box; margin: 0 0 6px; padding: 5px 8px; border: 1px solid var(--ag-line); border-radius: 6px; background: var(--ag-paper); }
+.agentgraph .ag-edge-step-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.agentgraph .ag-edge-step-id { margin: 0; padding: 0; border: 0; background: none; color: var(--ag-ink); font: inherit; font-size: 11px; font-weight: 700; text-decoration: underline dotted; text-underline-offset: 2px; cursor: pointer; }
+.agentgraph .ag-edge-chip { padding: 0 6px; border: 1px solid var(--ag-line); border-radius: 999px; color: var(--ag-muted); font-size: 10px; letter-spacing: .04em; line-height: 16px; }
+.agentgraph .ag-edge-step[data-status="failed"] .ag-edge-chip:first-of-type, .agentgraph .ag-edge-verdict[data-verdict="refuted"] { color: var(--ag-danger); border-color: var(--ag-danger); }
+.agentgraph .ag-edge-step[data-status="running"] .ag-edge-chip:first-of-type, .agentgraph .ag-edge-verdict[data-verdict="confirmed"] { color: var(--ag-work); border-color: var(--ag-work); }
+.agentgraph .ag-edge-goal, .agentgraph .ag-edge-evidence { margin: 3px 0 0; font-size: 11px; overflow-wrap: anywhere; white-space: normal; }
+.agentgraph .ag-edge-evidence { color: var(--ag-muted); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.agentgraph .ag-edge-rounds, .agentgraph .ag-edge-artifacts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; margin: 3px 0 0; font-size: 11px; min-width: 0; }
+.agentgraph .ag-edge-label { color: var(--ag-muted); }
+.agentgraph .ag-edge-round-list { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.agentgraph .ag-edge-pill { padding: 0 7px; border: 1px solid var(--ag-line); border-radius: 999px; background: var(--ag-badge-bg); font-size: 10.5px; line-height: 16px; font-variant-numeric: tabular-nums; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agentgraph .ag-burn-line { margin: 0 0 8px; font-size: 11px; color: var(--ag-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.agentgraph .ag-burn-line[data-state="ok"] { color: var(--ag-work); }
+.agentgraph .ag-burn-line[data-state="over"] { color: var(--ag-danger); font-weight: 600; }
+.agentgraph .ag-run-section[data-run-section="chime"] { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.agentgraph .ag-run-section[data-run-section="chime"] > h3 { margin: 0; }
+.agentgraph .ag-run-section[data-run-section="chime"] .ag-seg { width: auto; margin-left: auto; }
+.agentgraph .ag-run-section[data-run-section="chime"] .ag-seg-btn { flex: 0 0 auto; padding: 3px 14px; min-height: 20px; font-size: 11px; line-height: 1.3; }

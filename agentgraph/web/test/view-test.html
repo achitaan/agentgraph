@@ -300,8 +300,10 @@
       // An ordinary edge is straight unless its straight chord would cross a third agent (Build 5: then it bends round it).
       const bent = shape => { const pair = (shape.dataset.edge || shape.dataset.overlayOf)?.split('->'); return !!pair && chordBlocked(root, pair[0], pair[1], 3, shapes); };
       // A loop's own click band (rule B) is the loop's shape again, invisible.
-      const band = shape => shape.classList.contains('ag-line-hit') && !!shape.closest('[data-loop-id], [data-work-loop-id]') && getComputedStyle(shape).stroke.replace(/\s/g, '').match(/^(transparent|rgba\(0,0,0,0\))$/);
-      glyphless('path, ellipse').forEach(shape => assert(shape.hasAttribute('data-loop') || shape.hasAttribute('data-work-loop') || band(shape) || bent(shape), 'curved edge is not a loop'));
+      const band = shape => (shape.classList.contains('ag-line-hit') && !!shape.closest('[data-loop-id], [data-work-loop-id]') || shape.classList.contains('ag-edge-link-hit')) && getComputedStyle(shape).stroke.replace(/\s/g, '').match(/^(transparent|rgba\(0,0,0,0\))$/);
+      // (An edge's click band and its hover glow, pack v4, follow the edge's own curve and are never seen until hovered.)
+      const link = shape => !!shape.closest('.ag-edge-link');
+      glyphless('path, ellipse').forEach(shape => assert(shape.hasAttribute('data-loop') || shape.hasAttribute('data-work-loop') || band(shape) || link(shape) || bent(shape), 'curved edge is not a loop'));
       root.querySelectorAll('[data-edge]').forEach(edge => assert(edge.tagName.toLowerCase() === 'line' || bent(edge), 'ordinary edge is not straight'));
     }
     function assertLoopCorridors(root, data = loopFixture()) {
@@ -1109,7 +1111,8 @@
         for (const [width, height] of [[1100, 760], [320, 700]]) {
           await resizeTo(root, width, height);
           assert(!root.querySelector('.ag-header') && !root.querySelector('.ag-footer') && !root.querySelector('.ag-brand') && !root.querySelector('.ag-title'), width + 'px page chrome remains');
-          const text = root.textContent;
+          // (A tooltip is not page chrome: the text of the drawing's <title> elements is left out.)
+          const text = (() => { const copy = root.cloneNode(true); copy.querySelectorAll('title').forEach(item => item.remove()); return copy.textContent; })();
           for (const phrase of ['Agent graph', 'Demo', 'Live', 'agentgraph desktop', 'Drag to move', 'click to inspect', 'Scroll for more', 'More agents', 'Coordinating the run', 'Session active', 'Open in chat', 'Team at rest', 'Retrying', '%']) assert(!text.includes(phrase), width + 'px excess text remains: ' + phrase);
           assert([...root.querySelectorAll('.ag-controls button')].filter(button => button.getClientRects().length && !button.matches('.ag-telemetry-toggle')).length === 2, width + 'px has more than two visible controls (besides the usage button)');
         }
@@ -1517,7 +1520,7 @@
         root.querySelector('.ag-close').click(); data.learning.pending = 0; data.learning.due = false; await app.refresh();
         assert(hub.dataset.outer === 'on' && !hub.querySelector('.ag-learn-bead[data-fresh="true"]'), 'answered notes still look unanswered');
         delete data.learning; await app.refresh();
-        assert(hub.dataset.outer === 'off' && !hub.querySelector('.ag-learn-bead'), 'the outer loop stays without a ledger');
+        assert(hub.dataset.outer === 'rest' && !hub.querySelector('.ag-learn-bead'), 'the outer loop is not a resting track without a ledger');
         assertFits(root);
       });
     });
@@ -9844,7 +9847,7 @@
         await n10Click(root, '[data-file-open="README.md"]');
         assert(JSON.stringify(fakes.files.calls.at(-1)) === JSON.stringify({ api: 'files', op: 'read', root: 'toolkit', path: 'README.md' }), 'asked ' + JSON.stringify(fakes.files.calls.at(-1)));
         const view = n10Q(root, 'pre.ag-file-view'); assert(view && view.textContent === FILE_TEXT['toolkit:README.md'], 'the text is not shown as it is: ' + view?.textContent);
-        assert(!view.children.length && !n10Q(root, '.ag-files img, .ag-files script, .ag-files b') && window.uiPwned === 0, 'markup was built from a file');
+        assert([...view.querySelectorAll('*')].every(item => item.matches('span.ag-tok')) && !n10Q(root, '.ag-files img, .ag-files script, .ag-files b') && window.uiPwned === 0, 'markup was built from a file');
         assert(uiLabel(root, '.ag-file-path') === 'README.md' && /^\d+ B$/.test(uiLabel(root, '.ag-file-meta .ag-file-size')) && !/truncated/.test(uiLabel(root, '.ag-file-meta')), 'the header: ' + uiLabel(root, '.ag-file-meta'));
         assert(!n10Q(root, '.ag-file-tree') && n10Q(root, '[data-file-back]').textContent === '← Back' && getComputedStyle(view).overflowY !== 'visible' && getComputedStyle(view).whiteSpace === 'pre', 'the viewer: tree shown, no Back, or not scrollable');
         await n10Click(root, '[data-file-back]');
@@ -13347,7 +13350,7 @@
           const call = host.calls.find(item => item.op === 'diff');
           assert(call && call.task === 'view-tests' && call.node === 'write-report' && call.artifact === 'report', 'the request is wrong: ' + JSON.stringify(call));
           const view = root.querySelector('.ag-detail .ag-output-diff'), rows = [...view.querySelectorAll('.ag-diff .ag-diff-line')].map(row => row.dataset.kind + ':' + row.textContent);
-          assert(view && view.querySelector('.ag-diff-head').textContent === 'r1 → r2+1−1' && rows.join('|') === 'hunk:@@ -1,2 +1,2 @@|same:one|del:-two|add:+three', 'the diff is not drawn: ' + view?.textContent + ' / ' + rows);
+          assert(view && view.querySelector('.ag-diff-head').textContent === 'r1 → r2+1−1UnifiedSplit' && rows.join('|') === 'hunk:@@ -1,2 +1,2 @@|same:one|del:-two|add:+three', 'the diff is not drawn: ' + view?.textContent + ' / ' + rows);
           assert(root.querySelector('.ag-detail [data-output-diff]').getAttribute('aria-expanded') === 'true', 'the button does not show it is open');
           within(view.querySelector('.ag-diff'), root.querySelector('.ag-detail').getBoundingClientRect(), 'the diff box'); within(view.querySelector('.ag-diff-head'), root.querySelector('.ag-detail').getBoundingClientRect(), 'the diff header');
           root.querySelector('.ag-detail [data-output-diff]').click(); await settled();
@@ -14116,6 +14119,442 @@
         }
       }, { actions: worldHost(data).actions });
     });
+
+    // ==== Desktop UI Pack v4: learning ring at rest, edge and handoff inspector, warm syntax and Unified | Split diff, burn rate and alert chime ====
+    const v4Code = () => { const source = [...document.scripts].find(script => script.textContent.includes('function call(fn, request)')).textContent; return source.slice(source.indexOf('// ==== Desktop UI Pack v4 ===='), source.indexOf('// ==== end Desktop UI Pack v4 ====')); };
+    const v4Pieces = value => (value.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
+    // A point on the middle of a drawn shape (a straight or a bent edge), on screen.
+    const v4Mid = shape => { const point = shape.getPointAtLength(shape.getTotalLength() / 2), q = new DOMPoint(point.x, point.y).matrixTransform(shape.getScreenCTM()); return { x: q.x, y: q.y }; };
+    const v4Within = (inner, outer, label) => { const a = inner.getBoundingClientRect(), b = outer.getBoundingClientRect(); assert(a.left >= b.left - 1 && a.right <= b.right + 1, label + ' is clipped sideways (' + a.left.toFixed(0) + '–' + a.right.toFixed(0) + ' in ' + b.left.toFixed(0) + '–' + b.right.toFixed(0) + ')'); };
+
+    await test('pack v4 learning ring: the orchestrator always wears a faint resting track (no ledger, or no notes yet), its hover text and accessible name say what the ledger holds, and a click or Enter opens an empty-state Learning view', async () => {
+      await using(pkFixture(), async (root, app) => {
+        const hub = root.querySelector('[data-agent="orchestrator"]'), track = hub.querySelector('.ag-learn-track'), hit = hub.querySelector('.ag-learn-hit');
+        assert(hub.dataset.outer === 'rest' && getComputedStyle(track).display !== 'none' && getComputedStyle(hit).display !== 'none', 'no resting ring without a ledger: ' + hub.dataset.outer);
+        const opacity = Number(getComputedStyle(track).opacity), stroke = getComputedStyle(track).stroke;
+        assert(opacity > .2 && opacity < .8 && Number(getComputedStyle(track).strokeWidth.replace('px', '')) <= 1.2 && !pkGreen(stroke), 'the resting track is not a faint warm hairline: ' + opacity + ' ' + stroke);
+        assert(Number(track.getAttribute('r')) > Number(hub.querySelector('.ag-core').getAttribute('r')) + 20, 'the track is not round the sun');
+        assert(hit.getAttribute('aria-label') === 'Learning · no notes yet · click to inspect' && hit.querySelector('title')?.textContent === 'Learning · no notes yet · click to inspect' && hit.getAttribute('role') === 'button' && hit.getAttribute('tabindex') === '0', 'the hover text or the name is wrong: ' + hit.getAttribute('aria-label'));
+        assert(!hub.querySelector('.ag-learn-bead') && root.querySelector('[data-agent="impl-openai"]').dataset.outer === 'off' && getComputedStyle(root.querySelector('[data-agent="impl-openai"] .ag-learn-track')).display === 'none', 'beads at rest or another planet wears the ring');
+        hit.dispatchEvent(new MouseEvent('click', { bubbles: true })); await settled();
+        const detail = root.querySelector('.ag-detail');
+        assert(!detail.hidden && detail.querySelector('.ag-detail-title').textContent === 'Learning' && detail.querySelector('.ag-learning-line').textContent === 'No notes yet' && detail.querySelector('[data-harvest]'), 'a click on the resting ring did not open the empty Learning view');
+        assert(detail.querySelector('[data-harvest]').textContent.includes('No heartbeat reported yet') && !detail.querySelector('.ag-note'), 'the empty view has no clean heartbeat line');
+        root.querySelector('.ag-close').click(); await settled();
+        hit.focus(); pkKey(hit, 'Enter'); await settled();
+        assert(!root.querySelector('.ag-detail').hidden && root.querySelector('.ag-detail-title').textContent === 'Learning', 'Enter on the ring did not open Learning');
+      }, pkOptions());
+      // A ledger with no notes (total 0) rests too; with due triggers the hover text counts them.
+      const empty = pkFixture(); empty.learning = { total: 0, pending: 0, due: false, runs: 0, improvements: 0, notes: [], lessons: [] };
+      await using(empty, async root => { const hub = root.querySelector('[data-agent="orchestrator"]'); assert(hub.dataset.outer === 'rest' && hub.querySelector('.ag-learn-hit').getAttribute('aria-label') === 'Learning · no notes yet · click to inspect', 'an empty ledger is not at rest: ' + hub.dataset.outer); }, pkOptions());
+      const busy = pkFixture(), trigger = due => ({ count: 4, threshold: 3, due });
+      busy.learning = { total: 15, pending: 12, due: true, runs: 3, improvements: 1, notes: [], lessons: [], harvest: { alive: true, due: true, source: 'plugin', triggers: { tool_errors: trigger(true), cache_compaction: trigger(true), cost_outliers: trigger(false), delegation: { over_solo: 4, threshold: 2, due: true } } } };
+      await using(busy, async (root, app) => {
+        const hub = root.querySelector('[data-agent="orchestrator"]'), hit = hub.querySelector('.ag-learn-hit');
+        assert(hub.dataset.outer === 'due' && hit.getAttribute('aria-label') === 'Learning · 12 pending · 3 answered · 3 triggers due' && hit.querySelector('title').textContent === hit.getAttribute('aria-label'), 'the summary is wrong: ' + hit.getAttribute('aria-label'));
+        busy.learning.pending = 0; busy.learning.harvest.triggers.cache_compaction.due = false; busy.learning.harvest.triggers.delegation.due = false; busy.learning.due = false; await app.refresh();
+        assert(hit.getAttribute('aria-label') === 'Learning · 15 answered · 1 trigger due' && hub.dataset.outer === 'on', 'the summary did not follow: ' + hit.getAttribute('aria-label'));
+        busy.learning.total = 0; busy.learning.harvest.triggers.tool_errors.due = false; await app.refresh();
+        assert(hit.getAttribute('aria-label') === 'Learning · no notes yet · click to inspect' && hub.dataset.outer === 'rest', 'no ledger text again: ' + hit.getAttribute('aria-label'));
+      }, pkOptions());
+      for (const width of [300, 360, 440, 1400]) await using(pkFixture(), async root => {
+        await resizeTo(root, width, 700); await settled();
+        const frame = root.getBoundingClientRect(), hit = root.querySelector('.ag-learn-hit').getBoundingClientRect();
+        assert(root.scrollWidth <= frame.width + 1 && hit.width > 0 && hit.left >= frame.left - 1 && hit.right <= frame.right + 1, width + ': the resting ring overflows or is cut: ' + hit.left.toFixed(0) + '–' + hit.right.toFixed(0) + ' in ' + frame.width);
+      }, pkOptions());
+    });
+
+    function v4EdgeFixture() {
+      const data = pkFixture(), node = id => data.graph.nodes.find(item => item.id === id);
+      node('n3').verdict = 'confirmed'; node('n3').attempts = 1;
+      Object.assign(node('n4'), { attempts: 3, evidence: 'two of nine failing' });
+      Object.assign(node('n5'), { feedback_to: ['n4'], verdict: 'refuted', attempts: 2 });
+      data.graph.flows = [
+        { from: 'impl-claude', to: 'impl-openai', kind: 'data', pairs: [['n3', 'n4']], artifacts: ['handoff'], active: true },
+        { from: 'reviewer', to: 'impl-openai', kind: 'feedback', pairs: [['n5', 'n4']], artifacts: [], active: false }];
+      data.graph.edges = [{ from: 'n3', to: 'n4', kind: 'depends' }, { from: 'n5', to: 'n4', kind: 'feedback' }];
+      return data;
+    }
+    await test('pack v4 edge inspector: an edge between two agents has a 12 px band, a title ("a ↔ b · n4 r3 · WORKING"), role button and a tab stop; a click or Enter opens the endpoints (with jumps), the steps between them with rounds, verdict, artifact revisions and evidence; a structural line with no steps says its rule', async () => {
+      await using(v4EdgeFixture(), async (root, app) => {
+        const link = root.querySelector('[data-edge-link="data:impl-claude->impl-openai"]');
+        assert(link && link.getAttribute('role') === 'button' && link.getAttribute('tabindex') === '0' && link.closest('.ag-edge-links') && !link.closest('[aria-hidden="true"]'), 'the edge has no keyboard stop');
+        assert(link.querySelector('title').textContent === 'impl-claude ↔ impl-openai · n4 r3 · WORKING', 'the hover title is wrong: ' + link.querySelector('title').textContent);
+        assert(/impl-claude ↔ impl-openai/.test(link.getAttribute('aria-label')) && /data flow/.test(link.getAttribute('aria-label')), 'the accessible name is wrong: ' + link.getAttribute('aria-label'));
+        const hit = link.querySelector('.ag-edge-link-hit'), style = getComputedStyle(hit);
+        assert(style.strokeWidth === '12px' && /rgba\(0, 0, 0, 0\)|transparent/.test(style.stroke) && style.pointerEvents === 'stroke' && style.cursor === 'pointer', 'the hit band is not 12 px, invisible and pointer-sensitive: ' + style.strokeWidth + ' ' + style.stroke);
+        assert(getComputedStyle(root.querySelector('.ag-edges')).pointerEvents === 'none' && root.querySelector('.ag-edges').getAttribute('aria-hidden') === 'true', 'the drawn edges are not inert');
+        // A real click on the middle of the drawn line.
+        const line = root.querySelector('[data-edge="impl-claude->impl-openai"][data-kind="data"]');
+        clickAt(root, v4Mid(line)); await settled();
+        const detail = root.querySelector('.ag-detail');
+        assert(!detail.hidden && detail.querySelector('.ag-detail-title').textContent === 'impl-claude → impl-openai' && root.querySelector('.ag-eyebrow').textContent === 'Handoff', 'a click on the edge did not open the inspector: ' + detail.querySelector('.ag-detail-title')?.textContent);
+        assert(link.dataset.selected === 'true' && link.getAttribute('aria-pressed') === 'true', 'the edge does not show it is open');
+        const ends = [...detail.querySelectorAll('.ag-edge-end')];
+        assert(ends.map(item => item.querySelector('.ag-edge-end-name').textContent).join() === 'impl-claude,impl-openai' && ends.every(item => item.querySelector('svg.ag-edge-glyph .ag-model-glyph')) && ends[0].dataset.provider === 'claude' && ends[1].dataset.provider === 'openai', 'the endpoints are wrong: ' + ends.map(item => item.textContent + item.dataset.provider));
+        const contract = detail.querySelector('[data-edge-section="contract"]').textContent;
+        assert(contract.includes('n3 → n4 · depends_on') && contract.includes('n5 ⟲ n4') === false, 'the contract is wrong: ' + contract);
+        const cards = [...detail.querySelectorAll('.ag-edge-step')], card = id => cards.find(item => item.dataset.edgeStep === id);
+        assert(cards.map(item => item.dataset.edgeStep).join() === 'n3,n4' , 'the steps between are wrong: ' + cards.map(item => item.dataset.edgeStep));
+        assert(card('n4').querySelector('.ag-edge-round-list').textContent === 'r1 → r2 → r3' && card('n4').querySelector('.ag-edge-evidence').textContent === 'two of nine failing' && card('n4').querySelector('.ag-edge-chip').textContent === 'WORKING', 'n4 history is wrong: ' + card('n4').textContent);
+        assert(card('n3').querySelector('.ag-edge-verdict').textContent === 'CONFIRMED' && [...card('n3').querySelectorAll('.ag-edge-pill')].map(item => item.textContent).join() === 'handoff r3', 'n3 verdict or artifacts are wrong: ' + card('n3').textContent);
+        // The jumps.
+        ends[1].click(); await settled();
+        assert(root.querySelector('.ag-detail-title').textContent.includes('impl-openai') && root.querySelector('[data-agent="impl-openai"]').dataset.selected === 'true', 'an endpoint did not open its planet');
+        root.querySelector('.ag-close').click(); await settled();
+        // The keyboard: Enter and Space on the focused edge; Escape closes.
+        const back = root.querySelector('[data-edge-link="feedback:reviewer->impl-openai"]');
+        assert(back && /reviewer ↔ impl-openai · n4 r3 · WORKING/.test(back.querySelector('title').textContent), 'the feedback edge title is wrong: ' + back?.querySelector('title').textContent);
+        back.focus(); pkKey(back, 'Enter'); await settled();
+        assert(root.querySelector('.ag-detail-title').textContent === 'reviewer → impl-openai', 'Enter did not open the feedback edge');
+        const fb = [...root.querySelectorAll('.ag-edge-step')].find(item => item.dataset.edgeStep === 'n5');
+        assert(fb && fb.querySelector('.ag-edge-verdict').textContent === 'REFUTED' && root.querySelector('[data-edge-section="contract"]').textContent.includes('n5 ⟲ n4 · feedback_to'), 'the feedback edge shows no refuted round: ' + root.querySelector('.ag-detail-scroll').textContent);
+        root.querySelector('.ag-close').click(); await settled();
+        back.focus(); pkKey(back, ' '); await settled();
+        assert(root.querySelector('.ag-detail-title').textContent === 'reviewer → impl-openai', 'Space did not open the edge');
+        // A step button jumps to the step.
+        root.querySelector('[data-edge-step-jump="n4"]').click(); await settled();
+        assert(root.querySelector('.ag-step[data-step="n4"][data-highlighted="true"]'), 'a step id did not open its step');
+      }, pkOptions());
+      // A structural line (a spoke) with no steps: the rule in words, no empty cards.
+      await using(v4EdgeFixture(), async root => {
+        const spoke = root.querySelector('[data-edge-link="handoff:orchestrator->explorer"]');
+        assert(spoke && /^orchestrator ↔ explorer/.test(spoke.querySelector('title').textContent), 'the spoke has no edge link');
+        spoke.focus(); pkKey(spoke, 'Enter'); await settled();
+        const rule = root.querySelector('.ag-edge-empty'), none = root.querySelector('.ag-edge-none');
+        assert(rule && /orchestrator hands work to explorer/.test(rule.textContent) && none && !root.querySelector('.ag-edge-step'), 'the empty structural edge is not clean: ' + root.querySelector('.ag-detail-scroll').textContent);
+      }, pkOptions());
+      // No markup is made by the inspector, and a hostile goal stays text.
+      const hostile = v4EdgeFixture(); hostile.graph.nodes.find(item => item.id === 'n4').evidence = PK_HOSTILE; hostile.graph.nodes.find(item => item.id === 'n4').goal = PK_HOSTILE;
+      await using(hostile, async root => {
+        root.querySelector('[data-edge-link="data:impl-claude->impl-openai"]').focus(); pkKey(document.activeElement, 'Enter'); await settled();
+        assert(!root.querySelector('.ag-detail img') && window.packPwned === undefined && root.querySelector('.ag-edge-evidence').title === PK_HOSTILE, 'a hostile word was made into markup');
+      }, pkOptions());
+      const code = v4Code(); assert(code.length > 15000 && !/innerHTML|insertAdjacentHTML|outerHTML|document\.write|new Function|eval\(/.test(code), 'the v4 code builds markup or runs text');
+      const all = [...document.scripts].find(script => script.textContent.includes('function call(fn, request)')).textContent;
+      assert(!/innerHTML|insertAdjacentHTML|outerHTML|document\.write/.test(all), 'the view builds markup somewhere');
+    });
+    await test('pack v4 edge inspector: a click on a loop, a flow or a team line still goes to that line (an edge band only answers where nothing else is under the pointer), the band follows a bent edge, and at 300, 360, 440 and 1400 px the inspector fits', async () => {
+      for (const width of [300, 360, 440, 1400]) await using(v4EdgeFixture(), async (root, app) => {
+        await resizeTo(root, width, 760); await settled();
+        const link = root.querySelector('[data-edge-link="data:impl-claude->impl-openai"]'), line = root.querySelector('[data-edge="impl-claude->impl-openai"][data-kind="data"]');
+        assert(link && line, width + ': no edge');
+        assert(link.querySelector('.ag-edge-link-hit').tagName === line.tagName && (line.tagName !== 'path' || link.querySelector('.ag-edge-link-hit').getAttribute('d') === line.getAttribute('d')), width + ': the band does not follow the edge shape');
+        link.focus(); pkKey(link, 'Enter'); await settled();
+        const detail = root.querySelector('.ag-detail'), scroll = root.querySelector('.ag-detail-scroll'), frame = root.getBoundingClientRect();
+        assert(!detail.hidden && root.scrollWidth <= frame.width + 1 && scroll.scrollWidth <= scroll.clientWidth + 1, width + ': the inspector scrolls sideways');
+        detail.querySelectorAll('.ag-edge-end, .ag-edge-step, .ag-edge-pill, .ag-edge-step-head').forEach(item => v4Within(item, scroll, width + ' ' + item.className));
+      }, pkOptions());
+      // Where a loop's band and an edge meet, the loop keeps the click: the edge is not opened.
+      const loopy = v4EdgeFixture(); loopy.graph.loops = [{ id: 'impl-openai~reviewer', worker: 'impl-openai', evaluator: 'reviewer', pairs: [['n4', 'n5']], rounds: 2, state: 'sent_back', active: true, artifacts: ['findings'] }];
+      await using(loopy, async root => {
+        const group = root.querySelector('[data-loop-id="impl-openai~reviewer"]');
+        assert(group && /^impl-openai ↔ reviewer · n4 r3 · WORKING$/.test(group.querySelector('title').textContent), 'the loop title is wrong: ' + group?.querySelector('title').textContent);
+        const half = group.querySelector('.ag-loop-half'); clickAt(root, v4Mid(half)); await settled();
+        assert(root.querySelector('.ag-detail').hidden, 'a left click on a loop opened details (the rule: it does nothing)');
+        group.focus(); pkKey(group, 'Enter'); await settled();
+        assert(root.querySelector('.ag-detail-title').textContent === 'impl-openai ↔ reviewer' && root.querySelector('[data-edge-section="history"] .ag-edge-step') && root.querySelector('.ag-edge-end'), 'the loop details have no inspector body');
+      }, pkOptions());
+    });
+
+    // The Files viewer with files of every kind (the back end's words, drawn as spans of text).
+    const V4_FILES = {
+      'code.js': '// note <' + 'script>window.packPwned = 7<' + '/script>\nconst name = "tom <b>x</b>"; let n = 42 + 0x1F;\nfunction run(a) { return a.map(x => x * 2); } /* block\nstill comment */ done()\n',
+      'data.json': '{"a": 1, "b": "x", "c": true, "d": null}',
+      'tool.py': '# a comment\ndef run(x):\n    return "s" + str(1.5)\n',
+      'make.sh': 'if [ -f x ]; then echo "hi" # say\nfi\n',
+      'style.css': '/* c */\n@media (min-width: 10px) { a { color: #a8590f; margin: 0 4px; } }\n',
+      'conf.yml': 'name: demo\nitems:\n  - true\n  - "text" # tail\nport: 8080\n',
+      'README.md': '# Title\n- item with `code` here\n> quote\n',
+      'notes.txt': 'const a = 1; // plain text file\n',
+      'huge.js': Array.from({ length: 1600 }, (_, i) => 'const v' + i + ' = ' + i + ';').join('\n'),
+      'long.js': 'const first = 1;\nconst second = "' + 'x'.repeat(2100) + '";\nconst third = 3;\n'
+    };
+    const v4FilesAction = async request => {
+      if (request.op === 'list') return { ok: true, root: request.root, path: request.path, label: 'Files', entries: Object.keys(V4_FILES).map(name => ({ name, path: name, kind: 'file', size: V4_FILES[name].length })) };
+      if (request.op === 'read') { if (!(request.path in V4_FILES)) throw new Error('no such file'); return { ok: true, root: request.root, path: request.path, size: V4_FILES[request.path].length, truncated: false, text: V4_FILES[request.path] }; }
+      throw new Error('unknown op');
+    };
+    async function v4ViewFile(root, name) {
+      if (!root.querySelector('.ag-detail:not([hidden]) [data-run-fold="files"]')) { root.querySelector('.ag-run-button').click(); await settled(); }
+      const fold = root.querySelector('[data-run-fold="files"]'); if (!fold.open) { fold.querySelector('summary').click(); await settled(); }
+      if (!root.querySelector('[data-file-open="' + name + '"]')) { root.querySelector('[data-file-back]')?.click(); await settled(); }
+      root.querySelector('[data-file-open="' + name + '"]').click(); await settled(); await settled();
+      return root.querySelector('pre.ag-file-view');
+    }
+    await test('pack v4 syntax: the Files viewer colours .py .js .cjs .mjs .ts .json .md .css .sh .yml .yaml with spans of text only (hostile words stay text), the text is exactly the file, warm colours (never green) in light and dark, and a big file or a huge line stays plain', async () => {
+      const tok = (pre, cls) => [...pre.querySelectorAll('.ag-tok-' + cls)].map(item => item.textContent);
+      for (const scheme of ['light', 'dark']) await using(pkFixture(), async root => {
+        let pre = await v4ViewFile(root, 'code.js');
+        assert(pre.dataset.syntax === 'js' && pre.textContent === V4_FILES['code.js'], scheme + ': the text is not the file');
+        assert([...pre.querySelectorAll('*')].every(item => item.matches('span.ag-tok')) && window.packPwned === undefined && !root.querySelector('.ag-file-view script, .ag-file-view b'), scheme + ': markup was made from a file');
+        assert(['const', 'let', 'function', 'return'].every(word => tok(pre, 'kw').includes(word)), scheme + ': keywords: ' + tok(pre, 'kw'));
+        assert(tok(pre, 'str').includes('"tom <b>x</b>"') && tok(pre, 'num').includes('42') && tok(pre, 'num').includes('0x1F'), scheme + ': strings or numbers: ' + tok(pre, 'str') + ' ' + tok(pre, 'num'));
+        assert(tok(pre, 'com').includes('// note <' + 'script>window.packPwned = 7<' + '/script>') && tok(pre, 'com').some(item => item.startsWith('/* block')) && tok(pre, 'com').some(item => item.includes('still comment */')), scheme + ': comments: ' + tok(pre, 'com'));
+        assert(['run', 'map', 'done'].every(word => tok(pre, 'fn').includes(word)), scheme + ': calls: ' + tok(pre, 'fn'));
+        // Warm colours only, and the kinds differ.
+        const colour = cls => getComputedStyle(pre.querySelector('.ag-tok-' + cls)).color, seen = new Set(['kw', 'str', 'num', 'com', 'fn', 'id'].map(colour));
+        ['kw', 'str', 'num', 'com', 'fn', 'id'].forEach(cls => assert(!pkGreen(colour(cls)) && (() => { const [r, g, b] = v4Pieces(colour(cls)); return !(g > r + 8 && g > b + 8) && !(b > r + 30 && b > g + 30 && cls !== 'fn'); })(), scheme + ': ' + cls + ' is not warm: ' + colour(cls)));
+        assert(seen.size >= 5, scheme + ': the kinds are not told apart: ' + [...seen]);
+        assert(getComputedStyle(pre.querySelector('.ag-tok-com')).fontStyle === 'italic', scheme + ': comments are not dimmed');
+        for (const [name, lang] of [['data.json', 'json'], ['tool.py', 'py'], ['make.sh', 'sh'], ['style.css', 'css'], ['conf.yml', 'yml'], ['README.md', 'md']]) {
+          pre = await v4ViewFile(root, name); assert(pre.dataset.syntax === lang && pre.textContent === V4_FILES[name] && pre.querySelector('.ag-tok'), scheme + ': ' + name + ' is not coloured as ' + lang + ': ' + pre.dataset.syntax);
+          if (name === 'data.json') assert(tok(pre, 'key').join() === '"a","b","c","d"' && tok(pre, 'num').join() === '1' && tok(pre, 'str').join() === '"x"' && tok(pre, 'kw').join() === 'true,null', 'json: ' + tok(pre, 'key') + '|' + tok(pre, 'num') + '|' + tok(pre, 'str') + '|' + tok(pre, 'kw'));
+          if (name === 'tool.py') assert(tok(pre, 'com').join() === '# a comment' && tok(pre, 'kw').join() === 'def,return' && tok(pre, 'str').join() === '"s"' && tok(pre, 'num').join() === '1.5', 'py: ' + tok(pre, 'com') + '|' + tok(pre, 'kw') + '|' + tok(pre, 'str') + '|' + tok(pre, 'num'));
+          if (name === 'make.sh') assert(tok(pre, 'com').join() === '# say' && tok(pre, 'kw').includes('if') && tok(pre, 'kw').includes('echo') === false && tok(pre, 'str').join() === '"hi"', 'sh: ' + tok(pre, 'kw') + '|' + tok(pre, 'str'));
+          if (name === 'style.css') assert(tok(pre, 'kw').join() === '@media' && tok(pre, 'num').includes('#a8590f') && tok(pre, 'com').join() === '/* c */', 'css: ' + tok(pre, 'kw') + '|' + tok(pre, 'num'));
+          if (name === 'conf.yml') assert(tok(pre, 'key').includes('name') && tok(pre, 'key').includes('port') && tok(pre, 'kw').join() === 'true' && tok(pre, 'com').join() === '# tail', 'yml: ' + tok(pre, 'key') + '|' + tok(pre, 'kw'));
+          if (name === 'README.md') assert(tok(pre, 'kw').join() === '# Title' && tok(pre, 'str').join() === '`code`' && tok(pre, 'com').join() === '> quote', 'md: ' + tok(pre, 'kw') + '|' + tok(pre, 'str'));
+        }
+        // A kind that is not known, a file over 1500 lines and a line over 2000 characters stay plain (the rest still coloured).
+        pre = await v4ViewFile(root, 'notes.txt'); assert(!pre.querySelector('*') && !pre.dataset.syntax && pre.textContent === V4_FILES['notes.txt'], scheme + ': a text file is coloured');
+        pre = await v4ViewFile(root, 'huge.js'); assert(!pre.querySelector('*') && pre.textContent === V4_FILES['huge.js'], scheme + ': a 1600-line file is coloured');
+        pre = await v4ViewFile(root, 'long.js'); assert(pre.textContent === V4_FILES['long.js'] && tok(pre, 'num').join() === '1,3' && !tok(pre, 'str').length && pre.textContent.includes('x'.repeat(2100)), scheme + ': a huge line is coloured or the rest is not: ' + tok(pre, 'num'));
+      }, pkOptions({ actions: { side: async () => ({ ok: true, answer: 'ok' }), files: v4FilesAction }, scheme }));
+      for (const width of [300, 360, 440]) await using(pkFixture(), async root => {
+        await resizeTo(root, width, 700); await settled();
+        const pre = await v4ViewFile(root, 'code.js'), frame = root.getBoundingClientRect();
+        assert(root.scrollWidth <= frame.width + 1 && pre.getBoundingClientRect().right <= frame.right + 1, width + ': the viewer overflows the pane');
+        assert(getComputedStyle(pre).overflowX !== 'visible', width + ': a long line is not scrolled inside its box');
+      }, pkOptions({ actions: { side: async () => ({ ok: true, answer: 'ok' }), files: v4FilesAction } }));
+    });
+
+    const V4_DIFF = { has_diff: true, revision: 2, previous_revision: 1, added: 4, removed: 2, truncated: false, lines: [
+      { kind: 'hunk', text: '@@ -1,5 +1,6 @@' }, { kind: 'context', text: 'import os' },
+      { kind: 'remove', text: "total = 'old'  # gone" }, { kind: 'remove', text: 'count = 1' },
+      { kind: 'add', text: "total = 'new'  # fresh 42" }, { kind: 'add', text: 'def run(x): return x' }, { kind: 'add', text: 'print("<' + 'script>window.packPwned = 5<' + '/script>")' }, { kind: 'add', text: 'tail = 0' },
+      { kind: 'context', text: 'end' }] };
+    function v4DiffFixture() {
+      const data = outputFixture(), host = outputHost(data, { text: 'one\ntwo\n' });
+      host.files['write-report/report'].revision = 2; host.stamp();
+      data.graph.nodes[0].artifacts[0].path = '.opencode/artifacts/view-tests/write-report/r2/report.py';
+      const output = async request => { if (request.op !== 'diff') return host.output(request); host.calls.push(JSON.parse(JSON.stringify(request))); return JSON.parse(JSON.stringify(V4_DIFF)); };
+      return { data, host, output };
+    }
+    async function v4OpenDiff(root) {
+      open(root, 'impl-openai'); await settled();
+      root.querySelector('.ag-detail [data-output-diff]').click(); await settled(); await settled();
+      return root.querySelector('.ag-detail .ag-output-diff');
+    }
+    const v4Rows = view => [...view.querySelectorAll('.ag-diff .ag-diff-line')].filter(row => row.dataset.kind !== 'empty').map(row => row.dataset.kind + ':' + row.textContent);
+    await test('pack v4 diff: an artifact diff is coloured warm (crimson deletions, amber additions, syntax spans that are only text) and has a Unified | Split toggle: Unified by default; Split pairs - and + side by side in a drawer 520 px or wider and is off (Unified) below that, so 300, 360 and 440 px never clip', async () => {
+      // Narrow drawers: Unified only, Split disabled with a hint, no sideways scroll.
+      for (const width of [300, 360, 440, 1400]) {
+        const { data, host, output } = v4DiffFixture();
+        await using(data, async root => {
+          await resizeTo(root, width, 760); await settled();
+          const view = await v4OpenDiff(root), bar = view.querySelector('.ag-diff-mode'), unified = bar.querySelector('[data-diff-mode="unified"]'), split = bar.querySelector('[data-diff-mode="split"]'), drawer = root.querySelector('.ag-detail'), scroll = root.querySelector('.ag-detail-scroll');
+          assert(drawer.clientWidth < 520 && unified.textContent === 'Unified' && split.textContent === 'Split' && unified.getAttribute('aria-pressed') === 'true' && split.getAttribute('aria-pressed') === 'false' && split.disabled && /520/.test(split.title), width + ': the toggle is wrong at drawer ' + drawer.clientWidth + ': ' + bar.textContent);
+          assert(view.dataset.diffLayout === 'unified' && !view.querySelector('.ag-diff-pair') && v4Rows(view).length === 9, width + ': the default is not the unified diff: ' + v4Rows(view).length);
+          split.click(); await settled(); assert(root.querySelector('.ag-detail .ag-output-diff').dataset.diffLayout === 'unified', width + ': a narrow drawer took Split');
+          v4Within(bar, scroll, width + ' toggle'); v4Within(view.querySelector('.ag-diff-head'), scroll, width + ' diff head'); v4Within(view.querySelector('.ag-diff'), scroll, width + ' diff');
+          const box = view.querySelector('.ag-diff'); assert(box.scrollWidth <= box.clientWidth + 1 && scroll.scrollWidth <= scroll.clientWidth + 1 && root.scrollWidth <= root.getBoundingClientRect().width + 1, width + ': the diff scrolls sideways');
+        }, { actions: { output }, motion: 'none' });
+      }
+      // A wide drawer (a 600 px pane: the details are a bottom sheet as wide as the pane): the toggle works.
+      for (const scheme of ['light', 'dark']) {
+        const { data, host, output } = v4DiffFixture();
+        await using(data, async root => {
+          await resizeTo(root, 600, 780); await settled();
+          const view = await v4OpenDiff(root), drawer = root.querySelector('.ag-detail'), scroll = root.querySelector('.ag-detail-scroll');
+          assert(drawer.clientWidth >= 520, scheme + ': the test drawer is only ' + drawer.clientWidth);
+          let bar = view.querySelector('.ag-diff-mode'), split = bar.querySelector('[data-diff-mode="split"]');
+          assert(!split.disabled && bar.querySelector('[data-diff-mode="unified"]').getAttribute('aria-pressed') === 'true', scheme + ': Split is not offered in a wide drawer');
+          const unifiedRows = v4Rows(view);
+          assert(unifiedRows.join('|') === ['hunk:@@ -1,5 +1,6 @@', 'same:import os', "del:-total = 'old'  # gone", 'del:-count = 1', "add:+total = 'new'  # fresh 42", 'add:+def run(x): return x', 'add:+print("<' + 'script>window.packPwned = 5<' + '/script>")', 'add:+tail = 0', 'same:end'].join('|'), scheme + ': unified rows: ' + unifiedRows.join('|'));
+          // Syntax and diff colours.
+          const added = view.querySelector('.ag-diff-line[data-kind="add"]'), removed = view.querySelector('.ag-diff-line[data-kind="del"]'), danger = polishColour(root, '--ag-danger'), work = polishColour(root, '--ag-work');
+          assert(getComputedStyle(removed.querySelector('.ag-diff-sign')).color === danger && getComputedStyle(added.querySelector('.ag-diff-sign')).color === work, scheme + ': the signs are not crimson and amber');
+          [added, removed].forEach(row => { const bg = getComputedStyle(row).backgroundColor; assert(!pkGreen(bg) && v4Pieces(bg)[0] >= v4Pieces(bg)[2], scheme + ': a diff row is not warm: ' + bg); });
+          assert(getComputedStyle(removed).backgroundColor !== getComputedStyle(added).backgroundColor, scheme + ': deleted and added rows look alike');
+          assert([...view.querySelectorAll('.ag-diff-text *')].every(item => item.matches('span.ag-tok')) && window.packPwned === undefined && !view.querySelector('script') && view.querySelector('.ag-tok-str') && view.querySelector('.ag-tok-kw') && view.querySelector('.ag-tok-com') && view.querySelector('.ag-tok-num'), scheme + ': diff tokens are not spans of text');
+          [...view.querySelectorAll('.ag-tok')].forEach(item => assert(!pkGreen(getComputedStyle(item).color), scheme + ': a green token ' + item.className));
+          // Split.
+          split.focus(); split.click(); await settled();
+          let now = root.querySelector('.ag-detail .ag-output-diff'); bar = now.querySelector('.ag-diff-mode');
+          assert(now.dataset.diffLayout === 'split' && bar.querySelector('[data-diff-mode="split"]').getAttribute('aria-pressed') === 'true' && bar.querySelector('[data-diff-mode="unified"]').getAttribute('aria-pressed') === 'false' && document.activeElement === bar.querySelector('[data-diff-mode="split"]'), scheme + ': Split is not on, or lost the focus');
+          const pairs = [...now.querySelectorAll('.ag-diff-pair')], cell = (pair, side) => pair.children[side];
+          assert(pairs.length === 7 && getComputedStyle(pairs[2]).display === 'grid' && getComputedStyle(pairs[2]).gridTemplateColumns.split(' ').length === 2, scheme + ': split pairs: ' + pairs.length + ' ' + getComputedStyle(pairs[2]).gridTemplateColumns);
+          assert(cell(pairs[2], 0).dataset.kind === 'del' && cell(pairs[2], 1).dataset.kind === 'add' && cell(pairs[3], 0).dataset.kind === 'del' && cell(pairs[3], 1).dataset.kind === 'add' && cell(pairs[4], 0).dataset.kind === 'empty' && cell(pairs[4], 1).dataset.kind === 'add' && cell(pairs[5], 0).dataset.kind === 'empty' && cell(pairs[5], 1).textContent === '+tail = 0', scheme + ': - and + are not paired: ' + pairs.map(pair => pair.children[0].dataset.kind + '/' + pair.children[1].dataset.kind).join(' '));
+          const left = cell(pairs[2], 0).getBoundingClientRect(), right = cell(pairs[2], 1).getBoundingClientRect(); assert(right.left >= left.right - 1 && Math.abs(left.top - right.top) < 1 && Math.abs(left.width - right.width) < 2, scheme + ': the two columns are not side by side');
+          assert(now.textContent.includes('@@ -1,5 +1,6 @@') && [...now.querySelectorAll('.ag-diff-text *')].every(item => item.matches('span.ag-tok')) && window.packPwned === undefined, scheme + ': split broke the text');
+          const box = now.querySelector('.ag-diff'); v4Within(box, scroll, scheme + ' split diff'); assert(scroll.scrollWidth <= scroll.clientWidth + 1 && root.scrollWidth <= root.getBoundingClientRect().width + 1, scheme + ': split scrolls sideways');
+          // Back to Unified; the choice follows the drawer: narrow it and Split falls back, widen it and Split returns.
+          bar.querySelector('[data-diff-mode="unified"]').click(); await settled(); assert(root.querySelector('.ag-detail .ag-output-diff').dataset.diffLayout === 'unified' && !root.querySelector('.ag-diff-pair'), scheme + ': Unified did not come back');
+          root.querySelector('.ag-detail [data-diff-mode="split"]').click(); await settled();
+          await resizeTo(root, 440, 780); await settled();
+          now = root.querySelector('.ag-detail .ag-output-diff'); assert(now.dataset.diffLayout === 'unified' && !now.querySelector('.ag-diff-pair') && now.querySelector('[data-diff-mode="split"]').disabled, scheme + ': a narrowed drawer kept Split');
+          await resizeTo(root, 600, 780); await settled();
+          now = root.querySelector('.ag-detail .ag-output-diff'); assert(now.dataset.diffLayout === 'split' && now.querySelector('.ag-diff-pair') && !now.querySelector('[data-diff-mode="split"]').disabled, scheme + ': a widened drawer did not bring Split back');
+        }, { actions: { output }, motion: 'none', scheme });
+      }
+    });
+
+    function v4BurnFixture(cost, limit) {
+      const data = pkFixture(); data.totals = { ...data.totals, cost };
+      if (limit) data.spend = { limit };
+      return data;
+    }
+    await test('pack v4 burn rate: Burn $/min comes from the run\'s cost over its time so far (15 min here), is in the $ chip\'s tooltip and the Usage view with "~Nm to cap" when a limit is set, "Over cap" past it, and "—" (never NaN or Infinity) for no cost, a run under 10 s old or a missing figure', async () => {
+      const chip = root => root.querySelector('.ag-usage');
+      // 9 dollars in 900 s (the fixture's graph began 15 minutes before the snapshot): $0.60 a minute.
+      await using(v4BurnFixture(9), async root => {
+        assert(chip(root).title === 'Burn $0.60/min' && chip(root).dataset.burn === 'Burn $0.60/min', 'no cap: ' + chip(root).title);
+        root.querySelector('.ag-telemetry-toggle').click(); await settled();
+        const line = root.querySelector('.ag-detail .ag-burn-line'); assert(line && line.textContent === 'Burn $0.60/min' && line.dataset.state === 'ok', 'the Usage view burn line: ' + line?.textContent);
+      }, pkOptions());
+      await using(v4BurnFixture(9, 15), async root => {
+        assert(chip(root).title === 'Burn $0.60/min · ~10m to cap', 'with a cap: ' + chip(root).title);
+        root.querySelector('.ag-telemetry-toggle').click(); await settled();
+        assert(root.querySelector('.ag-detail .ag-burn-line').textContent === 'Burn $0.60/min · ~10m to cap', 'the Usage view with a cap: ' + root.querySelector('.ag-detail .ag-burn-line').textContent);
+      }, pkOptions());
+      await using(v4BurnFixture(9, 400), async root => { assert(chip(root).title === 'Burn $0.60/min · >10h to cap', 'a far cap: ' + chip(root).title); }, pkOptions());
+      await using(v4BurnFixture(20, 15), async root => {
+        assert(chip(root).title === 'Over cap', 'over the cap: ' + chip(root).title);
+        root.querySelector('.ag-telemetry-toggle').click(); await settled();
+        const line = root.querySelector('.ag-detail .ag-burn-line'); assert(line.textContent === 'Over cap' && line.dataset.state === 'over' && getComputedStyle(line).color === polishColour(root, '--ag-danger'), 'the Usage view over the cap: ' + line.textContent);
+      }, pkOptions());
+      // Nothing to say: no cost, a run younger than 10 s, no graph start, a missing or odd figure.
+      const young = v4BurnFixture(3); young.graph.nodes.forEach(item => { item.started = young.generated - 5; item.finished = null; });
+      const noStart = v4BurnFixture(3); noStart.graph.nodes.forEach(item => { item.started = null; });
+      const odd = v4BurnFixture('x'); const missing = v4BurnFixture(undefined); delete missing.totals.cost;
+      for (const [name, data] of [['zero cost', v4BurnFixture(0)], ['a young run', young], ['no start time', noStart], ['a text cost', odd], ['a missing cost', missing]]) await using(data, async root => {
+        const tip = chip(root).getAttribute('title') || '';
+        assert(!/NaN|Infinity/.test(tip + chip(root).textContent) && !/Burn \$/.test(tip), name + ': the chip says ' + tip);
+        root.querySelector('.ag-telemetry-toggle').click(); await settled();
+        const line = root.querySelector('.ag-detail .ag-burn-line'); assert(line && line.textContent === 'Burn —' && line.dataset.state === 'unknown' && !/NaN|Infinity/.test(root.querySelector('.ag-detail').textContent), name + ': the Usage view says ' + line?.textContent);
+      }, pkOptions());
+      // An infinite cost (the chip's own figure is whatever it always was) gives no rate and no NaN or Infinity in the burn line.
+      await using(v4BurnFixture(Infinity), async root => {
+        assert(!/Burn/.test(chip(root).getAttribute('title') || ''), 'an infinite cost has a rate');
+        root.querySelector('.ag-telemetry-toggle').click(); await settled();
+        assert(root.querySelector('.ag-detail .ag-burn-line').textContent === 'Burn —', 'an infinite cost: ' + root.querySelector('.ag-detail .ag-burn-line').textContent);
+      }, pkOptions());
+      // With no graph start the rate is read from the cost that grew across snapshots (the last five minutes).
+      const grow = v4BurnFixture(1); grow.graph.nodes.forEach(item => { item.started = null; });
+      await using(grow, async (root, app) => {
+        assert(!/Burn \$/.test(chip(root).title || ''), 'a rate from one snapshot');
+        grow.generated += 60; grow.totals.cost = 1.6; await app.refresh(); await settled();
+        assert(chip(root).title === 'Burn $0.60/min', 'the window rate is wrong: ' + chip(root).title);
+        grow.generated += 60; grow.totals.cost = 1.6; await app.refresh(); await settled();
+        assert(/Burn \$0\.30\/min/.test(chip(root).title), 'the window did not average: ' + chip(root).title);
+        grow.generated += 30; grow.totals.cost = 0.2; await app.refresh(); await settled();
+        assert(!/Burn \$/.test(chip(root).title || ''), 'a cost that went back kept a rate: ' + chip(root).title);
+      }, pkOptions());
+      // The chip keeps its context tooltip and adds the burn line under it; the figures still fit at 300 to 440 px.
+      for (const width of [300, 360, 440, 1400]) await using((() => { const data = v4BurnFixture(9, 15); data.root = { ...data.root, wear: { context: 125000, compact_at: 250000, summaries: 2, turns: 9 } }; return data; })(), async root => {
+        await resizeTo(root, width, 700); await settled();
+        assert(chip(root).title === 'context 125k of 250k before the next summary · summarized 2 times · 9 turns\nBurn $0.60/min · ~10m to cap', width + ': the chip tooltip: ' + chip(root).title);
+        const frame = root.getBoundingClientRect(), b = chip(root).getBoundingClientRect(); assert(root.scrollWidth <= frame.width + 1 && b.right <= frame.right + .5 && b.left >= frame.left - .5, width + ': the chip is clipped');
+        root.querySelector('.ag-telemetry-toggle').click(); await settled();
+        const scroll = root.querySelector('.ag-detail-scroll'); assert(scroll.scrollWidth <= scroll.clientWidth + 1, width + ': the Usage view scrolls sideways');
+      }, pkOptions());
+    });
+
+    await test('pack v4 alert chime: off by default and nothing sounds; a compact Alert chime Off | On pair in the Run details and a Toggle Alert Chime entry in Ctrl/Cmd+K switch it (kept as agentgraph.chime.v1); only a sticky pill (stalled, stuck, failed, needs you) rings it, once per snapshot, never at load or for a passed graph; a blocked or missing audio context stays silent', async () => {
+      const rings = [], hook = () => { rings.push(1); };
+      const node = (data, id) => data.graph.nodes.find(item => item.id === id);
+      const trouble = async (data, app, ...changes) => { changes.forEach(change => change()); await app.refresh(); await settled(); };
+      const data = pkFixture(); node(data, 'n4').stalled = false;
+      await using(data, async (root, app) => {
+        assert(localStorage.getItem('agentgraph.chime.v1') === null, 'a chime setting before anything was asked');
+        root.querySelector('.ag-run-button').click(); await settled();
+        let group = root.querySelector('.ag-detail [data-chime-group]'), off = group.querySelector('[data-chime-pick="off"]'), on = group.querySelector('[data-chime-pick="on"]');
+        assert(group.getAttribute('aria-label') === 'Alert chime: Off' && off.textContent === 'Off' && on.textContent === 'On' && off.getAttribute('aria-pressed') === 'true' && on.getAttribute('aria-pressed') === 'false', 'the chime is not Off by default: ' + group.getAttribute('aria-label'));
+        assert(root.querySelector('.ag-detail [data-run-section="chime"] h3').textContent === 'Alert chime' && group.getBoundingClientRect().height < 30, 'the chime row is not one calm line');
+        await trouble(data, app, () => { node(data, 'n4').stalled = true; });
+        assert(root.querySelector('.ag-toast[data-toast="stalled"]') && rings.length === 0, 'a sticky pill rang with the chime off: ' + rings.length);
+        // Turn it on from the Run details.
+        const live = () => root.querySelector('.ag-detail [data-chime-group]');
+        live().querySelector('[data-chime-pick="on"]').click(); await settled();
+        group = live(); on = group.querySelector('[data-chime-pick="on"]'); off = group.querySelector('[data-chime-pick="off"]');
+        assert(localStorage.getItem('agentgraph.chime.v1') === 'on' && on.getAttribute('aria-pressed') === 'true' && off.getAttribute('aria-pressed') === 'false' && group.getAttribute('aria-label') === 'Alert chime: On' && rings.length === 0, 'On did not stick or rang at once: ' + localStorage.getItem('agentgraph.chime.v1') + ' ' + on.getAttribute('aria-pressed') + off.getAttribute('aria-pressed') + group.getAttribute('aria-label') + ' ' + rings.length);
+        // Quiet things stay quiet: a snapshot with nothing new, a recovery, a passed step.
+        await trouble(data, app, () => {}); await trouble(data, app, () => { node(data, 'n4').stalled = false; });
+        assert(rings.length === 0, 'a calm snapshot rang');
+        await trouble(data, app, () => { node(data, 'n4').stalled = true; });
+        assert(rings.length === 1, 'a stalled lane did not ring once: ' + rings.length);
+        await trouble(data, app, () => { node(data, 'n5').status = 'failed'; node(data, 'n5').verdict = 'refuted'; node(data, 'n6').status = 'pending'; node(data, 'n3').status = 'passed'; });
+        assert(rings.length === 2 && root.querySelector('.ag-toast[data-toast="failed"]'), 'two new pills in one snapshot rang ' + (rings.length - 1) + ' times (once is right)');
+        await trouble(data, app, () => { data.graph.nodes.forEach(item => { item.status = 'passed'; item.stalled = false; item.stuck_streaming = false; }); data.graph.status = 'passed'; data.graph.progress = { passed: 6, total: 6 }; });
+        assert(root.querySelector('.ag-toast[data-toast="passed"]') && rings.length === 2, 'a passed graph rang');
+        // Stuck streaming and a human gate ring too.
+        await trouble(data, app, () => { data.graph.status = 'running'; data.graph.nodes.forEach(item => { item.status = 'pending'; }); });
+        await trouble(data, app, () => { node(data, 'n4').status = 'running'; node(data, 'n4').stuck_streaming = true; });
+        assert(root.querySelector('.ag-toast[data-toast="stalled"][data-toast-for="n4"]') && rings.length === 3, 'a stuck lane did not ring: ' + rings.length);
+        await trouble(data, app, () => { node(data, 'n3').status = 'passed'; node(data, 'n4').status = 'passed'; node(data, 'n5').status = 'passed'; node(data, 'n6').status = 'pending'; });
+        assert(root.querySelector('.ag-toast[data-toast="needs"]') && rings.length === 4, 'a human gate did not ring: ' + rings.length);
+        // Off again from the palette (Ctrl/Cmd+K), and it is silent again.
+        const vp = viewportOf(root); vp.focus(); pkKey(vp, 'k', { metaKey: true }); await sleep(30);
+        const input = root.querySelector('.ag-palette-input'); input.value = 'alert chime'; input.dispatchEvent(new Event('input', { bubbles: true })); await sleep(30);
+        const entry = [...root.querySelectorAll('.ag-palette-item')].find(item => item.querySelector('.ag-palette-label').textContent === 'Toggle Alert Chime');
+        assert(entry && entry.querySelector('.ag-palette-meta').textContent === 'on', 'the palette has no Toggle Alert Chime (on): ' + [...root.querySelectorAll('.ag-palette-label')].map(item => item.textContent));
+        pkKey(input, 'Enter'); await settled();
+        assert(localStorage.getItem('agentgraph.chime.v1') === 'off' && root.querySelector('.ag-status-note')?.textContent === 'Alert chime off', 'the palette did not switch it off: ' + localStorage.getItem('agentgraph.chime.v1'));
+        await trouble(data, app, () => { node(data, 'n5').status = 'failed'; node(data, 'n5').verdict = 'refuted'; node(data, 'n3').status = 'pending'; });
+        assert(rings.length === 4, 'it rang after being turned off');
+        pkKey(vp, 'k', { ctrlKey: true }); await sleep(30);
+        const again = root.querySelector('.ag-palette-input'); again.value = 'chime'; again.dispatchEvent(new Event('input', { bubbles: true })); await sleep(30);
+        pkKey(again, 'Enter'); await settled();
+        assert(localStorage.getItem('agentgraph.chime.v1') === 'on', 'the palette did not switch it on');
+      }, pkOptions({ onChime: hook }));
+      // It is kept: a new view with the setting stored starts On, one without starts Off; a stored word that is not "on" is Off.
+      const mounted = async (value, run) => {
+        localStorage.clear(); if (value !== undefined) localStorage.setItem('agentgraph.chime.v1', value);
+        const root = host(), app = AgentGraph.mount(root, { fetchSnapshot: async () => pkFixture(), intervalMs: 60000, motion: 'none', onChime: hook });
+        try { await app.refresh(); root.querySelector('.ag-run-button').click(); await settled(); await run(root); } finally { app.destroy(); root.remove(); }
+      };
+      await mounted('on', async root => assert(root.querySelector('[data-chime-pick="on"]').getAttribute('aria-pressed') === 'true', 'a stored On is not kept'));
+      await mounted(undefined, async root => assert(root.querySelector('[data-chime-pick="off"]').getAttribute('aria-pressed') === 'true', 'no setting is not Off'));
+      for (const odd of ['true', '1', 'ON', '']) await mounted(odd, async root => assert(root.querySelector('[data-chime-pick="off"]').getAttribute('aria-pressed') === 'true', 'the stored word "' + odd + '" turned it on'));
+      localStorage.clear();
+      // The sound itself: two soft notes, about 440 and 554 Hz, a gain of .06, about 180 ms; a context that throws or is missing is silent.
+      const real = { Audio: window.AudioContext, webkit: window.webkitAudioContext }, made = [];
+      class FakeAudio {
+        constructor() { this.state = 'running'; this.currentTime = 1; this.destination = {}; this.log = { osc: [], gain: [] }; made.push(this); }
+        createOscillator() { const item = { type: '', frequency: { value: 0 }, started: null, stopped: null, connect() {}, start(at) { this.started = at; }, stop(at) { this.stopped = at; } }; this.log.osc.push(item); return item; }
+        createGain() { const peaks = [], item = { gain: { setValueAtTime() {}, linearRampToValueAtTime(value) { peaks.push(value); }, exponentialRampToValueAtTime() {} }, peaks, connect() {} }; this.log.gain.push(item); return item; }
+        resume() { return Promise.resolve(); } close() { return Promise.resolve(); }
+      }
+      try {
+        window.AudioContext = FakeAudio; window.webkitAudioContext = undefined;
+        const loud = pkFixture(); node(loud, 'n4').stalled = false;
+        await using(loud, async (root, app) => {
+          await trouble(loud, app, () => { node(loud, 'n4').stalled = true; });
+          assert(made.length === 0, 'an audio context was made while the chime was off');
+          root.querySelector('.ag-run-button').click(); await settled(); root.querySelector('[data-chime-pick="on"]').click(); await settled();
+          assert(made.length === 0, 'turning it on made a sound or a context');
+          await trouble(loud, app, () => { node(loud, 'n4').stalled = false; }); await trouble(loud, app, () => { node(loud, 'n4').stalled = true; });
+          const log = made[0]?.log; assert(made.length === 1 && log.osc.length === 2 && log.gain.length === 2, 'the chime is not two notes: ' + made.length);
+          assert(Math.abs(log.osc[0].frequency.value - 440) < .5 && Math.abs(log.osc[1].frequency.value - 554.37) < .5 && ['sine', 'triangle'].includes(log.osc[0].type) && ['sine', 'triangle'].includes(log.osc[1].type), 'the notes are wrong: ' + log.osc.map(item => item.type + item.frequency.value));
+          assert(log.gain.every(item => item.peaks.length === 1 && Math.abs(item.peaks[0] - .06) < 1e-9), 'the gain is not .06');
+          const length = log.osc[1].stopped - log.osc[0].started; assert(length > .15 && length < .25, 'the chime is not about 180 ms: ' + length);
+        }, pkOptions());
+        // Blocked (the constructor throws) and missing: no error, the pill still shows.
+        window.AudioContext = function () { throw new Error('blocked'); };
+        const quiet = pkFixture(); node(quiet, 'n4').stalled = false;
+        await using(quiet, async (root, app) => {
+          root.querySelector('.ag-run-button').click(); await settled(); root.querySelector('[data-chime-pick="on"]').click(); await settled();
+          await trouble(quiet, app, () => { node(quiet, 'n4').stalled = true; });
+          assert(root.querySelector('.ag-toast[data-toast="stalled"]') && !root.querySelector('.ag-notice:not([hidden])'), 'a blocked audio context broke the pill');
+        }, pkOptions());
+        window.AudioContext = undefined; window.webkitAudioContext = undefined;
+        const none = pkFixture(); node(none, 'n4').stalled = false;
+        await using(none, async (root, app) => {
+          root.querySelector('.ag-run-button').click(); await settled(); root.querySelector('[data-chime-pick="on"]').click(); await settled();
+          await trouble(none, app, () => { node(none, 'n4').stalled = true; });
+          assert(root.querySelector('.ag-toast[data-toast="stalled"]'), 'a missing audio context broke the pill');
+        }, pkOptions());
+      } finally { window.AudioContext = real.Audio; window.webkitAudioContext = real.webkit; localStorage.clear(); }
+      // Layout: the row stays on the pane at 300, 360, 440 and 1400 px.
+      for (const width of [300, 360, 440, 1400]) await using(pkFixture(), async root => {
+        await resizeTo(root, width, 700); await settled(); root.querySelector('.ag-run-button').click(); await settled();
+        const row = root.querySelector('[data-run-section="chime"]'), scroll = root.querySelector('.ag-detail-scroll');
+        v4Within(row, scroll, width + ' chime row'); row.querySelectorAll('button').forEach(button => v4Within(button, scroll, width + ' chime button'));
+        assert(scroll.scrollWidth <= scroll.clientWidth + 1 && root.scrollWidth <= root.getBoundingClientRect().width + 1, width + ': the Run details scroll sideways');
+      }, pkOptions());
+    });
+    // ==== end Desktop UI Pack v4 checks ====
 
     document.getElementById('results').textContent = results.join('\n') + '\nRESULT: ' + (results.every(r => r.startsWith('PASS ')) ? 'PASS' : 'FAIL') + ' (' + results.filter(r => r.startsWith('PASS ')).length + '/' + results.length + ')';
   })().catch(error => { document.getElementById('results').textContent = 'RESULT: FAIL ' + error.stack; });
