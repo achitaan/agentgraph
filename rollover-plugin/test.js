@@ -17,6 +17,13 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "rollover-test-"));
 }
 let n = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const stepData = (context, finish = "tool-calls") => ({ finish, tokens: { input: 5, output: 10, cache: { read: context - 15, write: 10 } } });
+// one global event delivered to several plugin instances at once (OpenCode gives every loaded instance every session's events), then all are waited for
+const broadcast = async (hs, type, data, sid = hs[0].sid) => {
+  for (const h of hs) h.emit(type, data, { sid, wait: 0 });
+  for (let i = 0; i < 2; i += 1) { await new Promise((r) => setImmediate(r)); await Promise.all(hs.map((h) => h.dispose.idle())); }
+};
+const registryOf = () => globalThis[Symbol.for("agentgraph.rollover.active")];
 
 // The plugin runs the `agentgraph` command two ways. On Unix it runs bin/agentgraph itself (a /bin/sh script), and the
 // fake here is a small sh script. On native Windows there is no such script: it runs `python -P -m agentgraph.cli ...`
@@ -86,7 +93,9 @@ run(BUILD or "echo SUMMARY")
 
 // A plugin copy with its own settings file, a fake `agentgraph` command and a fake OpenCode context.
 // `from` reuses the folders of an earlier harness (a restart of OpenCode).
-async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null } = {}) {
+// `location`: ctx.location of this instance (null: none, as before OpenCode gave one; "main": the main session's folder; a path; or {directory, workspaceID}).
+// `delays`: ms the fake synthetic / compact calls take before they return.
+async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null, location = null, delays = {} } = {}) {
   const dir = from ? from.dir : path.join(root, `case${n++}`);
   const home = path.join(dir, "home");
   process.env.AGENTGRAPH_ROLLOVER_HOME = home;
@@ -111,22 +120,24 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
   const calls = { synthetic: [], compact: [], get: [] }; const hooks = {};
   const infos = new Map(); const failures = new Set();
   const sessions = [];
-  const add = (sid, { parent = "ses_parent", agent = "impl-openai", folder = null } = {}) => {
+  const add = (sid, { parent = "ses_parent", agent = "impl-openai", folder = null, workspace = null } = {}) => {
     const work = folder || path.join(dir, "work-" + sid);
-    infos.set(sid, { id: sid, agent, parentID: parent || undefined, location: { directory: work } });
+    infos.set(sid, { id: sid, agent, parentID: parent || undefined, location: { directory: work, ...(workspace ? { workspaceID: workspace } : {}) } });
     sessions.push(sid);
     return { sid, work };
   };
   const main = from ? add(from.main.sid, { folder: from.main.work }) : add("ses_test" + n);
+  const loc = location === null ? null : location === "main" ? { directory: main.work } : typeof location === "string" ? { directory: location } : location;
+  if (loc) fs.mkdirSync(loc.directory, { recursive: true });   // OpenCode's location is a folder that exists
   const fakeCtx = {
-    location: { directory: path.join(dir, "work-main") },
+    ...(loc ? { location: loc } : {}),
     event: { subscribe: ({ signal }) => ({ [Symbol.asyncIterator]() { return { next: () => new Promise((resolve) => {
       const step = () => { if (queue.length) return resolve({ value: queue.shift(), done: false }); if (signal.aborted) return resolve({ done: true }); wake = step; };
       step(); }) }; } }) },
     session: {
       get: async ({ sessionID }) => { calls.get.push(sessionID); if (getDelay[sessionID]) await sleep(getDelay[sessionID]); if (getFail) throw new Error("lookup failed"); return infos.get(sessionID) || null; },
-      synthetic: async (a) => { calls.synthetic.push(a); if (failures.has("synthetic")) throw new Error("boom"); },
-      compact: async (a) => { calls.compact.push(a); if (failures.has("compact")) throw new Error("boom"); },
+      synthetic: async (a) => { calls.synthetic.push(a); if (delays.synthetic) await sleep(delays.synthetic); if (failures.has("synthetic")) throw new Error("boom"); },
+      compact: async (a) => { calls.compact.push(a); if (delays.compact) await sleep(delays.compact); if (failures.has("compact")) throw new Error("boom"); },
       hook: async (name, fn) => { hooks[name] = fn; },
     },
   };
@@ -139,7 +150,7 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
     queue.push({ type, data: { sessionID: sid, ...data } }); if (wake) { const w = wake; wake = null; w(); }
     if (wait === null) { await new Promise((r) => setImmediate(r)); await dispose.idle(); } else if (wait) await sleep(wait);
   };
-  h.step = (context, finish = "tool-calls", sid = main.sid) => h.emit("session.step.ended", { finish, tokens: { input: 5, output: 10, cache: { read: context - 15, write: 10 } } }, { sid });
+  h.step = (context, finish = "tool-calls", sid = main.sid) => h.emit("session.step.ended", stepData(context, finish), { sid });
   h.notesPath = (sid = main.sid) => path.join(infos.get(sid).location.directory, ".opencode", "handoff", `${sid}.md`);
   // size 5: "notes" (a lane's); bigger: text of that many characters that names the topics of the chat floor; `body` overrides the text
   const topical = (size) => "Objective: x. Requirements and limits: y. Decisions: z. Work state: done. Next steps: a. Files: b. ".repeat(Math.ceil(size / 100)).slice(0, size);
@@ -529,7 +540,7 @@ const cases = {
     const h = await harness({}); await h.step(114999); assert.equal(h.calls.synthetic.length, 0); await h.step(115000); assert.equal(h.calls.synthetic.length, 1); h.stop();
     const f = await harness({}); await f.step(116000); await f.step(159999); assert.ok(!f.has("fell_back")); await f.step(160000); assert.ok(f.has("fell_back", /hard_at/)); f.stop();
     const s = JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8"));
-    assert.ok(!("roll_at" in s)); assert.equal(s.ask_at, 550000); assert.equal(s.hard_at, 600000); assert.equal(s.notes_gap, 10000); assert.equal(s.hook_growth, 15000);
+    assert.ok(!("roll_at" in s)); assert.equal(s.ask_at, 150000); assert.equal(s.hard_at, 600000); assert.equal(s.notes_gap, 10000); assert.equal(s.hook_growth, 15000);
   },
   async "N2: crossing hard_at without coverage and then catching up"() {
     const h = await harness({}); await h.step(116000);
@@ -1071,6 +1082,147 @@ const cases = {
     fs.writeFileSync(f, JSON.stringify({ ...v, notesCtx: 100000, notesMtime: v.lastRollover - 5000, steps: 3 }));   // as if reset forgot the notes
     const again = await harness({}, { from: h }); await again.step(125000);
     assert.equal(again.calls.compact.length, 0); assert.ok(again.calls.synthetic.length >= 1, "asked for new notes instead"); again.stop();
+  },
+
+  // ---- one OpenCode process, several open locations: every instance gets every session's events (the double ask and double compaction seen live) ----
+  async "locations: of the instances that all get a session's events, only the session's own location asks, compacts, answers the hook and writes state"() {
+    const own = await harness({}, { location: "main" });
+    const other1 = await harness({}, { from: own, location: path.join(own.dir, "elsewhere-1") });
+    const other2 = await harness({}, { from: own, location: path.join(own.dir, "elsewhere-2") });
+    const otherWs = await harness({}, { from: own, location: { directory: own.work, workspaceID: "wrk_other" } });   // the same folder, another workspace
+    const all = [own, other1, other2, otherWs];
+    for (const h of all) h.add(own.sid, { folder: own.work, workspace: "wrk_main" });
+    await broadcast(all, "session.step.ended", stepData(116000));
+    assert.deepEqual(all.map((h) => h.calls.synthetic.length), [1, 0, 0, 0], "one ask, from the session's own location");
+    own.notes();
+    await broadcast(all, "session.step.ended", stepData(117000));
+    assert.deepEqual(all.map((h) => h.calls.compact.length), [1, 0, 0, 0], "one compaction request");
+    const answers = [];
+    for (const h of all) answers.push((await h.hook()).result);
+    assert.deepEqual(answers.map((r) => r && r.summary.trim()), ["SUMMARY", undefined, undefined, undefined], "only the own instance answers the hook");
+    await broadcast(all, "session.compaction.ended", { reason: "manual" });
+    const rows = own.logRows();
+    assert.equal(rows.filter((r) => r.event === "state_reloaded").length, 0, "no other instance wrote the session's state");
+    assert.equal(rows.filter((r) => r.event === "asked").length, 1); assert.equal(rows.filter((r) => r.event === "rolled").length, 1);
+    assert.ok(!rows.some((r) => r.event === "own_compaction" || r.event === "compaction_failed"), JSON.stringify(rows.map((r) => r.event)));
+    assert.deepEqual(fs.readdirSync(path.join(own.home, "state")), [`${own.sid}.json`]);
+    assert.equal(own.state().rollingAt, 0); assert.ok(own.state().lastRollover > 0);
+    for (const h of all) h.stop();
+  },
+  async "locations: the location folder is compared in one form (trailing separator; on Windows any case)"() {
+    const dir = path.join(root, "loc" + n++), work = path.join(dir, "w");
+    const h = await harness({}, { from: { dir, main: { sid: "ses_loc", work } }, location: work + path.sep });
+    await h.step(116000); assert.equal(h.calls.synthetic.length, 1, "a trailing separator is the same folder"); h.stop();
+    if (process.platform === "win32") {       // native Windows, or ROLLOVER_TEST_PYTHON_FAKES=1
+      const d2 = path.join(root, "loc" + n++), w2 = path.join(d2, "w");
+      const g = await harness({}, { from: { dir: d2, main: { sid: "ses_loc2", work: w2 } }, location: path.join(d2, "W") });
+      await g.step(116000); assert.equal(g.calls.synthetic.length, 1, "another case is the same folder on Windows"); g.stop();
+    }
+  },
+  async "locations: a second setup for the same location without dispose replaces the first: one ask, one compaction, one hook answer"() {
+    const first = await harness({}, { location: "main" });
+    const second = await harness({}, { from: first, location: "main" });   // a plugin reload: the first instance was never disposed
+    const both = [first, second];
+    await broadcast(both, "session.step.ended", stepData(116000));
+    assert.deepEqual(both.map((h) => h.calls.synthetic.length), [0, 1], "one ask, from the new instance");
+    second.notes();
+    await broadcast(both, "session.step.ended", stepData(117000));
+    assert.deepEqual(both.map((h) => h.calls.compact.length), [0, 1], "one compaction request");
+    assert.equal((await first.hook()).result, undefined, "the replaced instance's hook answers nothing");
+    assert.equal((await second.hook()).result.summary.trim(), "SUMMARY");
+    assert.ok(second.has("instance_replaced")); assert.ok(!second.has("state_reloaded"));
+    first.stop(); assert.ok([...registryOf().values()].includes(second.dispose), "the replaced instance's dispose leaves the new one registered");
+    second.stop(); assert.ok(![...registryOf().values()].includes(second.dispose), "dispose removes it");
+  },
+  async "dispose: an event already queued when the instance stops asks nothing and requests nothing (a slow session lookup in flight)"() {
+    const h = await harness({}, { getDelay: { ses_slowD: 300 } }); const d = h.add("ses_slowD");
+    h.emit("session.step.ended", stepData(130000), { sid: d.sid, wait: 0 });   // over ask_at: would ask
+    await sleep(30); h.stop(); await sleep(400); await h.dispose.idle();
+    assert.equal(h.calls.get.filter((x) => x === d.sid).length, 1, "the lookup was in flight");
+    assert.equal(h.calls.synthetic.length, 0); assert.ok(!h.has("asked")); assert.equal(h.state(d.sid), null, "no state written either");
+    // the same for a compaction: saved notes that cover the context, then a stopped instance with the lookup in flight
+    const a = await harness({}); await a.step(100000); a.notes(); await a.step(106000); a.stop();
+    const b = await harness({}, { from: a, getDelay: { [a.sid]: 300 } });
+    b.emit("session.step.ended", stepData(116000), { wait: 0 });                // covered at ask_at: would compact
+    await sleep(30); b.stop(); await sleep(400); await b.dispose.idle();
+    assert.equal(b.calls.compact.length, 0); assert.ok(!b.has("roll_requested")); assert.equal(b.state().rollingAt || 0, 0);
+  },
+  async "dispose: a hook call in flight when the instance stops (or is replaced) supplies no summary"() {
+    const h = await harness({}, { build: "sleep 0.5; echo SUMMARY" }); await h.step(116000); h.notes(); await h.step(117000);
+    assert.equal(h.calls.compact.length, 1);
+    const event = { sessionID: h.sid, agent: "impl-openai" }; const p = h.hooks.compaction(event);
+    await sleep(100); h.stop(); await p;
+    assert.equal(event.result, undefined); assert.ok(!h.has("summary_supplied"));
+    const first = await harness({}, { build: "sleep 0.5; echo SUMMARY", location: "main" });
+    await first.step(116000); first.notes(); await first.step(117000); assert.equal(first.calls.compact.length, 1);
+    const ev2 = { sessionID: first.sid, agent: "impl-openai" }; const p2 = first.hooks.compaction(ev2);
+    await sleep(100); const second = await harness({}, { from: first, build: "sleep 0.5; echo SUMMARY", location: "main" }); await p2;   // a reload replaces the first meanwhile
+    assert.equal(ev2.result, undefined, "the replaced instance does not answer"); assert.ok(second.has("instance_replaced")); second.stop();
+  },
+  async "locations: session.deleted removes the state file only in the session's own location"() {
+    const own = await harness({}, { location: "main" });
+    const other = await harness({}, { from: own, location: path.join(own.dir, "elsewhere") });
+    await broadcast([own, other], "session.step.ended", stepData(120000));     // both have looked the session up; only one owns it
+    const file = path.join(own.home, "state", `${own.sid}.json`); assert.ok(fs.existsSync(file));
+    await other.emit("session.deleted", {}, { sid: own.sid });
+    assert.ok(fs.existsSync(file), "another location's instance leaves the state file alone");
+    await own.emit("session.deleted", {}, { sid: own.sid });
+    assert.ok(!fs.existsSync(file), "the own location removes it"); own.stop(); other.stop();
+  },
+  async "processes: a pending ask and a pending compaction request are written before they are sent; the other process neither asks nor compacts again"() {
+    const a = await harness({}, { delays: { synthetic: 300 } });
+    const b = await harness({}, { from: a });            // another process on the same state folder (no location: no instance is replaced)
+    a.emit("session.step.ended", stepData(116000), { wait: 0 });
+    for (let i = 0; i < 400 && !a.calls.synthetic.length; i += 1) await sleep(5);
+    assert.equal(a.calls.synthetic.length, 1); assert.ok(a.state() && a.state().asked, "the ask is saved while it is still being sent");
+    await b.step(116000);
+    assert.equal(b.calls.synthetic.length, 0, "B sees A's ask and does not ask again");
+    await a.dispose.idle();
+    a.notes(); await a.step(117000); assert.equal(a.calls.compact.length, 1); assert.ok(a.state().rollingAt > 0, "the request is saved");
+    await b.step(117000);
+    assert.equal(b.calls.compact.length, 0, "B sees A's pending request and does not compact again"); assert.equal(b.calls.synthetic.length, 0);
+    assert.equal((await a.hook()).result.summary.trim(), "SUMMARY", "A's own request survives the reload of B's write");
+    await a.emit("session.compaction.ended", { reason: "manual" }); assert.equal(a.state().rollingAt, 0, "cleared when the compaction ends");
+    a.stop(); b.stop();
+    // another process's request blocks only for compaction_patience_ms
+    const p = await harness({ compaction_patience_ms: 200 }); const q = await harness({ compaction_patience_ms: 200 }, { from: p });
+    await p.step(100000); p.notes(); await p.step(116000); assert.equal(p.calls.compact.length, 1);
+    await q.step(116500); assert.equal(q.calls.compact.length, 0, "pending in the other process");
+    await sleep(300); await q.step(117000); assert.equal(q.calls.compact.length, 1, "past compaction_patience_ms it no longer blocks");
+    p.stop(); q.stop();
+  },
+  async "compaction.unavailable right after a rollover is skipped (no failure, no waiting); anywhere else it still backs off"() {
+    const h = await harness({}); await h.roll();
+    await h.emit("session.compaction.failed", { error: { type: "compaction.unavailable" } });
+    assert.ok(h.has("compaction_skipped", /right after rollover \(nothing to compact yet\)/)); assert.ok(!h.has("compaction_failed"));
+    const st = h.state(); assert.equal(st.failures, 0); assert.equal(st.waitSteps, 0); assert.equal(st.givenUp, false); assert.equal(st.rollingAt, 0);
+    await h.step(116000); assert.equal(h.calls.synthetic.length, 2, "the next cycle is not held back"); h.stop();
+    const g = await harness({}); await g.step(50000);                        // no rollover yet
+    await g.emit("session.compaction.failed", { error: { type: "compaction.unavailable" } });
+    assert.equal(g.state().failures, 1); assert.equal(g.state().waitSteps, 5); assert.ok(!g.has("compaction_skipped")); g.stop();
+    const a = await harness({}); await a.roll(); await a.step(20000);         // a step has ended since the rollover
+    await a.emit("session.compaction.failed", { error: { type: "compaction.unavailable" } });
+    assert.equal(a.state().failures, 1); assert.ok(!a.has("compaction_skipped")); a.stop();
+    const c = await harness({ compaction_patience_ms: 200 }); await c.roll(); await sleep(300);   // too long after the rollover
+    await c.emit("session.compaction.failed", { error: { type: "compaction.unavailable" } });
+    assert.equal(c.state().failures, 1); assert.ok(!c.has("compaction_skipped")); c.stop();
+  },
+  async "ask_at 150,000 with hard_at 600,000 and chat_ask_at 550,000: lanes roll at 150k, a listed root chat at 550k, an unlisted one never; rollover.json ships 150,000 and 600,000"() {
+    const s = JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8"));
+    assert.equal(s.ask_at, 150000); assert.equal(s.hard_at, 600000); assert.ok(s.boundary_min < s.ask_at);
+    const h = await harness({ ask_at: 150000, hard_at: 600000, chat_agents: ["orchestrator"], chat_ask_at: 550000 });
+    const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }), chat = (x) => x.sessionID === c.sid;
+    await h.step(149999); assert.equal(h.calls.synthetic.length, 0);
+    await h.step(150000); assert.equal(h.calls.synthetic.length, 1, "the lane is asked at 150k");
+    h.notes(); await h.step(151000); assert.equal(h.calls.compact.length, 1, "and rolled at 150k");
+    await h.step(150000, "tool-calls", c.sid); await h.step(549999, "tool-calls", c.sid);
+    assert.equal(h.calls.synthetic.filter(chat).length, 0, "the chat is not asked below 550k");
+    await h.step(550000, "tool-calls", c.sid); assert.equal(h.calls.synthetic.filter(chat).length, 1, "the chat is asked at 550k");
+    h.notes(c.sid, 0, 400); await h.step(551000, "tool-calls", c.sid);
+    assert.equal(h.calls.compact.filter(chat).length, 1, "and rolled at 550k"); h.stop();
+    const r = await harness({ ask_at: 150000, hard_at: 600000, chat_ask_at: 550000 }); const o = r.add("ses_root", { parent: null, agent: "orchestrator" });
+    await r.step(560000, "tool-calls", o.sid); await r.step(610000, "tool-calls", o.sid);
+    assert.equal(r.calls.synthetic.length, 0); assert.equal(r.calls.compact.length, 0); assert.equal(r.state(o.sid), null, "chat_agents empty: a root chat is never touched"); r.stop();
   },
 };
 

@@ -11,7 +11,9 @@
 // Files: the lane's notes in <session folder>/.opencode/handoff/<session>.md (with a .gitignore of `*`); everything else (state,
 // decision log) in one folder outside any project: <data home>/agentgraph/rollover/. Nothing is written for a session this plugin
 // does not act on. Several OpenCode processes (desktop server, CLI runs) can work on one session: before every decision the
-// state file is compared with what this process last wrote or read, and reloaded when another process changed it. No message text is ever logged. Nothing here throws into OpenCode. Settings: rollover.json beside this file.
+// state file is compared with what this process last wrote or read, and reloaded when another process changed it; a pending ask and a pending
+// compaction request are written before they are sent. One OpenCode process loads the plugin once per open location (ctx.location) and gives every
+// instance the events of all sessions: an instance acts only on its own location's sessions, and a second setup for the same location replaces the first. No message text is ever logged. Nothing here throws into OpenCode. Settings: rollover.json beside this file.
 // See docs/ROLLOVER.md.
 "use strict";
 const fs = require("node:fs");
@@ -77,6 +79,16 @@ const validId = (v) => typeof v === "string" && SESSION_ID.test(v);
 // a line of the notes that says the lane has just finished a subtask (the same two forms agentgraph/handoff.py strips from the summary; a test compares them)
 const BOUNDARY_LINE = /^[ \t]*(?:<!--\s*rollover:boundary\s*-->|boundary:[ \t]*subtask complete\.?)[ \t]*\r?$/im;
 const orderOk = (c) => c.ask_at < c.hard_at;
+// a folder in one form for comparing: real path when it exists (else resolved), no trailing separator (except a root), lower case on Windows
+function normDir(d) {
+  let p;
+  try { p = fs.realpathSync(d); } catch { p = path.resolve(d); }
+  if (p.length > path.parse(p).root.length) p = p.replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+// the live instance of each (state folder, location) in this process: a second setup for the same one (a plugin reload that did not
+// dispose the first) replaces it, so one session's events are never handled twice by one process
+const ACTIVE = Symbol.for("agentgraph.rollover.active");
 
 // a notes folder must be a folder UNDER .opencode/ of the session's folder (it gets a .gitignore of `*`, so ".", "src" or ".opencode" itself would hide real work from git);
 // returns it normalized, or null
@@ -168,6 +180,11 @@ module.exports = {
   id: "agentgraph-rollover",
   async setup(ctx) {
     const here = __dirname;
+    // OpenCode loads the plugin once per open location (folder, workspace) in one server process, and each instance gets the events of
+    // every session: an instance acts only on the sessions of its own location (none given, e.g. an older OpenCode: every session)
+    const loc = isObj(ctx && ctx.location) ? ctx.location : {};
+    const ctxDir = typeof loc.directory === "string" && loc.directory ? normDir(loc.directory) : "";
+    const ctxWorkspace = typeof loc.workspaceID === "string" ? loc.workspaceID : "";
     const settingsFile = path.join(here, "rollover.json");
     let cache = { mtime: -2, cfg: resolveSettings({}).cfg };
     const settings = () => {
@@ -188,7 +205,8 @@ module.exports = {
       } catch { /* an unreadable settings file leaves the last settings in force */ }
       return cache.cfg;
     };
-    const active = () => settings().enabled !== false && String(process.env.AGENTGRAPH_ROLLOVER || "").toLowerCase() !== "off";
+    let disposed = false;   // set by dispose (or when a newer instance for the same location replaces this one): no more events, no hook answers
+    const active = () => !disposed && settings().enabled !== false && String(process.env.AGENTGRAPH_ROLLOVER || "").toLowerCase() !== "off";
     // a root chat of an agent in chat_agents (the agent is matched by name, case-insensitively)
     const isChat = (s) => !!s.info && !s.info.parentID && typeof s.agent === "string" && settings().chat_agents.some((a) => a.toLowerCase() === s.agent.toLowerCase());
     const limits = (s) => {
@@ -226,6 +244,7 @@ module.exports = {
         s.firstAskAt = num(v.firstAskAt); s.askCount = num(v.askCount);
         s.rolledMark = typeof v.rolledMark === "string" ? v.rolledMark.slice(0, 64) : null;
         s.failures = num(v.failures); s.waitSteps = num(v.waitSteps); s.givenUp = v.givenUp === true;
+        s.rollingAt = num(v.rollingAt);
       } catch { /* none yet */ }
     };
     const saveState = (s) => {
@@ -234,7 +253,8 @@ module.exports = {
       try {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(tmp, JSON.stringify({ lastEnd: s.lastEnd, lastCtx: s.lastCtx, lastRollover: s.lastRollover, steps: s.steps, notesMtime: s.notesMtime,
-          notesCtx: s.notesCtx, asked: s.asked, firstAskAt: s.firstAskAt, askCount: s.askCount, failures: s.failures, waitSteps: s.waitSteps, givenUp: s.givenUp, rolledMark: s.rolledMark }));
+          notesCtx: s.notesCtx, asked: s.asked, firstAskAt: s.firstAskAt, askCount: s.askCount, failures: s.failures, waitSteps: s.waitSteps, givenUp: s.givenUp, rolledMark: s.rolledMark,
+          rollingAt: s.rollingAt }));
         fs.renameSync(tmp, file);     // a reader never sees half a file
         s.stamp = stamp(s.sid);
       } catch { try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ } }
@@ -246,7 +266,9 @@ module.exports = {
       const now = stamp(s.sid);
       if (!now || now === s.stamp) return;
       loadSaved(s);
-      s.rolling = null; s.supplied = null; s.ownRoll = null; s.lastSummary = null; s.queued = null; s.fellBack = false; s.skipped.clear();
+      // a request of this process stays pending unless the other process has rolled the session over since, or has no request pending
+      if (s.rolling && (s.lastRollover > s.rolling.at || !s.rollingAt)) s.rolling = null;
+      s.supplied = null; s.ownRoll = null; s.lastSummary = null; s.queued = null; s.fellBack = false; s.skipped.clear();
       log(s, "state_reloaded", { reason: "another process changed this session's state" });
     };
 
@@ -255,7 +277,7 @@ module.exports = {
       let s = sessions.get(sid);
       if (!s) {
         s = { sid, info: null, infoFailAt: 0, scoped: false, agent: null, model: null, family: "other", lastCtx: 0, lastEnd: 0, touched: Date.now(), steps: 0,
-          asked: null, firstAskAt: 0, askCount: 0, rolling: null, supplied: null, ownRoll: null, lastStart: 0, lastSummary: null, noTask: false, stamp: "", fellBack: false, lastRollover: 0, notesMtime: 0, notesCtx: null,
+          asked: null, firstAskAt: 0, askCount: 0, rolling: null, rollingAt: 0, supplied: null, ownRoll: null, lastStart: 0, lastSummary: null, noTask: false, stamp: "", fellBack: false, lastRollover: 0, notesMtime: 0, notesCtx: null,
           failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, mark: null, substantive: false }, rolledMark: null };
         sessions.set(sid, s);
       }
@@ -270,9 +292,18 @@ module.exports = {
     const notesFile = (s) => path.join(notesFolder(s), `${s.sid}.md`);
     // the agents that run child sessions of their own, read once per process by `agentgraph handoff leads` (never at an event)
     let leadNames = new Set(), leadsRead = Promise.resolve();   // filled in below, once the command can be found
+    // the session belongs to this instance's location (always, when OpenCode gave none)
+    const locationOk = (s) => {
+      if (!ctxDir) return true;
+      const d = dirOf(s);
+      if (!d || normDir(d) !== ctxDir) return false;
+      const ws = s.info.location.workspaceID;
+      return !(ctxWorkspace && typeof ws === "string" && ws && ws !== ctxWorkspace);
+    };
     // the scope rules on what is known now (no lookup): also called by the hook, so a settings edit that moves a session out of scope stops the summary too
     const scopeOk = (s) => {
       if (!s.info) return false;
+      if (!locationOk(s)) return false;     // another location's instance acts on it; this one writes and asks nothing
       const cfg = settings();
       if (isChat(s)) return !!dirOf(s);      // a listed agent's root chat is in scope whatever workers_only, skip_agents, only_agents and the leads say
       if (cfg.workers_only !== false && !s.info.parentID) return false;
@@ -286,10 +317,12 @@ module.exports = {
     };
     const inScope = async (s) => {
       await leadsRead;
+      if (disposed) return false;     // stopped while this event waited: an event queued before dispose acts on nothing
       if (!s.info) {
         if (s.infoFailAt && Date.now() - s.infoFailAt < LOOKUP_RETRY) return false;
         let info = null;
         try { info = await ctx.session.get({ sessionID: s.sid }); } catch (e) { s.infoFailAt = Date.now(); log(s, "error", { reason: "session lookup: " + shortError(e) }); return false; }
+        if (disposed) return false;
         if (!isObj(info)) { s.infoFailAt = Date.now(); return false; }
         s.info = info;
         if (!s.agent && typeof info.agent === "string") s.agent = info.agent;
@@ -422,12 +455,17 @@ module.exports = {
       saveState(s);
     };
 
+    // a compaction requested (by this or another process sharing the state folder) that has not ended and is within its patience: no second request
+    const rollingFresh = (s) => s.rollingAt > 0 && Date.now() - s.rollingAt <= num(settings().compaction_patience_ms);
     const requestCompaction = (s, reason, marker = null) => {
-      s.rolling = { at: Date.now(), reason, ctx: s.lastCtx, hookUsed: false, marker };
+      if (disposed) return;
+      const now = Date.now();
+      s.rolling = { at: now, reason, ctx: s.lastCtx, hookUsed: false, marker };
+      s.rollingAt = now; saveState(s);     // written before the request, so another process sees it is pending
       let p;
       try { p = ctx.session.compact({ sessionID: s.sid }); } catch (e) { p = Promise.reject(e); }
       // `compact` returns when the compaction is queued, not when it ends (a probe measured 2 ms); never hold the session's queue on it
-      Promise.resolve(p).then(() => log(s, "roll_requested", { reason }), (e) => { s.rolling = null; noteFailure(s, "compact: " + shortError(e)); });
+      Promise.resolve(p).then(() => log(s, "roll_requested", { reason }), (e) => { s.rolling = null; s.rollingAt = 0; noteFailure(s, "compact: " + shortError(e)); });
     };
 
     // Whether the notes are fresh enough for a compaction the plugin did not request (OpenCode's own automatic one): null when they are,
@@ -499,6 +537,7 @@ module.exports = {
           if (grew > num(lim.hook_growth)) { log(s, "fell_back", { reason: `the context grew ${grew} tokens since the request (limit ${lim.hook_growth}); a normal model summary is made` }); return; }
         }
         const got = await build(s, roll.newer);
+        if (disposed) return;     // stopped (or replaced by a newer instance) while the build ran: this instance answers nothing
         if (got.text) {
           event.result = { summary: got.text }; roll.hookUsed = true; s.supplied = roll;
           s.lastSummary = { text: got.text, at: Date.now() };
@@ -524,6 +563,7 @@ module.exports = {
     };
 
     const maybeAsk = async (s, lim, turnContinues) => {
+      if (disposed) return;
       const ctxNow = s.lastCtx;
       const thin = thinNotes(s);          // a chat whose notes are under the floor is asked again at once (the ask limits below still hold)
       const due = !s.asked || thin || (s.steps - s.asked.step >= num(lim.reask_steps) && ctxNow - s.asked.ctx >= num(lim.reask_growth));
@@ -532,10 +572,11 @@ module.exports = {
       if (!turnContinues) { skipOnce(s, "turn ended; will ask on a later step"); return; }
       s.askCount += 1;
       s.asked = { at: Date.now(), ctx: ctxNow, step: s.steps };
+      if (!s.firstAskAt) s.firstAskAt = s.asked.at;
+      saveState(s);     // written before the ask is sent, so another process that handles this step meanwhile does not ask again
       try {
         ensureFolder(s);
         await ctx.session.synthetic({ sessionID: s.sid, text: isChat(s) ? chatAskText(notesFile(s), thin) : askText(notesFile(s)), description: "rollover: write handoff notes", metadata: { source: SOURCE }, delivery: "steer" });
-        if (!s.firstAskAt) s.firstAskAt = s.asked.at;
         log(s, "asked", { notes: path.basename(notesFile(s)), reason: notWhy(s, lim), count: s.askCount });
       } catch (e) { log(s, "error", { reason: "ask: " + shortError(e) }); }
     };
@@ -557,9 +598,10 @@ module.exports = {
       // the notes cover everything up to this step only if they were written after the previous step ended (never merely because they exist)
       const m = readNotes(s);
       if (m && m !== s.notesMtime) { s.notesMtime = m; if (prevEnd > 0 && m > prevEnd) s.notesCtx = s.lastCtx; }
-      if (s.rolling && Date.now() - s.rolling.at > num(settings().compaction_patience_ms)) { s.rolling = null; noteFailure(s, "the requested compaction did not end in time"); }
+      if (s.rolling && Date.now() - s.rolling.at > num(settings().compaction_patience_ms)) { s.rolling = null; s.rollingAt = 0; noteFailure(s, "the requested compaction did not end in time"); }
+      else if (!s.rolling && s.rollingAt && !rollingFresh(s)) s.rollingAt = 0;   // another process's request that has run out of patience
       saveState(s);
-      if (s.rolling || s.givenUp || buildBroken || s.noTask) return;
+      if (s.rolling || rollingFresh(s) || s.givenUp || buildBroken || s.noTask) return;
       if (s.waitSteps > 0) { s.waitSteps -= 1; return; }
       const ctxNow = s.lastCtx, isCovered = covered(s, lim);
       if (isCovered && ctxNow >= num(lim.ask_at)) { requestCompaction(s, "context " + ctxNow); return; }
@@ -575,7 +617,7 @@ module.exports = {
     // context whose notes cover it is rolled over before its first model step. `session.execution.started` fires before the step.
     const onTurnStarted = async (s) => {
       if (!(await inScope(s))) return;
-      if (!s.lastEnd || s.rolling || s.givenUp || buildBroken || s.noTask || s.waitSteps > 0) return;
+      if (!s.lastEnd || s.rolling || rollingFresh(s) || s.givenUp || buildBroken || s.noTask || s.waitSteps > 0) return;
       const lim = limits(s);
       if (!num(lim.cache_seconds) || Date.now() - s.lastEnd <= num(lim.cache_seconds) * 1000 || s.lastCtx < num(lim.pause_min)) return;
       if (!covered(s, lim)) { skipOnce(s, "pause: " + notWhy(s, lim)); return; }
@@ -583,7 +625,7 @@ module.exports = {
     };
 
     const resetCycle = (s) => {
-      s.rolling = null; s.supplied = null; s.asked = null; s.firstAskAt = 0; s.askCount = 0; s.fellBack = false; s.skipped.clear();
+      s.rolling = null; s.rollingAt = 0; s.supplied = null; s.asked = null; s.firstAskAt = 0; s.askCount = 0; s.fellBack = false; s.skipped.clear();
       s.failures = 0; s.waitSteps = 0; s.givenUp = false;
       s.lastRollover = Date.now(); s.lastEnd = s.lastRollover; s.lastCtx = 0; s.notesCtx = null; s.notesMtime = readNotes(s);
     };
@@ -603,11 +645,18 @@ module.exports = {
     const onCompactionFailed = async (s, d) => {
       if (!(await inScope(s))) return;
       const kind = isObj(d.error) && typeof d.error.type === "string" ? d.error.type.slice(0, 60) : "unknown";   // never the message: it can carry prompt text
-      s.rolling = null; s.supplied = null; s.ownRoll = null; s.lastSummary = null; s.queued = null;   // nothing was replaced: the next compaction is a new one
+      if (kind === "compaction.unavailable" && s.lastCtx === 0 && s.lastRollover > 0 && Date.now() - s.lastRollover <= num(settings().compaction_patience_ms)) {
+        // a second compaction (e.g. one queued behind the rollover) found nothing to compact yet: not a failure, so no waiting and no giving up
+        s.rolling = null; s.rollingAt = 0; saveState(s);
+        log(s, "compaction_skipped", { reason: "compaction.unavailable right after rollover (nothing to compact yet)" });
+        return;
+      }
+      s.rolling = null; s.rollingAt = 0; s.supplied = null; s.ownRoll = null; s.lastSummary = null; s.queued = null;   // nothing was replaced: the next compaction is a new one
       noteFailure(s, "compaction ended in failure (" + kind + ")");
     };
 
     const handle = async (ev) => {
+      if (disposed) return;     // queued before dispose, reached after it
       const s = state(ev.data.sessionID);
       switch (ev.type) {
         case "session.step.started": return onStepStarted(s, ev.data);
@@ -616,7 +665,10 @@ module.exports = {
         case "session.compaction.ended": return onCompactionEnded(s, ev.data);
         case "session.compaction.failed": return onCompactionFailed(s, ev.data);
         case "session.compaction.started": if (s.scoped && !s.rolling) log(s, "compaction_started", { reason: ev.data.reason || "opencode" }); return;
-        case "session.deleted": sessions.delete(s.sid); try { fs.rmSync(stateFile(s.sid), { force: true }); } catch { /* best effort */ } return;
+        case "session.deleted":
+          // only the session's own location removes its state file (with no location given: every instance, as before)
+          if (!ctxDir || (s.scoped && locationOk(s))) { try { fs.rmSync(stateFile(s.sid), { force: true }); } catch { /* best effort */ } }
+          sessions.delete(s.sid); return;
         default:
       }
     };
@@ -656,10 +708,20 @@ module.exports = {
     if (timer.unref) timer.unref();
 
     const stop = new AbortController();
+    const registry = globalThis[ACTIVE] instanceof Map ? globalThis[ACTIVE] : (globalThis[ACTIVE] = new Map());
+    const key = ctxDir ? `${homeDir()}\0${ctxDir}\0${ctxWorkspace}` : null;   // no location given: no instance is replaced (e.g. two processes in one test)
+    const dispose = () => {
+      disposed = true; stop.abort(); clearInterval(timer);
+      if (key && registry.get(key) === dispose) registry.delete(key);
+    };
+    if (key) {
+      const prior = registry.get(key);
+      if (typeof prior === "function" && prior !== dispose) { prior(); log(null, "instance_replaced", { reason: "the plugin was set up again for the same location in this process; the earlier instance stops" }); }
+      registry.set(key, dispose);
+    }
     void (async () => {
-      try { for await (const ev of ctx.event.subscribe({ signal: stop.signal })) dispatch(ev); } catch { /* the subscription ended */ }
+      try { for await (const ev of ctx.event.subscribe({ signal: stop.signal })) { if (disposed) break; dispatch(ev); } } catch { /* the subscription ended */ }
     })();
-    const dispose = () => { stop.abort(); clearInterval(timer); };
     dispose.sweep = sweep;     // the hourly memory sweep, so a test can run it
     // resolves when the leads are read and every queued event has been handled (a test waits for this instead of a fixed time)
     dispose.idle = async () => { await leadsRead; while (chains.size) await Promise.all([...chains.values()]); await new Promise((r) => setImmediate(r)); };

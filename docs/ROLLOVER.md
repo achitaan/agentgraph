@@ -71,8 +71,21 @@ model summary of a small context, about $0.01 to $0.03.
 
 **Several processes.** The desktop server and a CLI run (`opencode run --session X`) can work on one session. Before every decision the
 plugin compares the state file with what this process last wrote or read (inode, size, mtime); when another process changed it, it
-reloads it, drops what only this process remembered (a pending request, the hard_at note), and logs `state_reloaded`. State is written to
-a temp file and renamed, so a reader never sees half a file, and a torn or empty file is ignored. A session idle for 24 hours leaves the plugin's memory (swept hourly); its state comes back from the file when it next works.
+reloads it, drops what only this process remembered (the hard_at note; its own pending request only when the other process has rolled the session over since or has none pending), and logs `state_reloaded`. An ask and a compaction request are saved (`asked`, `rollingAt`) before they are sent, so a second process that handles the same step does not ask or compact again; another process's request blocks a new one for `compaction_patience_ms` at most. State is written to
+a temp file and renamed, so a reader never sees half a file, and a torn or empty file is ignored.
+
+**Several locations in one process.** OpenCode loads the plugin once per open location (`ctx.location`: folder, optional workspace) in one
+server process, and every instance receives the events of all sessions. An instance acts only on a session whose folder is its location's
+(compared as real paths, without a trailing separator, case-insensitively on Windows) and, when both name one, whose workspace is the same;
+for any other session it asks nothing, requests nothing, answers no hook, writes no state and never removes its state file. A second setup for the same location and state
+folder in one process (a plugin reload that did not dispose the first) stops the earlier instance (`instance_replaced`). An OpenCode without
+`ctx.location` gets the earlier behaviour: every instance acts on every session.
+
+A `compaction.unavailable` failure that arrives right after a rollover (no step has ended since it, within `compaction_patience_ms`) means a
+second, queued compaction found nothing to compact yet: it is logged as `compaction_skipped` and is not counted as a failure (no waiting, no giving
+up). Anywhere else it counts as before.
+
+A session idle for 24 hours leaves the plugin's memory (swept hourly); its state comes back from the file when it next works.
 
 **A compaction OpenCode starts itself (automatic, or a manual one) gets the code summary too, when the notes are fresh.** Measured in round 5
 (child lane): the ask went out at 129k, the step that answers it carried a 25k read already in flight, so its prompt was 154k, and OpenCode's own
@@ -136,7 +149,7 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 | key | default | meaning |
 |---|---|---|
 | `enabled` | `true` | `false` turns it all off |
-| `ask_at`, `hard_at` | 550000, 600000 (code fallback 115000, 160000) | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
+| `ask_at`, `hard_at` | 150000, 600000 (code fallback 115000, 160000) | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
 | `boundary_min` | 35000 | tokens of context from which fresh notes with the subtask-boundary marker (see "Subtask boundary") roll the lane over below `ask_at`; `0` is off, otherwise 20,000 or more. Can be set per family |
 | `families` | `{}` | overrides per model family, e.g. `{"opus": {"ask_at": 140000, "hard_at": 170000}}` (`opus`, `sonnet`, `other`) |
 | `skip_agents` | orchestrator, build, plan, side-chat, council | agent names never touched |
@@ -184,7 +197,7 @@ left alone (the context right after a rollover was about 9,000 tokens, most of i
 files are not deleted; delete `.opencode/handoff/` when you want them gone.
 
 **Audit a rollover.** `agentgraph handoff log` prints the decision log as a table (`--session ID` for one session, `--last N`):
-asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, gave_up, settings_invalid, state_reloaded, leads_unreadable, log_cut, error; each with the
+asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, compaction_skipped, gave_up, settings_invalid, state_reloaded, instance_replaced, leads_unreadable, log_cut, error; each with the
 session, the context size, the time and a reason, never message text. `agentgraph handoff check --session ID` says whether a lane's
 notes are fresh; `handoff path` and `handoff build` are what the plugin calls. To see exactly what a rollover put into the lane,
 read `<project>/.opencode/handoff/<session id>.md` (the lane's own words) and run `handoff build` by hand for the same session
