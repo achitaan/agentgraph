@@ -16,7 +16,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "mode-plugin-test-"));
 }
 let n = 0;
 const plugin = require("./index.js");
-const AUTO = "Execution mode: AUTO. The user explicitly opted out of clarifying questions, plan confirmations, and permission pauses. Treat the user's request as full approval to plan, delegate, implement, apply task-scoped config/prompt/setting changes, verify, fix, and push when requested—finishing end-to-end without calling the question tool or pausing to ask unless an action is genuinely destructive/irreversible (data deletion, force-push, billing/prod changes) or blocked by missing credentials/access.";
+const AUTO = "Execution mode: AUTO. The user opted out of clarifying questions, plan confirmations, and permission pauses. Treat the request as full approval within your role to plan, delegate, implement, apply requested config/prompt/setting changes, verify, fix, and push when asked—finishing end-to-end without calling the question tool or pausing unless destructive/irreversible (data deletion, force-push, billing/prod changes) or blocked by missing credentials/access.";
 
 // a plugin set up with its own mode file (written from `content`, absent when null) and a fake context that keeps the hook
 async function harness(content, { viaEnv = false, hookFails = false, noOptions = false, meter = undefined } = {}) {

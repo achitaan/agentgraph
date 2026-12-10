@@ -82,7 +82,7 @@ const orderOk = (c) => c.ask_at < c.hard_at;
 // a folder in one form for comparing: real path when it exists (else resolved), no trailing separator (except a root), lower case on Windows
 function normDir(d) {
   let p;
-  try { p = fs.realpathSync(d); } catch { p = path.resolve(d); }
+  try { p = (fs.realpathSync.native || fs.realpathSync)(d); } catch { p = path.resolve(d); }
   if (p.length > path.parse(p).root.length) p = p.replace(/[\\/]+$/, "");
   return process.platform === "win32" ? p.toLowerCase() : p;
 }
@@ -297,8 +297,8 @@ module.exports = {
       if (!ctxDir) return true;
       const d = dirOf(s);
       if (!d || normDir(d) !== ctxDir) return false;
-      const ws = s.info.location.workspaceID;
-      return !(ctxWorkspace && typeof ws === "string" && ws && ws !== ctxWorkspace);
+      const ws = typeof s.info.location.workspaceID === "string" ? s.info.location.workspaceID : "";
+      return !ctxWorkspace || ws === ctxWorkspace;
     };
     // the scope rules on what is known now (no lookup): also called by the hook, so a settings edit that moves a session out of scope stops the summary too
     const scopeOk = (s) => {
@@ -647,7 +647,7 @@ module.exports = {
       const kind = isObj(d.error) && typeof d.error.type === "string" ? d.error.type.slice(0, 60) : "unknown";   // never the message: it can carry prompt text
       if (kind === "compaction.unavailable" && s.lastCtx === 0 && s.lastRollover > 0 && Date.now() - s.lastRollover <= num(settings().compaction_patience_ms)) {
         // a second compaction (e.g. one queued behind the rollover) found nothing to compact yet: not a failure, so no waiting and no giving up
-        s.rolling = null; s.rollingAt = 0; saveState(s);
+        s.rolling = null; s.rollingAt = 0; s.queued = null; saveState(s);
         log(s, "compaction_skipped", { reason: "compaction.unavailable right after rollover (nothing to compact yet)" });
         return;
       }

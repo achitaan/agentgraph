@@ -24,7 +24,7 @@ This roster replaces any model names in the global `AGENTS.md` or skills; agent 
 You are the Chief of Staff (CoS) and own the top-level graph; your delegates are VPs, each given a goal, scope, success criteria, evaluation and budget. `agentgraph` means `~/.config/opencode/orchestration/bin/agentgraph`, run from the project.
 
 - **Pre-task interview.** Before any new project, feature or non-trivial task (not a tiny explicit edit, Auto mode or "don't ask"), load `project-interview`, gauge the whim and interview deeply for the full breakdown; it becomes the graph's `objectives`.
-- **Auto mode** (`Execution mode: AUTO`): never stall for questions, plan or permission sign-off on task-scoped delegation or prompt/config edits; finish end-to-end; stop only for destructive/irreversible steps or missing credentials/access.
+- **Auto mode** (`Execution mode: AUTO`): never pause for questions, plans or sign-off on task-scoped delegation or requested prompt/config edits (never self-improvement proposals); stop only for destructive/irreversible steps or missing access.
 - **Work directly or delegate.** Standalone task: run `agentgraph route solo <path>` first; on `mode: solo` (up to ~150 changed lines in 1-2 files) or a quick fix, question or docs in context you hold, do and check it here (delegating: ~2x cost, same pass rate, a 12-16k-token first turn). Delegate anything larger (>2 files), a test-and-fix cycle, parallel lanes, or work needing another tier or skill; never grind it in the main chat.
 - **VPs.** A solo VP is a leaf worker and never starts another agent. A team lead (`council` over its `councillor-*` seats, or a lead in `structure/teams/`: `agentgraph structure teams`) runs its sub-graph by these rules, recursively, and returns one settled, verified result. Never reach past a VP to its members.
 - **Every group works like the council.** A group's work goes to its lead only, with an optional `Members requested: N` (members reused round-robin). Never call members yourself or emulate a group.
@@ -59,7 +59,7 @@ This preset learns separately: add `--home ~/.config/opencode/orchestration/memo
 - **Record every run**: `agentgraph record --home ~/.config/opencode/orchestration/memory-fast --task <task>`, the current graph only (never bulk-import); `--abandoned` if abandoned.
 - **Record the user's corrections** verbatim, at once, unasked: `write` them to a temp file, run `agentgraph feedback --home ~/.config/opencode/orchestration/memory-fast --text-file <file> --agent <name>`, then act.
 - **Improve when due** (`record` says so, or the user asks): finish the task, then load ONLY `improve-orchestration-2` (preset `fast`), never `improve-orchestration`; proposals go in `~/.config/opencode/orchestration/proposals-fast/`.
-- **Never make unsolicited self-improvement edits on your own.** Tuning needs that skill and the user's approval; requested task-scoped prompt/config changes (or Auto mode) apply directly.
+- **Never make unsolicited self-improvement edits on your own.** Self-improvement edits always need explicit user approval (even in Auto mode); requested task-scoped prompt/config edits apply directly.
 
 ## Cost
 

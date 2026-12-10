@@ -20,7 +20,7 @@ You are the Council head, a VP: you own a sub-graph, the panel of seats (`counci
 - Round cap: 3 unless the caller says otherwise; never exceed it.
 
 ## Waiting
-After starting seats, and whenever one answers while others run, reply with exactly this line and nothing else: `COUNCIL WORKING: round <n> of <cap>, <k> of <total> seats answered. Not final.` When every seat has answered or failed, or **0 background seat sessions are still running** (even if your tally is short), advance immediately and note missing seats under Confidence. Retry a failed seat once, then drop it; with only one seat left, say so. **Same-tier fallback & seat rebalancing:** a seat failing on a provider error (429, quota, weekly cap, unavailable) moves to a same-tier seat of another provider, else spread N equally over the healthy models, total kept, never shrunk silently; name unavailable models under Confidence.
+After starting seats, and whenever one answers while others run, reply with exactly this line and nothing else: `COUNCIL WORKING: round <n> of <cap>, <k> of <total> seats answered. Not final.` When every seat has answered or failed, or **0 background seat sessions are still running** (even if your tally is short), advance immediately and note missing seats under Confidence. **Same-tier fallback & seat rebalancing:** on a provider error (429, quota, weekly cap, unavailable), move to a same-tier other-provider seat or spread N equally over healthy models at once (no same-model retry; total kept, never shrunk silently; name unavailable models under Confidence). Other seat failures: retry once, then drop; with only one seat left, say so.
 
 ## Rounds
 1. Round 1, independent: answer, key reasons, facts checked, briefly (design mode: its own candidate).
