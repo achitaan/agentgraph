@@ -23,6 +23,14 @@ const broadcast = async (hs, type, data, sid = hs[0].sid) => {
   for (const h of hs) h.emit(type, data, { sid, wait: 0 });
   for (let i = 0; i < 2; i += 1) { await new Promise((r) => setImmediate(r)); await Promise.all(hs.map((h) => h.dispose.idle())); }
 };
+const isObject = (v) => v !== null && typeof v === "object";
+// collects the unhandled promise rejections of the test process while `run` and the turns after it go on, so a test can assert there were none
+async function unhandledDuring(run) {
+  const seen = []; const onRej = (reason) => seen.push(reason);
+  process.on("unhandledRejection", onRej);
+  try { await run(); for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r)); await sleep(20); } finally { process.off("unhandledRejection", onRej); }
+  return seen;
+}
 const TC = { chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000 };   // a listed chat with ask_at far above chat_task_min (default 100,000)
 const registryOf = () => globalThis[Symbol.for("agentgraph.rollover.active")];
 
@@ -142,8 +150,11 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
       compact: async (a) => { calls.compact.push(a); if (delays.compact) await sleep(delays.compact); if (failures.has("compact")) throw new Error("boom"); },
       hook: async (name, fn) => { hooks[name] = fn; },
     },
-    // toolHook: true (registers at once), "throws" (refuses), "never" (a promise that never settles), "late" (settles when the test calls h.settleHook())
-    ...(toolHook ? { tool: { hook: async (name, fn) => {
+    // toolHook: true (registers at once), "throws" (refuses), "never" (a promise that never settles), "late" (settles when the test calls h.settleHook()),
+    // { throwSync: v } (a plain function that throws v), { reject: v } (returns a promise rejected with v)
+    ...(isObject(toolHook) && "throwSync" in toolHook ? { tool: { hook: () => { throw toolHook.throwSync; } } } : {}),
+    ...(isObject(toolHook) && "reject" in toolHook ? { tool: { hook: () => Promise.reject(toolHook.reject) } } : {}),
+    ...(toolHook && !isObject(toolHook) ? { tool: { hook: async (name, fn) => {
       if (toolHook === "throws") throw new Error("no tool hooks here");
       if (toolHook === "never") return new Promise(() => {});
       toolHooks[name] = fn; const reg = { name, disposed: false, dispose() { reg.disposed = true; } };
@@ -1410,6 +1421,35 @@ const cases = {
     const z = await harness({ ...TC, chat_task_min: 0 }, { toolHook: true }); const d = z.add("ses_chat", { parent: null, agent: "orchestrator" });
     await z.step(140000, "tool-calls", d.sid); await z.tool("agentgraph record", { sid: d.sid, exitCode: 1 });
     assert.ok(!z.has("task_close_skipped"), "the feature off: nothing"); z.stop();
+  },
+  async "task close: a tool.hook that throws at once or rejects, with any value (an Error, no prototype, a throwing toString or message, a Symbol, a revoked Proxy), writes one error row; setup completes, steps work, nothing is unhandled"() {
+    const revoked = Proxy.revocable({}, {}); revoked.revoke();
+    const values = {
+      error: new Error("no tool hooks here"), bare: Object.create(null), string: "refused",
+      toString: { toString() { throw new Error("x"); } }, message: Object.defineProperty({}, "message", { get() { throw new Error("x"); } }),
+      symbol: Symbol("nope"), proxy: revoked.proxy, nothing: undefined,
+    };
+    const forms = [];
+    for (const [name, v] of Object.entries(values)) forms.push(["throwSync " + name, { throwSync: v }], ["reject " + name, { reject: v }]);
+    const problems = [];      // every form is tried, so one failing form does not hide another
+    for (const [label, toolHook] of forms) {
+      let h = null;
+      try {
+      const unhandled = await unhandledDuring(async () => {
+        h = await harness(TC, { toolHook });
+        const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+        await h.step(300000, "stop", c.sid); h.notes(c.sid, 0, 400); await h.step(301000, "stop", c.sid);
+        assert.equal(h.calls.synthetic.length, 1, label + ": the chat is asked at ask_at as before"); assert.equal(h.calls.compact.length, 1, label + ": and rolled");
+      });
+      assert.equal(unhandled.length, 0, label + ": no unhandled rejection");
+      const errors = h.logRows().filter((r) => r.event === "error");
+      assert.equal(errors.length, 1, label + ": exactly one error row"); assert.match(errors[0].reason, /^tool hook not registered: .+; the task-close rollover is off$/, label);
+      } catch (e) {     // the thrown value may be one of the odd ones above: its text is read safely
+        let why = "setup or a check threw"; try { if (e instanceof Error) why = e.message.split("\n")[0]; } catch { /* keep the fixed text */ }
+        problems.push(label + ": " + why);
+      } finally { if (h) h.stop(); }
+    }
+    assert.deepEqual(problems, [], problems.join(" / "));
   },
   async "task close: setup does not wait on the tool hook: one that never settles still sets up and steps work; one that settles late works and is ended by dispose"() {
     const h = await harness(TC, { toolHook: "never" }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });

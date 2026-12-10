@@ -76,7 +76,8 @@ const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const num = (v) => (isNum(v) ? v : 0);
 const family = (modelID) => { const m = String(modelID || "").toLowerCase(); return m.includes("opus") ? "opus" : m.includes("sonnet") ? "sonnet" : "other"; };
 const contextOf = (t) => (isObj(t) ? num(t.input) + (isObj(t.cache) ? num(t.cache.read) + num(t.cache.write) : 0) : 0);
-const shortError = (e) => String((e && e.message) || e).replace(/\s+/g, " ").slice(0, 200);
+// the text of a thrown value for a log line; it never throws (a value with no prototype, a throwing toString or message getter, a revoked Proxy: a fixed word)
+const shortError = (e) => { try { return String((e && e.message) || e).replace(/\s+/g, " ").slice(0, 200); } catch { return "unprintable error"; } };
 const validId = (v) => typeof v === "string" && SESSION_ID.test(v);
 // a line of the notes that says the lane has just finished a subtask (the same two forms agentgraph/handoff.py strips from the summary; a test compares them)
 const BOUNDARY_LINE = /^[ \t]*(?:<!--\s*rollover:boundary\s*-->|boundary:[ \t]*subtask complete\.?)[ \t]*\r?$/im;
@@ -855,7 +856,7 @@ module.exports = {
     // the tool hook is registered after the subscription and not waited for: a host whose registration never settles cannot stall setup. One that
     // settles after dispose is ended at once. An OpenCode without tool hooks (older, or a host that refuses them): the task-close rollover is off,
     // everything else works as before
-    const hookFailed = (e) => log(null, "error", { reason: "tool hook not registered: " + shortError(e) + "; the task-close rollover is off" });
+    const hookFailed = (e) => { try { log(null, "error", { reason: "tool hook not registered: " + shortError(e) + "; the task-close rollover is off" }); } catch { /* never throws */ } };
     try {
       if (ctx.tool && typeof ctx.tool.hook === "function") {
         Promise.resolve(ctx.tool.hook("execute.after", onToolAfter)).then((reg) => { if (disposed) endReg(reg); else toolReg = reg; }, hookFailed);
