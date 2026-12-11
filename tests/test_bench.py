@@ -456,7 +456,9 @@ args = sys.argv[1:]
 message = sys.stdin.read()
 with open(log, "a") as f:
     f.write(json.dumps({"args": args, "message": message, "cwd": os.getcwd(), "home": os.environ.get("HOME"),
-                        "xdg": os.environ.get("XDG_CONFIG_HOME"), "ledger": os.environ.get("AGENTGRAPH_HOME")}) + "\n")
+                        "xdg": os.environ.get("XDG_CONFIG_HOME"), "ledger": os.environ.get("AGENTGRAPH_HOME"),
+                        "nonce": os.environ.get("AGENTGRAPH_BENCH_NONCE"),
+                        "plugin": os.path.exists(os.path.join(os.environ.get("XDG_CONFIG_HOME", ""), "opencode", "plugins", "agentgraph-bench-cache", "index.js"))}) + "\n")
 for name, body in step.get("write", {}).items():
     path = os.path.join(os.getcwd(), name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -802,6 +804,118 @@ class RunTests(Base):
         state = bench.graph_state(work)
         self.assertEqual((state["passed"], state["nodes"], state["dispatched"], state["events"]), (["a:n1"], 2, {"a:n1": 2}, 2))
         self.assertEqual(bench.graph_state(self.base / "none")["nodes"], 0)
+
+
+class CacheStartTests(Base):
+    """Both arms of a comparison start from the same cache state: every run, toolkit or plain, gets its own nonce at the very start
+    of the system prompt, through a one-file plugin the harness installs in the scratch config. No model runs: the fake CLI records
+    the environment it was started in and the fake database holds the first turn's cache read."""
+
+    def setUp(self):
+        super().setUp()
+        self.tk = self.scratch("tk")["dir"]
+        self.plain = bench.plain_config(self.root / "pl", live=self.live, temp_root=self.root, real_home=self.real_home)["dir"]
+        self.cli_dir = self.base / "cli"
+        self.cli_dir.mkdir()
+        self.cli = install_fake_cli(self.cli_dir)
+        (self.cli_dir / "plan.json").write_text(json.dumps([{"write": {"answer.txt": "right\n"}}]))
+        self.results, self.scenarios, self.suites = self.base / "results", self.base / "scenarios", self.base / "suites"
+        s = self.scenarios / "t1"
+        (s / "fixture").mkdir(parents=True)
+        (s / "hidden").mkdir()
+        (s / "fixture" / "answer.txt").write_text("wrong\n")
+        (s / "hidden" / "expect.txt").write_text("right\n")
+        (s / "scenario.json").write_text(json.dumps({"agent": "orchestrator", "prompt": "fix t1", "timeout": 20, "check": same_answer_check("ok")}))
+        self.suites.mkdir()
+        (self.suites / "one.json").write_text(json.dumps({"name": "one", "note": "x", "scenarios": ["t1"]}))
+        self.db = self.base / "opencode.db"
+        make_db(self.db, [("ses_root", None, "orchestrator", "x", 0.4, 1)],
+                [("ses_root", "user", "{}"), ("ses_root", "assistant", message(10, 100, 0, 5_400, 600, 0.2)),
+                 ("ses_root", "assistant", message(5, 50, 0, 6_000, 0, 0.2))])
+
+    def calls(self):
+        return [json.loads(line) for line in (self.cli_dir / "calls.jsonl").read_text().splitlines()]
+
+    def suite(self, **kw):
+        return bench.run_suite("one", setups=[("A", self.tk), ("B", self.plain)], executable=str(self.cli), db_path=self.db, sandbox=False,
+                               results=self.results, scenarios_root=self.scenarios, suites_root=self.suites, live=self.live, **kw)
+
+    def test_the_default_is_cold_with_a_nonce_for_every_run_of_both_arms(self):
+        rows = self.suite(reps=2)["rows"]
+        calls = self.calls()
+        self.assertEqual(len(calls), 4)
+        nonces = [c["nonce"] for c in calls]
+        self.assertTrue(all(isinstance(n, str) and len(n) >= 16 for n in nonces))
+        self.assertEqual(len(set(nonces)), 4)                                        # unique per run, so no run finds another's cache
+        self.assertEqual({len(n) for n in nonces}, {len(nonces[0])})                 # the same shape for both arms
+        self.assertEqual([c["plugin"] for c in calls], [True] * 4)                   # installed in the toolkit copy and in the plain copy
+        self.assertEqual({r["cache_start"] for r in rows}, {"cold"})
+        self.assertEqual({r["setup"] for r in rows}, {"toolkit", "plain"})
+
+    def test_the_plugin_is_the_same_file_in_both_kinds_and_the_prompt_hash_does_not_move(self):
+        before = {name: bench.open_scratch(folder, live=self.live)["hash"] for name, folder in (("tk", self.tk), ("pl", self.plain))}
+        for folder in (self.tk, self.plain):
+            bench.install_cache_plugin(bench.open_scratch(folder, live=self.live))
+        files = [Path(f) / "home" / ".config" / "opencode" / "plugins" / bench.CACHE_PLUGIN / "index.js" for f in (self.tk, self.plain)]
+        self.assertEqual(files[0].read_text(), files[1].read_text())
+        text = files[0].read_text()
+        self.assertIn(bench.CACHE_NONCE_ENV, text)
+        self.assertIn('hook("context"', text)                                        # the hook that gets the system prompt, system[0] first
+        after = {name: bench.open_scratch(folder, live=self.live)["hash"] for name, folder in (("tk", self.tk), ("pl", self.plain))}
+        self.assertEqual(before, after)
+        bench.install_cache_plugin(bench.open_scratch(self.tk, live=self.live))      # idempotent
+        self.assertEqual(files[0].read_text(), text)
+
+    def test_run_env_sets_the_nonce_and_drops_an_inherited_one(self):
+        scratch = bench.open_scratch(self.tk, live=self.live)
+        env = bench.run_env(scratch, self.base, environ={"PATH": "/usr/bin", bench.CACHE_NONCE_ENV: "stale"}, live=self.live)
+        self.assertNotIn(bench.CACHE_NONCE_ENV, env)
+        env = bench.run_env(scratch, self.base, environ={"PATH": "/usr/bin"}, live=self.live, nonce="abc123")
+        self.assertEqual(env[bench.CACHE_NONCE_ENV], "abc123")
+        plain = bench.run_env(bench.open_scratch(self.plain, live=self.live), self.base, environ={"PATH": "/usr/bin"}, live=self.live, nonce="abc123")
+        self.assertEqual(plain[bench.CACHE_NONCE_ENV], "abc123")
+
+    def test_rows_record_the_cache_state_and_the_first_turn_cache_read(self):
+        row = self.suite()["rows"][0]
+        self.assertEqual(row["cache_start"], "cold")
+        self.assertEqual(row["first_turn_cache_read"], 5_400)                        # the root's first turn, not the sum over turns
+        saved = json.loads((self.results / "A.jsonl").read_text().splitlines()[0])
+        self.assertEqual((saved["cache_start"], saved["first_turn_cache_read"]), ("cold", 5_400))
+
+    def test_none_leaves_the_cache_alone_and_says_so(self):
+        rows = self.suite(cache_start="none")["rows"]
+        self.assertEqual([c["nonce"] for c in self.calls()], [None, None])
+        self.assertEqual({r["cache_start"] for r in rows}, {"uncontrolled"})
+
+    def test_a_run_of_scenarios_is_cold_by_default_too(self):
+        rows = bench.run_scenarios(["t1"], label="lab", config=self.tk, executable=str(self.cli), db_path=self.db, sandbox=False,
+                                   results=self.results, scenarios_root=self.scenarios, live=self.live)
+        self.assertEqual(rows[0]["cache_start"], "cold")
+        self.assertTrue(self.calls()[0]["nonce"])
+
+    def test_a_probe_is_left_as_it_is_so_its_prompt_tokens_match_the_live_config(self):
+        rows = bench.run_probes(["explorer"], label="pr", config=self.tk, executable=str(self.cli), db_path=self.db, sandbox=False,
+                                results=self.results, live=self.live)
+        self.assertEqual(rows[0]["cache_start"], "uncontrolled")
+        self.assertIsNone(self.calls()[0]["nonce"])
+
+    def test_an_unknown_state_is_refused_before_anything_runs(self):
+        with self.assertRaisesRegex(bench.BenchError, "--cache-start"):
+            self.suite(cache_start="warm")
+        with self.assertRaisesRegex(bench.BenchError, "--cache-start"):
+            bench.run_scenarios(["t1"], label="lab", config=self.tk, executable=str(self.cli), db_path=self.db, sandbox=False,
+                                results=self.results, scenarios_root=self.scenarios, live=self.live, cache_start="warm")
+        self.assertFalse((self.cli_dir / "calls.jsonl").exists())
+
+    def test_the_command_line_defaults_to_cold_for_run_and_suite(self):
+        for argv, name in ((["run", "t1", "--label", "L", "--config", "x"], "run_scenarios"),
+                           (["suite", "one", "--setup", "A=a", "--setup", "B=b"], "run_suite")):
+            for extra, want in (([], "cold"), (["--cache-start", "none"], "none")):
+                with self.subTest(command=argv[0], extra=extra), unittest.mock.patch.object(bench, name, return_value=[] if name == "run_scenarios" else
+                                                                                         {"rows": [], "spent": 0, "stopped": None, "reason": None}) as fn, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    bench.main(argv + extra + ["--no-sandbox"])
+                    self.assertEqual(fn.call_args.kwargs["cache_start"], want)
 
 
 class SuiteTests(Base):
