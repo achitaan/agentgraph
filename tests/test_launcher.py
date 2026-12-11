@@ -18,24 +18,48 @@ from agentgraph import cli, helpcli, installcli, installer
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def parse_launcher():
-    """(commands, home) from bin/agentgraph: command -> (module, shifted, extra args)."""
+def parse_branches():
+    """(commands, viewer, fallback, home) from bin/agentgraph's last `case`: command -> (module, shifted, extra args);
+    viewer = (its labels, its module); fallback = the module an unknown first word runs."""
     text = (ROOT / "bin" / "agentgraph").read_text(encoding="utf-8")
-    body = text[text.index('case "$1" in'):]
+    body = text[text.rindex('case "$1" in'):]
     table = {}
-    default = None
-    for label, block in re.findall(r"^  ([a-z|*]+)\)\n(.*?);;", body, re.S | re.M):
+    viewer = fallback = None
+    for label, block in re.findall(r"^  (\S+)\)\n(.*?);;", body, re.S | re.M):
         run = re.search(r"run_python -P -m (\S+)(.*)", block)
         module, rest = run.group(1), run.group(2)
         extra = tuple(word for word in rest.split() if word.startswith("--") and word != '"$@"')
         shifted = "shift" in block.split("run_python")[0]
         if label == "*":
-            default = module
+            fallback = module
+            continue
+        if label.startswith('""'):
+            viewer = (set(label.split("|")), module)
             continue
         for name in label.split("|"):
             table[name] = (module, shifted, extra)
     home = re.search(r'\[ "\$1" = "--home" \].*?\n\s+run_python -P -m (\S+)', text, re.S).group(1)
-    return table, default, home
+    return table, viewer, fallback, home
+
+
+def parse_launcher():
+    """(commands, default, home) from bin/agentgraph: command -> (module, shifted, extra args); default is the viewer."""
+    table, viewer, _fallback, home = parse_branches()
+    return table, viewer[1], home
+
+
+def parse_verb_routes():
+    """From bin/agentgraph's first `case`: the verbs it hands to cli.py whole, the verbs it hands over for some second
+    words (and those words), and the one-word commands it points to their verb (word -> verb)."""
+    text = (ROOT / "bin" / "agentgraph").read_text(encoding="utf-8")
+    body = text[text.index('case "$1" in'):text.rindex('case "$1" in')]
+    whole = re.findall(r'^  ([a-z|]+)\)\n    run_python -P -m agentgraph\.cli "\$@" ;;', body, re.M)
+    some = re.findall(r'^  ([a-z|]+)\)\n    case "\$2" in\n      ([a-z|-]+)\)\n        run_python -P -m agentgraph\.cli', body,
+                      re.M)
+    moved = {word: verb for label, verb in re.findall(r'^  ([a-z|]+)\) moved "\$1" ([a-z]+) ;;', body, re.M)
+             for word in label.split("|")}
+    pointer = re.search(r"echo \"(agentgraph: '\$1' is now 'agentgraph \$2 \$1')\" >&2", text).group(1)
+    return ({verb for label in whole for verb in label.split("|")}, some, moved, pointer)
 
 
 class LauncherTableTests(unittest.TestCase):
@@ -46,6 +70,29 @@ class LauncherTableTests(unittest.TestCase):
         # `python -m agentgraph` runs the package's __main__
         self.assertEqual(default + ".__main__", cli.DEFAULT_MODULE)
         self.assertEqual(home, cli.HOME_MODULE)
+
+    def test_the_viewer_branch_and_the_unknown_word_branch_match_the_table(self):
+        _table, (labels, module), fallback, _home = parse_branches()
+        # no word, a flag and the viewer's own words run the viewer; anything else goes to cli.py, which says
+        # "unknown command" as it does on Windows
+        self.assertEqual(labels, {'""', "-*", *cli.VIEWER_WORDS})
+        self.assertEqual(module + ".__main__", cli.DEFAULT_MODULE)
+        self.assertEqual(fallback, "agentgraph.cli")
+
+    def test_the_verbs_reach_cli_py_from_the_shell_launcher(self):
+        whole, some, moved, pointer = parse_verb_routes()
+        # verbs that are not one-word commands go to cli.py whole
+        self.assertEqual(whole, {verb for verb in cli.VERBS if verb not in cli.COMMANDS})
+        # a verb that is also a command goes to cli.py for the words that run another command
+        self.assertEqual(len(some), 1)
+        verbs, words = some[0]
+        expected = {verb for verb, table in cli.VERBS.items() if verb in cli.COMMANDS and any(table.values())}
+        self.assertEqual(set(verbs.split("|")), expected)
+        self.assertEqual(set(words.split("|")),
+                         {word for verb in expected for word, target in cli.VERBS[verb].items() if target})
+        # the same old names point to the same verbs, in the same words
+        self.assertEqual(moved, cli.MOVED)
+        self.assertEqual(pointer.replace("$1", "preset").replace("$2", "config"), cli.pointer("preset"))
 
     def test_each_command_runs_the_same_module_with_the_same_words(self):
         table, _default, _home = parse_launcher()
@@ -109,10 +156,15 @@ class HelpCommandTests(unittest.TestCase):
     def test_the_guide_groups_every_command_in_80_columns(self):
         code, text, err = self.run_help()
         self.assertEqual((code, err), (0, ""))
-        for title in ("Live Views", "Task Graphs", "Self-Learning & Telemetry", "Config & Tools"):
-            self.assertIn(title, text)
-        self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
+        for verb in cli.VERBS:  # the menu: the twelve verbs (tests/test_cli.py checks its shape)
+            self.assertIn(f"  {verb} ", text)
         self.assertNotIn("\x1b", text)  # a captured stream is not a terminal
+        for topic, title in (("views", "Live Views"), ("graphs", "Task Graphs"),
+                             ("learning", "Self-Learning & Telemetry"), ("config", "Config & Tools")):
+            code, group, err = self.run_help(topic)
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn(title, group)
+            self.assertTrue(all(len(line) <= 80 for line in group.splitlines()))
         listed = {name for _title, rows, _examples in helpcli.GROUPS.values() for name, _ in rows}
         self.assertEqual(set(cli.COMMANDS) - listed, {"help"})  # the guide itself
         self.assertTrue({"handoff", "node", "review-copy"} <= listed)  # the viewer's own subcommands
@@ -124,7 +176,8 @@ class HelpCommandTests(unittest.TestCase):
             with self.subTest(command=name):
                 code, text, err = self.run_help(name)
                 self.assertEqual((code, err), (0, ""))
-                self.assertIn(f"  {name} ", text)
+                # a verb prints its own words (or, with none, its own line); any other command finds its group
+                self.assertTrue(f"  {name} " in text or name in cli.VERBS and text.startswith(f"{name} - "), text)
                 self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
 
     def test_the_palette_has_no_green(self):
@@ -201,6 +254,18 @@ class SameAsShellTests(unittest.TestCase):
         py = subprocess.run([sys.executable, "-P", "-m", "agentgraph.cli", "spend", "--help"],
                             capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
         self.assertEqual((sh.returncode, sh.stdout, sh.stderr), (py.returncode, py.stdout, py.stderr))
+
+    def test_verbs_and_an_unknown_command_match_the_shell_launcher(self):
+        env = dict(os.environ, PYTHONPATH=str(ROOT))
+        cwd = tempfile.gettempdir()
+        for words in (["learn", "signals", "--help"], ["graph", "check", "--help"], ["structure", "team", "--help"],
+                      ["config", "paths", "--help"], ["run"], ["run", "lop"], ["notacommand"], ["help", "graph"]):
+            with self.subTest(words=words):
+                sh = subprocess.run([str(ROOT / "bin" / "agentgraph"), *words],
+                                    capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
+                py = subprocess.run([sys.executable, "-P", "-m", "agentgraph.cli", *words],
+                                    capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
+                self.assertEqual((sh.returncode, sh.stdout, sh.stderr), (py.returncode, py.stdout, py.stderr))
 
 
 class WindowsFilesTests(unittest.TestCase):

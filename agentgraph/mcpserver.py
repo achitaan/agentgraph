@@ -7,8 +7,11 @@ on the command line (locks, refusals, the checker), and the tool result is only 
 
 Tools:
 
-- `agentgraph`: any command, as a list of arguments (`["check", "--task", "t1"]`). The live views (no arguments, `serve`, `--demo`)
-  are refused: they never end, and a tool call must.
+- `agentgraph`: any command, as a list of arguments (`["check", "--task", "t1"]`). What would not end on its own is refused, for a
+  tool call must: `serve`, a run followed in the foreground (`--wait`, or a prefix of it, on `loop`, `blocks` and `node run`; the
+  controllers' own `loop run`, `blocks run` and `node drive`), `node wait` and `loop supervise` (`never_ends`). It is judged on
+  what the launcher would run, so a verb's spelling (`view serve`, `run loop start F --wait`) is refused as well. The viewer is
+  not: with no terminal it draws one frame and ends.
 - `graph_check`, `task_status`: the task graph's checker and its resume view.
 - `loop_start`, `blocks_start`, `run_status`, `run_cancel`: run a drawn loop or a blocks program and follow it. A run started here is
   detached (it outlives the tool call) and runs its agent turns on the host in `AGENTGRAPH_HOST` (the plugin sets `claude`).
@@ -31,11 +34,16 @@ The protocol is JSON-RPC 2.0, one message per line on stdin and stdout (MCP's st
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib
+import io
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+from . import cli
 
 REPO = Path(__file__).resolve().parent.parent
 NAME = "agentgraph"
@@ -43,7 +51,14 @@ VERSION = "0.1.0"
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 TIMEOUT = 300
 OUTPUT_LIMIT = 60_000
-NEVER_ENDS = ("serve",)
+NEVER_ENDS = ("serve",)  # a server: it never ends on its own
+# The run commands: module -> (the parser's subcommand field, the subcommands that run until the run ends). Any of their
+# subcommands given --wait does too.
+FOREGROUND = {
+    "agentgraph.looprun": ("command", ("run", "supervise")),
+    "agentgraph.blocks": ("cmd", ("run",)),
+    "agentgraph.noderun": ("command", ("drive", "wait")),
+}
 
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}
 _MUTATING = {"readOnlyHint": False, "destructiveHint": False}
@@ -54,7 +69,7 @@ TOOLS = [
      "annotations": _MUTATING,
      "description": "Run one agentgraph command, exactly as `agentgraph ARGS` on the command line, in the project folder. Use it for every "
                     "command the agentgraph rules name (check, record, feedback, signals, graph set, status, loop, blocks, flow, cost, "
-                    "route, ...). The live views (no arguments, serve) are refused.",
+                    "route, ...). What would not end on its own (serve, --wait runs, node wait) is refused.",
      "inputSchema": {"type": "object", "properties": {
          "args": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "the arguments after `agentgraph`"},
          "stdin": {"type": "string", "description": "text for the command's standard input (for --stdin or `-` file arguments)"},
@@ -154,6 +169,42 @@ def _strings(value, what: str) -> list[str]:
     return value
 
 
+def _parsed(module: str, args: list[str]):
+    """What MODULE's own argument parser makes of ARGS, or None when it refuses them or only prints its help (the command ends
+    there). Its messages are swallowed: nothing runs, only the parser."""
+    parser = importlib.import_module(module)._parser()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(args)
+    except SystemExit:
+        return None
+
+
+def never_ends(args: list[str]) -> bool:
+    """True when `agentgraph ARGS` would not end on its own under this server (no terminal, empty stdin): a server, a run followed
+    in the foreground (`--wait`, the controllers' own `loop run`, `blocks run`, `node drive`), `node wait`, or `loop supervise`.
+
+    Judged on what the launcher would run (cli.resolve), so a verb's spelling (`view serve`, `run loop start F --wait`,
+    `graph node wait`) is judged as the one-word one; and, for the run commands, on what their own parser makes of the words,
+    so `--wa` or `--wai` (argparse takes a prefix that names one option) counts as `--wait`. The viewer is not refused: with no
+    terminal it draws one frame and ends."""
+    module, rest = cli.resolve(args)
+    if module == cli.DEFAULT_MODULE:
+        if rest[:1] != ["node"]:
+            return False  # the viewer (one frame when its output is not a terminal, as here), handoff, review-copy
+        module, rest = "agentgraph.noderun", rest[1:]  # the viewer hands `node ...` to noderun (agentgraph/__main__.py)
+    if module in {cli.COMMANDS[name][0] for name in NEVER_ENDS}:
+        # the server's parser is not exposed; its only option that ends is the help (-h, or --help or a prefix of it)
+        return not any(word == "-h" or len(word) >= 3 and "--help".startswith(word) for word in rest)
+    if module not in FOREGROUND:
+        return False
+    parsed = _parsed(module, rest)
+    if parsed is None:
+        return False
+    field, always = FOREGROUND[module]
+    return getattr(parsed, field, None) in always or getattr(parsed, "wait", False) is True
+
+
 def command_for(name: str, arguments: dict, read_only: bool = False) -> tuple[list[str], str | None]:
     """(the agentgraph arguments, stdin) a tool call stands for; ToolError when the call cannot be run."""
     a = arguments if isinstance(arguments, dict) else {}
@@ -162,9 +213,8 @@ def command_for(name: str, arguments: dict, read_only: bool = False) -> tuple[li
     text = lambda key: a.get(key) if isinstance(a.get(key), str) and a.get(key) else None  # noqa: E731
     if name == "agentgraph":
         args = _strings(a.get("args"), "args")
-        live = args[0] in NEVER_ENDS or (args[0].startswith("-") and not (args[0] == "--home" and len(args) >= 3))
-        if live or args[:2] == ["node", "wait"] or ("--wait" in args and args[0] in ("loop", "blocks", "node")):
-            raise ToolError("this command does not end on its own (a live view, a server, or a --wait run): run it in a terminal instead")
+        if never_ends(args):
+            raise ToolError("this command does not end on its own (a server, a run followed in the foreground, or a wait on one): run it in a terminal instead")
         return args, a.get("stdin") if isinstance(a.get("stdin"), str) else None
     if name == "graph_check":
         return ["check", *(["--no-history"] if read_only else []), *(["--task", text("task")] if text("task") else [])], None

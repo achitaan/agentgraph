@@ -27,6 +27,8 @@ sh install.sh             # backs up anything it replaces
 
 Then follow [config/PLUGINS.md](config/PLUGINS.md) to turn the visualizer on. It needs the `oh-my-opencode-slim` plugin and Python 3.11 or newer.
 
+One command does the whole setup, plugins included: `bin/agentgraph install --with-plugins` (the same as `sh install.sh --with-plugins`; add `--dry-run` first to see what would change). Then `bin/agentgraph doctor` checks that the setup can work. `bin/agentgraph help` lists the twelve verbs; every command is in [COMMANDS.md](COMMANDS.md).
+
 On native Windows (cmd or PowerShell), with [Git](https://git-scm.com/) and Python 3.11 or newer from python.org (the `py` launcher or `python` on the PATH):
 
 ```bat
