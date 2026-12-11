@@ -897,6 +897,9 @@ def settle(path, seconds=3600):
     os.utime(path, ns=(stamp, stamp))
 
 
+CLOCK_HEADER_NAME = server.CLOCK_HEADER
+
+
 class SnapshotPollTests(unittest.TestCase):
     """GET /api/snapshot against a real fixture (a structure folder, skills, agents, graphs, a sessions database), with
     the build's clock held still so that two polls of the same inputs are the same bytes."""
@@ -1032,7 +1035,9 @@ class SnapshotPollTests(unittest.TestCase):
         """The opens of the files the cache stands for (the skills' heads, the structure's agent files and flows, the
         graphs, the preset and agent files of the roster)."""
         kinds = {"skills_document", "load_structure", "load_flows", "read_graph_text", "_load_roster"}
-        return [path for path, names in opens if names & kinds]
+        # A folder opened to look a file up in it without following a link (the graphs' folder, on every call: that
+        # check is never skipped) is not a file read.
+        return [path for path, names in opens if names & kinds and not os.path.isdir(path)]
 
     def need_cache(self):
         self.assertIsNotNone(self.cache, "the server keeps no read cache")
@@ -1042,7 +1047,7 @@ class SnapshotPollTests(unittest.TestCase):
 
     def test_the_second_poll_of_unchanged_files_opens_none_of_the_cached_kinds(self):
         self.need_cache()
-        first, second, third = self.counted_poll(), self.counted_poll(), self.counted_poll()
+        first, second, third = (self.counted_poll(everywhere=True) for _ in range(3))
         for opens in (first,):
             self.assertGreaterEqual(len(self.cached_opens(opens)), self.SKILLS + 2 + 2, "the detector sees nothing")
         self.assertEqual(self.cached_opens(second), [])
@@ -1051,6 +1056,30 @@ class SnapshotPollTests(unittest.TestCase):
         self.assertLessEqual(len(skills), self.SKILLS)  # only the readers outside the cache are left
         self.cache.enabled = False
         self.assertGreaterEqual(len(self.cached_opens(self.counted_poll())), self.SKILLS + 4)  # the detector sees them again
+
+    def settings_opens(self):
+        """What one poll opens of the preset file and of opencode.json (by path: the readers use no folder handle)."""
+        return sorted(os.path.basename(path) for path, _ in self.counted_poll(everywhere=True)
+                      if os.path.basename(path) in (self.preset.name, self.opencode_json.name))
+
+    def test_the_second_poll_opens_neither_the_preset_file_nor_opencode_json(self):
+        self.need_cache()
+        first = self.settings_opens()
+        self.assertTrue({self.preset.name, self.opencode_json.name} <= set(first), "the detector sees nothing")
+        self.assertEqual(self.settings_opens(), [])
+        self.assertEqual(self.settings_opens(), [])
+        self.assertNotIn(b'"two"', self.body())
+        self.opencode_json.write_text(json.dumps({"mcp": {"two": {"type": "remote", "url": "https://x.invalid"}}}))
+        settle(self.opencode_json, 100)
+        self.assertEqual(set(self.settings_opens()), {self.opencode_json.name})  # that file alone, once
+        self.assertIn(b'"two"', self.body())
+        self.assertEqual(self.settings_opens(), [])
+        self.preset.write_text(json.dumps({"preset": "q", "presets": {"q": {"orchestrator": {"model": "openai/gpt-6.1"}}}}))
+        settle(self.preset, 100)
+        self.assertIn(self.preset.name, self.settings_opens())
+        self.assertEqual(self.settings_opens(), [])
+        self.cache.enabled = False
+        self.assertTrue({self.preset.name, self.opencode_json.name} <= set(self.settings_opens()))  # and it sees them again
 
     def test_one_changed_file_is_read_again_alone(self):
         self.need_cache()
@@ -1064,7 +1093,8 @@ class SnapshotPollTests(unittest.TestCase):
         self.assertEqual(self.cached_opens(self.counted_poll()), [])
         self.graph("task1", goal="a new goal", old=False)
         settle(self.graphs / "task1.json", 100)
-        self.assertEqual(len(self.cached_opens(self.counted_poll())), 1)  # one graph (opened by its folder and name)
+        self.assertEqual([os.path.basename(path) for path in self.cached_opens(self.counted_poll(everywhere=True))],
+                         ["task1.json"])  # one graph, opened by its name inside its folder
         self.assertIn(b"a new goal", self.body())
 
     def test_added_removed_and_renamed_files_show_on_the_next_poll(self):
@@ -1452,6 +1482,38 @@ class SnapshotPollTests(unittest.TestCase):
         self.assertEqual((status, empty, answer["ETag"], answer["X-Agentgraph-Clock"]), (304, b"", tag, clock))
         status, answer, empty = self.get(method="HEAD")
         self.assertEqual((status, empty, answer["ETag"]), (200, b"", tag))
+
+    def raw(self, method, headers=None, query=""):
+        """The bytes the server writes for one request, to the end of the connection: (the head, what follows it). The
+        server speaks HTTP/1.0, so the answer ends when it closes the connection: anything it wrote after the header
+        block, which an HTTP client discards for a 304, is in the second part."""
+        lines = [f"{method} /api/snapshot{query} HTTP/1.1", f"Host: 127.0.0.1:{self.httpd.server_port}", "Connection: close"]
+        lines += [f"{name}: {value}" for name, value in (headers or {}).items()]
+        with socket.create_connection(("127.0.0.1", self.httpd.server_port), timeout=60) as sock:
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        head, divider, rest = b"".join(chunks).partition(b"\r\n\r\n")
+        self.assertEqual(divider, b"\r\n\r\n")
+        return head.decode("iso-8859-1"), rest
+
+    def test_a_304_writes_nothing_after_its_header_block(self):
+        _, headers, body = self.get()
+        tag = headers["ETag"]
+        for method in ("GET", "HEAD"):
+            head, rest = self.raw(method, {"If-None-Match": tag})
+            self.assertTrue(head.startswith("HTTP/1.0 304 ") or head.startswith("HTTP/1.1 304 "), head[:40])
+            self.assertIn(CLOCK_HEADER_NAME.lower(), head.lower())
+            self.assertEqual(rest, b"", (method, rest[:100]))
+        head, rest = self.raw("HEAD")  # the control: a 200 to HEAD has no body either
+        self.assertEqual(rest, b"")
+        head, rest = self.raw("GET")  # and a 200 to GET has the whole body after its header block
+        self.assertEqual(rest, body)
+        self.assertIn("200", head.split("\r\n")[0])
 
     def test_the_validator_follows_the_query(self):
         for name in ("demo_snapshot", "demo_activity", "demo_loop_reads"):  # the demo's own clock held still too

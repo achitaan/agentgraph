@@ -1241,6 +1241,36 @@ class ReadsThroughTheCache(unittest.TestCase):
 
 
 
+class LedgerHomeThroughTheCache(unittest.TestCase):
+    def test_the_preset_file_is_read_again_only_when_it_changes(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        for name in ("memory", "memory-p", "memory-q"):
+            (root / name).mkdir()
+        preset = root / "oh-my-opencode-slim.json"
+        preset.write_text(json.dumps({"preset": "p"}), encoding="utf-8")
+        aged(preset)
+        cache, opened = StampCache(), []
+        real_read_text = Path.read_text
+
+        def counting(path, *args, **kwargs):
+            opened.append(path.name)
+            return real_read_text(path, *args, **kwargs)
+
+        with use_cache(cache), patch.object(Path, "read_text", counting):
+            homes = [snapshot_json.ledger_home(root, config_path=preset) for _ in range(3)]
+            self.assertEqual(homes, [root / "memory-p"] * 3)
+            self.assertEqual(opened, [preset.name])
+            preset.write_text(json.dumps({"preset": "q"}), encoding="utf-8")
+            aged(preset)
+            self.assertEqual(snapshot_json.ledger_home(root, config_path=preset), root / "memory-q")
+            self.assertEqual(snapshot_json.ledger_home(root, config_path=preset), root / "memory-q")
+            self.assertEqual(opened, [preset.name, preset.name])
+            preset.unlink()  # gone: the plain `memory` folder, as without a cache
+            self.assertEqual(snapshot_json.ledger_home(root, config_path=preset), root / "memory")
+        self.assertEqual(snapshot_json.ledger_home(root, config_path=preset), root / "memory")
+
+
 class ClockFieldsTests(unittest.TestCase):
     """The fields that follow the build clock alone, as data (`CLOCK_FIELDS`), and the three functions over them."""
 

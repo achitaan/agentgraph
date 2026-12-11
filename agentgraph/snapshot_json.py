@@ -807,6 +807,10 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
 _LEDGER_HOMES = {"ultra-fast": "memory-o2"}
 
 
+def _read_config_text(path) -> str:
+    return Path(path).read_text()
+
+
 def ledger_home(home_root: Path | None = None, config_dir: Path | None = None,
                 config_path: Path | None = None) -> Path | None:
     """The ledger folder of the active preset (`memory-<preset>`, else `memory`) under `home_root` (default: the
@@ -815,7 +819,9 @@ def ledger_home(home_root: Path | None = None, config_dir: Path | None = None,
     preset = ""
     try:
         path = Path(config_path) if config_path is not None else Path(config_dir or CONFIG_DIR) / "oh-my-opencode-slim.json"
-        config = json.loads(path.read_text())
+        # Through the server's cache inside a request: an unchanged preset file is not opened again (its text stays in
+        # memory, as everywhere in the snapshot).
+        config = json.loads(stamped(path, _read_config_text))
         preset = str(config.get("preset") or "")
     except Exception:  # noqa: BLE001
         pass

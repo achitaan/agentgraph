@@ -1395,6 +1395,126 @@ class StampCacheTests(unittest.TestCase):
             sources.read_graph_text(link)
         self.assertEqual(str(cached_error.exception), str(plain_error.exception))
 
+    @needs_symlinks
+    def test_a_graph_folder_replaced_by_a_link_is_refused_with_the_cache_warm(self):
+        graphs = self.dir / "graphs"
+        graphs.mkdir()
+        path = graphs / "g.json"
+        path.write_text(json.dumps({"task": "t", "nodes": []}), encoding="utf-8")
+        age(path, 100)
+        with sources.use_cache(self.cache):
+            first = sources.read_graph_text(path)
+            self.assertEqual(sources.read_graph_text(path), first)
+            self.assertEqual(self.cache.hits, 1)  # warm: the file is not opened again
+            real = self.dir / "real"
+            graphs.rename(real)
+            os.symlink(real, graphs)  # the same file, reached through a linked folder
+            with self.assertRaises(OSError) as cached_error:
+                sources.read_graph_text(path)
+        with self.assertRaises(OSError) as plain_error:
+            sources.read_graph_text(path)
+        self.assertEqual(type(cached_error.exception), type(plain_error.exception))
+        self.assertEqual(str(cached_error.exception), str(plain_error.exception))
+        self.assertEqual(self.cache.hits, 1)  # and nothing was served for it
+
+    def test_a_graph_that_grows_past_the_limit_or_goes_missing_is_refused_with_the_cache_warm(self):
+        path = self.make("g.json", text=json.dumps({"task": "t", "nodes": []}))
+        with sources.use_cache(self.cache):
+            sources.read_graph_text(path)
+            sources.read_graph_text(path)
+            self.assertEqual(self.cache.hits, 1)
+            path.write_bytes(b" " * (sources.MAX_GRAPH_BYTES + 1))
+            age(path, 100)
+            with self.assertRaises(OSError):
+                sources.read_graph_text(path)
+            path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                sources.read_graph_text(path)
+            with self.assertRaises(FileNotFoundError):
+                sources.read_graph_text(self.dir / "nowhere" / "g.json")
+
+    def test_two_loaders_of_one_name_in_a_folder_do_not_share_an_entry(self):
+        self.need_dir_fd()
+        path = self.make("a.txt", "x" * 100)
+        fd = os.open(self.dir, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+
+        def open_limited(limit):
+            self.calls.append(limit)
+            handle = os.open("a.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(handle, "rb") as stream:
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise OSError("too large")
+                return data.decode(), os.fstat(stream.fileno())
+
+        def wide():  # two readers of one name with two limits, as agentfiles and roster are
+            return open_limited(1000)
+
+        def narrow():
+            return open_limited(10)
+
+        def read(load):  # the same folder, the same name: the key the callers give is the same
+            return self.cache.read_at(f"{self.dir}\0a.txt", lambda: os.lstat("a.txt", dir_fd=fd), load)
+
+        self.assertEqual(read(wide), "x" * 100)
+        self.assertEqual(read(wide), "x" * 100)  # kept for the loader that made it
+        self.assertEqual(self.calls, [1000])
+        with self.assertRaises(OSError):  # not served to the loader with the smaller limit
+            read(narrow)
+        self.assertEqual(self.calls, [1000, 10])
+        self.assertEqual(read(wide), "x" * 100)  # and its own entry is still there
+        self.assertEqual(self.calls, [1000, 10])
+        self.assertEqual(path.read_text(), "x" * 100)
+
+    def test_two_loaders_written_alike_in_two_places_do_not_share_an_entry(self):
+        path = self.make("a.txt", "one")
+
+        def make_loader():  # one source line, two functions: the name, module and line are the same
+            return lambda target: Path(target).read_text(encoding="utf-8")
+
+        first, second = make_loader(), make_loader()
+        self.assertEqual(sources._loader_id(first), sources._loader_id(second))
+        # the same code is the same loader (it does the same thing), and a different place is a different one:
+        other = lambda target: Path(target).read_text(encoding="utf-8")  # noqa: E731
+        self.assertNotEqual(sources._loader_id(first), sources._loader_id(other))
+        self.assertEqual(self.cache.read(path, first), "one")
+        self.assertEqual(self.cache.read(path, other), "one")
+        self.assertEqual(len(self.cache), 2)
+
+    def test_a_file_changed_a_moment_ago_is_not_kept_when_read_inside_a_folder(self):
+        read = self.folder_reader(self.dir)
+        fresh = self.dir / "fresh.txt"
+        fresh.write_text("one", encoding="utf-8")  # just now: younger than the bound
+        self.assertEqual([read("fresh.txt") for _ in range(3)], ["one"] * 3)
+        self.assertEqual(self.calls, ["fresh.txt"] * 3)  # loaded each time: never a hit
+        self.assertEqual((len(self.cache), self.cache.hits), (0, 0))
+        age(fresh, 100)  # old enough: kept from the next read on
+        self.assertEqual([read("fresh.txt") for _ in range(3)], ["one"] * 3)
+        self.assertEqual((self.calls.count("fresh.txt"), self.cache.hits), (4, 2))
+
+    def test_the_weight_is_the_size_of_what_is_kept(self):
+        self.assertGreaterEqual(sources._weight("x" * 1000), 1000)
+        self.assertGreaterEqual(sources._weight("é" * 1000), 2000)  # characters are counted in bytes
+        self.assertGreaterEqual(sources._weight(b"x" * 1000), 1000)
+        self.assertGreaterEqual(sources._weight(("x" * 1000, "y" * 500)), 1500)  # a tuple is its members, not 2
+        self.assertGreaterEqual(sources._weight(["x" * 1000, ("y" * 500, None)]), 1500)
+        self.assertGreaterEqual(sources._weight({"k": "x" * 1000}), 1000)
+        self.assertGreater(sources._weight(None), 0)
+
+    def test_tuples_are_bounded_by_their_size_not_their_length(self):
+        small = StampCache(max_bytes=5000)
+        for i in range(10):
+            path = self.make(f"t{i}.txt", text=str(i))
+            small.read(path, lambda target: (Path(target).read_text(), "y" * 1000))  # two members, 1 KB
+            self.assertLessEqual(small.weight, 5000)
+        self.assertLessEqual(len(small), 4)  # by member count they would weigh 2 each: all ten would stay
+        self.assertGreater(len(small), 0)
+        self.assertGreaterEqual(small.weight, 1000)
+        big = self.make("big.txt", text="z")
+        self.assertEqual(small.read(big, lambda target: ("a" * 6000, "b"))[1], "b")  # too large to keep, returned
+        self.assertLessEqual(small.weight, 5000)
+
 
 if __name__ == "__main__":
     unittest.main()

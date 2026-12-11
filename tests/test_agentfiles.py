@@ -523,6 +523,24 @@ class SnapshotCache(Base):
         self.assertIsNotNone(held["checker"])
         self.assertIsNone(roster._agent_bytes_many(self.root / "no-folder", names)["checker"])
 
+    def test_a_file_one_reader_accepts_is_not_served_to_the_reader_with_the_smaller_limit(self):
+        big = self.agents / "big.md"
+        big.write_bytes(b"x" * (agentfiles.FILE_LIMIT + 36 * 1024))  # 100 KB: over this tool's limit, under the roster's
+        old = os.stat(big).st_mtime_ns - 100_000_000_000
+        os.utime(big, ns=(old, old))
+        fd = os.open(self.agents, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        folder = str(self.agents)  # the key the two callers give: the same folder, the same name
+        with read_cache.use_cache(self.cache):
+            for _ in range(3):
+                self.assertEqual(len(roster._read_at(fd, "big.md", folder=folder)), agentfiles.FILE_LIMIT + 36 * 1024)
+                with self.assertRaises(agentfiles.AgentfilesError):  # refused as with no cache at all
+                    agentfiles._read_at(fd, "big.md", folder=folder)
+        with self.assertRaises(agentfiles.AgentfilesError):
+            agentfiles._read_at(fd, "big.md")
+        self.assertGreater(self.cache.hits, 0, "the roster's reader was never served from the cache")
+
+
 HAND_HOLDS = ("---\ndescription: mine\nmodel: a/b\npermissions:\n  - action: skill\n    resource: zz-new\n"
               "    effect: allow\n---\nBody\n")
 

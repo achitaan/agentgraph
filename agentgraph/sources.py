@@ -68,7 +68,25 @@ READ_CACHE_YOUNG_SECONDS = 2.0      # a file changed less than this long ago is 
 
 
 def _weight(value) -> int:
-    return len(value) if isinstance(value, (str, bytes, tuple, list)) else 64
+    """What a kept value really weighs, in bytes: the text or bytes it holds (a text counts as its UTF-8 size), a
+    tuple, list or dict as the sum of its members, and a fixed 64 for anything else (a number, None)."""
+    if isinstance(value, str):
+        return len(value.encode("utf-8", "surrogatepass")) + 49
+    if isinstance(value, (bytes, bytearray)):
+        return len(value) + 33
+    if isinstance(value, (tuple, list)):
+        return 56 + sum(_weight(item) + 8 for item in value)
+    if isinstance(value, dict):
+        return 64 + sum(_weight(key) + _weight(item) + 16 for key, item in value.items())
+    return 64
+
+
+def _loader_id(function) -> str:
+    """Who a loader is: its module, its name and the line it is defined at, so that two loaders (two places in the
+    code, whatever they are called) never share an entry. An entry is served only to the loader that made it."""
+    code = getattr(function, "__code__", None)
+    return (f"{getattr(function, '__module__', '')}.{getattr(function, '__qualname__', '')}"
+            f":{getattr(code, 'co_firstlineno', 0)}")
 
 
 class StampCache:
@@ -131,7 +149,7 @@ class StampCache:
             return loader(path)
         file = os.fspath(path)
         # What is kept is what the loader made of the file, so two loaders (two places in the code) never share an entry.
-        key = f"r\0{getattr(loader, '__qualname__', '')}\0{file}"
+        key = f"r\0{_loader_id(loader)}\0{file}"
         try:
             info = os.stat(file) if follow else os.lstat(file)
         except (OSError, ValueError):
@@ -184,7 +202,7 @@ class StampCache:
         refused on the next call."""
         if not self.enabled:
             return load()[0]
-        key = f"a\0{key}"
+        key = f"a\0{_loader_id(load)}\0{key}"
         try:
             info = probe()
         except FileNotFoundError:
@@ -398,30 +416,52 @@ def _load_roster(config_dir: Path, *, config_path: Path | None = None,
 
 def read_graph_text(path: Path) -> str:
     """Read one bounded regular graph file without following its symlink (from the current cache, `use_cache`, while
-    the file is unchanged)."""
-    return stamped(path, _read_graph_text, follow=False)
+    the file is unchanged).
+
+    With a cache the folder is still opened without following a link on every call, and the file is looked at by name
+    through that handle (one `lstat`, no open of the file): what the cache saves is the open and the read of the
+    file, never a check. A linked folder is refused as without a cache, and so is a file that is a link, is not
+    regular or is over the limit (a kept answer is always one that passed them, and a change of size is a change of
+    stamp). A missing file raises what the reader raises."""
+    path = Path(path)
+    if _CURRENT_CACHE.get() is None:
+        return _read_graph_text(path)
+    root = osfs.open(path.parent, os.O_RDONLY | osfs.O_DIRECTORY | osfs.O_NOFOLLOW)
+    try:
+        name = path.name
+        text = stamped_at(f"{path.parent}\0{name}", lambda: osfs.lstat(name, dir_fd=root),
+                          lambda: _graph_text_at(root, name))
+    finally:
+        osfs.close(root)
+    return text if text is not None else _read_graph_text(path)  # the file is gone: the reader's own error
 
 
 def _read_graph_text(path: Path) -> str:
     path = Path(path)
     root = osfs.open(path.parent, os.O_RDONLY | osfs.O_DIRECTORY | osfs.O_NOFOLLOW)
     try:
-        fd = osfs.open(path.name, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK | osfs.O_BINARY, dir_fd=root)
-        try:
-            info = osfs.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise OSError("not a regular file")
-            if info.st_size > MAX_GRAPH_BYTES:
-                raise OSError(f"graph exceeds {MAX_GRAPH_BYTES} byte limit")
-            with open(fd, "rb", closefd=False) as stream:
-                data = stream.read(MAX_GRAPH_BYTES + 1)
-            if len(data) > MAX_GRAPH_BYTES:
-                raise OSError(f"graph exceeds {MAX_GRAPH_BYTES} byte limit")
-            return data.decode("utf-8")
-        finally:
-            osfs.close(fd)
+        return _graph_text_at(root, path.name)[0]
     finally:
         osfs.close(root)
+
+
+def _graph_text_at(root, name) -> tuple[str, os.stat_result]:
+    """(the text of a bounded regular file in the open folder `root`, the `fstat` of the handle it came from); a link,
+    a file that is not regular and one over the limit raise OSError."""
+    fd = osfs.open(name, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK | osfs.O_BINARY, dir_fd=root)
+    try:
+        info = osfs.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a regular file")
+        if info.st_size > MAX_GRAPH_BYTES:
+            raise OSError(f"graph exceeds {MAX_GRAPH_BYTES} byte limit")
+        with open(fd, "rb", closefd=False) as stream:
+            data = stream.read(MAX_GRAPH_BYTES + 1)
+        if len(data) > MAX_GRAPH_BYTES:
+            raise OSError(f"graph exceeds {MAX_GRAPH_BYTES} byte limit")
+        return data.decode("utf-8"), info
+    finally:
+        osfs.close(fd)
 
 
 def _mine(directory: Path, info) -> bool:
