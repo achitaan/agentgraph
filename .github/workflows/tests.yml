@@ -89,12 +89,17 @@ jobs:
           status=0
           run1() { PROBE=1 PROBE_FLAGS="$2" AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_ONLY="$1" sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^PASS|^FAIL" | cut -c1-${3:-90} | sed "s/^/[$2] /" || true; }
           if [ "$RUNNER_OS" = Linux ]; then
+            echo ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true | sudo debconf-set-selections
+            sudo add-apt-repository -y multiverse >/dev/null 2>&1 || true
+            sudo apt-get update -qq >/dev/null 2>&1 || true
+            sudo apt-get install -y -qq ttf-mscorefonts-installer >/dev/null 2>&1 || echo no-msfonts
+            fc-cache -f >/dev/null 2>&1
+            fc-match Georgia
             for name in 'n89 item 5' 'rule A: a full' 'n103 item 1' 'view gaps 6'; do
-              run1 "$name" "--hide-scrollbars" 90
-              run1 "$name" "--enable-features=OverlayScrollbar" 90
+              run1 "$name" "" 90
             done
           else
-            PROBE=1 AGENTGRAPH_VIEW_SHARDS=2 sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^FAIL|^RESULT" | cut -c1-110 || true
+            PROBE=1 AGENTGRAPH_VIEW_SHARDS=2 sh agentgraph/web/test/run.sh 2>&1 | grep -E "^FAIL|^RESULT" | cut -c1-110 || true
           fi
           exit 0
           sh agentgraph/web/test/run.sh > ci-logs/web-checks.log 2>&1 || status=$?
