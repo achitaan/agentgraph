@@ -336,6 +336,48 @@ class Ledger(unittest.TestCase):
             self.assertEqual(self.record(now=now)[0], 0)
         self.assertEqual(self.markers(), ["ses_chatABC123.json", "ses_day.json", "ses_folder", "ses_young.json"], "exactly a day old stays")
 
+    @needs_symlinks
+    def test_the_day_old_clean_up_removes_only_old_markers_and_leftover_temporary_files(self):
+        folder = self.project / "rollover" / "closed"
+        folder.mkdir(parents=True)
+        now = round(time.time())      # the files' own times, so the marker this record writes is not old itself
+        old = now - 90_000
+        outside = self.project / "elsewhere.json"
+        outside.write_text('{"t": 1}', encoding="utf-8")
+        for name in ("ses_old.json", "tmpab12cd_3", "notes.txt", "report.json", "ses_.json", "ses_a.b.json", "tmpABCDEFGH", "tmpshort", "ses_young.json"):
+            (folder / name).write_text('{"t": 1}', encoding="utf-8")
+            if name != "ses_young.json":
+                os.utime(folder / name, (old, old))
+        for name in ("keep", "ses_dir.json", "tmpfolder12"):
+            (folder / name).mkdir()
+            os.utime(folder / name, (old, old))
+        (folder / "ses_link.json").symlink_to(outside)
+        os.utime(folder / "ses_link.json", (old, old), follow_symlinks=False)
+        self.write_graph("finished")
+        with self.chat():
+            self.assertEqual(self.record(now=now)[0], 0)
+        self.assertEqual(self.markers(), sorted([
+            "ses_chatABC123.json", "ses_young.json",                       # this record's marker, and a fresh one
+            "notes.txt", "report.json", "ses_.json", "ses_a.b.json",        # old, but not a marker's name
+            "tmpABCDEFGH", "tmpshort",                                      # old, but not a name tempfile gives
+            "keep", "ses_dir.json", "tmpfolder12",                          # old folders, whatever their names
+            "ses_link.json"]), "only an old marker and an old temporary file go")
+        self.assertTrue(outside.exists(), "what the link points to is left alone")
+
+    def test_a_failing_handoff_import_in_the_marker_step_leaves_record_output_and_exit_code_unchanged(self):
+        import agentgraph
+        self.write_graph("finished")
+        saved = agentgraph.handoff
+        del agentgraph.handoff                 # `from . import handoff` then goes to sys.modules, where None makes it raise ImportError
+        try:
+            with self.chat(), patch.dict(sys.modules, {"agentgraph.handoff": None}):
+                broken = self.record(now=1_800_000_000.25)
+        finally:
+            agentgraph.handoff = saved
+        self.assertEqual(self.markers(), [], "no marker")
+        self.home = self.project / "ledger-plain"   # the same record with no session id, in a fresh ledger home
+        self.assertEqual(broken, self.record(now=1_800_000_000.25))
+
     # [value, absolute on Windows, absolute elsewhere]; rollover-plugin/test.js holds the same table and checks this module against it
     ABS_HOME_TABLE = [["C:\\x", True, False], ["C:/x", True, False], ["c:\\", True, False], ["C:x", False, False], ["C:", False, False], ["\\x", False, False],
                       ["/x", False, True], ["\\\\srv\\s", True, False], ["//srv/s", True, True], ["\\\\\\x", False, False], ["///x", False, True], ["x/y", False, False],
