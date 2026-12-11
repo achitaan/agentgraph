@@ -4,6 +4,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +13,7 @@ from unittest.mock import patch
 from agentgraph import sources
 from tests.winskip import needs_fifo, needs_symlinks
 from agentgraph.sources import (
+    StampCache,
     build_snapshot,
     find_graph_dir,
     load_graphs,
@@ -1023,6 +1026,494 @@ class IncidentLoading(unittest.TestCase):
         document = snapshot_json._graph_document(loaded, set(), set())
         self.assertEqual(document["nodes"][0]["incident"], {"failure_mode": "external"})
         self.assertNotIn("incident", document["nodes"][1])
+
+
+OLD = 1_000_000_000  # a modification time (seconds) long enough ago for a file to be kept
+
+
+def age(path, seconds=OLD, *, extra_ns=0):
+    """Give the file an old modification time (the file systems' clocks differ, so a test sets its own)."""
+    stamp = int((time.time() - seconds) * 1_000_000_000) + extra_ns
+    os.utime(path, ns=(stamp, stamp))
+
+
+class StampCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cache = StampCache()
+        self.calls = []
+
+    def load(self, path):
+        self.calls.append(Path(path).name)
+        return Path(path).read_text(encoding="utf-8")
+
+    def make(self, name="a.txt", text="one", seconds=100):
+        path = self.dir / name
+        path.write_text(text, encoding="utf-8")
+        age(path, seconds)
+        return path
+
+    def test_an_unchanged_file_is_loaded_once(self):
+        path = self.make()
+        self.assertEqual([self.cache.read(path, self.load) for _ in range(3)], ["one"] * 3)
+        self.assertEqual((self.calls, self.cache.loads, self.cache.hits, len(self.cache)), (["a.txt"], 1, 2, 1))
+
+    def test_each_part_of_the_stamp_is_checked(self):
+        path = self.make(text="one")
+        self.cache.read(path, self.load)
+        path.write_text("two", encoding="utf-8")  # another size, a new time
+        age(path, 200)
+        self.assertEqual(self.cache.read(path, self.load), "two")
+        path.write_text("TWO", encoding="utf-8")  # the same size, only the time differs (by one nanosecond)
+        age(path, 200, extra_ns=1)
+        self.assertEqual(self.cache.read(path, self.load), "TWO")
+        self.assertEqual(len(self.calls), 3)
+        path.write_text("tw0", encoding="utf-8")  # the same size and the same time as the kept text
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns - 1))
+        self.assertEqual(self.cache.read(path, self.load), "tw0")
+        replacement = self.dir / "new.txt"  # another file moved over it: another inode (on POSIX), the same size
+        replacement.write_text("abc", encoding="utf-8")
+        os.utime(replacement, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+        os.replace(replacement, path)
+        self.assertEqual(self.cache.read(path, self.load), "abc")
+
+    def test_a_file_changed_a_moment_ago_is_not_kept(self):
+        path = self.dir / "fresh.txt"
+        for text in ("aa", "bb", "cc", "dd"):  # the same size, no pause between them: every one is seen
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual(self.cache.read(path, self.load), text)
+        self.assertEqual((len(self.calls), len(self.cache)), (4, 0))
+        future = self.make("future.txt")
+        os.utime(future, ns=(time.time_ns() + 3_600_000_000_000,) * 2)
+        self.cache.read(future, self.load)
+        self.cache.read(future, self.load)
+        self.assertEqual(self.calls[-2:], ["future.txt", "future.txt"])
+
+    def test_the_bound_is_the_age_given(self):
+        cache = StampCache(young=0)
+        path = self.dir / "now.txt"
+        path.write_text("x", encoding="utf-8")
+        cache.read(path, self.load)
+        cache.read(path, self.load)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_file_written_while_it_is_read_is_not_kept(self):
+        path = self.make(text="one")
+
+        def racing(found):
+            text = Path(found).read_text(encoding="utf-8")
+            Path(found).write_text("changed during the read", encoding="utf-8")
+            age(found, 300)
+            return text
+
+        self.assertEqual(self.cache.read(path, racing), "one")
+        self.assertEqual(len(self.cache), 0)
+        self.assertEqual(self.cache.read(path, self.load), "changed during the read")
+
+    def test_a_missing_file_a_folder_and_a_loader_error_keep_nothing(self):
+        gone = self.dir / "gone.txt"
+        with self.assertRaises(FileNotFoundError):
+            self.cache.read(gone, self.load)
+        folder = self.dir / "folder"
+        folder.mkdir()
+        with self.assertRaises(OSError):
+            self.cache.read(folder, self.load)
+        path = self.make()
+
+        def failing(found):
+            raise OSError("boom")
+
+        with self.assertRaises(OSError):
+            self.cache.read(path, failing)
+        self.assertEqual(len(self.cache), 0)
+        self.assertEqual(self.cache.read(path, self.load), "one")
+        path.unlink()  # a file that went away is dropped, not served
+        with self.assertRaises(FileNotFoundError):
+            self.cache.read(path, self.load)
+        self.assertEqual(len(self.cache), 0)
+
+    @needs_symlinks
+    def test_a_link_is_not_followed_when_links_are_refused(self):
+        target = self.make("target.txt")
+        link = self.dir / "link.txt"
+        os.symlink(target, link)
+        self.assertEqual(self.cache.read(link, self.load), "one")  # followed: the stamp is the target's
+        self.assertEqual(len(self.cache), 1)
+        with self.assertRaises(OSError):  # not followed: the link itself is no regular file, the loader refuses it
+            self.cache.read(link, sources._read_graph_text, follow=False)
+        self.assertEqual(len(self.cache), 1)  # an entry belongs to its loader: the other loader's is not touched
+        loads = self.cache.loads
+        self.cache.read(link, self.load, follow=False)  # the same loader, not following: the link is never served
+        self.assertEqual(self.cache.loads, loads)  # (it is no regular file: the loader ran, nothing was counted or kept)
+        self.assertEqual(len(self.cache), 0)  # and the entry that stood for that name and loader is gone
+
+
+    # -- a file read by its name inside an open folder (`read_at`)
+
+    def need_dir_fd(self):
+        if os.stat not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+            self.skipTest("no folder handles here (the writers use agentgraph.osfs's portable backend)")
+
+    def folder_reader(self, folder):
+        """What a reader of a file inside an open folder gives `read_at`: a probe (lstat through the folder handle), a
+        loader that opens without following a link and returns (text, fstat of its handle)."""
+        self.need_dir_fd()
+        fd = os.open(folder, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+
+        def probe(name):
+            return lambda: os.lstat(name, dir_fd=fd)
+
+        def load(name):
+            def run():
+                self.calls.append(name)
+                try:
+                    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                except FileNotFoundError:
+                    return None, None
+                with os.fdopen(handle, "rb") as stream:
+                    return stream.read().decode(), os.fstat(stream.fileno())
+            return run
+
+        return lambda name: self.cache.read_at(f"{folder}\0{name}", probe(name), load(name))
+
+    @needs_symlinks
+    def test_a_file_read_inside_a_folder_is_opened_once_and_a_link_in_its_place_is_refused(self):
+        self.make("a.txt", "one")
+        read = self.folder_reader(self.dir)
+        self.assertEqual([read("a.txt") for _ in range(3)], ["one"] * 3)
+        self.assertEqual(self.calls, ["a.txt"])
+        link = self.dir / "a.txt.swap"
+        os.symlink(self.dir / "a.txt", link)
+        os.replace(link, self.dir / "a.txt")  # a link to the very same bytes: it is no regular file, never served
+        with self.assertRaises(OSError):
+            read("a.txt")
+        self.assertEqual(self.calls, ["a.txt", "a.txt"])
+        self.assertEqual(len(self.cache), 0)
+
+    def test_a_missing_file_is_answered_without_an_open_and_a_new_one_is_seen(self):
+        read = self.folder_reader(self.dir)
+        self.assertIsNone(read("late.txt"))
+        self.assertEqual(self.calls, [])  # absent: the probe said so, nothing was opened
+        self.make("late.txt", "here")
+        self.assertEqual(read("late.txt"), "here")
+        (self.dir / "late.txt").unlink()
+        self.assertIsNone(read("late.txt"))
+        self.assertEqual(self.calls, ["late.txt"])
+
+    def test_a_file_read_inside_a_folder_is_read_again_when_its_stamp_or_age_says_so(self):
+        path = self.make("a.txt", "one")
+        read = self.folder_reader(self.dir)
+        self.assertEqual(read("a.txt"), "one")
+        path.write_text("two", encoding="utf-8")
+        age(path, 200)
+        self.assertEqual(read("a.txt"), "two")
+        self.assertEqual(read("a.txt"), "two")
+        self.assertEqual(self.calls, ["a.txt", "a.txt"])
+        fresh = self.dir / "fresh.txt"
+        for text in ("aa", "bb", "cc"):  # changed a moment ago: never kept, so every rewrite of the size is seen
+            fresh.write_text(text, encoding="utf-8")
+            self.assertEqual(read("fresh.txt"), text)
+
+    def test_what_the_handle_read_must_be_what_the_probe_saw(self):
+        self.need_dir_fd()
+        path = self.make("a.txt", "one")
+        fd = os.open(self.dir, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+
+        def probe():
+            return os.lstat("a.txt", dir_fd=fd)
+
+        def other_file():  # the file was replaced between the probe and the open
+            return "other", os.stat(self.make("b.txt", "other-longer"))
+
+        self.assertEqual(self.cache.read_at("k", probe, other_file), "other")
+        self.assertEqual(len(self.cache), 0)
+        self.assertEqual(self.cache.read_at("k", probe, lambda: ("one", os.stat(path))), "one")
+        self.assertEqual(len(self.cache), 1)
+
+    def test_without_a_cache_or_with_it_disabled_the_loader_runs_every_time(self):
+        self.make("a.txt", "one")
+        read = self.folder_reader(self.dir)
+        self.cache.enabled = False
+        self.assertEqual([read("a.txt"), read("a.txt")], ["one", "one"])
+        self.assertEqual(self.calls, ["a.txt", "a.txt"])
+        self.need_dir_fd()
+        fd = os.open(self.dir, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        calls = []
+        load = lambda: (calls.append(1), ("one", None))[1]  # noqa: E731
+        self.assertEqual(sources.stamped_at("k", lambda: os.lstat("a.txt", dir_fd=fd), load), "one")  # no current cache
+        self.assertEqual(calls, [1])
+
+    def test_two_loaders_of_one_path_do_not_share_an_entry(self):
+        path = self.make("a.txt", "one")
+        self.assertEqual(self.cache.read(path, self.load), "one")
+        self.assertEqual(self.cache.read(path, lambda target: Path(target).read_bytes()), b"one")
+        self.assertEqual(self.cache.read(path, self.load), "one")
+        self.assertEqual(len(self.cache), 2)
+
+    def test_the_table_is_bounded_in_files_and_in_weight(self):
+        small = StampCache(max_entries=3)
+        paths = [self.make(f"f{i}.txt", text=str(i)) for i in range(6)]
+        for path in paths:
+            small.read(path, self.load)
+        self.assertEqual(len(small), 3)
+        self.calls.clear()
+        small.read(paths[5], self.load)  # the newest stayed
+        small.read(paths[0], self.load)  # the oldest went
+        self.assertEqual(self.calls, ["f0.txt"])
+        heavy = StampCache(max_bytes=400)
+        for i in range(6):
+            path = self.make(f"h{i}.txt", text="x" * 100)
+            heavy.read(path, self.load)
+            self.assertLessEqual(heavy.weight, 400)
+        self.assertLess(len(heavy), 6)
+        huge = self.make("huge.txt", text="y" * 1000)
+        self.assertEqual(heavy.read(huge, self.load), "y" * 1000)  # too large to keep, still returned
+        self.assertLessEqual(heavy.weight, 400)
+
+    def test_the_least_recently_used_goes_first(self):
+        cache = StampCache(max_entries=2)
+        a, b, c = (self.make(f"{name}.txt", text=name) for name in "abc")
+        cache.read(a, self.load)
+        cache.read(b, self.load)
+        cache.read(a, self.load)  # a is now the newer
+        cache.read(c, self.load)  # b goes
+        self.calls.clear()
+        cache.read(a, self.load)
+        cache.read(b, self.load)
+        self.assertEqual(self.calls, ["b.txt"])
+
+    def test_disabled_and_cleared_loads_every_time(self):
+        path = self.make()
+        self.cache.read(path, self.load)
+        self.cache.enabled = False
+        self.cache.read(path, self.load)
+        self.cache.read(path, self.load)
+        self.assertEqual(len(self.calls), 3)
+        self.cache.enabled = True
+        self.cache.read(path, self.load)  # the entry kept before still stands (the file did not change)
+        self.assertEqual(len(self.calls), 3)
+        self.cache.clear()
+        self.assertEqual((len(self.cache), self.cache.weight), (0, 0))
+        self.cache.read(path, self.load)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_without_a_current_cache_the_loader_runs_every_time(self):
+        path = self.make()
+        self.assertEqual([sources.stamped(path, self.load) for _ in range(2)], ["one", "one"])
+        self.assertEqual(len(self.calls), 2)
+        with sources.use_cache(self.cache):
+            sources.stamped(path, self.load)
+            sources.stamped(path, self.load)
+            self.assertEqual(len(self.calls), 3)
+        sources.stamped(path, self.load)  # leaving the block leaves the cache
+        self.assertEqual(len(self.calls), 4)
+
+    def test_the_current_cache_is_this_threads_own(self):
+        path = self.make()
+        seen = []
+        with sources.use_cache(self.cache):
+            thread = threading.Thread(target=lambda: seen.append(sources.stamped(path, self.load)))
+            thread.start()
+            thread.join()
+        self.assertEqual((seen, len(self.cache)), (["one"], 0))
+
+    def test_threads_reading_while_a_file_changes_see_whole_values_and_stay_in_bounds(self):
+        cache = StampCache(max_entries=8)
+        paths = [self.make(f"t{i}.txt", text="v0" * 5) for i in range(20)]
+        written = {"v0" * 5}
+        stop = threading.Event()
+        errors = []
+
+        def writer():
+            n = 0
+            while not stop.is_set():
+                n += 1
+                text = f"v{n % 10}" * 5  # always ten characters
+                written.add(text)
+                path = paths[n % len(paths)]
+                try:
+                    path.write_text(text, encoding="utf-8")
+                    age(path, 100 + n)
+                except OSError as exc:
+                    errors.append(exc)
+                time.sleep(0.0005)
+
+        def reader():
+            for i in range(600):
+                path = paths[i % len(paths)]
+                try:
+                    value = cache.read(path, lambda found: Path(found).read_text(encoding="utf-8"))
+                    if len(value) not in (0, 10):  # an empty read is a write caught half way, never kept
+                        errors.append(AssertionError(f"torn value {value!r}"))
+                    if len(cache) > 8:
+                        errors.append(AssertionError("table above its bound"))
+                except OSError as exc:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=writer)] + [threading.Thread(target=reader) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads[1:]:
+            thread.join(30)
+        stop.set()
+        threads[0].join(5)
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(cache), 8)
+        for path in paths:  # once the writing stops, every file reads as it is on disk
+            self.assertEqual(cache.read(path, self.load), path.read_text(encoding="utf-8"))
+
+    def test_graph_text_is_the_same_with_and_without_a_cache(self):
+        path = self.make("g.json", text=json.dumps({"task": "t", "nodes": []}))
+        plain = sources.read_graph_text(path)
+        with sources.use_cache(self.cache):
+            cached = [sources.read_graph_text(path) for _ in range(2)]
+        self.assertEqual(cached, [plain, plain])
+        self.assertEqual(self.cache.hits, 1)
+        big = self.dir / "big.json"
+        big.write_bytes(b" " * (sources.MAX_GRAPH_BYTES + 1))
+        age(big, 100)
+        for _ in range(2):
+            with sources.use_cache(self.cache), self.assertRaises(OSError) as cached_error:
+                sources.read_graph_text(big)
+        with self.assertRaises(OSError) as plain_error:
+            sources.read_graph_text(big)
+        self.assertEqual(str(cached_error.exception), str(plain_error.exception))
+
+    @needs_symlinks
+    def test_a_linked_graph_is_still_refused_with_a_cache(self):
+        target = self.make("t.json", text="{}")
+        link = self.dir / "l.json"
+        os.symlink(target, link)
+        with sources.use_cache(self.cache):
+            with self.assertRaises(OSError) as cached_error:
+                sources.read_graph_text(link)
+        with self.assertRaises(OSError) as plain_error:
+            sources.read_graph_text(link)
+        self.assertEqual(str(cached_error.exception), str(plain_error.exception))
+
+    @needs_symlinks
+    def test_a_graph_folder_replaced_by_a_link_is_refused_with_the_cache_warm(self):
+        graphs = self.dir / "graphs"
+        graphs.mkdir()
+        path = graphs / "g.json"
+        path.write_text(json.dumps({"task": "t", "nodes": []}), encoding="utf-8")
+        age(path, 100)
+        with sources.use_cache(self.cache):
+            first = sources.read_graph_text(path)
+            self.assertEqual(sources.read_graph_text(path), first)
+            self.assertEqual(self.cache.hits, 1)  # warm: the file is not opened again
+            real = self.dir / "real"
+            graphs.rename(real)
+            os.symlink(real, graphs)  # the same file, reached through a linked folder
+            with self.assertRaises(OSError) as cached_error:
+                sources.read_graph_text(path)
+        with self.assertRaises(OSError) as plain_error:
+            sources.read_graph_text(path)
+        self.assertEqual(type(cached_error.exception), type(plain_error.exception))
+        self.assertEqual(str(cached_error.exception), str(plain_error.exception))
+        self.assertEqual(self.cache.hits, 1)  # and nothing was served for it
+
+    def test_a_graph_that_grows_past_the_limit_or_goes_missing_is_refused_with_the_cache_warm(self):
+        path = self.make("g.json", text=json.dumps({"task": "t", "nodes": []}))
+        with sources.use_cache(self.cache):
+            sources.read_graph_text(path)
+            sources.read_graph_text(path)
+            self.assertEqual(self.cache.hits, 1)
+            path.write_bytes(b" " * (sources.MAX_GRAPH_BYTES + 1))
+            age(path, 100)
+            with self.assertRaises(OSError):
+                sources.read_graph_text(path)
+            path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                sources.read_graph_text(path)
+            with self.assertRaises(FileNotFoundError):
+                sources.read_graph_text(self.dir / "nowhere" / "g.json")
+
+    def test_two_loaders_of_one_name_in_a_folder_do_not_share_an_entry(self):
+        self.need_dir_fd()
+        path = self.make("a.txt", "x" * 100)
+        fd = os.open(self.dir, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+
+        def open_limited(limit):
+            self.calls.append(limit)
+            handle = os.open("a.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(handle, "rb") as stream:
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise OSError("too large")
+                return data.decode(), os.fstat(stream.fileno())
+
+        def wide():  # two readers of one name with two limits, as agentfiles and roster are
+            return open_limited(1000)
+
+        def narrow():
+            return open_limited(10)
+
+        def read(load):  # the same folder, the same name: the key the callers give is the same
+            return self.cache.read_at(f"{self.dir}\0a.txt", lambda: os.lstat("a.txt", dir_fd=fd), load)
+
+        self.assertEqual(read(wide), "x" * 100)
+        self.assertEqual(read(wide), "x" * 100)  # kept for the loader that made it
+        self.assertEqual(self.calls, [1000])
+        with self.assertRaises(OSError):  # not served to the loader with the smaller limit
+            read(narrow)
+        self.assertEqual(self.calls, [1000, 10])
+        self.assertEqual(read(wide), "x" * 100)  # and its own entry is still there
+        self.assertEqual(self.calls, [1000, 10])
+        self.assertEqual(path.read_text(), "x" * 100)
+
+    def test_two_loaders_written_alike_in_two_places_do_not_share_an_entry(self):
+        path = self.make("a.txt", "one")
+
+        def make_loader():  # one source line, two functions: the name, module and line are the same
+            return lambda target: Path(target).read_text(encoding="utf-8")
+
+        first, second = make_loader(), make_loader()
+        self.assertEqual(sources._loader_id(first), sources._loader_id(second))
+        # the same code is the same loader (it does the same thing), and a different place is a different one:
+        other = lambda target: Path(target).read_text(encoding="utf-8")  # noqa: E731
+        self.assertNotEqual(sources._loader_id(first), sources._loader_id(other))
+        self.assertEqual(self.cache.read(path, first), "one")
+        self.assertEqual(self.cache.read(path, other), "one")
+        self.assertEqual(len(self.cache), 2)
+
+    def test_a_file_changed_a_moment_ago_is_not_kept_when_read_inside_a_folder(self):
+        read = self.folder_reader(self.dir)
+        fresh = self.dir / "fresh.txt"
+        fresh.write_text("one", encoding="utf-8")  # just now: younger than the bound
+        self.assertEqual([read("fresh.txt") for _ in range(3)], ["one"] * 3)
+        self.assertEqual(self.calls, ["fresh.txt"] * 3)  # loaded each time: never a hit
+        self.assertEqual((len(self.cache), self.cache.hits), (0, 0))
+        age(fresh, 100)  # old enough: kept from the next read on
+        self.assertEqual([read("fresh.txt") for _ in range(3)], ["one"] * 3)
+        self.assertEqual((self.calls.count("fresh.txt"), self.cache.hits), (4, 2))
+
+    def test_the_weight_is_the_size_of_what_is_kept(self):
+        self.assertGreaterEqual(sources._weight("x" * 1000), 1000)
+        self.assertGreaterEqual(sources._weight("é" * 1000), 2000)  # characters are counted in bytes
+        self.assertGreaterEqual(sources._weight(b"x" * 1000), 1000)
+        self.assertGreaterEqual(sources._weight(("x" * 1000, "y" * 500)), 1500)  # a tuple is its members, not 2
+        self.assertGreaterEqual(sources._weight(["x" * 1000, ("y" * 500, None)]), 1500)
+        self.assertGreaterEqual(sources._weight({"k": "x" * 1000}), 1000)
+        self.assertGreater(sources._weight(None), 0)
+
+    def test_tuples_are_bounded_by_their_size_not_their_length(self):
+        small = StampCache(max_bytes=5000)
+        for i in range(10):
+            path = self.make(f"t{i}.txt", text=str(i))
+            small.read(path, lambda target: (Path(target).read_text(), "y" * 1000))  # two members, 1 KB
+            self.assertLessEqual(small.weight, 5000)
+        self.assertLessEqual(len(small), 4)  # by member count they would weigh 2 each: all ten would stay
+        self.assertGreater(len(small), 0)
+        self.assertGreaterEqual(small.weight, 1000)
+        big = self.make("big.txt", text="z")
+        self.assertEqual(small.read(big, lambda target: ("a" * 6000, "b"))[1], "b")  # too large to keep, returned
+        self.assertLessEqual(small.weight, 5000)
 
 
 if __name__ == "__main__":

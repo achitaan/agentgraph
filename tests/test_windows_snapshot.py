@@ -209,7 +209,7 @@ class WindowsSnapshotTests(Isolated):
             self.assertEqual(setups.show_preset(config=config, env={setups.ENV: "fast"})["effective"], "fast")
             self.assertEqual(setups.list_setups(setups=saved)[0]["name"], "example")
             self.assertEqual(setups.show_setup("example", setups=saved)["preset"], "normal")
-            setups.switch_preset("fast", config=config)  # the switch is not refused for the platform
+            setups.switch_preset("fast", config=config, backups=root / "backups")  # the switch is not refused for the platform
             self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["preset"], "fast")
 
     def test_graph_reads_and_bounds(self):
