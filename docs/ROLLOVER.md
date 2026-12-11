@@ -320,14 +320,16 @@ its session. Below `chat_task_min` the close is dropped at that step end (`task_
   opening, checking or reading it (`EMFILE`, `EIO`, `EACCES` and anything else that is not about its content) is not `marker_unreadable`: the
   file is left, nothing is armed, and it is tried again at the next step end; the first such error writes one `error` row per plugin instance,
   later ones none. So that a marker that can never be read does not stay, one whose modification time is more than 10 minutes from now is then
-  removed as `marker_stale`. A marker that cannot be removed is acted on once per process. Expected failures are handled where they happen;
+  removed as `marker_stale`. A drop row is written only once the marker is gone: a marker that cannot be removed writes none
+  and is acted on once per process. Expected failures are handled where they happen;
   an unexpected throw anywhere in the marker check (for example the home folder cannot be found) writes one `error` row, and the step end goes
   on as if there were no marker.
 - **What the host needs.** The shell that runs `agentgraph record` must carry `OPENCODE_SESSION_ID`, and it must have the same
   `AGENTGRAPH_ROLLOVER_HOME` and `XDG_DATA_HOME` as the OpenCode server (both unset is the same), since those two decide the marker folder on
   each side.
   **How to tell it is not working:** an `agentgraph record` that recorded a task in a listed chat, and no `task_closed` row for that chat at its next
-  step end (`agentgraph handoff log --session ID`); then check the two points above and `ls <rollover home>/closed/`.
+  step end (`agentgraph handoff log --session ID`); then check the two points above and `ls <rollover home>/closed/`. With `state_dir` set (and
+  `AGENTGRAPH_ROLLOVER_HOME` not), the log is `<state_dir>/rollover.log`, which `handoff log` does not find by itself: add `--home <state_dir>`.
 - **Rows.** `task_closed` (a close armed), `task_close_renewed` (a marker while a close was pending: only its time moved), `task_close_dropped`
   (reason `marker_stale`, `marker_unreadable`, `marker_before_rollover`, `window_passed`, or the `chat_task_min` / off text). Each has the usual
   fields; the reason is a fixed text.

@@ -630,14 +630,15 @@ module.exports = {
     // Read at the chat's step ends only (one open, nothing more when there is no file), and only by the instance that owns the session; a lane, an
     // unlisted chat or chat_task_min 0 never looks. Everything is decided on the one handle (no path is checked first) and only the time is used.
     // A fresh marker arms the close (saved before the file is removed). Content that is not a marker (not a plain file, over 4 KB, no usable time;
-    // on POSIX a link, which the open refuses), a stale time or one from before the last rollover: removed with one task_close_dropped row. An I/O
-    // error leaves the file for the next step end (markerIoError). A marker that cannot be removed is not acted on twice (markerSeen).
+    // on POSIX a link, which the open refuses), a stale time or one from before the last rollover: removed, and one task_close_dropped row once it is
+    // gone. An I/O error leaves the file for the next step end (markerIoError). A marker that cannot be removed writes no row and is not acted on
+    // twice (markerSeen).
     const markerFile = (sid) => path.join(ruleHome(), "closed", `${sid}.json`);
     // a pipe does not block the open, a link is refused (ELOOP); Windows has neither flag, and a link is followed there: only a time is taken from it
     const MARKER_OPEN = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
     const staleTime = (t) => Math.abs(Date.now() - t) > TASK_CLOSE_FRESH_MS;
     const markerTime = (text) => { try { const t = JSON.parse(text).t; return isNum(t) && t > 0 ? t : 0; } catch { return 0; } };   // null: a throw, 0
-    const removeMarker = (file, dir) => { try { if (dir) fs.rmdirSync(file); else fs.rmSync(file); } catch { /* gone already, or left: markerSeen keeps it from counting again */ } };
+    const removeMarker = (file, dir) => { try { if (dir) fs.rmdirSync(file); else fs.rmSync(file); return true; } catch { return false; } };   // false: left (or gone already)
     // an I/O error (EMFILE, EIO, EACCES, ...: not about the content; every throw that reaches here is from fs and has a code) arms nothing, writes no marker row and leaves the file to be tried again at the
     // next step end; one error row per plugin instance. A marker whose modification time is past the freshness bound is removed as stale then, so
     // one that can never be read does not stay.
@@ -646,7 +647,7 @@ module.exports = {
       if (!markerIoLogged) { markerIoLogged = true; log(s, "error", { reason: `task close: marker not read (${e.code}), kept for the next step end` }); }
       let st;
       try { st = fs.lstatSync(file); } catch { return; }
-      if (staleTime(st.mtimeMs)) { removeMarker(file, st.isDirectory()); log(s, "task_close_dropped", { reason: "marker_stale" }); }
+      if (staleTime(st.mtimeMs) && removeMarker(file, st.isDirectory())) log(s, "task_close_dropped", { reason: "marker_stale" });   // no stamp here: a row only once it is gone
     };
     const takeMarker = (s) => {
       if (!isChat(s) || !(num(limits(s).chat_task_min) > 0) || !s.sid.startsWith("ses_") || s.sid.length <= 4) return;
@@ -668,7 +669,7 @@ module.exports = {
       if (seen === s.markerSeen) return;
       s.markerSeen = seen;
       const why = !t ? "marker_unreadable" : staleTime(t) ? "marker_stale" : t <= s.lastRollover ? "marker_before_rollover" : null;
-      if (why) { removeMarker(file, dir); log(s, "task_close_dropped", { reason: why }); return; }
+      if (why) { if (removeMarker(file, dir)) log(s, "task_close_dropped", { reason: why }); return; }
       const pending = s.taskClosedAt > 0;     // a second close while one is pending only moves its time: no new ask budget, the window stays
       s.taskClosedAt = Date.now(); if (!pending) s.taskAsk = null;
       saveState(s);                           // before the marker goes, so a crash in between loses nothing

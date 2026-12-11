@@ -1409,7 +1409,7 @@ const cases = {
       assert.equal(b.has("task_closed"), fresh, `${offset} ms: ${fresh ? "fresh" : "stale"}`); assert.equal(b.has("task_close_dropped", /^marker_stale$/), !fresh); b.stop();
     }
   },
-  async "task close: an unreadable marker (bad JSON, no positive time, over 4 KB, a folder, a pipe with data waiting, a link) is removed with one task_close_dropped row (marker_unreadable) and arms nothing"() {
+  async "task close: an unreadable marker (bad JSON, no positive time, over 4 KB, a folder, a pipe with data waiting, a pipe whose writer left a valid marker, a link) is removed with one task_close_dropped row (marker_unreadable) and arms nothing; every form is tried"() {
     const bodies = { "not json": "{t: 1", "a list": "[1]", "no time": "{}", "a text time": '{"t": "1"}', "zero": '{"t": 0}', "negative": '{"t": -5}',
       "empty": "", "over 4 KB": JSON.stringify({ t: Date.now(), pad: "x".repeat(5000) }) };
     const forms = Object.entries(bodies).map(([label, body]) => [label, (h, sid) => h.close(sid, 0, body)]);
@@ -1424,6 +1424,14 @@ const cases = {
       fs.mkdirSync(path.dirname(h.markerPath(sid)), { recursive: true }); assert.equal(cp.spawnSync("mkfifo", [h.markerPath(sid)]).status, 0, "mkfifo");
       writer = cp.spawn("sh", ["-c", 'sleep 1.5; [ -p "$0" ] && exec 3>"$0"', h.markerPath(sid)], { stdio: "ignore" });
     }]);
+    let held = null;     // POSIX: the test's own reader, so the bytes a writer that has gone leaves in the pipe stay there for the plugin
+    if (!IS_WIN) forms.push(["a pipe whose writer left a valid marker", (h, sid) => {
+      const fifo = h.markerPath(sid);
+      fs.mkdirSync(path.dirname(fifo), { recursive: true }); assert.equal(cp.spawnSync("mkfifo", [fifo]).status, 0, "mkfifo");
+      held = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+      const w = cp.spawnSync("sh", ["-c", 'printf %s "$1" > "$0"', fifo, JSON.stringify({ t: Date.now() })], { timeout: 5000 });
+      assert.equal(w.status, 0, "the writer wrote its bytes and exited before the step end");
+    }]);
     if (!IS_WIN) forms.push(["a link to a good marker", (h, sid) => {
       const target = path.join(h.dir, "elsewhere.json"); fs.writeFileSync(target, JSON.stringify({ t: Date.now() }));
       fs.mkdirSync(path.dirname(h.markerPath(sid)), { recursive: true }); fs.symlinkSync(target, h.markerPath(sid));
@@ -1436,22 +1444,34 @@ const cases = {
     };
     fs.closeSync = function (fd, ...rest) { if (fds.delete(fd)) closes += 1; return real.close.call(this, fd, ...rest); };
     fs.readSync = function (fd, ...rest) { if (fds.has(fd)) reads += 1; return real.read.call(this, fd, ...rest); };
+    const problems = [];     // every form runs, and all failures are reported together: one form cannot hide another
     try { for (const [label, make] of forms) {
-      const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      let h = null;
+      try {
+      h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
       await h.step(140000, "tool-calls", c.sid); make(h, c.sid); opens = 0; closes = 0; reads = 0; refused = [];
       const t0 = Date.now(); await h.step(150000, "stop", c.sid); const took = Date.now() - t0;
-      if (pipe !== null) { real.close(pipe); pipe = null; }
-      if (writer !== null) { writer.kill("SIGKILL"); writer = null; }
-      assert.equal(closes, opens, label + ": every handle is closed"); assert.ok(took < 1000, `${label}: the step end took ${took} ms`);
-      if (["over 4 KB", "a folder", "a pipe with data waiting", "a pipe with no writer yet"].includes(label)) assert.deepEqual([opens, reads], [1, 0], label + ": known from the handle, never read");
-      if (label === "a link to a good marker") assert.deepEqual([opens, refused], [0, ["ELOOP"]], label + ": refused by the open");
+      // the outcome first, so a form that arms a close says so before any count
       let gone = true; try { fs.lstatSync(h.markerPath(c.sid)); gone = false; } catch { /* removed */ }
       assert.ok(gone, label + ": removed");
-      assert.deepEqual(h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => [r.event, r.reason]), [["task_close_dropped", "marker_unreadable"]], label);
-      assert.equal(h.calls.synthetic.length, 0, label); assert.ok(!h.state(c.sid).taskClosedAt, label);
+      const rows = h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => [r.event, r.reason]);
+      assert.deepEqual(rows, [["task_close_dropped", "marker_unreadable"]], `${label}: one marker_unreadable row, saw ${JSON.stringify(rows)}`);
+      assert.equal(h.calls.synthetic.length, 0, label + ": no ask"); assert.ok(!h.state(c.sid).taskClosedAt, label + ": nothing armed");
+      assert.equal(closes, opens, label + ": every handle is closed"); assert.ok(took < 1000, `${label}: the step end took ${took} ms`);
+      if (["over 4 KB", "a folder", "a pipe with data waiting", "a pipe with no writer yet", "a pipe whose writer left a valid marker"].includes(label)) assert.deepEqual([opens, reads], [1, 0], label + ": known from the handle, never read");
+      if (label === "a link to a good marker") assert.deepEqual([opens, refused], [0, ["ELOOP"]], label + ": refused by the open");
       if (label === "a link to a good marker") assert.ok(fs.existsSync(path.join(h.dir, "elsewhere.json")), "the link is removed, not what it points to");
-      h.stop();
+      } catch (e) {
+        const why = e instanceof Error ? e.message.split("\n")[0] : String(e);
+        problems.push(why.startsWith(label) ? why : label + ": " + why);
+      } finally {
+        for (const fd of [pipe, held]) if (fd !== null) { fds.delete(fd); real.close(fd); }
+        pipe = null; held = null;
+        if (writer !== null) { writer.kill("SIGKILL"); writer = null; }
+        if (h) h.stop();
+      }
     } } finally { Object.assign(fs, { openSync: real.open, closeSync: real.close, readSync: real.read }); }
+    assert.deepEqual(problems, [], problems.join(" / "));
   },
   async "task close: a marker from before the last rollover is removed with one task_close_dropped row (marker_before_rollover); a later one arms"() {
     const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
@@ -1476,7 +1496,7 @@ const cases = {
       for (const ctx of [102000, 103000]) await h.step(ctx, "stop", c.sid);
       assert.equal(h.logRows().filter((r) => r.event === "task_closed" || r.event === "task_close_renewed").length, 1, "read once, not renewed at every step end");
       h.close(c.sid, 0, "not json"); await h.step(104000, "stop", c.sid); await h.step(105000, "stop", c.sid);
-      assert.equal(h.logRows().filter((r) => r.event === "task_close_dropped" && r.reason === "marker_unreadable").length, 1, "a bad one that stays: one row");
+      assert.deepEqual(h.logRows().filter((r) => r.event === "task_close_dropped" && /^marker_/.test(r.reason)).map((r) => r.reason), [], "a bad one that stays is not removed: no marker drop row");
     } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); h.stop(); }
   },
   async "task close: the size bound: a valid marker of exactly 4096 bytes arms; one of 4097 bytes, valid JSON, is unreadable and never read"() {
@@ -1592,6 +1612,34 @@ const cases = {
         assert.ok(!h.has("task_closed"));
       } finally { fs.openSync = real; h.stop(); }
     }
+  },
+  async "task close: a marker that cannot be removed writes no drop row, at any of several step ends (unreadable, stale time, stale after an I/O error, before the last rollover)"() {
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync, open: fs.openSync };
+    const inClosed = (p) => String(p).includes(path.sep + "closed" + path.sep);
+    const keep = (fn) => function (p, ...rest) { if (inClosed(p)) throw Object.assign(new Error("busy"), { code: "EBUSY" }); return fn.call(this, p, ...rest); };
+    const problems = [];
+    for (const kind of ["unreadable", "stale time", "stale after an I/O error", "before the last rollover"]) {
+      const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      try {
+        if (kind === "before the last rollover") {
+          await h.step(150000, "tool-calls", c.sid); h.notes(c.sid, 0, 400); await h.step(151000, "stop", c.sid);
+          await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await h.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+          h.close(c.sid, h.state(c.sid).lastRollover);
+        } else {
+          await h.step(100000, "tool-calls", c.sid);
+          if (kind === "unreadable") h.close(c.sid, 0, "not json");
+          else if (kind === "stale time") h.close(c.sid, Date.now() - 11 * 60000);
+          else { h.close(c.sid); const when = (Date.now() - 11 * 60000) / 1000; fs.utimesSync(h.markerPath(c.sid), when, when); }
+        }
+        Object.assign(fs, { rmSync: keep(real.rm), unlinkSync: keep(real.unlink), rmdirSync: keep(real.rmdir) });
+        if (kind === "stale after an I/O error") fs.openSync = function (p, ...rest) { if (inClosed(p)) throw Object.assign(new Error("EIO: test"), { code: "EIO" }); return real.open.call(this, p, ...rest); };
+        for (const ctx of [110000, 111000, 112000]) await h.step(ctx, "stop", c.sid);
+        if (!fs.existsSync(h.markerPath(c.sid))) problems.push(kind + ": the marker was removed after all");
+        const rows = h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => r.event + " " + (r.reason || ""));
+        if (rows.length) problems.push(kind + ": " + rows.join(", "));
+      } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir, openSync: real.open }); h.stop(); }
+    }
+    assert.deepEqual(problems, [], problems.join(" / "));
   },
   async "task close: a marker check that throws (the home lookup fails) writes one error row and the step end goes on as if there were no marker"() {
     const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
