@@ -14,7 +14,7 @@ from pathlib import Path
 from . import contract, implloops, names, paths
 from .contract import Agent, Session, Snapshot, TaskGraph
 from .demo import demo_activity, demo_loop_reads, demo_snapshot
-from .sources import CONFIG_DIR, ORCHESTRATION_GRAPH_DIR, STUCK_ATTR, build_snapshot, top_level_session
+from .sources import CONFIG_DIR, ORCHESTRATION_GRAPH_DIR, STUCK_ATTR, build_snapshot, stamped, top_level_session
 
 
 def _json_safe(value):
@@ -362,7 +362,7 @@ def load_flows(root: Path, shape: dict) -> None:
         if path.is_symlink() or not path.is_file():
             continue
         try:
-            data = path.read_bytes()
+            data = stamped(path, Path.read_bytes)
         except OSError:
             continue
         fields = flow_fields(data)
@@ -396,6 +396,14 @@ def load_flows(root: Path, shape: dict) -> None:
                                      "the command was left out")
         shape["flows"].append({"id": path.stem, "path": names, "text": text, "name": name,
                                "command": name if name is not None and fields["command"] else None, "rev": rev(data)})
+
+
+def _agent_head(path: Path) -> tuple[tuple[tuple[str, str], ...], str]:
+    """What the structure folder keeps of an agent's file: its settings and its description (at most 600
+    characters). Immutable, so `load_structure` can have it from the cache."""
+    with path.open("rb") as stream:
+        settings, lines, prose_from = read_settings(stream.read(HEAD_BYTES))
+    return tuple(settings), " ".join(" ".join(lines[prose_from:]).split())[:600]
 
 
 def load_structure(directory: Path | None = None) -> dict | None:
@@ -433,8 +441,7 @@ def load_structure(directory: Path | None = None) -> dict | None:
             shape["group_of"][name] = group
             shape["files"][name] = path
             try:
-                with path.open("rb") as stream:
-                    settings, lines, prose_from = read_settings(stream.read(HEAD_BYTES))
+                settings, about = stamped(path, _agent_head)
             except OSError:
                 continue
             for key, value in settings:
@@ -444,9 +451,8 @@ def load_structure(directory: Path | None = None) -> dict | None:
                     shape["escalation"].append((name, value))
                 elif key == "seats":
                     shape["seats"][name] = value
-            about = " ".join(" ".join(lines[prose_from:]).split())
             if about:
-                shape["about"][name] = about[:600]
+                shape["about"][name] = about
     if not shape["groups"]:
         return None
     load_flows(root, shape)
@@ -594,6 +600,75 @@ def loop_health(graph_doc: dict | None, implementer_loops: list[dict], sessions:
             "summary": " · ".join(parts)}
 
 
+# The fields whose value changes with the build clock alone while nothing else changed: each is a pure function of the
+# clock and a timestamp that is itself in the document (`generated` is the clock; the ages are `now` minus
+# `loop_health.last_activity` and `learning.harvest.last_harvest`; `summary` words the first). The server's validator
+# (`ETag`) is the hash of the document with these left out, and a `304` carries their current values, so a client that
+# keeps its document overwrites them. A field that depends on the clock alone and is not listed here makes every poll's
+# tag differ: tests.test_server.SnapshotClockTests polls an unchanged fixture twice with the clock moving to catch that.
+# Fields that change at a threshold (a loop stuck after STALL_SECONDS, a session stuck, the hub's tool call held for
+# HOLD seconds, the harvest `alive` after a day, the spend rate when a message leaves its window) are NOT listed: when
+# they change, the document did.
+CLOCK_FIELDS = (
+    ("generated",),
+    ("loop_health", "age_seconds"),
+    ("loop_health", "summary"),
+    ("learning", "harvest", "age_seconds"),
+)
+
+
+def _clock_tree() -> dict:
+    tree: dict = {}
+    for path in CLOCK_FIELDS:
+        node = tree
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+        node[path[-1]] = True
+    return tree
+
+
+def without_clock(document: dict) -> dict:
+    """`document` with each clock field's value replaced by None (the field keeps its place and its presence); the input
+    is not changed. What the snapshot's validator is computed over."""
+    def mask(node, tree):
+        if not isinstance(node, dict):
+            return node
+        out = dict(node)
+        for key, sub in tree.items():
+            if key in out:
+                out[key] = None if sub is True else mask(out[key], sub)
+        return out
+    return mask(document, _clock_tree())
+
+
+def clock_of(document: dict) -> dict:
+    """The clock fields `document` has, in the document's own nesting: `{"generated": 1.7e9, "loop_health":
+    {"age_seconds": 3, "summary": "..."}}`. A field the document lacks is not there."""
+    def pick(node, tree):
+        found: dict = {}
+        if isinstance(node, dict):
+            for key, sub in tree.items():
+                if key in node:
+                    if sub is True:
+                        found[key] = node[key]
+                    else:
+                        inner = pick(node[key], sub)
+                        if inner:
+                            found[key] = inner
+        return found
+    return pick(document, _clock_tree())
+
+
+def apply_clock(document: dict, clock: dict) -> dict:
+    """Overwrite, in `document` (changed in place and returned), every field `clock` carries, wherever it sits."""
+    for key, value in clock.items():
+        if isinstance(value, dict) and isinstance(document.get(key), dict):
+            apply_clock(document[key], value)
+        else:
+            document[key] = value
+    return document
+
+
 def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, *,
                       session: str | None = None, structure: dict | None = None,
                       activity: dict[str, dict] | None = None, loop_reads: dict[str, dict] | None = None) -> dict:
@@ -732,6 +807,10 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
 _LEDGER_HOMES = {"ultra-fast": "memory-o2"}
 
 
+def _read_config_text(path) -> str:
+    return Path(path).read_text()
+
+
 def ledger_home(home_root: Path | None = None, config_dir: Path | None = None,
                 config_path: Path | None = None) -> Path | None:
     """The ledger folder of the active preset (`memory-<preset>`, else `memory`) under `home_root` (default: the
@@ -740,7 +819,9 @@ def ledger_home(home_root: Path | None = None, config_dir: Path | None = None,
     preset = ""
     try:
         path = Path(config_path) if config_path is not None else Path(config_dir or CONFIG_DIR) / "oh-my-opencode-slim.json"
-        config = json.loads(path.read_text())
+        # Through the server's cache inside a request: an unchanged preset file is not opened again (its text stays in
+        # memory, as everywhere in the snapshot).
+        config = json.loads(stamped(path, _read_config_text))
         preset = str(config.get("preset") or "")
     except Exception:  # noqa: BLE001
         pass
@@ -828,23 +909,29 @@ def skills_document(config_dir: Path | None = None, *, skills_dir: Path | None =
         return found
     for folder in folders:
         try:
-            with (folder / "SKILL.md").open("rb") as stream:
-                head = stream.read(4096).decode("utf-8", "replace").replace("\r", "")
+            description = stamped(folder / "SKILL.md", _skill_description)
         except OSError:
             continue
-        front = head.split("---", 2)[1] if head.startswith("---") and head.count("---") >= 2 else ""
-        match = re.search(r"^description:[ \t]*(.*)$", front, re.M)
-        description = match.group(1).strip() if match else ""
-        if match and description in ("", ">", "|", ">-", "|-"):  # folded over the following indented lines
-            rest = front[match.end():].split("\n")[1:]
-            lines = []
-            for line in rest:
-                if not line.startswith((" ", "\t")):
-                    break
-                lines.append(line.strip())
-            description = " ".join(lines)
-        found.append({"name": folder.name, "description": description.strip("'\"")[:300]})
+        found.append({"name": folder.name, "description": description})
     return found
+
+
+def _skill_description(path: Path) -> str:
+    """The one-line description in the head of a SKILL.md (at most 300 characters)."""
+    with path.open("rb") as stream:
+        head = stream.read(4096).decode("utf-8", "replace").replace("\r", "")
+    front = head.split("---", 2)[1] if head.startswith("---") and head.count("---") >= 2 else ""
+    match = re.search(r"^description:[ \t]*(.*)$", front, re.M)
+    description = match.group(1).strip() if match else ""
+    if match and description in ("", ">", "|", ">-", "|-"):  # folded over the following indented lines
+        rest = front[match.end():].split("\n")[1:]
+        lines = []
+        for line in rest:
+            if not line.startswith((" ", "\t")):
+                break
+            lines.append(line.strip())
+        description = " ".join(lines)
+    return description.strip("'\"")[:300]
 
 
 def cache_totals(sessions: list[Session], db_path=None) -> dict[str, int] | None:

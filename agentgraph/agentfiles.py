@@ -475,21 +475,36 @@ def _folder(agents_dir, *, create=False):
         osfs.close(fd)
 
 
-def _read_at(fd, name):
-    """The bytes of a regular file in the folder (never through a symlink), or None when there is none."""
+def _open_at(fd, name):
+    """(the bytes of a regular file in the folder, the `fstat` of the handle they were read from): never through a
+    symlink; (None, None) when there is no such file."""
     try:
         file = osfs.open(name, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
-        return None
+        return None, None
     except OSError as exc:
         raise AgentfilesError(f"{name} is not a regular file ({exc.strerror})") from exc
     with os.fdopen(file, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise AgentfilesError(f"{name} is not a regular file")
         data = stream.read(FILE_LIMIT + 1)
     if len(data) > FILE_LIMIT:
         raise AgentfilesError(f"{name} is larger than an agent file this tool writes")
-    return data
+    return data, info
+
+
+def _read_at(fd, name, folder=None):
+    """The bytes of a regular file in the folder (never through a symlink), or None when there is none.
+
+    `folder` (the folder's path) lets a snapshot request read it through the server's cache (sources.StampCache):
+    one `lstat` of the file through this same folder handle, no open while it is unchanged. The folder was opened
+    without following a link and the name is looked at without following one, so what the cache saves is the open and
+    the read, never a check: a link in place of the file, a file that is not regular and a too large one are refused
+    as before. Only readers that never write pass `folder`."""
+    if folder is None:
+        return _open_at(fd, name)[0]
+    return sources.stamped_at(f"{folder}\0{name}", lambda: osfs.lstat(name, dir_fd=fd), lambda: _open_at(fd, name))
 
 
 def _write_at(fd, name, data, before):
@@ -548,6 +563,7 @@ def check_name(name):
 def listing(agents_dir=AGENTS_DIR):
     """{name: {"added": bool, "editable": bool, "why": str}} for each `*.md` in the agents folder. Never raises."""
     found = {}
+    where = os.path.abspath(agents_dir)
     try:
         fd = osfs.open(Path(agents_dir), os.O_RDONLY | osfs.O_DIRECTORY | osfs.O_NOFOLLOW)
     except OSError:
@@ -558,7 +574,7 @@ def listing(agents_dir=AGENTS_DIR):
                 continue
             name = entry[:-3]
             try:
-                data = _read_at(fd, entry)
+                data = _read_at(fd, entry, folder=where)
             except AgentfilesError:
                 data = None
             if data is not None and is_added(data):

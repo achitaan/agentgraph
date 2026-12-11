@@ -271,7 +271,7 @@ module.exports = {
         s.firstAskAt = num(v.firstAskAt); s.askCount = num(v.askCount);
         s.rolledMark = typeof v.rolledMark === "string" ? v.rolledMark.slice(0, 64) : null;
         s.failures = num(v.failures); s.waitSteps = num(v.waitSteps); s.givenUp = v.givenUp === true;
-        s.rollingAt = num(v.rollingAt); s.taskClosedAt = num(v.taskClosedAt);
+        s.rollingAt = num(v.rollingAt); s.taskClosedAt = num(v.taskClosedAt); s.markerTaken = num(v.markerTaken);
         s.taskAsk = isObj(v.taskAsk) ? { at: num(v.taskAsk.at), step: num(v.taskAsk.step), n: num(v.taskAsk.n) } : null;
       } catch { /* none yet */ }
     };
@@ -282,7 +282,7 @@ module.exports = {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(tmp, JSON.stringify({ lastEnd: s.lastEnd, lastCtx: s.lastCtx, lastRollover: s.lastRollover, steps: s.steps, notesMtime: s.notesMtime,
           notesCtx: s.notesCtx, asked: s.asked, firstAskAt: s.firstAskAt, askCount: s.askCount, failures: s.failures, waitSteps: s.waitSteps, givenUp: s.givenUp, rolledMark: s.rolledMark,
-          rollingAt: s.rollingAt, taskClosedAt: s.taskClosedAt, taskAsk: s.taskAsk }));
+          rollingAt: s.rollingAt, taskClosedAt: s.taskClosedAt, taskAsk: s.taskAsk, markerTaken: s.markerTaken }));
         fs.renameSync(tmp, file);     // a reader never sees half a file
         s.stamp = stamp(s.sid);
       } catch { try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ } }
@@ -306,7 +306,7 @@ module.exports = {
       if (!s) {
         s = { sid, info: null, infoFailAt: 0, scoped: false, agent: null, model: null, family: "other", lastCtx: 0, lastEnd: 0, touched: Date.now(), steps: 0,
           asked: null, firstAskAt: 0, askCount: 0, rolling: null, rollingAt: 0, supplied: null, ownRoll: null, lastStart: 0, lastSummary: null, noTask: false, stamp: "", fellBack: false, lastRollover: 0, notesMtime: 0, notesCtx: null,
-          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, mark: null, substantive: false }, rolledMark: null, taskClosedAt: 0, taskAsk: null, markerSeen: "" };
+          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, mark: null, substantive: false }, rolledMark: null, taskClosedAt: 0, taskAsk: null, markerSeen: "", markerTaken: 0 };
         sessions.set(sid, s);
       }
       s.touched = Date.now();
@@ -632,7 +632,8 @@ module.exports = {
     // A fresh marker arms the close (saved before the file is removed). Content that is not a marker (not a plain file, over 4 KB, no usable time;
     // on POSIX a link, which the open refuses), a stale time or one from before the last rollover: removed, and one task_close_dropped row once it is
     // gone. An I/O error leaves the file for the next step end (markerIoError). A marker that cannot be removed writes no row and is not acted on
-    // twice (markerSeen).
+    // twice: markerSeen in this instance, and markerTaken (saved; no drop, rollover or resetCycle clears it) everywhere: only a marker time later
+    // than the last one that armed a close arms one (any other: marker_not_later).
     const markerFile = (sid) => path.join(ruleHome(), "closed", `${sid}.json`);
     // a pipe does not block the open, a link is refused (ELOOP); Windows has neither flag, and a link is followed there: only a time is taken from it
     const MARKER_OPEN = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
@@ -670,8 +671,10 @@ module.exports = {
       s.markerSeen = seen;
       const why = !t ? "marker_unreadable" : staleTime(t) ? "marker_stale" : t <= s.lastRollover ? "marker_before_rollover" : null;
       if (why) { if (removeMarker(file, dir)) log(s, "task_close_dropped", { reason: why }); return; }
+      // not later than the last marker that armed a close: the same marker (here or in another instance), or a clock stepped back. One row once it is gone
+      if (t <= s.markerTaken) { if (removeMarker(file, dir)) log(s, "task_close_dropped", { reason: "marker_not_later", marker: t, armed: s.markerTaken }); return; }
       const pending = s.taskClosedAt > 0;     // a second close while one is pending only moves its time: no new ask budget, the window stays
-      s.taskClosedAt = Date.now(); if (!pending) s.taskAsk = null;
+      s.taskClosedAt = Date.now(); s.markerTaken = t; if (!pending) s.taskAsk = null;
       saveState(s);                           // before the marker goes, so a crash in between loses nothing
       removeMarker(file, false);
       log(s, pending ? "task_close_renewed" : "task_closed");

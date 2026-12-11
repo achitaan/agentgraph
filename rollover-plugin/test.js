@@ -1773,6 +1773,66 @@ const cases = {
     for (const ctx of [150000, 160000]) { await b.step(ctx, "stop", c.sid); await a.step(ctx + 500, "stop", c.sid); }
     assert.equal(a.calls.synthetic.length + b.calls.synthetic.length, 1); assert.equal(a.calls.compact.length + b.calls.compact.length, 1, "the close was acted on once"); a.stop(); b.stop();
   },
+  async "task close: a marker that cannot be removed arms its close once, also for a new plugin instance on the same state after the close was dropped or rolled over; a later marker arms"() {
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync };
+    let atRemoval = [];   // markerTaken in the saved state at each removal attempt: saved before the marker goes
+    const keep = (fn) => function (p, ...rest) {
+      if (!String(p).includes(path.sep + "closed" + path.sep)) return fn.call(this, p, ...rest);
+      const sf = path.join(path.dirname(path.dirname(String(p))), "state", path.basename(String(p)));
+      try { atRemoval.push(JSON.parse(fs.readFileSync(sf, "utf8")).markerTaken); } catch { atRemoval.push(undefined); }
+      throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    };
+    for (const via of ["dropped after its window", "rolled over"]) {
+      const a = await harness(TC150); const c = a.add("ses_chat", { parent: null, agent: "orchestrator" }); let b = null; atRemoval = [];
+      Object.assign(fs, { rmSync: keep(real.rm), unlinkSync: keep(real.unlink), rmdirSync: keep(real.rmdir) });
+      const closes = () => a.logRows().filter((r) => r.event === "task_closed" || r.event === "task_close_renewed").length;
+      try {
+        const t1 = Date.now();
+        await a.step(100000, "tool-calls", c.sid); a.close(c.sid, t1); await a.step(101000, "stop", c.sid);
+        assert.equal(a.calls.synthetic.length, 1, via + ": the close asks"); assert.ok(fs.existsSync(a.markerPath(c.sid)), via + ": the marker stays");
+        assert.equal(atRemoval[0], t1, via + ": markerTaken (the marker's time) is in the saved state before the marker is removed");
+        assert.equal(a.state(c.sid).markerTaken, t1, via + ": and stays saved");
+        if (via === "rolled over") {
+          a.notes(c.sid, 0, 400); await a.step(102000, "stop", c.sid); assert.equal(a.calls.compact.length, 1, via + ": the notes cover it: one compaction");
+          await a.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await a.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+        } else {
+          for (let ctx = 102000; ctx < 110000 && !a.has("task_close_dropped", /^window_passed$/); ctx += 1000) await a.step(ctx, "stop", c.sid);
+          assert.ok(a.has("task_close_dropped", /^window_passed$/), via);
+        }
+        assert.equal(a.state(c.sid).taskClosedAt, 0, via + ": no close pending"); a.stop();
+        b = await harness(TC150, { from: a }); b.add("ses_chat", { parent: null, agent: "orchestrator", folder: c.work });
+        for (const ctx of [111000, 112000, 113000]) await b.step(ctx, "stop", c.sid);
+        assert.equal(b.calls.synthetic.length, 0, via + ": a new instance does not ask again for the same marker");
+        assert.equal(closes(), 1, via + ": no second task_closed row"); assert.ok(!b.state(c.sid).taskClosedAt, via + ": nothing armed");
+        assert.ok(!a.has("task_close_dropped", /^marker_not_later$/), via + ": a marker that cannot be removed writes no marker_not_later row");
+        assert.equal(b.state(c.sid).markerTaken, t1, via + ": markerTaken survived the " + (via === "rolled over" ? "rollover" : "drop"));
+        await sleep(3); b.close(c.sid); await b.step(114000, "stop", c.sid);   // a later `record`: a later time in the same file
+        assert.equal(closes(), 2, via + ": a later marker arms"); assert.equal(b.calls.synthetic.length, 1, via + ": and asks");
+      } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); a.stop(); if (b) b.stop(); }
+    }
+  },
+  async "task close: markerTaken survives a rollover (resetCycle): a marker dated ahead arms, the chat rolls over, a new instance drops a marker later than the rollover but not later than the armed one with one marker_not_later row"() {
+    const a = await harness(TC150); const c = a.add("ses_chat", { parent: null, agent: "orchestrator" }); let b = null;
+    try {
+      const t1 = Date.now() + 5 * 60000;     // a clock ahead of this one, inside the freshness bound
+      await a.step(100000, "tool-calls", c.sid); a.close(c.sid, t1); await a.step(101000, "stop", c.sid);
+      assert.equal(a.calls.synthetic.length, 1, "the close asks"); assert.equal(a.state(c.sid).markerTaken, t1);
+      a.notes(c.sid, 0, 400); await a.step(102000, "stop", c.sid); assert.equal(a.calls.compact.length, 1, "the notes cover it: one compaction");
+      await a.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await a.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+      const st = a.state(c.sid); assert.ok(st.lastRollover > 0 && !st.taskClosedAt, "rolled over"); a.stop();
+      b = await harness(TC150, { from: a }); b.add("ses_chat", { parent: null, agent: "orchestrator", folder: c.work });
+      const t2 = Date.now() + 2 * 60000;     // later than the rollover, earlier than the armed marker
+      assert.ok(t2 > st.lastRollover && t2 < t1);
+      b.close(c.sid, t2); await b.step(103000, "stop", c.sid); await b.step(104000, "stop", c.sid);
+      assert.equal(b.calls.synthetic.length, 0, "no ask"); assert.ok(!b.state(c.sid).taskClosedAt, "nothing armed");
+      assert.equal(b.logRows().filter((r) => r.event === "task_closed" || r.event === "task_close_renewed").length, 1, "no second task_closed row");
+      assert.ok(!fs.existsSync(b.markerPath(c.sid)), "the marker is removed");
+      const rows = b.logRows().filter((r) => r.event === "task_close_dropped" && r.reason === "marker_not_later");
+      assert.equal(rows.length, 1, "one marker_not_later row");
+      assert.deepEqual([rows[0].session, rows[0].marker, rows[0].armed], [c.sid, t2, t1], "the session and the two times");
+      assert.deepEqual(Object.keys(rows[0]).sort(), ["agent", "armed", "context", "event", "marker", "reason", "session", "t"], "nothing else");
+    } finally { a.stop(); if (b) b.stop(); }
+  },
   // ---- the task-close asks have their own budget, and a pending close expires (TASK_CLOSE_WINDOW step ends after the last task-close ask) ----
   async "task close: its asks have their own budget: one ask with the lead, one more only when the notes come back thin, and askCount, asked and firstAskAt stay untouched"() {
     const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });

@@ -85,10 +85,11 @@ def target_folder(env=None, home=None) -> Path:
     return Path(raw).expanduser().absolute() if raw else default_folder(home)
 
 
-def init(env=None, home=None, repo: Path | None = None, out=print) -> int:
-    """Copy the checkout's copies into the personal folder. Never overwrites: an item already there is refused."""
+def init(env=None, home=None, repo: Path | None = None, out=print, folder: Path | None = None) -> int:
+    """Copy the checkout's copies into the personal folder (`folder`, else `target_folder`). Never overwrites: an
+    item already there is refused. The installer calls this on a first install."""
     repo = Path(repo) if repo is not None else REPO
-    folder = target_folder(env, home)
+    folder = Path(folder) if folder is not None else target_folder(env, home)
     refused = copied = 0
     for item, name in NAMES.items():
         src, dst = repo / name, folder / name

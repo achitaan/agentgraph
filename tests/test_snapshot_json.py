@@ -1,5 +1,9 @@
 import io
 import json
+import os
+import shutil
+import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -7,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agentgraph import contract, snapshot_json
+from agentgraph.sources import StampCache, use_cache
 from agentgraph.contract import Agent, Event, Node, Objective, Session, Snapshot, TaskGraph
 from agentgraph.demo import demo_snapshot
 
@@ -1123,3 +1128,213 @@ class StuckStreamingTests(unittest.TestCase):
         self.db.commit()
         sessions = sources._read_sessions(self.path, now=self.NOW)
         self.assertEqual([(item.id, item.busy, hasattr(item, sources.STUCK_ATTR)) for item in sessions], [("s", True, False)])
+
+
+def aged(path, seconds=100):
+    stamp = time.time_ns() - seconds * 1_000_000_000
+    os.utime(path, ns=(stamp, stamp))
+
+
+class ReadsThroughTheCache(unittest.TestCase):
+    """The skills, the structure folder (agent files and flows) read through the server's cache give what a plain read
+    gives, with the cache cold, warm and after every kind of change."""
+
+    FLOW = "path: orchestrator -> impl-openai\nname: build-it\ncommand: on\n\nBuild it, then report.\n"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.skills = self.root / "skills"
+        self.structure = self.root / "structure"
+        shutil.copytree(Path(__file__).resolve().parent.parent / "structure", self.structure)
+        (self.structure / "flows").mkdir(exist_ok=True)
+        for name in ("alpha", "beta", "gamma"):
+            self.skill(name, f"Does {name} work.")
+        (self.structure / "flows" / "build-it.md").write_text(self.FLOW, encoding="utf-8")
+        for path in [*self.skills.rglob("*.md"), *self.structure.rglob("*.md")]:
+            aged(path)
+        self.cache = StampCache()
+        self.opened = []
+        real_open = Path.open  # `read_bytes` and `read_text` go through it
+
+        def counting_open(path, *args, **kwargs):
+            self.opened.append(path.name if path.name != "SKILL.md" else path.parent.name + "/SKILL.md")
+            return real_open(path, *args, **kwargs)
+
+        self.enterContext(patch.object(Path, "open", counting_open))
+
+    def skill(self, name, description, *, old=True):
+        folder = self.skills / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n\nBody.\n", encoding="utf-8")
+        if old:
+            aged(folder / "SKILL.md")
+
+    def read_all(self, cache):
+        with use_cache(cache):
+            return (snapshot_json.skills_document(skills_dir=self.skills), snapshot_json.load_structure(self.structure))
+
+    def assertSameAsPlain(self):
+        warm = self.read_all(self.cache)
+        self.assertEqual(warm, self.read_all(None))
+        self.assertEqual(warm, self.read_all(StampCache()))  # cold
+        disabled = StampCache()
+        disabled.enabled = False
+        self.assertEqual(warm, self.read_all(disabled))
+        return warm
+
+    def test_a_second_read_opens_none_of_the_files(self):
+        skills, shape = self.assertSameAsPlain()
+        self.assertEqual([entry["name"] for entry in skills], ["alpha", "beta", "gamma"])
+        self.assertEqual([flow["id"] for flow in shape["flows"]], ["build-it"])
+        self.opened.clear()
+        self.read_all(self.cache)
+        self.assertEqual(self.opened, [])
+        self.opened.clear()
+        self.read_all(None)
+        self.assertGreater(len(self.opened), 10)  # what the same read costs without the cache
+
+    def test_a_changed_file_is_read_again_and_only_that_file(self):
+        self.read_all(self.cache)
+        self.skill("beta", "Now does something else.")
+        self.opened.clear()
+        skills, _ = self.read_all(self.cache)
+        self.assertEqual(self.opened, ["beta/SKILL.md"])
+        self.assertEqual([entry["description"] for entry in skills], ["Does alpha work.", "Now does something else.", "Does gamma work."])
+        self.opened.clear()
+        self.read_all(self.cache)
+        self.assertEqual(self.opened, [])
+        self.assertSameAsPlain()
+
+    def test_an_agent_file_and_a_flow_change_is_seen(self):
+        self.read_all(self.cache)
+        agent = next(self.structure.glob("*/impl-openai.md"))
+        agent.write_text(agent.read_text(encoding="utf-8") + "\nAnd it now also dances.\n", encoding="utf-8")
+        aged(agent, 50)
+        flow = self.structure / "flows" / "build-it.md"
+        flow.write_text(self.FLOW.replace("Build it", "Make it"), encoding="utf-8")
+        aged(flow, 50)
+        self.opened.clear()
+        _, shape = self.read_all(self.cache)
+        self.assertEqual(sorted(self.opened), ["build-it.md", "impl-openai.md"])
+        self.assertIn("dances", shape["about"]["impl-openai"])
+        self.assertEqual(shape["flows"][0]["text"], "Make it, then report.")
+        self.assertSameAsPlain()
+
+    def test_added_removed_and_renamed_files_show_on_the_next_read(self):
+        self.read_all(self.cache)
+        self.skill("delta", "A new one.")
+        self.assertEqual([entry["name"] for entry in self.read_all(self.cache)[0]], ["alpha", "beta", "delta", "gamma"])
+        (self.skills / "alpha").rename(self.skills / "omega")
+        self.assertEqual([entry["name"] for entry in self.read_all(self.cache)[0]], ["beta", "delta", "gamma", "omega"])
+        shutil.rmtree(self.skills / "beta")
+        (self.structure / "flows" / "build-it.md").rename(self.structure / "flows" / "make-it.md")
+        skills, shape = self.read_all(self.cache)
+        self.assertEqual([entry["name"] for entry in skills], ["delta", "gamma", "omega"])
+        self.assertEqual([flow["id"] for flow in shape["flows"]], ["make-it"])
+        self.assertSameAsPlain()
+
+    def test_same_size_rewrites_are_always_seen(self):
+        self.read_all(self.cache)
+        for letter in "bcdefg":  # right after one another, with the same size and no pause
+            self.skill("alpha", f"Does {letter} work.", old=False)
+            self.assertEqual(self.read_all(self.cache)[0][0]["description"], f"Does {letter} work.")
+
+
+
+class LedgerHomeThroughTheCache(unittest.TestCase):
+    def test_the_preset_file_is_read_again_only_when_it_changes(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        for name in ("memory", "memory-p", "memory-q"):
+            (root / name).mkdir()
+        preset = root / "oh-my-opencode-slim.json"
+        preset.write_text(json.dumps({"preset": "p"}), encoding="utf-8")
+        aged(preset)
+        cache, opened = StampCache(), []
+        real_read_text = Path.read_text
+
+        def counting(path, *args, **kwargs):
+            opened.append(path.name)
+            return real_read_text(path, *args, **kwargs)
+
+        with use_cache(cache), patch.object(Path, "read_text", counting):
+            homes = [snapshot_json.ledger_home(root, config_path=preset) for _ in range(3)]
+            self.assertEqual(homes, [root / "memory-p"] * 3)
+            self.assertEqual(opened, [preset.name])
+            preset.write_text(json.dumps({"preset": "q"}), encoding="utf-8")
+            aged(preset)
+            self.assertEqual(snapshot_json.ledger_home(root, config_path=preset), root / "memory-q")
+            self.assertEqual(snapshot_json.ledger_home(root, config_path=preset), root / "memory-q")
+            self.assertEqual(opened, [preset.name, preset.name])
+            preset.unlink()  # gone: the plain `memory` folder, as without a cache
+            self.assertEqual(snapshot_json.ledger_home(root, config_path=preset), root / "memory")
+        self.assertEqual(snapshot_json.ledger_home(root, config_path=preset), root / "memory")
+
+
+class ClockFieldsTests(unittest.TestCase):
+    """The fields that follow the build clock alone, as data (`CLOCK_FIELDS`), and the three functions over them."""
+
+    def document(self, now, **more):
+        document = {"version": 1, "generated": now, "loop_health": {"state": "stalled", "age_seconds": int(now) - 90,
+                                                                      "summary": f"Stalled · {int(now) - 90}s quiet"},
+                    "learning": {"total": 1, "harvest": {"alive": True, "age_seconds": 30, "last_harvest": 70.0}}, **more}
+        return document
+
+    def test_the_list_is_paths_into_the_document(self):
+        self.assertEqual(set(snapshot_json.CLOCK_FIELDS), {("generated",), ("loop_health", "age_seconds"),
+                                                           ("loop_health", "summary"), ("learning", "harvest", "age_seconds")})
+
+    def test_the_documents_own_clock_fields_are_where_the_list_says(self):
+        document = snapshot_json.snapshot_document(demo_snapshot(1000), "demo")
+        self.assertEqual(snapshot_json.clock_of(document)["generated"], 1000)
+        self.assertEqual(set(snapshot_json.clock_of(document)["loop_health"]), {"age_seconds", "summary"})
+        with tempfile.TemporaryDirectory() as root:
+            memory = Path(root) / "memory"
+            memory.mkdir()
+            (memory / "harvest-heartbeat.json").write_text(json.dumps({"last_harvest": 1.0, "db_ok": True}), encoding="utf-8")
+            learning = snapshot_json.learning_document(Path(root), Path(root), None)
+        self.assertIsNotNone(learning)
+        self.assertIsInstance(learning["harvest"]["age_seconds"], int)
+        self.assertEqual(snapshot_json.clock_of({"learning": learning}), {"learning": {"harvest": {"age_seconds": learning["harvest"]["age_seconds"]}}})
+
+    def test_without_clock_keeps_every_field_in_place_and_leaves_the_input_alone(self):
+        original = self.document(1000.5)
+        before = json.dumps(original)
+        masked = snapshot_json.without_clock(original)
+        self.assertEqual(json.dumps(original), before)
+        self.assertEqual(masked["generated"], None)
+        self.assertEqual(masked["loop_health"], {"state": "stalled", "age_seconds": None, "summary": None})
+        self.assertEqual(masked["learning"]["harvest"]["age_seconds"], None)
+        self.assertEqual(masked["learning"]["harvest"]["last_harvest"], 70.0)  # the timestamp is data, not clock
+        self.assertEqual(list(masked), list(original))
+        self.assertEqual(snapshot_json.without_clock(self.document(2000.25)), masked)  # only the clock differs
+        self.assertNotEqual(snapshot_json.without_clock(self.document(1000.5, extra=1)), masked)
+
+    def test_a_missing_field_stays_missing_and_a_null_stays_a_null(self):
+        bare = {"version": 1}
+        self.assertEqual(snapshot_json.without_clock(bare), bare)
+        self.assertEqual(snapshot_json.clock_of(bare), {})
+        nulls = {"generated": 1.0, "loop_health": None, "learning": {"harvest": None}}
+        self.assertEqual(snapshot_json.without_clock(nulls), {"generated": None, "loop_health": None, "learning": {"harvest": None}})
+        self.assertEqual(snapshot_json.clock_of(nulls), {"generated": 1.0})
+        self.assertNotEqual(snapshot_json.without_clock({"loop_health": {"age_seconds": None, "summary": None}}),
+                            snapshot_json.without_clock({"loop_health": {"summary": None}}))  # presence is part of the tag
+
+    def test_clock_of_gives_the_nesting_of_the_document_and_apply_puts_it_back(self):
+        one, two = self.document(1000.5), self.document(1007.75)
+        clock = snapshot_json.clock_of(two)
+        self.assertEqual(clock, {"generated": 1007.75, "loop_health": {"age_seconds": 917, "summary": "Stalled · 917s quiet"},
+                                 "learning": {"harvest": {"age_seconds": 30}}})
+        applied = snapshot_json.apply_clock(json.loads(json.dumps(one)), clock)
+        self.assertEqual(json.dumps(applied), json.dumps(two))  # the same bytes, the same order
+        self.assertEqual(json.dumps(snapshot_json.apply_clock(json.loads(json.dumps(one)), {})), json.dumps(one))
+
+    def test_a_clock_header_value_is_small_and_ascii(self):
+        from agentgraph import server
+        document = self.document(1000.5)
+        document["loop_health"]["summary"] = "Stalled · é\n quiet"
+        header = server._clock_header(document)
+        header.encode("ascii")
+        self.assertNotIn("\n", header)
+        self.assertEqual(json.loads(header)["loop_health"]["summary"], "Stalled · é\n quiet")
+        self.assertLess(len(server._clock_header(self.document(1.0))), 200)
