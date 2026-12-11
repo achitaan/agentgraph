@@ -1,6 +1,6 @@
 ---
 name: impl-hard
-description: "Claude Opus 5.5 High implementation specialist for genuinely difficult implementations, substantial refactors, and persistent bugs."
+description: "Specialist for genuinely hard code, substantial refactors and persistent bugs."
 model: opus
 disallowedTools: Agent, WebFetch, WebSearch
 ---
