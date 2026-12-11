@@ -1,0 +1,13 @@
+diff --git a/events/emitter.py b/events/emitter.py
+index 30ada90..73d5c16 100644
+--- a/events/emitter.py
++++ b/events/emitter.py
+@@ -18,7 +18,7 @@ class Emitter:
+             handlers.remove(fn)
+ 
+     def emit(self, name, *args):
+-        for fn in self.handlers.get(name, []):
++        for fn in list(self.handlers.get(name, [])):
+             fn(*args)
+ 
+     def listener_count(self, name):

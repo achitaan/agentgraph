@@ -1,0 +1,70 @@
+diff --git a/contacts/migrate.py b/contacts/migrate.py
+new file mode 100644
+index 0000000..fba2525
+--- /dev/null
++++ b/contacts/migrate.py
+@@ -0,0 +1,29 @@
++import json
++import os
++
++
++def migrate_record(rec):
++    if rec.get("version") == 2:
++        return dict(rec)
++    out = dict(rec)
++    first, _, last = out.pop("name").partition(" ")
++    out.update(version=2, first=first, last=last, tags=[t.strip() for t in out["tags"].split(",")])
++    return out
++
++
++def migrate_dir(folder):
++    count = 0
++    for name in sorted(os.listdir(folder)):
++        if name.endswith(".json"):
++            path = os.path.join(folder, name)
++            with open(path, "rb") as f:
++                raw = f.read()
++            rec = json.loads(raw)
++            if rec.get("version") == 2:
++                continue
++            with open(path + ".bak", "wb") as f:
++                f.write(raw)
++            with open(path, "w") as f:
++                json.dump(migrate_record(rec), f)
++            count += 1
++    return {"migrated": count, "skipped": []}
+diff --git a/contacts/report.py b/contacts/report.py
+index 19cd3da..ade6185 100644
+--- a/contacts/report.py
++++ b/contacts/report.py
+@@ -2,9 +2,8 @@ from .store import all_records
+ 
+ 
+ def summary(folder):
+-    """One line per contact."""
+     lines = []
+-    for rec in sorted(all_records(folder), key=lambda r: r["name"].lower()):
+-        tags = [t.strip() for t in rec["tags"].split(",") if t.strip()]
+-        lines.append(rec["name"] + (" [%s]" % ", ".join(tags) if tags else ""))
++    for rec in sorted(all_records(folder), key=lambda r: (r["last"].lower(), r["first"].lower())):
++        tags = [t.strip() for t in rec["tags"] if t.strip()]
++        lines.append("%s, %s" % (rec["last"], rec["first"]) + (" [%s]" % ", ".join(tags) if tags else ""))
+     return lines
+diff --git a/contacts/store.py b/contacts/store.py
+index 5c3bfa3..0e27969 100644
+--- a/contacts/store.py
++++ b/contacts/store.py
+@@ -1,10 +1,12 @@
+ import json
+ import os
+ 
++from .migrate import migrate_record
++
+ 
+ def load(path):
+     with open(path, encoding="utf-8") as f:
+-        return json.load(f)
++        return migrate_record(json.load(f))
+ 
+ 
+ def save(path, record):

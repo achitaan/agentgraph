@@ -1,6 +1,6 @@
 ---
 name: verifier
-description: "Haiku 5.5 High checker for one implementer pass: reruns the loop item's evaluation, audits the scope and reads the change against the criteria. Does not edit files. Not a substitute for the reviewer."
+description: "Read-only checker for one implementer pass: reruns the loop item's evaluation, audits the scope, reads the change against the criteria. Not a reviewer."
 model: haiku
 disallowedTools: Edit, Write, NotebookEdit, Agent, WebFetch, WebSearch
 ---

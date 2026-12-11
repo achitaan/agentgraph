@@ -1,0 +1,14 @@
+diff --git a/ttlcache/cache.py b/ttlcache/cache.py
+index 90967d4..848f8b7 100644
+--- a/ttlcache/cache.py
++++ b/ttlcache/cache.py
+@@ -20,6 +20,9 @@ class TTLCache:
+         item = self._data.get(key)
+         if item is None:
+             return default
++        if item[1] <= self.clock():
++            del self._data[key]
++            return default
+         return item[0]
+ 
+     def pop(self, key, default=None):
