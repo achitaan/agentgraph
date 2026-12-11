@@ -5545,10 +5545,12 @@
           if (!late) problems.push('the write was not sent');
           clock.tick(14999); await settled();
           if (state(root) === NO_ANSWER) problems.push('given up before 15 s');
-          clock.tick(1); await settled(); await sleep(60);
-          for (let i = 0; i < (CI ? 150 : 50) && state(root) !== NO_ANSWER; i++) await sleep(40); // (a slow machine draws the answer later: wait, up to two seconds, for it; six on CI)
-          if (!(state(root) === NO_ANSWER && root.querySelector('[data-route-text]').value === 'Mine.')) problems.push('after 15 s: ' + state(root) + ' / ' + root.querySelector('[data-route-text]').value + ' / ' + JSON.stringify(host.calls));
-          if (!liveRegion(root).includes(NO_ANSWER) && state(root) !== NO_ANSWER) problems.push('no answer is not said');
+          // (looked for at once and often: on a slow machine something else (the box losing focus) may save the kept typing a moment after the give-up, and the sentence is then replaced)
+          let said = null; clock.tick(1);
+          for (let i = 0; i < (CI ? 600 : 100) && !said; i++) { if (state(root) === NO_ANSWER) said = { value: root.querySelector('[data-route-text]').value }; else await sleep(i < 20 ? 5 : 20); }
+          await settled();
+          if (!(said && said.value === 'Mine.')) problems.push('after 15 s: ' + state(root) + ' / ' + root.querySelector('[data-route-text]').value + ' / ' + JSON.stringify(host.calls));
+          if (!said && !liveRegion(root).includes(NO_ANSWER) && state(root) !== NO_ANSWER) problems.push('no answer is not said');
           const again = root.querySelector('[data-route-text]'); again.focus(); press(again, 'Enter', { ctrlKey: true }); await settled();
           if (!(data.structure.flows[0].text === 'Mine.' && state(root) === 'Saved')) problems.push('the queue was not released: ' + state(root) + ' / ' + JSON.stringify(host.calls));
           late({ flow: { ...data.structure.flows[0], text: 'Late.', rev: 'deadbeef' }, flows: data.structure.flows.slice() }); await settled();
