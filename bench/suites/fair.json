@@ -1,0 +1,16 @@
+{
+  "name": "fair",
+  "note": "Plain OpenCode against the toolkit with every run started from a cold cache: the six compare tasks (h1 to h4, s1-simple, s2-parallel) plus four medium-hard tasks (m1, m2, m4, m5: the first four m tasks outside the ambiguous stratum of pilot.json). All are checked by plain unit tests with sealed hidden tests, and no prompt names a toolkit feature. Ten tasks at two reps give twenty pairs, about what the paired interval needs for a same verdict.",
+  "scenarios": [
+    "h1-page-count",
+    "h2-contact-shape",
+    "h3-todo-flags",
+    "h4-duration-spec",
+    "s1-simple",
+    "s2-parallel",
+    "m1-split-bill",
+    "m2-notify-order",
+    "m4-task-pool",
+    "m5-dotenv-parser"
+  ]
+}
