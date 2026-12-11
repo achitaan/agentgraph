@@ -57,23 +57,9 @@
         // An agent's chat is read from /api/chat (the demo's example chats with demo=1). The page has no way to steer or stop.
         chatUrl: '/api/chat', chatDemo: params.has('demo'),
         actions: params.has('demo') ? undefined : { flow, skills, roster, skillfile, team, output, setup, spend, mode, files },
-        fetchSnapshot: async () => {
-          const response = await fetch('/api/snapshot' + query, { cache: 'no-store' });
-          const body = await response.text();
-          let data;
-          try { data = JSON.parse(body); }
-          catch (_) {
-            const error = new Error((response.ok ? 'Snapshot response was not valid JSON' : 'Snapshot request failed') + ' (' + response.status + ')');
-            error.responseError = true;
-            throw error;
-          }
-          if (!response.ok) {
-            const error = new Error(data?.error || 'Snapshot request failed (' + response.status + ')');
-            error.responseError = true;
-            throw error;
-          }
-          return data;
-        }
+        // The snapshot as a conditional GET (WEB_API.md §3): the last ETag goes out as If-None-Match, and a 304 keeps the
+        // document with its clock written in. An error's message is the server's own, or the status.
+        fetchSnapshot: window.AgentGraph.snapshotFetcher('/api/snapshot' + query, (url, init) => fetch(url, init))
       });
     })();
   </script>
