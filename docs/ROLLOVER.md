@@ -7,7 +7,7 @@ no model writes it. The lane keeps its session id and carries on with the next s
 
 ## What it does
 
-1. **Ask** (`ask_at`, default 115,000 tokens). At the first step end where the context is at or above `ask_at` and the lane's notes do not
+1. **Ask** (`ask_at`, default 150,000 tokens). At the first step end where the context is at or above `ask_at` and the lane's notes do not
    cover it, the plugin sends the lane one steering message. It says: finish the tool call you are in, write the notes NOW, read and
    start nothing else first, because the context is replaced right after the notes are saved and anything done after writing them is
    lost. It names the notes file (`<work folder>/.opencode/handoff/<session id>.md`), says what to put in it (the task, decisions, what
@@ -53,7 +53,7 @@ no model writes it. The lane keeps its session id and carries on with the next s
    block, notes), and `build` leaves the marker line out of it (the marker is a signal, not content; notes that hold only the marker are exit 3).
    Notes without a marker follow `ask_at` exactly as before. Lanes only: a root chat in `chat_agents` ignores the marker. `boundary_min: 0`
    turns it off; any other value must be 20,000 or more (a value from 1 to 19,999, or not a number, gives the default and a `settings_invalid` line). The lane is told to write the marker by its brief or prompt; the plugin never asks for it (it asks for notes only at `ask_at`).
-5. **Give up** (`hard_at`, default 160,000). If the notes still do not cover the context, the plugin logs why once and goes on asking
+5. **Give up** (`hard_at`, default 600,000). If the notes still do not cover the context, the plugin logs why once and goes on asking
    (up to `max_asks`); notes that arrive late are still used. OpenCode's own compaction is the backstop.
 
 **One rule for "the notes cover the context".** The notes cover it when they were written after the previous step ended (never merely
@@ -117,7 +117,7 @@ is now rolled with a code summary instead, so it was left out.
 `gave_up` line in the log) until a compaction ends well. A failed `compact` call is treated the same, never retried on every step.
 
 **Where it acts.** Only on sessions that have a parent, that is, lanes started by another agent (`workers_only`), whose agent is not
-in `skip_agents` (default: `orchestrator`, `build`, `plan`, `side-chat`, `council`: the root agents and the council of this setup; the
+in `skip_agents` (default: `orchestrator`, `build`, `plan`, `side-chat`, `council`, `reviewer`, `verifier`, `researcher`, `oracle`, `oracle-lite`: the root agents, the council and the read-only agents of this setup; the
 names come from the config layout, not from reading `opencode.json`), is not a lead that runs child sessions of its own (see below) and, when `only_agents` is not empty, is in `only_agents`. A session whose agent is
 not known is left alone when either list is not empty, and so is a session that cannot be looked up (retried at most every 60 s).
 
@@ -145,15 +145,15 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 
 ## Settings
 
-`rollover.json` beside the plugin; a missing file means these defaults. Edits are picked up without a restart.
+The defaults live in the plugin's code, so the `rollover.json` that ships beside it is empty (`{}`) on purpose: put in it only the keys you want to change; a missing file means these defaults. Edits are picked up without a restart. A key can also come from the optional shared file, `agentgraph-plugins.json` (section `rollover`; see "One settings file for all four" in [config/PLUGINS.md](../config/PLUGINS.md#one-settings-file-for-all-four)): per key the order is the `AGENTGRAPH_ROLLOVER*` variable, then `rollover.json`, then the shared file, then the default. An older install whose `rollover.json` still lists every key keeps those values until the keys are removed.
 
 | key | default | meaning |
 |---|---|---|
 | `enabled` | `true` | `false` turns it all off |
-| `ask_at`, `hard_at` | 150000, 600000 (code fallback 115000, 160000) | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
+| `ask_at`, `hard_at` | 150000, 600000 | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
 | `boundary_min` | 35000 | tokens of context from which fresh notes with the subtask-boundary marker (see "Subtask boundary") roll the lane over below `ask_at`; `0` is off, otherwise 20,000 or more. Can be set per family |
 | `families` | `{}` | overrides per model family, e.g. `{"opus": {"ask_at": 140000, "hard_at": 170000}}` (`opus`, `sonnet`, `other`) |
-| `skip_agents` | orchestrator, build, plan, side-chat, council | agent names never touched. The shipped `rollover.json` adds the read-only agents (reviewer, verifier, researcher, oracle, oracle-lite): they cannot write handoff notes, so an ask would only interrupt them |
+| `skip_agents` | orchestrator, build, plan, side-chat, council, reviewer, verifier, researcher, oracle, oracle-lite | agent names never touched. The last five are the read-only agents: they cannot write handoff notes, so an ask would only interrupt them |
 | `skip_leads` | `true` | also skip the hubs, council leads and team leads that `agentgraph handoff leads` prints (read once at start) |
 | `only_agents` | `[]` | when not empty, act only on these agents |
 | `chat_agents` | `[]` | agents whose **root chat** is covered too (see "Main chats"); empty means root chats stay untouched. Their child sessions follow the rules above |

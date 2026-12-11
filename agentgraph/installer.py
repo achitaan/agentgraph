@@ -22,8 +22,9 @@ On a first install (no manifest yet) the personal folder is made the way `python
 `--with-plugins` (opt-in) also sets up the six OpenCode plugins the way config/PLUGINS.md does by hand: the Desktop
 panel in `opencode.json` and the terminal sidebar in `cli.json` (an entry added to `plugins`, nothing else in the file
 changed), and the four server plugins copied to `plugins/agentgraph-<name>/` (with the rules above; a settings file
-there is never overwritten), plus `"compaction": {"background": false}` for the rollover plugin. A config file with
-comments, or one this cannot edit safely, is left alone: the run says what to add by hand and exits with MANUAL_EXIT.
+there is replaced only while you have never changed it, else kept), plus `"compaction": {"background": false}` for the
+rollover plugin. A config file with comments, or one this cannot edit safely, is left alone: the run says what to add
+by hand and exits with MANUAL_EXIT.
 """
 from __future__ import annotations
 
@@ -972,8 +973,10 @@ class Installer:
     # -- the plugins (--with-plugins)
     def plugin_file(self, rel: str, src: Path, settings: bool) -> None:
         """A server plugin's file. Code (index.js) follows the rules above, except that a copy the manifest does not
-        know (put there by hand from an older checkout) is replaced, after a backup. A settings file is never
-        overwritten: when the toolkit's differs, it is written beside it, once per toolkit change."""
+        know (put there by hand from an older checkout) is replaced, after a backup. A settings file is replaced, after
+        a backup, only while it is exactly the last toolkit copy the manifest recorded (you never changed it) and is
+        not read-only; one you changed, or one the manifest does not know, is never overwritten: when the toolkit's
+        differs, it is written beside it, once per toolkit change."""
         dst = self.target / rel
         no_links(dst, self.target)
         if not settings and dst.is_file() and read_only(dst) and digest(dst) != digest(src) \
@@ -1004,9 +1007,20 @@ class Installer:
             return
         if not dst.is_file():
             raise InstallError(f"refusing non-regular file: {dst}")
-        if digest(dst) == sh:
+        have = digest(dst)
+        if have == sh:
             self.files[rel] = sh
             self._drop_stale(dst, sh)
+        elif old is not None and have == old and read_only(dst):  # never changed by you, but made read-only
+            self.manual += 1
+            self.out(f"manual  {dst}: kept (it is read-only); the toolkit's version is beside it. Make it writable "
+                     "and run the install again.")
+            self._beside(src, dst, data)  # the record stays, so the next run replaces it once it is writable
+        elif old is not None and have == old:  # exactly the last toolkit copy: you never changed it
+            self._say("update", dst)
+            self._backup(rel, dst)
+            self._copy(src, dst, data)
+            self.files[rel] = sh
         elif old != sh:
             self._beside(src, dst, data)
             self.files[rel] = sh

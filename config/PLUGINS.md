@@ -105,8 +105,10 @@ All paths here are in OpenCode's config folder: `~/.config/opencode` (on Windows
   {"background": false}}` for `opencode.json`, `{"plugins": [<terminal entry>]}` for `cli.json`.
 - **The four server plugins** are copied (`index.js` and the settings file) to `plugins/agentgraph-<name>/` with the
   installer's usual rules: a later `--with-plugins` brings new code; a copy you changed is kept, with the toolkit's
-  version beside it as `<name>.toolkit-new`. A settings file there (`rollover.json`, `output-caps.json`) is **never
-  overwritten**: when the toolkit's changes, it is written beside yours as `<name>.toolkit-new`. A plugin already set
+  version beside it as `<name>.toolkit-new`. A settings file there (`rollover.json`, `output-caps.json`) is **never overwritten once you
+  change it**: when the toolkit's changes, it is written beside yours as `<name>.toolkit-new`. A settings file you never
+  changed (it is exactly the copy the last install made) is replaced by the new one, after a backup, like any other
+  toolkit file; a read-only one is left alone with the new one beside it. A plugin already set
   up in another folder under `plugins/`, or listed in `opencode.json`, is not copied again.
 - Nothing from the files is printed; `--dry-run` says per file which entries would be added.
 
