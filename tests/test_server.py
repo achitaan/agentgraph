@@ -494,6 +494,12 @@ class LoopEndpointTests(unittest.TestCase):
         run = started["run"]
         self.assertEqual((started["ok"], started["status"], started["reason"]), (True, "running", ""))
         row = self.wait(run, "passed")
+        # The controller records the final status and then exits, releasing its lock: `live` is False a moment after
+        # the status turns "passed", so wait for the lock to go before asserting that it is released.
+        end = time.monotonic() + 10
+        while row["live"] and time.monotonic() < end:
+            time.sleep(0.05)
+            row = self.wait(run, "passed")
         self.assertEqual((row["flow"], row["attempts"], row["limit"], row["live"]), ("self", 2, 4, False))
         self.assertEqual(row["last_check"], {"outcome": "pass", "exit": 0})
         self.assertIsNone(row["cost"])
