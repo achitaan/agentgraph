@@ -1,5 +1,6 @@
 @echo off
-rem Windows front door for the toolkit installer: install.cmd [--dry-run] or --list-backups or --restore NAME [--dry-run]
+rem Windows front door for the toolkit installer: install.cmd [--with-plugins] [--dry-run] or --list-backups
+rem or --restore NAME [--dry-run]. --with-plugins also sets up the six OpenCode plugins (config/PLUGINS.md).
 rem The same work as install.sh; agentgraph/installcli.py does it.
 setlocal
 call "%~dp0bin\_python.cmd"

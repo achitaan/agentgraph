@@ -6,15 +6,25 @@ improvements later. This page says what is yours, what is the toolkit's, which o
 ## Install
 
 ```sh
-git clone https://github.com/achitaan/opencode-agentgraph ~/.config/opencode/orchestration
+git clone https://github.com/achitaan/agentgraph ~/.config/opencode/orchestration
 cd ~/.config/opencode/orchestration
-sh install.sh --dry-run   # lists what would be added or changed; writes nothing
-sh install.sh             # copies commands, skills, presets and prompts into ~/.config/opencode
+sh install.sh --with-plugins
 ```
+
+That one command copies the commands, skills, presets and prompts into `~/.config/opencode` and sets up the six
+OpenCode plugins (the agent graph in the Desktop app and the terminal, and the harvest, mode, output-caps and
+rollover plugins); restart OpenCode afterwards. On Windows run `install.cmd --with-plugins` in
+`%USERPROFILE%\.config\opencode\orchestration`. Add `--dry-run` first to see what would be added or changed: it
+writes nothing. Without `--with-plugins` the install leaves the plugins and OpenCode's own config files alone;
+[config/PLUGINS.md](../config/PLUGINS.md) says what each plugin does, exactly what `--with-plugins` adds, and how to do
+it by hand. A config file with comments is never rewritten: the run prints what to add by hand and exits with code 3.
 
 `OPENCODE_CONFIG_DIR` points the install at another folder (to try it out, use a scratch one). The install
 needs `python3`. It writes a small manifest, `~/.config/opencode/.toolkit-install.json`: the hash of every file
 it wrote and the toolkit's last `oh-my-opencode-slim.json`. That is how the next run knows what you changed.
+The first install (no manifest yet) also makes your [personal folder](#the-personal-folder),
+`~/.config/opencode/agentgraph-personal/` (or the one `AGENTGRAPH_PERSONAL` names), so the view's editors write there
+and not into the checkout. A folder that is already there is never touched, and later installs never make one.
 
 ## Update
 
@@ -46,6 +56,10 @@ copy is written beside it.
 `AGENTS.md` follows the same rules as every other file, so notes you added to it are kept and the toolkit's rules
 arrive as `AGENTS.md.toolkit-new`.
 
+The copied server plugins (`plugins/agentgraph-*/`) are updated only by `sh install.sh --with-plugins`, by the same
+rules, except that their settings files (`rollover.json`, `output-caps.json`) are never overwritten: a newer toolkit
+version arrives beside yours as `<name>.toolkit-new`. A plain `sh install.sh` leaves the plugins as they are.
+
 ## Backups and restore
 
 Before the install replaces or merges a file it copies the old one to `~/.config/opencode/backups/<time>-pre-toolkit.*`.
@@ -57,8 +71,11 @@ sh install.sh --restore <name>                  # put them back
 ```
 
 A restore first copies what it replaces to a `<time>-pre-restore.*` backup, so a restore can be undone the same
-way. A restored file now differs from the toolkit's current version, so the next install keeps it and writes the
-toolkit's version beside it as `<name>.toolkit-new` (the restore says so). The install writes each file whole or not
+way. Each backup also keeps the manifest as it was when the backup was made, and a restore puts the restored files'
+entries (and, for `oh-my-opencode-slim.json`, the merge base) back from it: a file you never changed is again the
+toolkit's, so the next install updates it as it did then, and a file you had changed is again yours. A backup made by
+an older install has no such copy; its restored files count as yours, so the next install keeps them and writes the
+toolkit's version beside each as `<name>.toolkit-new` (the restore says which rule applies). The install writes each file whole or not
 at all, and the config folder itself may be a symlink (links inside it are refused). Only `-pre-toolkit` and `-pre-restore` backups can be restored; backups made by
 the editors in the view have their own Undo there.
 
@@ -75,7 +92,8 @@ the editors in the view have their own Undo there.
 ### The personal folder
 
 `structure/`, `SKILLS.md`, `task-profiles.md` and `setups/` are written by the editors in the view, so they are
-tracked in git and a `git pull` can conflict with your edits. Move them out of the checkout:
+tracked in git and a `git pull` can conflict with your edits. The first install makes the personal folder for you
+(see [Install](#install)); for an older install, move them out of the checkout yourself:
 
 ```sh
 python3 -m agentgraph.paths init   # copies the checkout's copies into ~/.config/opencode/agentgraph-personal/

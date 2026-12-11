@@ -24,6 +24,10 @@ CLI = ("import sys; from pathlib import Path; from agentgraph import installcli;
 SKILLS = ("code-assurance", "engineering-delivery", "grilling")
 PRESET = "oh-my-opencode-slim.json"
 SLIM = "oh-my-opencode-slim"
+PLUGINS = ("desktop-plugin", "tui-plugin", "harvest-plugin", "mode-plugin", "output-caps-plugin", "rollover-plugin")
+FOLDERS = {"harvest-plugin": "agentgraph-harvest", "mode-plugin": "agentgraph-mode",
+           "output-caps-plugin": "agentgraph-output-caps", "rollover-plugin": "agentgraph-rollover"}
+MANUAL = 3  # the exit code of a run that leaves a config file for you to edit by hand
 
 
 def read_json(path):
@@ -48,7 +52,8 @@ class InstallCase(unittest.TestCase):
         self.home = self.base / "home"
         self.t = self.home / ".config" / "opencode"
         (self.kit / "agentgraph").mkdir(parents=True)
-        for name in ("install.sh", "agentgraph/installer.py", "agentgraph/portable.py", "agentgraph/osfs.py"):
+        for name in ("install.sh", "agentgraph/installer.py", "agentgraph/portable.py", "agentgraph/osfs.py",
+                     "agentgraph/paths.py"):
             if (ROOT / name).exists():
                 shutil.copy2(ROOT / name, self.kit / name)
         shutil.copytree(ROOT / "commands", self.kit / "commands")
@@ -56,10 +61,23 @@ class InstallCase(unittest.TestCase):
         (self.kit / "skills").mkdir()
         for name in SKILLS:
             shutil.copytree(ROOT / "skills" / name, self.kit / "skills" / name)
+        for name in PLUGINS:  # the plugin folders' top-level files (the installer reads no more)
+            (self.kit / name).mkdir()
+            for path in (ROOT / name).iterdir():
+                if path.is_file():
+                    shutil.copy2(path, self.kit / name / path.name)
+        # what the personal folder is made from (a small stand-in for the checkout's copies)
+        (self.kit / "structure" / "01-core").mkdir(parents=True)
+        (self.kit / "structure" / "01-core" / "orchestrator.md").write_text("kit agent\n", encoding="utf-8")
+        (self.kit / "SKILLS.md").write_text("kit skills\n", encoding="utf-8")
+        (self.kit / "task-profiles.md").write_text("kit profiles\n", encoding="utf-8")
         self.home.mkdir()
 
     def env(self):
-        return {**os.environ, **home_env(self.home), "OPENCODE_CONFIG_DIR": str(self.t)}
+        env = {**os.environ, **home_env(self.home), "OPENCODE_CONFIG_DIR": str(self.t),
+               "AGENTGRAPH_PYTHON": sys.executable}  # the plugin entries name this Python, on every machine
+        env.pop("AGENTGRAPH_PERSONAL", None)
+        return env
 
     def cli(self, *args, check=True):
         """What install.cmd runs (agentgraph.installcli), against the scratch kit."""
@@ -380,20 +398,64 @@ class Safety(InstallCase):
         self.assertIn("backups", out)
         self.assertIn("flow.md.toolkit-new", out)
 
-    def test_restore_then_install_keeps_the_restored_file_and_brings_the_toolkit_version(self):
+    def test_restore_puts_the_manifest_back_so_a_file_you_never_changed_is_no_conflict(self):
+        """A restore undoes an install, its record included: flow.md was the toolkit's (never changed by you) before
+        the update, so after the restore the next install updates it again instead of calling it yours."""
+        manifest_before = read_json(self.t / installer.MANIFEST)["files"]["commands/flow.md"]
         self.sh()  # flow.md is now the toolkit's new version; the old one is in a backup
         flow = self.t / "commands" / "flow.md"
         name = self.sh("--list-backups").stdout.split()[0]
         old_text = (self.t / "backups" / name / "commands" / "flow.md").read_text(encoding="utf-8")
         out = self.sh("--restore", name).stdout
         self.assertEqual(flow.read_text(encoding="utf-8"), old_text)
-        self.assertIn("differ from the toolkit", out)
-        self.assertIn(".toolkit-new", out)
+        self.assertEqual(read_json(self.t / installer.MANIFEST)["files"]["commands/flow.md"], manifest_before)
         out = self.sh().stdout
+        self.assertEqual(flow.read_bytes(), (self.kit / "commands" / "flow.md").read_bytes())
+        self.assertFalse((self.t / "commands" / "flow.md.toolkit-new").exists())
+        self.assertNotIn("flow.md.toolkit-new", out)
+
+    def test_restore_of_a_merged_preset_brings_back_its_merge_base(self):
+        """The preset file is merged against the toolkit's last copy; a restore puts that base back too, so the
+        toolkit's change arrives again on the next install and your own value stays."""
+        data = read_json(self.t / PRESET)
+        data["preset"] = "fast"  # yours
+        write_json(self.t / PRESET, data)
+        self.kit_json(lambda d: d["presets"]["fast"]["verifier"].update(model="toolkit/better-verifier"))
+        self.sh()
+        self.assertEqual(read_json(self.t / PRESET)["presets"]["fast"]["verifier"]["model"], "toolkit/better-verifier")
+        name = self.sh("--list-backups").stdout.split()[0]
+        self.sh("--restore", name)
+        self.assertNotEqual(read_json(self.t / PRESET)["presets"]["fast"]["verifier"]["model"], "toolkit/better-verifier")
+        self.sh()
+        data = read_json(self.t / PRESET)
+        self.assertEqual(data["presets"]["fast"]["verifier"]["model"], "toolkit/better-verifier")
+        self.assertEqual(data["preset"], "fast")
+
+    def test_a_backup_from_before_the_manifest_copy_still_counts_restored_files_as_yours(self):
+        """Backups made by an older installer hold no copy of the manifest: those keep the old rule (the restored
+        file counts as yours, and the toolkit's version is written beside it)."""
+        self.sh()
+        flow = self.t / "commands" / "flow.md"
+        name = self.sh("--list-backups").stdout.split()[0]
+        (self.t / "backups" / name / installer.MANIFEST).unlink(missing_ok=True)
+        old_text = (self.t / "backups" / name / "commands" / "flow.md").read_text(encoding="utf-8")
+        out = self.sh("--restore", name).stdout
+        self.assertIn(".toolkit-new", out)
+        self.sh()
         self.assertEqual(flow.read_text(encoding="utf-8"), old_text)
         self.assertEqual((self.t / "commands" / "flow.md.toolkit-new").read_bytes(),
                          (self.kit / "commands" / "flow.md").read_bytes())
-        self.assertIn("flow.md.toolkit-new", out)
+
+    def test_a_restore_can_be_undone_with_the_record_as_it_was(self):
+        self.sh()
+        first = self.sh("--list-backups").stdout.split()[0]
+        files = read_json(self.t / installer.MANIFEST)["files"]
+        self.sh("--restore", first)
+        undo = [n for n in self.sh("--list-backups").stdout.split() if "-pre-restore." in n][0]
+        self.sh("--restore", undo)
+        self.assertEqual((self.t / "commands" / "flow.md").read_bytes(), (self.kit / "commands" / "flow.md").read_bytes())
+        self.assertEqual(read_json(self.t / installer.MANIFEST)["files"], files)
+        self.assertIn("Nothing to change.", self.sh().stdout)
 
     @needs_symlinks
     def test_restore_refuses_a_backups_folder_that_is_a_link(self):
@@ -475,6 +537,400 @@ class Sync(InstallCase):
         self.assertIn("SEPARATE_SKILLS=", text)
         self.assertIn("AGENTS_CUT_MARKER=", text)
         self.assertIn("sync.conf", (ROOT / ".gitignore").read_text(encoding="utf-8").split())
+
+
+# ---------------------------------------------------------------- --with-plugins
+
+SECRET = "fixture-private-value-7f3a"  # stands for anything of yours in a config file: never printed
+
+
+def tree_hash(folder):
+    """One hash of every file below `folder` (names and bytes); a folder that is not there hashes as empty."""
+    import hashlib
+    digest = hashlib.sha256()
+    for path in sorted(Path(folder).rglob("*")) if Path(folder).exists() else []:
+        if path.is_file():
+            digest.update(path.relative_to(folder).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def only_inserted(old, new):
+    """Whether `new` is `old` with text inserted and nothing of `old` changed, moved or removed."""
+    import difflib
+    ops = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+    return all(tag in ("equal", "insert") for tag, *_ in ops)
+
+
+def entries(path, key="plugins"):
+    return read_json(path).get(key, [])
+
+
+def package_of(entry):
+    return entry["package"] if isinstance(entry, dict) else entry[0] if isinstance(entry, list) else entry
+
+
+class PluginCase(InstallCase):
+    def setUp(self):
+        super().setUp()
+        self.oc = self.t / "opencode.json"
+        self.cj = self.t / "cli.json"
+
+    def fixtures(self, oc=None, cj=None):
+        self.t.mkdir(parents=True, exist_ok=True)
+        self.oc.write_bytes((oc if oc is not None else
+                             '{\n  "model": "x/y",\n  "plugin": ["oh-my-opencode-slim"],\n  "zeta": {"token": "%s"},\n'
+                             '  "alpha": [1, 2]\n}\n' % SECRET).encode("utf-8"))
+        self.cj.write_bytes((cj if cj is not None else
+                             '{\n  "$schema": "https://opencode.ai/v2/cli.json",\n  "plugins": [\n'
+                             '    "oh-my-opencode-slim"\n  ],\n  "theme": "%s"\n}\n' % SECRET).encode("utf-8"))
+
+    def plugin_run(self, *args, check=True):
+        proc = self.sh("--with-plugins", *args, check=False)
+        if check and proc.returncode:
+            self.fail(f"--with-plugins {args} failed ({proc.returncode}): {proc.stdout}{proc.stderr}")
+        return proc
+
+
+class WithPlugins(PluginCase):
+    def test_without_the_flag_nothing_changes_in_the_config_files(self):
+        self.fixtures()
+        before = (self.oc.read_bytes(), self.cj.read_bytes())
+        out = self.sh().stdout
+        self.assertEqual((self.oc.read_bytes(), self.cj.read_bytes()), before)
+        self.assertFalse((self.t / "plugins").exists())
+        self.assertNotIn("desktop-plugin", out)
+        self.assertNotIn("restart", out.lower())
+
+    def test_dry_run_writes_nothing_and_names_the_entries_per_file(self):
+        self.fixtures()
+        before = tree_hash(self.t)
+        proc = self.plugin_run("--dry-run")
+        self.assertEqual(tree_hash(self.t), before)
+        out = proc.stdout
+        oc_line = [line for line in out.splitlines() if line.split(": ")[0].endswith("opencode.json")]
+        cj_line = [line for line in out.splitlines() if line.split(": ")[0].endswith("cli.json")]
+        self.assertEqual(len(oc_line), 1, out)
+        self.assertIn("desktop-plugin", oc_line[0])
+        self.assertIn("compaction.background", oc_line[0])
+        self.assertEqual(len(cj_line), 1, out)
+        self.assertIn("tui-plugin", cj_line[0])
+        for folder in FOLDERS.values():
+            self.assertIn(folder, out)
+        self.assertNotIn(SECRET, out + proc.stderr)
+        self.assertNotIn("oh-my-opencode-slim\"", out)
+        self.assertIn("Nothing was written", out)
+
+    def test_the_six_are_registered_the_way_the_manual_setup_does(self):
+        self.fixtures()
+        self.plugin_run()
+        desktop = [e for e in entries(self.oc) if package_of(e).endswith("desktop-plugin")]
+        self.assertEqual(len(desktop), 1)
+        self.assertEqual(Path(desktop[0]["package"]), self.kit / "desktop-plugin")
+        self.assertEqual(desktop[0]["options"]["python"], sys.executable)
+        self.assertEqual(Path(desktop[0]["options"]["home"]), self.kit)
+        self.assertIs(read_json(self.oc)["compaction"]["background"], False)
+        tui = [e for e in entries(self.cj) if package_of(e).endswith("tui-plugin")]
+        self.assertEqual(len(tui), 1)
+        self.assertEqual(tui[0]["options"]["python"], sys.executable)
+        for repo_name, folder in FOLDERS.items():
+            for path in (self.kit / repo_name).iterdir():
+                if path.name == "index.js" or path.suffix == ".json":
+                    self.assertEqual((self.t / "plugins" / folder / path.name).read_bytes(), path.read_bytes())
+            self.assertFalse((self.t / "plugins" / folder / "test.js").exists())
+        status = installer.plugin_status(self.t)
+        self.assertEqual([s["plugin"] for s in status], list(PLUGINS))
+        self.assertTrue(all(s["registered"] for s in status), status)
+        self.assertFalse(any("problem" in s for s in status), status)
+
+    def test_everything_else_in_the_files_survives_byte_for_byte(self):
+        oc = ('{\r\n\t"zeta": {"token": "%s", "n": 1.50},\r\n\t"plugins": [\r\n\t\t"oh-my-opencode-slim",\r\n'
+              '\t\t{"package": "./other-plugin", "options": {"k": "\\u00e9"}}\r\n\t],\r\n\t"compaction": {"keep": 3},\r\n'
+              '\t"alpha": "caf\u00e9"\r\n}\r\n' % SECRET)
+        cj = '{"theme": "%s", "plugin": ["a"]}' % SECRET  # one line, no final newline, no "plugins" yet
+        self.fixtures(oc, cj)
+        old_oc, old_cj = self.oc.read_bytes().decode("utf-8"), self.cj.read_bytes().decode("utf-8")
+        self.plugin_run()
+        new_oc, new_cj = self.oc.read_bytes().decode("utf-8"), self.cj.read_bytes().decode("utf-8")  # CRLF kept
+        self.assertTrue(only_inserted(old_oc, new_oc), new_oc)
+        self.assertTrue(only_inserted(old_cj, new_cj), new_cj)
+        self.assertEqual(list(read_json(self.oc)), ["zeta", "plugins", "compaction", "alpha"])
+        self.assertEqual(read_json(self.oc)["compaction"], {"keep": 3, "background": False})
+        self.assertEqual(package_of(entries(self.oc)[1]), "./other-plugin")
+        self.assertEqual(list(read_json(self.cj)), ["theme", "plugin", "plugins"])
+        self.assertNotIn("\n\t", new_oc.replace("\r\n", ""))  # the inserted lines keep the file's CRLF
+
+    def test_a_second_run_changes_nothing(self):
+        self.fixtures()
+        self.plugin_run()
+        before = tree_hash(self.t)
+        out = self.plugin_run().stdout
+        self.assertIn("Nothing to change.", out)
+        self.assertEqual(tree_hash(self.t), before)
+
+    def test_an_entry_you_already_have_is_left_alone_and_reported(self):
+        oc = '{"plugins": [{"package": "/elsewhere/desktop-plugin"}, "/elsewhere/rollover-plugin"]}\n'
+        cj = '{"plugins": [["/elsewhere/agentgraph-tui", {"mode": "prepend"}]]}\n'
+        self.fixtures(oc, cj)
+        proc = self.plugin_run()
+        self.assertEqual(self.cj.read_text(encoding="utf-8"), cj)
+        self.assertEqual([package_of(e) for e in entries(self.oc)], ["/elsewhere/desktop-plugin", "/elsewhere/rollover-plugin"])
+        self.assertFalse((self.t / "plugins" / "agentgraph-rollover").exists())
+        self.assertNotIn("compaction", read_json(self.oc))  # the rollover plugin is not being installed here
+        out = proc.stdout
+        for name in ("desktop-plugin", "tui-plugin", "rollover-plugin"):
+            self.assertTrue(any(name in line and "already" in line for line in out.splitlines()), (name, out))
+        self.assertNotIn("/elsewhere", out)
+
+    def test_a_file_a_round_trip_would_damage_is_not_rewritten(self):
+        cases = {
+            "comment": '{\n  // my comment\n  "plugins": []\n}\n',
+            "block comment": '{ /* mine */ "plugins": [] }\n',
+            "trailing comma": '{\n  "plugins": ["a",],\n}\n',
+            "duplicate key": '{"plugins": [], "plugins": ["a"]}\n',
+            "plugins not a list": '{"plugins": {"a": 1}}\n',
+            "not an object": '["a"]\n',
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                shutil.rmtree(self.t, ignore_errors=True)
+                self.fixtures(text)
+                proc = self.plugin_run(check=False)
+                self.assertEqual(proc.returncode, MANUAL, proc.stdout + proc.stderr)
+                self.assertEqual(self.oc.read_text(encoding="utf-8"), text)
+                self.assertIn("by hand", proc.stdout)
+                self.assertIn("desktop-plugin", proc.stdout)
+                self.assertIn('"background": false', proc.stdout)
+                self.assertEqual(len([e for e in entries(self.cj) if package_of(e).endswith("tui-plugin")]), 1)
+                self.assertTrue((self.t / "plugins" / "agentgraph-rollover" / "index.js").is_file())
+
+    def test_missing_files_are_created_minimal(self):
+        self.plugin_run()
+        oc = read_json(self.oc)
+        self.assertEqual(set(oc), {"plugins", "compaction"})
+        self.assertEqual(oc["compaction"], {"background": False})
+        self.assertEqual([Path(package_of(e)).name for e in oc["plugins"]], ["desktop-plugin"])
+        cj = read_json(self.cj)
+        self.assertEqual(set(cj), {"plugins"})
+        self.assertEqual([Path(package_of(e)).name for e in cj["plugins"]], ["tui-plugin"])
+
+    def test_a_jsonc_file_beside_a_missing_json_one_is_not_shadowed(self):
+        self.t.mkdir(parents=True)
+        (self.t / "opencode.jsonc").write_text('{ // mine\n}\n', encoding="utf-8")
+        proc = self.plugin_run(check=False)
+        self.assertEqual(proc.returncode, MANUAL)
+        self.assertFalse(self.oc.exists())
+        self.assertIn("opencode.jsonc", proc.stdout)
+        self.assertEqual((self.t / "opencode.jsonc").read_text(encoding="utf-8"), '{ // mine\n}\n')
+
+    def test_changed_files_are_backed_up_and_restore_puts_them_back(self):
+        self.fixtures()
+        before = (self.oc.read_bytes(), self.cj.read_bytes())
+        self.plugin_run()
+        names = [n for n in self.sh("--list-backups").stdout.split() if "-pre-toolkit." in n]
+        self.assertEqual(len(names), 1)
+        self.sh("--restore", names[0])
+        self.assertEqual((self.oc.read_bytes(), self.cj.read_bytes()), before)
+
+    def test_a_compaction_value_you_set_is_never_flipped(self):
+        self.fixtures('{"compaction": {"background": true}}\n')
+        proc = self.plugin_run()
+        self.assertIs(read_json(self.oc)["compaction"]["background"], True)
+        line = [line for line in proc.stdout.splitlines() if "compaction.background" in line]
+        self.assertTrue(line and "false" in " ".join(line), proc.stdout)
+        rollover = [s for s in installer.plugin_status(self.t) if s["plugin"] == "rollover-plugin"][0]
+        self.assertEqual((rollover["registered"], rollover["problem"]), (True, "compaction.background is not false"))
+
+    def test_an_existing_plugin_folder_gets_the_new_code_and_keeps_its_settings(self):
+        folder = self.t / "plugins" / "agentgraph-rollover"
+        folder.mkdir(parents=True)
+        (folder / "index.js").write_text("// an older copy\n", encoding="utf-8")
+        mine = b'{\n  "enabled": true,\n  "chat_agents": ["orchestrator"]\n}\n'
+        (folder / "rollover.json").write_bytes(mine)
+        self.plugin_run()
+        self.assertEqual((folder / "index.js").read_bytes(), (self.kit / "rollover-plugin" / "index.js").read_bytes())
+        self.assertEqual((folder / "rollover.json").read_bytes(), mine)
+        self.assertEqual((folder / "rollover.json.toolkit-new").read_bytes(),
+                         (self.kit / "rollover-plugin" / "rollover.json").read_bytes())
+        kept = list((self.t / "backups").rglob("plugins/agentgraph-rollover/index.js"))
+        self.assertEqual(len(kept), 1)
+        self.assertIn("Nothing to change.", self.plugin_run().stdout)
+
+    def test_an_update_brings_new_plugin_code_and_never_overwrites_a_settings_file(self):
+        self.plugin_run()
+        folder = self.t / "plugins" / "agentgraph-output-caps"
+        untouched = self.t / "plugins" / "agentgraph-rollover" / "rollover.json"
+        mine = (folder / "output-caps.json").read_bytes().replace(b"40000", b"60000")
+        (folder / "output-caps.json").write_bytes(mine)
+        self.edit_kit("output-caps-plugin/index.js", "\n// new code\n")
+        self.edit_kit("output-caps-plugin/output-caps.json", "\n")
+        self.edit_kit("rollover-plugin/rollover.json", "\n")
+        untouched_before = untouched.read_bytes()
+        self.plugin_run()
+        self.assertIn("// new code", (folder / "index.js").read_text(encoding="utf-8"))
+        self.assertEqual((folder / "output-caps.json").read_bytes(), mine)
+        self.assertTrue((folder / "output-caps.json.toolkit-new").is_file())
+        self.assertEqual(untouched.read_bytes(), untouched_before)  # never overwritten, even when you never edited it
+        self.assertTrue(Path(str(untouched) + ".toolkit-new").is_file())
+
+    def test_a_plain_install_later_leaves_the_plugins_as_they_are(self):
+        self.plugin_run()
+        self.edit_kit("mode-plugin/index.js", "\n// new code\n")
+        self.sh()
+        self.assertNotIn("// new code", (self.t / "plugins" / "agentgraph-mode" / "index.js").read_text(encoding="utf-8"))
+        self.assertIn("commands/flow.md", read_json(self.t / installer.MANIFEST)["files"])
+        self.assertIn("plugins/agentgraph-mode/index.js", read_json(self.t / installer.MANIFEST)["files"])
+
+    def test_the_last_line_says_to_restart_opencode(self):
+        out = self.plugin_run().stdout.strip().splitlines()
+        self.assertIn("restart", out[-1].lower())
+        self.assertNotIn("restart", self.plugin_run().stdout.lower())  # nothing wired the second time
+
+    def test_both_front_doors_take_the_flag_and_refuse_it_with_another_mode(self):
+        self.assertEqual(self.cli("--with-plugins", "--list-backups", check=False).returncode, 2)
+        self.assertEqual(self.sh("--with-plugins", "--restore", "x", check=False).returncode, 2)
+        self.cli("--with-plugins", "--dry-run")
+        self.assertFalse(self.t.exists())
+        self.cli("--with-plugins")
+        self.assertEqual(len([e for e in entries(self.cj) if package_of(e).endswith("tui-plugin")]), 1)
+
+
+class PluginUnits(unittest.TestCase):
+    def test_the_plugin_names_are_the_six(self):
+        self.assertEqual(tuple(installer.PLUGINS), PLUGINS)
+
+    def test_windows_entries_use_a_file_url_for_the_terminal_and_a_path_for_the_desktop(self):
+        tui = installer.plugin_entry("tui-plugin", "C:\\Users\\someone\\orchestration", "C:\\Python\\python.exe", windows=True)
+        self.assertEqual(tui["package"], "file:///C:/Users/someone/orchestration/tui-plugin")
+        self.assertEqual(tui["options"], {"python": "C:\\Python\\python.exe", "home": "C:\\Users\\someone\\orchestration"})
+        desk = installer.plugin_entry("desktop-plugin", "C:\\Users\\someone\\orchestration", None, windows=True)
+        self.assertEqual(desk, {"package": "C:\\Users\\someone\\orchestration\\desktop-plugin",
+                                "options": {"home": "C:\\Users\\someone\\orchestration"}})
+        posix = installer.plugin_entry("tui-plugin", "/opt/kit", "/usr/bin/python3.12", windows=False)
+        self.assertEqual(posix["package"], "/opt/kit/tui-plugin")
+
+    def test_the_python_search_follows_the_mcp_launcher(self):
+        import re
+        text = (ROOT / "claude" / "bin" / "mcp-launch.mjs").read_text(encoding="utf-8")
+        win = re.search(r'platform === "win32"\) return (\[.*\]);', text).group(1)
+        rest = re.search(r'\n  return (\[\[.*\]\]);\n', text).group(1)
+        self.assertEqual(installer.python_candidates("win32"), [tuple(c) for c in json.loads(win)])
+        self.assertEqual(installer.python_candidates("darwin"), [tuple(c) for c in json.loads(rest)])
+        asked = []
+
+        def probe(cmd):
+            asked.append(cmd)
+            return "/abs/python3.12" if cmd == ("python3.12",) else None
+        self.assertEqual(installer.find_python({}, "linux", probe), "/abs/python3.12")
+        self.assertEqual(asked[0], ("python3",))
+        self.assertIsNone(installer.find_python({"AGENTGRAPH_PYTHON": "/old/python"}, "linux", lambda cmd: None))
+        self.assertEqual(installer.find_python({"AGENTGRAPH_PYTHON": "/new/py"}, "linux",
+                                               lambda cmd: "/new/py" if cmd == ("/new/py",) else None), "/new/py")
+
+
+class PluginStatus(PluginCase):
+    FIXED = {"file missing", "file unreadable", "not valid JSON", "compaction.background is not set",
+             "compaction.background is not false", "check failed"}
+
+    def check_shape(self, status):
+        self.assertEqual([s["plugin"] for s in status], list(PLUGINS))
+        for s in status:
+            self.assertLessEqual(set(s), {"plugin", "file", "registered", "problem"})
+            self.assertIsInstance(s["registered"], bool)
+            self.assertNotIn(os.sep, s["file"].replace("/", ""))
+            self.assertNotIn(str(self.base), s["file"])
+            if "problem" in s:
+                self.assertIn(s["problem"], self.FIXED)
+
+    def test_a_missing_config_folder_is_all_unregistered_and_never_raises(self):
+        status = installer.plugin_status(self.t)
+        self.check_shape(status)
+        self.assertFalse(any(s["registered"] for s in status))
+        by = {s["plugin"]: s for s in status}
+        self.assertEqual((by["desktop-plugin"]["file"], by["desktop-plugin"]["problem"]), ("opencode.json", "file missing"))
+        self.assertEqual((by["tui-plugin"]["file"], by["tui-plugin"]["problem"]), ("cli.json", "file missing"))
+        self.assertEqual(by["rollover-plugin"]["file"], "plugins/agentgraph-rollover")
+        self.assertFalse(self.t.exists())
+
+    def test_unreadable_and_broken_files_give_a_fixed_phrase(self):
+        self.t.mkdir(parents=True)
+        self.oc.mkdir()  # a folder where the file should be: cannot be read
+        self.cj.write_text('{"plugins": [ %s' % SECRET, encoding="utf-8")
+        status = {s["plugin"]: s for s in installer.plugin_status(self.t)}
+        self.assertEqual(status["desktop-plugin"]["problem"], "file unreadable")
+        self.assertEqual(status["tui-plugin"]["problem"], "not valid JSON")
+        self.assertNotIn(SECRET, json.dumps(list(status.values())))
+
+    def test_it_reads_a_file_with_comments_and_writes_nothing(self):
+        self.fixtures('{\n  // mine\n  "plugins": [{"package": "/x/desktop-plugin"},],\n}\n',
+                      '{"plugins": ["/x/tui-plugin"]}')
+        (self.t / "plugins" / "agentgraph-mode").mkdir(parents=True)
+        (self.t / "plugins" / "agentgraph-mode" / "index.js").write_text("//\n", encoding="utf-8")
+        before = tree_hash(self.t)
+        status = {s["plugin"]: s for s in installer.plugin_status(self.t)}
+        self.check_shape(list(status.values()))
+        self.assertEqual(tree_hash(self.t), before)
+        self.assertTrue(status["desktop-plugin"]["registered"])
+        self.assertTrue(status["tui-plugin"]["registered"])
+        self.assertTrue(status["mode-plugin"]["registered"])
+        self.assertFalse(status["harvest-plugin"]["registered"])
+
+    def test_rollover_without_the_compaction_setting_names_the_problem(self):
+        self.fixtures('{"model": "x"}\n')
+        (self.t / "plugins" / "agentgraph-rollover").mkdir(parents=True)
+        (self.t / "plugins" / "agentgraph-rollover" / "index.js").write_text("//\n", encoding="utf-8")
+        rollover = [s for s in installer.plugin_status(self.t) if s["plugin"] == "rollover-plugin"][0]
+        self.assertEqual(rollover, {"plugin": "rollover-plugin", "file": "plugins/agentgraph-rollover",
+                                    "registered": True, "problem": "compaction.background is not set"})
+
+    def test_a_folder_plugin_listed_in_opencode_json_counts(self):
+        self.fixtures('{"plugins": ["/x/harvest-plugin"]}\n')
+        harvest = [s for s in installer.plugin_status(self.t) if s["plugin"] == "harvest-plugin"][0]
+        self.assertEqual((harvest["registered"], harvest["file"]), (True, "opencode.json"))
+
+
+# ---------------------------------------------------------------- the personal folder on a fresh install
+
+
+class PersonalFolder(InstallCase):
+    def setUp(self):
+        super().setUp()
+        self.personal = self.t / "agentgraph-personal"
+
+    def test_a_fresh_install_makes_the_personal_folder(self):
+        out = self.sh().stdout
+        self.assertEqual((self.personal / "SKILLS.md").read_text(encoding="utf-8"), "kit skills\n")
+        self.assertEqual((self.personal / "task-profiles.md").read_text(encoding="utf-8"), "kit profiles\n")
+        self.assertTrue((self.personal / "structure" / "01-core" / "orchestrator.md").is_file())
+        self.assertTrue((self.personal / "setups").is_dir())
+        self.assertIn("agentgraph-personal", out)
+
+    def test_dry_run_reports_it_and_writes_nothing(self):
+        out = self.sh("--dry-run").stdout
+        self.assertTrue(any("agentgraph-personal" in line for line in out.splitlines()), out)
+        self.assertFalse(self.t.exists())
+
+    def test_an_update_never_makes_or_touches_it(self):
+        self.sh()
+        shutil.rmtree(self.personal)
+        self.sh()
+        self.assertFalse(self.personal.exists())
+
+    def test_an_existing_folder_is_left_exactly_as_it_is(self):
+        (self.personal / "structure").mkdir(parents=True)
+        (self.personal / "SKILLS.md").write_text("mine\n", encoding="utf-8")
+        before = tree_hash(self.personal)
+        self.sh()
+        self.assertEqual(tree_hash(self.personal), before)
+        self.assertFalse((self.personal / "task-profiles.md").exists())
+
+    def test_agentgraph_personal_names_where_it_goes(self):
+        elsewhere = self.base / "my personal"
+        env = {**self.env(), "AGENTGRAPH_PERSONAL": str(elsewhere), "PYTHONPATH": str(ROOT)}
+        proc = subprocess.run([sys.executable, "-P", "-c", CLI, str(self.kit)], env=env, capture_output=True,
+                              text=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue((elsewhere / "SKILLS.md").is_file())
+        self.assertFalse(self.personal.exists())
 
 
 class MergeRules(unittest.TestCase):

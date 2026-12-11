@@ -1,29 +1,110 @@
-# Turning the visualizer on
+# The OpenCode plugins
 
-Clone this repository to `~/.config/opencode/orchestration` (the prompts and plugins expect that path), then add the two plugins.
+The toolkit ships six OpenCode plugins. Two show the agent graph (the Desktop panel and the terminal sidebar); four
+change how OpenCode itself behaves. Clone this repository to `~/.config/opencode/orchestration` (the prompts and plugins
+expect that path), then set them all up with one command:
 
-**Desktop side panel.** In `~/.config/opencode/opencode.json`:
+```sh
+sh install.sh --with-plugins --dry-run   # what would be added, per file; writes nothing
+sh install.sh --with-plugins             # on Windows: install.cmd --with-plugins
+```
+
+OpenCode loads the plugins at its next start, so restart it afterwards (the last line of the run says so). Without
+`--with-plugins` the installer leaves every plugin and both config files alone.
+
+## The six
+
+| Plugin (folder in the checkout) | What it does | Set up as |
+|---|---|---|
+| `desktop-plugin` | An **Agent graph** tab in an OpenCode Desktop session's side panel: the roster, busy counts and the live task graph. [README](../desktop-plugin/README.md) | an entry in `opencode.json` |
+| `tui-plugin` | The same graph as text in the terminal client's sidebar, and on demand in a session panel (`/graph`). [README](../tui-plugin/README.md) | an entry in `cli.json` |
+| `harvest-plugin` | Keeps session harvesting running: when a session goes idle it runs `agentgraph harvest` in the background. No model call, no message text read. [README](../harvest-plugin/README.md) | a copy in `plugins/agentgraph-harvest/` |
+| `mode-plugin` | Auto / Ask mode: in Auto it adds one line to the system prompt saying you opted out of clarifying questions and pauses; in Ask it adds nothing. [README](../mode-plugin/README.md) | a copy in `plugins/agentgraph-mode/` |
+| `output-caps-plugin` | Cuts a tool result that is too long (read: 40,000 characters, other tools: 20,000) before it enters the chat, keeping the head and the tail. [README](../output-caps-plugin/README.md) | a copy in `plugins/agentgraph-output-caps/` |
+| `rollover-plugin` | Lets a long worker lane write handoff notes and continue from a short summary built from them, without a model call. [docs/ROLLOVER.md](../docs/ROLLOVER.md) | a copy in `plugins/agentgraph-rollover/`, plus `"compaction": {"background": false}` in `opencode.json` |
+
+All paths here are in OpenCode's config folder: `~/.config/opencode` (on Windows `%USERPROFILE%\.config\opencode`), or
+`$OPENCODE_CONFIG_DIR` when that is set.
+
+## What `--with-plugins` does
+
+- **`opencode.json`**: adds the Desktop panel's entry to `plugins`, and `"background": false` to `compaction` when it
+  installs the rollover plugin and you have no `compaction.background` of your own. **`cli.json`**: adds the terminal
+  sidebar's entry to `plugins`. Each entry names the plugin folder by its absolute path, the absolute path of a Python
+  3.11 or newer it found (`AGENTGRAPH_PYTHON` when set, else the same search as `claude/bin/mcp-launch.mjs`: on Windows
+  `py -3`, `python`, `python3`; elsewhere `python3`, the Homebrew and `/usr/local` ones, `python3.13` to `python3.11`,
+  `python`), and the checkout (`home`). On Windows the terminal entry is a `file:///C:/...` address and the Desktop
+  entry a plain `C:\...` path.
+- The entry is **inserted as text**: everything else in the file (your keys, their order, your other plugins, the
+  spacing, the line endings) stays byte for byte. The file is copied to `backups/<time>-pre-toolkit.*` first, so
+  `sh install.sh --restore <name>` puts it back.
+- **A plugin you already have** (an entry whose path ends in the plugin's folder name, such as `tui-plugin`, or its id,
+  such as `agentgraph-tui`, at any path) is left alone and reported, never added twice or replaced. A
+  `compaction.background` you set to something else is left alone too; the run says the rollover plugin needs `false`.
+- **A file with comments**, trailing commas, a repeated key, or a `plugins` that is not a list is not rewritten: the run
+  prints the entry to add by hand and exits with code **3** (the rest of the install is done). So does an
+  `opencode.jsonc` or `cli.jsonc` without the `.json` file beside it.
+- **A missing file** is created holding only what is needed: `{"plugins": [<Desktop entry>], "compaction":
+  {"background": false}}` for `opencode.json`, `{"plugins": [<terminal entry>]}` for `cli.json`.
+- **The four server plugins** are copied (`index.js` and the settings file) to `plugins/agentgraph-<name>/` with the
+  installer's usual rules: a later `--with-plugins` brings new code; a copy you changed is kept, with the toolkit's
+  version beside it as `<name>.toolkit-new`. A settings file there (`rollover.json`, `output-caps.json`) is **never
+  overwritten**: when the toolkit's changes, it is written beside yours as `<name>.toolkit-new`. A plugin already set
+  up in another folder under `plugins/`, or listed in `opencode.json`, is not copied again.
+- Nothing from the files is printed; `--dry-run` says per file which entries would be added.
+
+## Setting them up by hand
+
+**Desktop panel.** In `opencode.json`:
 
 ```json
 "plugins": [
-  { "package": "~/.config/opencode/orchestration/desktop-plugin",
+  { "package": "/absolute/path/to/orchestration/desktop-plugin",
     "options": { "python": "/absolute/path/to/python3" } }
 ]
 ```
 
-**Terminal sidebar.** In `~/.config/opencode/cli.json`:
+**Terminal sidebar.** In `cli.json`:
 
 ```json
 "plugins": [
-  { "package": "~/.config/opencode/orchestration/tui-plugin",
+  { "package": "/absolute/path/to/orchestration/tui-plugin",
     "options": { "python": "/absolute/path/to/python3" } }
 ]
 ```
 
-`python` must be Python 3.11 or newer, given as an absolute path. The terminal plugin may leave it out: on macOS and Linux it then uses `python3` from your `PATH` (which must be 3.11 or newer), on Windows it finds `py -3`, then `python`, itself. Write the plugin paths out in full if your OpenCode version does not expand `~`.
+`python` must be Python 3.11 or newer, given as an absolute path. The terminal plugin may leave it out: on macOS and
+Linux it then uses `python3` from your `PATH` (which must be 3.11 or newer), on Windows it finds `py -3`, then `python`,
+itself. Both take `home`, the checkout (default `~/.config/opencode/orchestration`). Write the paths out in full if your
+OpenCode version does not expand `~`.
 
-On Windows, clone to `%USERPROFILE%\\.config\\opencode\\orchestration`, run `install.cmd` there, use the object form (not the legacy `[path, options]` tuple) and a
-file URL such as `file:///C:/Users/NAME/.config/opencode/orchestration/tui-plugin` (the desktop plugin takes
-`C:\\Users\\NAME\\.config\\opencode\\orchestration\\desktop-plugin`). Leave `options.python` out to let the plugin find Python, or give the
-absolute path to your `python.exe`. The Desktop and terminal plugins need no shell, `.cmd` file or PowerShell step. Reopen the
-terminal client and look for **Agent graph** in its command palette (`/graph`).
+On Windows use the object form (not the legacy `[path, options]` tuple), a file URL such as
+`file:///C:/Users/NAME/.config/opencode/orchestration/tui-plugin` for the terminal plugin, and a plain path such as
+`C:\Users\NAME\.config\opencode\orchestration\desktop-plugin` for the Desktop one. Leave `options.python` out to let the
+plugin find Python, or give the absolute path to your `python.exe`. The Desktop and terminal plugins need no shell,
+`.cmd` file or PowerShell step. Reopen the terminal client and look for **Agent graph** in its command palette (`/graph`).
+
+**The four server plugins.** Copy `index.js` (and the settings file, where there is one) of each folder to
+`<config folder>/plugins/agentgraph-harvest/`, `agentgraph-mode/`, `agentgraph-output-caps/` and
+`agentgraph-rollover/`; OpenCode loads them at the next start. For the rollover plugin also add to `opencode.json`:
+
+```json
+"compaction": { "background": false }
+```
+
+## Settings and switches
+
+| Plugin | Settings file | Environment variables |
+|---|---|---|
+| `desktop-plugin` | the entry's `options`: `python`, `home`, `intervalMs`, `demo` | none |
+| `tui-plugin` | the entry's `options`: `python`, `home`, `mode`, `intervalMs`, `reducedMotion`, `picture` | `AGENTGRAPH_TUI_HOME`, `AGENTGRAPH_TUI_DEMO`, `AGENTGRAPH_TUI_NOSEND`, `AGENTGRAPH_TUI_DEBUG` |
+| `harvest-plugin` | none (defaults in the code) | `AGENTGRAPH_HARVEST=off` turns it off; `AGENTGRAPH_BIN` (absolute) names the `agentgraph` launcher |
+| `mode-plugin` | `agentgraph-mode.json` in the config folder (written by the view and the Desktop app) | `AGENTGRAPH_MODE_PLUGIN=off`, `AGENTGRAPH_MODE_FILE`, `AGENTGRAPH_MODE_METER=on\|off`, `AGENTGRAPH_PERSONAL` |
+| `output-caps-plugin` | `plugins/agentgraph-output-caps/output-caps.json` (the caps) | `AGENTGRAPH_OUTPUT_CAPS=off`, `AGENTGRAPH_OUTPUT_CAPS_HOME` (the log folder; default `<XDG_DATA_HOME or ~/.local/share>/agentgraph/output-caps/`) |
+| `rollover-plugin` | `plugins/agentgraph-rollover/rollover.json` | `AGENTGRAPH_ROLLOVER=off`, `AGENTGRAPH_ROLLOVER_HOME`, `AGENTGRAPH_ROLLOVER_DEBUG`, `AGENTGRAPH_BIN`, `AGENTGRAPH_PYTHON` (Windows), `XDG_DATA_HOME` |
+
+The harvest and rollover plugins run the `agentgraph` launcher of the checkout at `~/.config/opencode/orchestration`.
+With the checkout elsewhere, set `AGENTGRAPH_BIN` to its `bin/agentgraph` for OpenCode (the install says so).
+
+`agentgraph.installer.plugin_status(<config folder>)` reports, read-only, which of the six are set up; its docstring
+says exactly what counts as set up for each.

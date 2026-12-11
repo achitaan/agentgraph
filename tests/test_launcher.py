@@ -269,6 +269,21 @@ class InstallCliTests(unittest.TestCase):
         self.assertEqual(installcli.target_folder({}, "H"), Path("H") / ".config" / "opencode")
         self.assertEqual(installcli.target_folder({"OPENCODE_CONFIG_DIR": ""}, "H"), Path("H") / ".config" / "opencode")
 
+    def test_both_front_doors_take_the_same_options(self):
+        text = (ROOT / "install.sh").read_text(encoding="utf-8")
+        sh_usage = re.search(r'echo "usage: sh install\.sh (.*)" >&2', text).group(1)
+        self.assertEqual(sh_usage, installcli.USAGE.split("install.cmd ", 1)[1])
+        cmd = (ROOT / "install.cmd").read_text(encoding="utf-8")
+        for flag in re.findall(r"--[a-z-]+", sh_usage):
+            self.assertIn(flag, cmd)
+
+    def test_with_plugins_goes_with_an_install_only(self):
+        for args in (["--with-plugins", "--list-backups"], ["--restore", "x", "--with-plugins"]):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(installcli.main(args, env={}, home="H"), 2)
+            self.assertIn("usage: install.cmd", err.getvalue())
+
     def test_bad_option_prints_usage_and_exits_2(self):
         err = io.StringIO()
         with redirect_stderr(err):
