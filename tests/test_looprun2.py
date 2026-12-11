@@ -659,9 +659,14 @@ class ApprovalTests(Base):
         with mock.patch.object(looprun, "time", clock):
             run, executor, thread = self.detached("duo", {"reviewer": [{"text": PASS}]})
             end = time.time() + 20
-            while time.time() < end and looprun.read_run(self.folder(run)).get("status") != "waiting":
+            status = None
+            while time.time() < end and status != "waiting":
+                try:
+                    status = looprun.read_run(self.folder(run)).get("status")
+                except looprun.LoopError:
+                    pass  # the run's folder shows up before its record is written
                 time.sleep(0.02)
-            self.assertEqual(looprun.read_run(self.folder(run))["status"], "waiting")  # all passed; no answer comes
+            self.assertEqual(status, "waiting")  # all passed; no answer comes
             clock.jump(60)  # the wait for it outlasts the limit
             record = self.finished(run, thread)
         self.assertEqual(record["status"], "limit")  # waiting time counts toward the seconds limit
