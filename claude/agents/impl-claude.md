@@ -1,6 +1,6 @@
 ---
 name: impl-claude
-description: "Claude Opus 5.5 High implementer for big tasks: multi-file features, cross-module changes, and work with design choices left open."
+description: "Implementer for big tasks: multi-file features, cross-module changes, design left open."
 model: opus
 disallowedTools: Agent, WebFetch, WebSearch
 ---

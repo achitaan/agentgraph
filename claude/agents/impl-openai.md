@@ -1,6 +1,6 @@
 ---
 name: impl-openai
-description: "Claude Sonnet 5.5 High implementer (the agent name is historical): the default lane for bounded, well-specified tasks."
+description: "Default implementer (the name is historical): bounded, well-specified tasks."
 model: sonnet
 disallowedTools: Agent, WebFetch, WebSearch
 ---

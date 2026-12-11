@@ -164,7 +164,8 @@ class Rendering(unittest.TestCase):
         skill = claudeexport.render()["skills/orchestrate/SKILL.md"]
         self.assertTrue(skill.startswith("---\nname: orchestrate\n"))
         self.assertIn("Agent tool", skill)
-        self.assertIn("$AGENTGRAPH_ROOT/bin/agentgraph check", skill)
+        self.assertIn("$AGENTGRAPH_ROOT/bin/agentgraph", skill)
+        self.assertIn("$AGENTGRAPH_ROOT/config/policy/delegation.md", skill)   # the delegation rules, graph check included
 
 
 
