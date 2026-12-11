@@ -95,11 +95,13 @@ jobs:
             sudo apt-get install -y -qq ttf-mscorefonts-installer >/dev/null 2>&1 || echo no-msfonts
             fc-cache -f >/dev/null 2>&1
             fc-match Georgia
-            for name in 'n89 item 5' 'rule A: a full' 'n103 item 1' 'view gaps 6'; do
-              run1 "$name" "" 90
+            for name in 'n103 item 1:' 'view gaps 6'; do
+              run1 "$name" "" 2000 | grep -v PROBE | sed 's/.*\(.\{900\}\)$/\1/'
             done
           else
-            PROBE=1 AGENTGRAPH_VIEW_SHARDS=2 sh agentgraph/web/test/run.sh 2>&1 | grep -E "^FAIL|^RESULT" | cut -c1-110 || true
+            for name in 'delete: inside the instruction box' 'rule A: moving onto the ring'; do
+              run1 "$name" "" 2000 | grep -v PROBE | sed 's/.*\(.\{500\}\)$/\1/'
+            done
           fi
           exit 0
           sh agentgraph/web/test/run.sh > ci-logs/web-checks.log 2>&1 || status=$?
