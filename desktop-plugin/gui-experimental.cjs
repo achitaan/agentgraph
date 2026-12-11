@@ -6554,6 +6554,9 @@ var AGENTGRAPH_ASSETS = (function () {
     };
     const bkAction = action('blocks') || (options.actions && typeof fetch === 'function' && /^https?:$/.test(typeof location === 'object' ? location.protocol : '') ? bkFetch : null);
     const bk = { data: null, at: 0, loading: false, error: '' }, bkDrafts = new Map(), bkNotes = new Map(), bkGoals = new Map(), bkRuns = new Map();
+    // The revision the JSON box's text is based on, per flow: the one it was last drawn from with no draft, or the one this page's
+    // own write returned. A background read never changes it, so a change made elsewhere meanwhile is refused (409), not overwritten.
+    const bkBase = new Map();
     const bkGood = new Map(), bkFolds = new Map(); // flow -> the last draft that parsed; flow -> keys of folded containers
     let bkOpen = '', bkTimer = null, bkScope = null, bkNoteSeq = 0; // bkScope: the arm whose palette is open, {flow, arm}
     const BK_TEMPLATES = {
@@ -6585,20 +6588,34 @@ var AGENTGRAPH_ASSETS = (function () {
     function bkReadRun(run) {
       ask(bkAction, { op: 'read', run }).then(reply => { bkRuns.set(run, reply); }, error => { bkRuns.set(run, { error: sentence(text(error?.message)) }); }).then(() => lcRedraw('', false));
     }
+    // The status line under the JSON box, drawn with the section and repainted in place, since the section is held while the box has the focus.
+    function bkPaintNote(line, note) {
+      line.hidden = !note; line.textContent = note ? note.text : '';
+      line.className = note?.kind === 'error' ? 'ag-form-error' : 'ag-form-reason';
+      line.setAttribute('role', note?.kind === 'error' ? 'alert' : 'status');
+    }
+    function bkNoteNow(flow) {
+      const line = detailScroll.querySelector('[data-blocks-for="' + flow + '"] [data-bk-note]');
+      if (line) bkPaintNote(line, bkNotes.get(flow));
+    }
     function bkWrite(flow, request, said) {
       const sent = bkDrafts.has(flow) ? bkDrafts.get(flow) : null; // the draft as it was when the request left
-      bkNotes.set(flow, { kind: 'info', text: 'Working…' }); lcRedraw('', true);
+      bkNotes.set(flow, { kind: 'info', text: 'Working…' }); lcRedraw('', true); bkNoteNow(flow);
       ask(bkAction, request).then(reply => {
         // Saved (or replaced, or removed): the draft goes, and so do the steps that led to it, so undo never brings one back.
         // JSON typed while the request was on its way stays a draft on top of the new version, to be saved next.
         const typed = request.op !== 'start' && (bkDrafts.has(flow) ? bkDrafts.get(flow) : null) !== sent;
         bkNotes.set(flow, { kind: 'info', text: said(reply) + (typed ? ' What you typed meanwhile is kept as an edit: Save again to keep it.' : '') });
-        if (request.op !== 'start') { if (!typed) bkDrafts.delete(flow); bkForget(flow); }
+        if (request.op !== 'start') { if (!typed) bkDrafts.delete(flow); bkForget(flow); if (typeof reply?.rev === 'string') bkBase.set(flow, reply.rev); }
         if (request.op === 'start' && reply.run) bkOpen = reply.run;
       }, error => {
-        bkNotes.set(flow, { kind: 'error', text: sentence(text(error?.message) || 'The change was refused') + (error?.status === 409 ? ' ' + STALE_SAID : '') });
-      }).then(() => bkLoad(true));
+        // Changed elsewhere with an edit open: the edit stays and is now based on that version, so Save again replaces it, having been told.
+        const kept = isStale(error) && bkDrafts.has(flow) && typeof error?.rev === 'string';
+        if (kept) bkBase.set(flow, error.rev);
+        bkNotes.set(flow, { kind: 'error', text: sentence(text(error?.message) || 'The change was refused') + (kept ? ' ' + BK_KEPT_SAID : isStale(error) ? ' ' + STALE_SAID : '') });
+      }).then(() => { bkNoteNow(flow); bkLoad(true); });
     }
+    const BK_KEPT_SAID = 'Your edit is kept: Discard edits to see the other version, or Save again to replace it with yours.';
     // A place in the body is a key, the property names and indexes from the top: an arm (a list of blocks) is "body",
     // "body.1.then", "body.1.lanes.0", "body.2.body" or "body.3.ladder.1.body"; a block is its arm's key and its index there.
     const bkPath = key => key.split('.').map(part => /^\d+$/.test(part) ? Number(part) : part);
@@ -6873,11 +6890,12 @@ var AGENTGRAPH_ASSETS = (function () {
       if (entry.problem) item.append(el('p', 'ag-form-error', 'The saved blocks cannot be used: ' + sentence(text(entry.problem))));
       const host = el('div', 'ag-bk-editor'), box = el('textarea', 'ag-route-text ag-bk-json'), jsonNote = el('p', 'ag-form-error ag-bk-json-note');
       const buttons = el('div', 'ag-route-actions');
+      const baseOf = () => bkBase.has(flow.id) ? bkBase.get(flow.id) : text(entry.rev);
       const save = setupButton('Save', { blocksControl: 'save' }, () => {
         if (save.dataset.problems) return;
-        // What the box shows now, and the revision last read (a reply may have come in while the box held the page still).
+        // What the box shows now, with the revision that text is based on (never one a background read brought in meanwhile).
         let doc; try { doc = JSON.parse(box.value); } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'The blocks are not valid JSON.' }); lcRedraw('', true); return; }
-        bkWrite(flow.id, { op: 'save', flow: flow.id, blocks: doc, rev: text((bkEntry(flow.id) || entry).rev) }, () => 'Saved.');
+        bkWrite(flow.id, { op: 'save', flow: flow.id, blocks: doc, rev: baseOf() }, () => 'Saved.');
       }, 'ag-form-submit');
       let firstProblem = '';
       const count = setupButton('', { loopControl: 'bk:problems' }, () => {
@@ -6886,7 +6904,7 @@ var AGENTGRAPH_ASSETS = (function () {
         bkRedraw('bk:' + firstProblem);
         detailScroll.querySelector('[data-loop-control="bk:' + firstProblem + '"]')?.scrollIntoView?.({ block: 'nearest' });
       }, 'ag-text-button ag-bk-problems');
-      const discard = setupButton('Discard edits', { blocksControl: 'discard' }, () => { bkDrafts.delete(flow.id); lcRedraw('', true); });
+      const discard = setupButton('Discard edits', { blocksControl: 'discard' }, () => { bkDrafts.delete(flow.id); bkForget(flow.id); lcRedraw('', true); });
       // Drawn at first and again on each keystroke in the JSON: the tree follows valid JSON and keeps its last good state otherwise.
       const paint = () => {
         const draft = bkDraftOf(entry);
@@ -6922,18 +6940,19 @@ var AGENTGRAPH_ASSETS = (function () {
       };
       paint();
       item.append(host);
+      if (!bkDrafts.has(flow.id) || !bkBase.has(flow.id)) bkBase.set(flow.id, text(entry.rev)); // drawn from this revision
       box.value = bkDraftOf(entry); box.rows = 14; box.spellcheck = false; box.dataset.loopField = 'blocks';
       box.setAttribute('aria-label', 'Blocks as JSON');
       box.addEventListener('input', () => { bkTyped(flow.id, bkDrafts.has(flow.id) ? bkDrafts.get(flow.id) : null); bkDrafts.set(flow.id, box.value); paint(); });
       item.append(box, jsonNote);
       buttons.append(save, count);
       buttons.append(setupButton(entry.blocks ? 'Replace with the drawing' : 'Start from the drawing', { blocksControl: 'init' }, () =>
-        bkWrite(flow.id, { op: 'init', flow: flow.id, rev: text(entry.rev) }, () => 'Blocks drawn from ' + flow.path.join(' → ') + '. Add a check to repeat until it passes.')));
-      if (entry.blocks) buttons.append(setupButton('Remove', { blocksControl: 'remove' }, () => bkWrite(flow.id, { op: 'remove', flow: flow.id, rev: text(entry.rev) }, () => 'Removed.')));
+        bkWrite(flow.id, { op: 'init', flow: flow.id, rev: baseOf() }, () => 'Blocks drawn from ' + flow.path.join(' → ') + '. Add a check to repeat until it passes.')));
+      if (entry.blocks) buttons.append(setupButton('Remove', { blocksControl: 'remove' }, () => bkWrite(flow.id, { op: 'remove', flow: flow.id, rev: baseOf() }, () => 'Removed.')));
       buttons.append(discard);
       item.append(buttons);
       const note = bkNotes.get(flow.id);
-      if (note) { const line = el('p', note.kind === 'error' ? 'ag-form-error' : 'ag-form-reason', note.text); line.setAttribute('role', note.kind === 'error' ? 'alert' : 'status'); item.append(line); }
+      const noteLine = el('p'); noteLine.dataset.bkNote = ''; bkPaintNote(noteLine, note); item.append(noteLine);
       if (entry.blocks) {
         const runRow = el('div', 'ag-loop-runrow'), goal = el('input', 'ag-input ag-bk-goal'); goal.type = 'text'; goal.autocomplete = 'off'; goal.placeholder = entry.blocks.goal ? 'Goal (saved: ' + Array.from(text(entry.blocks.goal)).slice(0, 40).join('') + ')' : 'Goal';
         goal.value = bkGoals.get(flow.id) || ''; goal.dataset.loopField = 'blocks-goal'; goal.setAttribute('aria-label', 'Goal of the run');

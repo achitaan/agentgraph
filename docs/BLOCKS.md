@@ -71,7 +71,7 @@ Run, and the flow's block runs step by step.
   (directly below, every id in the copy made new as `ID-2`, `ID-3`, ..., and a branch in the copy that named a block in the copy
   naming that block's copy) and remove, as 24 CSS px buttons (shown a step smaller where a narrow details sheet zooms out). With
   the focus on a block, Alt+Up and Alt+Down move it. Ctrl/Cmd+Z undoes one action; JSON typed after a tree action is a step of its
-  own, undone before that action. A successful Save, Remove or Start from the drawing clears these steps.
+  own, undone before that action. A successful Save, Remove or Start from the drawing, or Discard edits, clears these steps.
 - **Adding:** every arm ends with a slot named after it (**+ Add to then**, **+ Add to lane 2**, **+ Add to rung 1**, ...), which
   opens the palette for that arm; the body ends with **+ Add block**; a `parallel` has **+ Add lane** and an `escalate` **+ Add
   rung** (an empty rung two attempts after the last). A slot is as tall as a block while its arm is empty and a slim line once the
@@ -84,6 +84,8 @@ Run, and the flow's block runs step by step.
 - **The JSON** follows every edit, and the tree follows the JSON as you type. While the JSON is not valid, the tree keeps the last
   valid version (and says so) and cannot be edited. Fields such as a task, a command or a for-each's items are edited there.
   Save sends what the box shows; anything typed while a Save is on its way stays an edit on top of the saved version.
+  Save, Remove and Replace name the version the box's text is based on, so a change made elsewhere since is refused, not
+  overwritten; an edit you had open is kept, and Save again replaces the other version with yours.
 
 Saved blocks live in `<structure>/.blocks/<flow>.json`; a run in `<project>/.opencode/blocks/<run id>/` (`definition.json` pins
 the compiled tree with every called flow inlined, `run.json`, `events.jsonl`, `turns/`, `checks/`). Not yet: resuming an

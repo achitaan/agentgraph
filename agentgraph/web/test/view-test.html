@@ -11267,19 +11267,25 @@
     const BKF = 'fix-loop';
     // The blocks action as agentgraph.blocksapi answers it, fix-loop's saved body given; every save is kept (a copy) and answered
     // with the row as saved, or refused with `fake.refuse` as the server's own words; `fake.hold` (a promise) holds a save's reply.
+    // A save naming a revision that is not the file's is refused (409, the current revision), as agentgraph.blocksapi does;
+    // `fake.change(fn)` changes the file as another writer would.
     function bkFake(body) {
       const rows = new Map(selfLoopFixture().structure.flows.map(flow => [flow.id, { flow: flow.id, name: '', path: flow.path, blocks: flow.id === BKF && body ? { version: 1, flow: BKF, repeat: { attempts: 3, until: 'body' }, body } : null, rev: 'rev-1', problem: '', outline: [] }]));
-      const fake = { saves: [], refuse: '' };
+      const fake = { saves: [], refuse: '', reads: 0 };
       fake.blocks = async request => {
+        if (request.op === 'read' && !request.run) fake.reads++;
         if (request.op === 'read') return JSON.parse(JSON.stringify(request.run ? { run: { run: request.run }, definition: { flow: BKF } } : { project: '/work/project', flows: [...rows.values()], runs: [] }));
         const row = rows.get(request.flow);
         if (request.op !== 'save' || !row) throw Object.assign(new Error('not in this fake: ' + request.op), { status: 400 });
         if (fake.hold) await fake.hold;
+        if (request.rev !== row.rev) throw Object.assign(new Error('the blocks were changed since the page read them: read them again'), { status: 409, rev: row.rev });
         if (fake.refuse) throw Object.assign(new Error(fake.refuse), { status: 400 });
         fake.saves.push(JSON.parse(JSON.stringify(request.blocks)));
         row.blocks = { version: 1, flow: row.flow, ...request.blocks }; row.rev = 'rev-' + (fake.saves.length + 1);
         return JSON.parse(JSON.stringify(row));
       };
+      fake.change = change => { const row = rows.get(BKF); change(row.blocks); row.rev = 'rev-cli-' + (++fake.changes); };
+      fake.changes = 0;
       return fake;
     }
     const bkAgent = (id, task = 'Do it.') => ({ kind: 'agent', agent: 'impl-openai', task, ...(id ? { id } : {}) });
@@ -11522,6 +11528,27 @@
         assert(await loopUntil(() => bkSect(root)?.textContent.includes('body[0].task: too long')), 'the server refusal is not shown');
       });
       assert(!fake.saves.length, 'a refused save was kept');
+      // Another writer changes the file and a read brings it in while the JSON box has the focus (the box is not redrawn): Save
+      // names the revision the box is based on, so it is refused as changed elsewhere, said at once, and the typing stays.
+      const other = await bkUsing(bkNested(), async (root, fake) => {
+        fake.change(blocks => { blocks.body[0].task = 'Changed elsewhere.'; });
+        const reads = fake.reads;
+        bkSect(root).querySelector('[data-blocks-control="run"]').click(); // a write that ends in a read (the run is not in this fake)
+        const mine = bkJson(root); mine.body[0].task = 'Typed by me.'; bkType(root, mine); // typed before the read lands, so it is held
+        const box = bkSect(root).querySelector('[data-loop-field="blocks"]');
+        assert(await loopUntil(() => fake.reads > reads), 'the read after the run did not happen');
+        await settled(); await sleep(100);
+        assert(bkSect(root).querySelector('[data-bk-note]')?.textContent.includes('not in this fake'), 'the note is not updated while the box has the focus');
+        assert(document.activeElement === box && JSON.parse(box.value).body[0].task === 'Typed by me.', 'the box was redrawn under the focus');
+        bkSave(root).click();
+        assert(await loopUntil(() => bkSect(root)?.textContent.includes('changed since the page read them')), 'the stale save was not refused: ' + JSON.stringify(fake.saves.map(save => save.body[0].task)));
+        await settled(); await sleep(100);
+        assert(!fake.saves.length && bkJson(root).body[0].task === 'Typed by me.' && !bkSect(root).querySelector('[data-blocks-control="discard"]').hidden, 'after the refusal, the typing is not kept as an edit');
+        // Told, Save again replaces the other version with this one.
+        bkSave(root).click();
+        assert(await loopUntil(() => fake.saves.length === 1), 'Save again after the refusal was not sent');
+      });
+      assert(other.saves.length === 1 && other.saves[0].body[0].task === 'Typed by me.', 'the second save: ' + JSON.stringify(other.saves[0]?.body[0]));
     });
 
     await test('blocks editor 6: the JSON and the tree stay in step: typing valid JSON redraws the tree, invalid JSON keeps the last good tree and says so; JSON typed while a Save is on its way stays a draft and the next Save keeps both', async () => {
@@ -11534,6 +11561,8 @@
         release(); fake.hold = null;
         assert(await loopUntil(() => fake.saves.length === 1), 'the first save did not reach the server');
         await settled(); await sleep(100);
+        assert(await loopUntil(() => bkSect(root).querySelector('[data-bk-note]')?.textContent.includes('What you typed meanwhile is kept')) && document.activeElement === bkSect(root).querySelector('[data-loop-field="blocks"]'),
+          'while the box has the focus, the note did not say the save is done and the typing kept: ' + bkSect(root).querySelector('[data-bk-note]')?.textContent);
         openStep(root, 'fresh-loop'); await settled();
         openStep(root, BKF); await settled();
         assert(await loopUntil(() => bkSect(root)?.querySelector('.ag-bk-tree')), 'back on fix-loop, no tree');
