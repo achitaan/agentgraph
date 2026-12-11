@@ -85,7 +85,8 @@ Run, and the flow's block runs step by step.
   valid version (and says so) and cannot be edited. Fields such as a task, a command or a for-each's items are edited there.
   Save sends what the box shows; anything typed while a Save is on its way stays an edit on top of the saved version.
   Save, Remove and Replace name the version the box's text is based on, so a change made elsewhere since is refused, not
-  overwritten; an edit you had open is kept, and Save again replaces the other version with yours.
+  overwritten; an edit you had open is kept, and Save again replaces the other version with yours. A draft brought back by
+  undo keeps the version it was based on, so its Save is refused the same way.
 
 Saved blocks live in `<structure>/.blocks/<flow>.json`; a run in `<project>/.opencode/blocks/<run id>/` (`definition.json` pins
 the compiled tree with every called flow inlined, `run.json`, `events.jsonl`, `turns/`, `checks/`). Not yet: resuming an

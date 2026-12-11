@@ -11271,12 +11271,13 @@
     // `fake.change(fn)` changes the file as another writer would.
     function bkFake(body) {
       const rows = new Map(selfLoopFixture().structure.flows.map(flow => [flow.id, { flow: flow.id, name: '', path: flow.path, blocks: flow.id === BKF && body ? { version: 1, flow: BKF, repeat: { attempts: 3, until: 'body' }, body } : null, rev: 'rev-1', problem: '', outline: [] }]));
-      const fake = { saves: [], refuse: '', reads: 0 };
+      const fake = { saves: [], refuse: '', reads: 0, sent: [] };
       fake.blocks = async request => {
         if (request.op === 'read' && !request.run) fake.reads++;
         if (request.op === 'read') return JSON.parse(JSON.stringify(request.run ? { run: { run: request.run }, definition: { flow: BKF } } : { project: '/work/project', flows: [...rows.values()], runs: [] }));
         const row = rows.get(request.flow);
         if (request.op !== 'save' || !row) throw Object.assign(new Error('not in this fake: ' + request.op), { status: 400 });
+        fake.sent.push(request.rev);
         if (fake.hold) await fake.hold;
         if (request.rev !== row.rev) throw Object.assign(new Error('the blocks were changed since the page read them: read them again'), { status: 409, rev: row.rev });
         if (fake.refuse) throw Object.assign(new Error(fake.refuse), { status: 400 });
@@ -11549,6 +11550,27 @@
         assert(await loopUntil(() => fake.saves.length === 1), 'Save again after the refusal was not sent');
       });
       assert(other.saves.length === 1 && other.saves[0].body[0].task === 'Typed by me.', 'the second save: ' + JSON.stringify(other.saves[0]?.body[0]));
+      // Undo after such a refusal brings back an older draft with the revision it was made on, so its Save is refused too,
+      // never sent on the newer one. Discard edits then clears the note.
+      const undone = await bkUsing(bkNested(), async (root, fake) => {
+        const mine = bkJson(root); mine.body[0].task = 'Typed before the move.'; bkType(root, mine); await settle();
+        bkTool(root, 'body.0', 'down').click(); await settle();
+        fake.change(blocks => { blocks.body[2].ladder[0].body[0].task = 'Changed elsewhere.'; });
+        bkSave(root).click();
+        assert(await loopUntil(() => bkSect(root)?.querySelector('[data-bk-note]')?.textContent.includes('Your edit is kept')), 'the refusal did not keep the edit');
+        await settled();
+        press(bkCard(root, 'body.0'), 'z', { ctrlKey: true }); await settle(); await settled();
+        const back = bkJson(root);
+        assert(JSON.stringify(bkIds(back.body)) === '["plan","both","ladder","last"]' && back.body[0].task === 'Typed before the move.', 'Ctrl+Z did not bring back the draft from before the move: ' + bkIds(back.body));
+        bkSave(root).click();
+        assert(await loopUntil(() => fake.sent.length === 2), 'the save after the undo was not sent');
+        await settled(); await sleep(100);
+        assert(!fake.saves.length, 'the draft brought back by undo was saved on the newer revision, over the other change: sent ' + fake.sent.join(', '));
+        assert(bkJson(root).body[0].task === 'Typed before the move.' && !bkSect(root).querySelector('[data-blocks-control="discard"]').hidden, 'after the second refusal, the edit is not kept');
+        bkSect(root).querySelector('[data-blocks-control="discard"]').click(); await settled();
+        assert(bkSect(root).querySelector('[data-bk-note]')?.hidden && bkJson(root).body[2].ladder[0].body[0].task === 'Changed elsewhere.', 'after Discard edits, the note stays or the other version is not shown: ' + bkSect(root).querySelector('[data-bk-note]')?.textContent);
+      });
+      assert(!undone.saves.length, 'a stale draft was saved');
     });
 
     await test('blocks editor 6: the JSON and the tree stay in step: typing valid JSON redraws the tree, invalid JSON keeps the last good tree and says so; JSON typed while a Save is on its way stays a draft and the next Save keeps both', async () => {

@@ -6706,16 +6706,18 @@
       const focus = change(doc);
       if (focus === false) return;
       const focused = detailScroll.contains(document.activeElement) ? document.activeElement.closest('[data-loop-control]')?.dataset.loopControl || '' : '';
-      remember({ op: 'blocks', flow: flow.id, before: bkDrafts.has(flow.id) ? bkDrafts.get(flow.id) : null, folds: [...folds], focus: focused });
+      remember({ op: 'blocks', flow: flow.id, before: bkDrafts.has(flow.id) ? bkDrafts.get(flow.id) : null, base: bkBase.get(flow.id), folds: [...folds], focus: focused });
       bkDrafts.set(flow.id, JSON.stringify(doc, null, 2));
       const kept = new Set(); bkEach(doc.body, 'body', (block, key) => { if (held.has(block)) kept.add(key); }); bkFolds.set(flow.id, kept);
       bkScope = null;
       bkRedraw(focus);
     }
-    // Undo puts back the draft from before the step. JSON typed after a tree action is a step of its own (bkTyped), so undo
-    // takes back the typing first and the tree action next, never the two at once.
+    // Undo puts back the draft from before the step, with the revision that draft was based on (a refusal since may have moved
+    // the base on; the older draft keeps its own, so its Save is refused too). With no draft, the box is drawn from the latest read.
+    // JSON typed after a tree action is a step of its own (bkTyped), so undo takes back the typing first and the tree action next.
     function bkUndo(last) {
       if (last.before === null) bkDrafts.delete(last.flow); else bkDrafts.set(last.flow, last.before);
+      if (typeof last.base === 'string') bkBase.set(last.flow, last.base);
       bkFolds.set(last.flow, new Set(last.folds)); bkScope = null;
       const here = detailScroll.contains(document.activeElement) ? document.activeElement.closest('[data-loop-control]')?.dataset.loopControl || '' : '';
       if (selected?.type === 'flow' && selected.key === last.flow) bkRedraw(last.typed ? here : last.focus);
@@ -6724,7 +6726,7 @@
     // more typing joins that step until the next tree action.
     function bkTyped(flow, before) {
       const top = flowHistory.at(-1);
-      if (top?.op === 'blocks' && top.flow === flow && !top.typed) remember({ op: 'blocks', flow, typed: true, before, folds: [...(bkFolds.get(flow) || [])], focus: '' });
+      if (top?.op === 'blocks' && top.flow === flow && !top.typed) remember({ op: 'blocks', flow, typed: true, before, base: bkBase.get(flow), folds: [...(bkFolds.get(flow) || [])], focus: '' });
     }
     function bkForget(flow) { for (let i = flowHistory.length - 1; i >= 0; i--) if (flowHistory[i].op === 'blocks' && flowHistory[i].flow === flow) flowHistory.splice(i, 1); }
     // Move up or down among its siblings in the same arm, never into or out of a container. The focus follows the block.
@@ -6897,7 +6899,7 @@
         bkRedraw('bk:' + firstProblem);
         detailScroll.querySelector('[data-loop-control="bk:' + firstProblem + '"]')?.scrollIntoView?.({ block: 'nearest' });
       }, 'ag-text-button ag-bk-problems');
-      const discard = setupButton('Discard edits', { blocksControl: 'discard' }, () => { bkDrafts.delete(flow.id); bkForget(flow.id); lcRedraw('', true); });
+      const discard = setupButton('Discard edits', { blocksControl: 'discard' }, () => { bkDrafts.delete(flow.id); bkForget(flow.id); bkNotes.delete(flow.id); lcRedraw('', true); });
       // Drawn at first and again on each keystroke in the JSON: the tree follows valid JSON and keeps its last good state otherwise.
       const paint = () => {
         const draft = bkDraftOf(entry);
