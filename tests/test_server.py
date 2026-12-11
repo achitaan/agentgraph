@@ -1398,6 +1398,10 @@ class SnapshotPollTests(unittest.TestCase):
 
     def test_polls_at_the_same_time_while_files_change(self):
         cache = self.need_cache()
+        # The server listens with the standard library's backlog of 5; six clients that connect at once on a busy
+        # machine overflow it and are reset by the system before the server sees them. That is not what this test
+        # is about (the cache under threads), so give the socket room.
+        self.httpd.socket.listen(64)
         stop = threading.Event()
         failures = []
 
@@ -1474,7 +1478,8 @@ class SnapshotPollTests(unittest.TestCase):
                 self.assertEqual(answer["Cache-Control"], "no-store")
                 self.assertEqual(answer["X-Agentgraph-Clock"], clock)
                 self.assertIsNone(answer["Content-Type"])
-        for value in ('"0000"', opaque[:-2] + '0"', opaque.strip('"'), "", "W/"):
+        other = opaque[:-2] + ("1" if opaque[-2] == "0" else "0") + '"'  # the tag with its last digit changed (never the tag itself)
+        for value in ('"0000"', other, opaque.strip('"'), "", "W/"):
             with self.subTest(if_none_match=value):
                 status, _, full = self.get(headers={"If-None-Match": value})
                 self.assertEqual((status, full), (200, body))
@@ -1482,6 +1487,13 @@ class SnapshotPollTests(unittest.TestCase):
         self.assertEqual((status, empty, answer["ETag"], answer["X-Agentgraph-Clock"]), (304, b"", tag, clock))
         status, answer, empty = self.get(method="HEAD")
         self.assertEqual((status, empty, answer["ETag"]), (200, b"", tag))
+
+    def test_a_tag_whose_last_digit_is_zero_is_handled_like_any_other(self):
+        # One tag in sixteen ends in 0; the test of the matching validator once built its "other tag" by writing a 0
+        # over the last digit, which is the tag itself for those (a 304 where a 200 was expected, one run in sixteen).
+        for last in "0f":
+            with self.subTest(last=last), patch.object(server, "_document_tag", return_value='W/"' + "a" * 63 + last + '"'):
+                self.test_a_matching_validator_gets_304_with_the_clock_and_no_body()
 
     def raw(self, method, headers=None, query=""):
         """The bytes the server writes for one request, to the end of the connection: (the head, what follows it). The
