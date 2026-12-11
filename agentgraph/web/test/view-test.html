@@ -14542,14 +14542,14 @@
         const first = Math.abs(seen[4] - seen[1]), last = Math.abs(seen[30] - seen[27]);
         assert(first > last * 1.3 || last < .002, 'the coast is not damped: ' + first.toFixed(4) + ' then ' + last.toFixed(4));
         await sleep(1800);
-        // (a CI runner draws few frames and the coast runs on frames, each counting for at most 100 ms: there it gets up to 8 s more to stop,
+        // (a CI runner draws few frames and the coast runs on frames, each counting for at most 100 ms: there it gets up to 20 s more to stop,
         // judged over whole frames, not over time; a coast that never stops still fails)
         // (one frame at a time: a self-turn that begins 3 s after the coast ends must not be taken for the coast)
         let waited = 0, frames = 0; const began = performance.now();
         // (there the check is two frames in a row with the angle unmoved: a coast that goes on moves it every frame, and after the coast the
         // self-turn waits 3 s, which a slow machine's frames may use up before a later look)
         let calm = 0;
-        if (CI) for (let end = began + 8000; performance.now() < end && calm < 2;) { const before = cvTurnOf(root); await cvFrame(); frames++; calm = cvTurnOf(root) === before ? calm + 1 : 0; }
+        if (CI) for (let end = began + 20000; performance.now() < end && calm < 2;) { const before = cvTurnOf(root); await cvFrame(); frames++; calm = cvTurnOf(root) === before ? calm + 1 : 0; }
         waited = Math.round(performance.now() - began);
         const still = cvTurnOf(root); if (!CI) { await cvFrame(); await cvFrame(); await sleep(100); }
         assert(CI ? calm >= 2 : Math.abs(cvTurnOf(root) - still) < 1e-9, 'the coast does not stop: ' + still + ' -> ' + cvTurnOf(root) + ' (waited ' + waited + ' ms over ' + frames + ' frames)');

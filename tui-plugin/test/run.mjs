@@ -1450,8 +1450,9 @@ test("panel: the panel session is polled; closing it stops its timers; the sideb
     assert.equal(globalThis.__agentgraphStub.cleanups.length, 1, "registered a cleanup with the host");
     assert.ok([...activeIntervals].some((h) => !withSidebar.has(h)), "panel poll timer started");
     await waitFor(() => shows(view, "t-ses_panel"), 5000, "panel snapshot");
-    await sleep(2300);
     const log = () => fs.readFileSync(pluginLog, "utf8").trim().split("\n");
+    // (three polls: a slow machine starts each poll's process late, so wait for the third rather than for a time)
+    await waitFor(() => log().filter((l) => l === "ses_panel").length >= 3, 15000, "three polls of the panel").catch(() => {});
     assert.ok(log().filter((l) => l === "ses_panel").length >= 3, "panel polled: " + log().join(","));
     // the host disposes the panel
     for (const fn of globalThis.__agentgraphStub.cleanups.splice(0)) fn();

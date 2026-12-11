@@ -1570,7 +1570,8 @@ const cases = {
     const T = Math.floor(Date.now() / 1000) - 60;
     const forms = {
       "file id": (file) => { const tmp = file + ".new"; fs.writeFileSync(tmp, JSON.stringify({ t: Date.now() + 1 })); fs.utimesSync(tmp, T, T); fs.renameSync(tmp, file); },
-      "size": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() }) + " "); fs.utimesSync(file, T, T); },
+      "size": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() + 1 }) + " ");  // (+ 1: a time not later than the first marker's is dropped as marker_not_later, and on a fast machine both are made in the same millisecond
+       fs.utimesSync(file, T, T); },
       "modification time": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() + 1 })); fs.utimesSync(file, T + 5, T + 5); },
     };
     const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync };
