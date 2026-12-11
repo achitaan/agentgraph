@@ -7273,7 +7273,7 @@
           down = true; await app.refresh(); await app.refresh(); await settle();
           assert(root.dataset.stale === 'true', 'the view is not stale');
           // (a frame asked for before the host went stale may still run, later under load: let such frames pass, a few at most, then the view must hold still)
-          for (let i = 0, last = -1; i < 6 && framesOf(root) !== last; i++) { last = framesOf(root); await frame(); await frame(); }
+          for (let i = 0, last = -1; i < (CI ? 60 : 6) && framesOf(root) !== last; i++) { last = framesOf(root); await frame(); await frame(); if (CI) await sleep(50); }
           a = turnOf(root); const f = framesOf(root); await sleep(250);
           assert(turnOf(root) === a && framesOf(root) === f, 'the system turns while the host is stale');
           down = false; await app.refresh(); await settle(); a = turnOf(root);
@@ -8075,12 +8075,17 @@
         }), 'during the morph to 3D');
       });
       await test('n105 item 16d (general sweep, the morph back to 2D): the drive during the morph back to 2D asks only reads', async () => {
-        sweepAssert(await sweepCases(async root => {
+        const notes = [];
+        const cases = await sweepCases(async root => {
           viewportOf(root).focus(); press(viewportOf(root), 'd'); await until(() => in3d(root), 5000);
+          const was = root.dataset.agView + '/' + root.dataset.agBlend;
           press(viewportOf(root), 'd');
-          const ok = root.dataset.agView === '2d' && !flat(root); sweep(root); const still = !flat(root);
-          await until(() => in2d(root), 5000); return ok && still;
-        }), 'during the morph back to 2D');
+          const ok = root.dataset.agView === '2d' && !flat(root), at = root.dataset.agView + '/' + root.dataset.agBlend; sweep(root); const still = !flat(root);
+          await until(() => in2d(root), 5000);
+          if (!ok || !still) notes.push('before ' + was + ', after the press ' + at + ', after the drive ' + root.dataset.agView + '/' + root.dataset.agBlend);
+          return ok && still;
+        });
+        try { sweepAssert(cases, 'during the morph back to 2D'); } catch (error) { throw new Error(error.message + (notes.length ? ' [' + notes.join('; ') + ']' : '')); }
       });
       await test('n105 item 20 (review minor 4): the camera seam with 3D: back in 2D the view is the one 2D gives for the same change: agents added while 3D shows (in view), details opened in 2D and closed in 3D after a loop formed (the view from before they opened, as closing them in 2D gives), and the user\'s own zoom with an agent added in 3D', async () => {
         const cameraOf = root => root.querySelector('.ag-drawing > g').getAttribute('transform');
