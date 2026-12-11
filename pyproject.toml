@@ -1,0 +1,21 @@
+# What this file covers: the Python package `agentgraph/` and the `agentgraph` command, which runs the same code as `bin/agentgraph`
+# (`agentgraph.cli:main`). It does not package the prompts, presets, skills, plugins or the web view's files. The supported setup is a
+# clone of the repository plus `install.sh` (or `install.cmd` on Windows); see README.md.
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentgraph"
+version = "0.1.0"
+description = "A multi-agent toolkit for OpenCode and Claude Code: task graphs checked by code, loops run by a controller, and a live view."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+agentgraph = "agentgraph.cli:main"
+
+[tool.setuptools]
+packages = ["agentgraph"]

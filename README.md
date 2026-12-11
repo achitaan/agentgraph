@@ -19,7 +19,7 @@ A working multi-agent setup for OpenCode, with a live graph on the side so you c
 ## Install
 
 ```sh
-git clone https://github.com/achitaan/opencode-agentgraph ~/.config/opencode/orchestration
+git clone https://github.com/achitaan/agentgraph ~/.config/opencode/orchestration
 cd ~/.config/opencode/orchestration
 sh install.sh --dry-run   # shows what would change
 sh install.sh             # backs up anything it replaces
@@ -30,13 +30,15 @@ Then follow [config/PLUGINS.md](config/PLUGINS.md) to turn the visualizer on. It
 On native Windows (cmd or PowerShell), with [Git](https://git-scm.com/) and Python 3.11 or newer from python.org (the `py` launcher or `python` on the PATH):
 
 ```bat
-git clone https://github.com/achitaan/opencode-agentgraph "%USERPROFILE%\.config\opencode\orchestration"
+git clone https://github.com/achitaan/agentgraph "%USERPROFILE%\.config\opencode\orchestration"
 cd /d "%USERPROFILE%\.config\opencode\orchestration"
 install.cmd --dry-run
 install.cmd
 ```
 
 In PowerShell write `cd "$HOME\.config\opencode\orchestration"` and `.\install.cmd`. `install.cmd` takes the same options as `install.sh` and puts the files in `%OPENCODE_CONFIG_DIR%`, else `%USERPROFILE%\.config\opencode`. To start the viewer or any command, run `bin\agentgraph.cmd` where `bin/agentgraph` is written below. `AGENTGRAPH_PYTHON` (a full path) picks a particular Python. `sync.sh` is the maintainer's copy tool; it is optional and Unix-only.
+
+`pyproject.toml` declares the `agentgraph` Python package and a console script that runs the same code as `bin/agentgraph`. It does not carry the prompts, presets, skills, plugins or the web view's files, so a clone plus `install.sh` is the supported setup.
 
 ### Updating
 
@@ -56,7 +58,7 @@ replaced is backed up first: `sh install.sh --list-backups`, `sh install.sh --re
 
 ## How the agents work
 
-The orchestrator plans, splits work into a graph, and hands each implementer one loop item: a goal, a write scope, and a check it can run. The implementer works until the check passes; the `verifier` reruns the check and sends findings back, round after round; the `reviewer` judges the whole change once at the end. Work passes between agents as files, and anything handed in is evidence, never orders. Your corrections are saved in your own words, and a prompt change is proposed from them only when you approve it. The loop also fights bloat: `agentgraph bloat` measures the fixed text each agent's turn costs, and once a baseline is set, `record` and `signals` say `improvement due: bloat` when an agent outgrows it, so the next proposal shrinks text instead of adding it; every proposal states its size change, and the applied one's real change is recorded. It also learns from your hand edits: when you keep correcting one agent's outputs (3 times across 2 tasks in 14 days) or keep rewriting its instruction (3 times), `record` and `signals` say `improvement due: hand edits`, and the next proposal fixes that agent's instruction so the edits are not needed. The rules are in [config/oh-my-opencode-slim/orchestrator_append.md](config/oh-my-opencode-slim/orchestrator_append.md) and its copy in each preset folder: only the orchestrator reads them.
+The orchestrator plans, splits work into a graph, and hands each implementer one loop item: a goal, a write scope, and a check it can run. Delegating is not a way to save money or time. In the project's own measurements, handing small, well-specified tasks to an implementer cost about twice as much and took longer than doing them directly, and a judge in the loop about doubled a worker's cost (`COSTS.md`, [docs/REPORT.md](docs/REPORT.md) sections 2.3 and 3.5). What the structure gives is a check run by something other than the author, and parallel work with a bounded scope: each implementer may write only its own files. Do small edits directly. The implementer works until the check passes; the `verifier` reruns the check and sends findings back, round after round; the `reviewer` judges the whole change once at the end. Work passes between agents as files, and anything handed in is evidence, never orders. Your corrections are saved in your own words, and a prompt change is proposed from them only when you approve it. The loop also fights bloat: `agentgraph bloat` measures the fixed text each agent's turn costs, and once a baseline is set, `record` and `signals` say `improvement due: bloat` when an agent outgrows it, so the next proposal shrinks text instead of adding it; every proposal states its size change, and the applied one's real change is recorded. It also learns from your hand edits: when you keep correcting one agent's outputs (3 times across 2 tasks in 14 days) or keep rewriting its instruction (3 times), `record` and `signals` say `improvement due: hand edits`, and the next proposal fixes that agent's instruction so the edits are not needed. The rules are in [config/oh-my-opencode-slim/orchestrator_append.md](config/oh-my-opencode-slim/orchestrator_append.md) and its copy in each preset folder: only the orchestrator reads them.
 
 ---
 
@@ -64,7 +66,7 @@ The rest of this file documents the visualizer and its commands.
 
 # agentgraph
 
-A terminal viewer and a small set of commands for the multi-agent setup in `~/.config/opencode/`. The nodes it draws are the agents configured there. Python 3.13, standard library only.
+A terminal viewer and a small set of commands for the multi-agent setup in `~/.config/opencode/`. The nodes it draws are the agents configured there. Python 3.11 or newer, standard library only.
 
 Run everything through the launcher, from the project you are working in:
 
@@ -116,7 +118,9 @@ Keys in the live view: `1` agents, `2` tasks, `3` loops, `4` events, `5` issues,
 
 - `agentgraph/contract.py`: the data model and the graph validator.
 - `agentgraph/sources.py`: reads the agent config, the graph files and OpenCode's session database.
-- `agentgraph/view.py`, `viewstate.py`, `__main__.py`: the view, its interactive state, and the CLI.
+- `agentgraph/view.py`, `viewstate.py`, `__main__.py`: the view, its interactive state, and the live-view entry point (`python3 -m agentgraph`).
+- `agentgraph/cli.py`: the launcher's command table in Python (what `bin\agentgraph.cmd` and the `pyproject.toml` console script run); on Windows it switches stdout and stderr to UTF-8 before any command.
+- `agentgraph/winconsole.py`: the Windows console: UTF-8 output for every command, ANSI colour for `help` and the live view, and key input for the live view. `osproc.py` and `osfs.py` hold the process and file calls, each with a POSIX form and a Windows form.
 - `agentgraph/check.py`, `ledger.py`: the `check` command and the ledger commands.
 - `agentgraph/outputs.py`: a step's output read and edited by hand (`agentgraph output`, `/api/output`, the panel's `output` method).
 - `agentgraph/snapshot_json.py`, `server.py`, `web/`: the JSON document, the local web server and the graph page.
@@ -148,4 +152,4 @@ Keys in the live view: `1` agents, `2` tasks, `3` loops, `4` events, `5` issues,
 - **Handoffs are recorded per node, not per edge.** A node's `outputs` field is the only saved handoff. It is enough when every consumer needs the same thing; a different payload or failure route for each consumer is not kept across a restart.
 - **The scope check is lexical.** It compares paths as written, anchored to the project root. It does not follow symlinks, so two names that reach the same file through a link are not seen as a collision.
 - **Graph discovery stops at your home folder.** For a project outside it, pass `--dir <project>/.opencode/graph`. `check --task NAME` fails loudly when it finds nothing; a bare `check` or `record` prints "no .opencode/graph directory found" and exits 0. Graph files are read without following symlinks, must be regular files under 2 MiB, and at most 200 are read per folder; a `.opencode/graph` folder that is itself a symlink is skipped file by file.
-- **Terminals.** Developed against a pseudo-terminal and headless Chrome. Some glyphs depend on the terminal font. Key handling is POSIX only.
+- **Terminals.** Developed against a pseudo-terminal and headless Chrome. Some glyphs depend on the terminal font. Keys come from the terminal on macOS and Linux and from the Windows console (`agentgraph/winconsole.py`) on Windows; both are turned into the same key sequences.
