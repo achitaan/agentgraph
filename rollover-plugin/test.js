@@ -13,6 +13,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "rollover-test-"));
   const scratchHome = fs.mkdtempSync(path.join(os.tmpdir(), "rollover-test-home-"));
   process.on("exit", () => fs.rmSync(scratchHome, { recursive: true, force: true }));
   for (const name of ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]) delete process.env[name];
+  delete process.env.OPENCODE_SESSION_ID;     // a run from a chat's shell: a real `agentgraph record` below must not mark that chat
   Object.assign(process.env, { HOME: scratchHome, USERPROFILE: scratchHome, LOCALAPPDATA: path.join(scratchHome, "AppData", "Local"), APPDATA: path.join(scratchHome, "AppData", "Roaming") });
 }
 let n = 0;
@@ -32,6 +33,7 @@ async function unhandledDuring(run) {
   return seen;
 }
 const TC = { chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000 };   // a listed chat with ask_at far above chat_task_min (default 100,000)
+const TC150 = { chat_agents: ["orchestrator"], ask_at: 150000, hard_at: 600000 };   // the shipped ask_at: chat_task_min (100,000) to 150,000 is the task-close range
 const registryOf = () => globalThis[Symbol.for("agentgraph.rollover.active")];
 
 // The plugin runs the `agentgraph` command two ways. On Unix it runs bin/agentgraph itself (a /bin/sh script), and the
@@ -104,8 +106,8 @@ run(BUILD or "echo SUMMARY")
 // `from` reuses the folders of an earlier harness (a restart of OpenCode).
 // `location`: ctx.location of this instance (null: none, as before OpenCode gave one; "main": the main session's folder; a path; or {directory, workspaceID}).
 // `delays`: ms the fake synthetic / compact calls take before they return.
-// `toolHook`: the context has `tool.hook` (OpenCode's tool hooks; "throws": registering fails); without it the host is an older OpenCode with none.
-async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null, location = null, delays = {}, toolHook = false } = {}) {
+// `compactReject`: [v] makes the fake compact call reject with v (any value, also undefined).
+async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null, location = null, delays = {}, compactReject = null } = {}) {
   const dir = from ? from.dir : path.join(root, `case${n++}`);
   const home = path.join(dir, "home");
   process.env.AGENTGRAPH_ROLLOVER_HOME = home;
@@ -127,7 +129,7 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
   const settingsFile = path.join(dir, "plugin", "rollover.json");
   fs.writeFileSync(settingsFile, rawSettings !== null ? rawSettings : JSON.stringify({ agentgraph_bin: fake, ...settings }));
   const queue = []; let wake = null;
-  const calls = { synthetic: [], compact: [], get: [] }; const hooks = {}; const toolHooks = {}; const toolRegs = [];
+  const calls = { synthetic: [], compact: [], get: [] }; const hooks = {};
   const infos = new Map(); const failures = new Set();
   const sessions = [];
   const add = (sid, { parent = "ses_parent", agent = "impl-openai", folder = null, workspace = null } = {}) => {
@@ -147,30 +149,17 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
     session: {
       get: async ({ sessionID }) => { calls.get.push(sessionID); if (getDelay[sessionID]) await sleep(getDelay[sessionID]); if (getFail) throw new Error("lookup failed"); return infos.get(sessionID) || null; },
       synthetic: async (a) => { calls.synthetic.push(a); if (delays.synthetic) await sleep(delays.synthetic); if (failures.has("synthetic")) throw new Error("boom"); },
-      compact: async (a) => { calls.compact.push(a); if (delays.compact) await sleep(delays.compact); if (failures.has("compact")) throw new Error("boom"); },
+      compact: async (a) => {
+        calls.compact.push(a); if (delays.compact) await sleep(delays.compact); if (failures.has("compact")) throw new Error("boom");
+        if (compactReject) throw compactReject[0];
+      },
       hook: async (name, fn) => { hooks[name] = fn; },
     },
-    // toolHook: true (registers at once), "throws" (refuses), "never" (a promise that never settles), "late" (settles when the test calls h.settleHook()),
-    // { throwSync: v } (a plain function that throws v), { reject: v } (returns a promise rejected with v)
-    ...(isObject(toolHook) && "throwSync" in toolHook ? { tool: { hook: () => { throw toolHook.throwSync; } } } : {}),
-    ...(isObject(toolHook) && "reject" in toolHook ? { tool: { hook: () => Promise.reject(toolHook.reject) } } : {}),
-    ...(toolHook && !isObject(toolHook) ? { tool: { hook: async (name, fn) => {
-      if (toolHook === "throws") throw new Error("no tool hooks here");
-      if (toolHook === "never") return new Promise(() => {});
-      toolHooks[name] = fn; const reg = { name, disposed: false, dispose() { reg.disposed = true; } };
-      if (toolHook === "late") await new Promise((r) => { settleHook = () => { toolRegs.push(reg); r(); }; });
-      else toolRegs.push(reg);
-      return reg;
-    } } } : {}),
   };
-  let settleHook = null;
   const fresh = require(path.join(dir, "plugin", "index.js"));
-  let setupTimer = null;      // setup must not wait on the tool hook: a host whose hook never settles fails here instead of hanging the run
-  const dispose = await Promise.race([fresh.setup(fakeCtx), new Promise((_, no) => { setupTimer = setTimeout(() => no(new Error("setup did not finish within 3 s")), 3000); })])
-    .finally(() => clearTimeout(setupTimer));
+  const dispose = await fresh.setup(fakeCtx);
   await dispose.idle();   // `agentgraph handoff leads` is read once at start; events wait for it
-  const h = { dir, home, main, sid: main.sid, work: main.work, calls, hooks, toolHooks, toolRegs, dispose, fail: (k) => failures.add(k), add, argsFile, settingsFile,
-    settleHook: async () => { settleHook(); await new Promise((r) => setImmediate(r)); } };
+  const h = { dir, home, main, sid: main.sid, work: main.work, calls, hooks, dispose, fail: (k) => failures.add(k), add, argsFile, settingsFile };
   // `wait` is a fixed time in ms (only where a test needs one session to be still busy); by default the plugin is waited for until it is idle
   h.emit = async (type, data, { sid = main.sid, wait = null } = {}) => {
     queue.push({ type, data: { sessionID: sid, ...data } }); if (wake) { const w = wake; wake = null; w(); }
@@ -190,26 +179,11 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
   h.state = (sid = main.sid) => { try { return JSON.parse(fs.readFileSync(path.join(home, "state", `${sid}.json`), "utf8")); } catch { return null; } };
   h.buildArgs = () => { try { return fs.readFileSync(argsFile, "utf8").trim().split("\n"); } catch { return []; } };
   h.hook = async (sid = main.sid) => { const event = { sessionID: sid, agent: "impl-openai" }; await hooks.compaction(event); return event; };
-  // a shell tool call that has ended, as OpenCode's `execute.after` tool hook gives it (the shape of OpenCode 2.5.1): the command is in
-  // input.command, success is status "completed" with result.output.exitCode 0, a backgrounded command has a shellID and no exit code yet
-  // the shell result of OpenCode 2.5.1: result.output = {output: the combined stdout and stderr (a string), exitCode, wallTimeSeconds, ...};
-  // result.content = [{type: "text", text: that output, or "(no output, exit code 0)" when it is empty}, ...notices]. `output: null` leaves the
-  // string out of result.output (content keeps its text); `contentOnly` puts the text in content alone. An event whose status is not "completed" carries
-  // an error, and a result too with `withResult`; `result` replaces the built result as it is (a host shape this plugin does not know)
-  h.tool = async (command, { sid = main.sid, exitCode = 0, tool = "shell", status = "completed", background = false, agent = "orchestrator",
-    output: text = "recorded demo: 2/2 nodes passed\n", contentOnly = false, withResult = false, result: raw } = {}) => {
-    const event = { tool, codemode: false, sessionID: sid, agent, messageID: "msg_x", id: "call_x", input: { command }, status };
-    if (status === "completed" || withResult) {
-      const output = background ? { exitCode: null, status: "running", shellID: "sh_x" } : { exitCode, status: exitCode === 0 ? "completed" : "failed", wallTimeSeconds: 0.1 };
-      if (typeof text === "string" && !contentOnly && !background) output.output = text;
-      const shown = typeof text === "string" && text ? text : exitCode === 0 ? "(no output, exit code 0)" : "(no output)";
-      event.result = { output, content: [{ type: "text", text: shown }], metadata: { status: output.status } };
-    }
-    if (raw !== undefined) event.result = raw;
-    if (status !== "completed") event.error = { message: "tool failed" };
-    if (toolHooks["execute.after"]) await toolHooks["execute.after"](event);
-    await new Promise((r) => setImmediate(r)); await dispose.idle();
-    return event;
+  // the task-close marker `agentgraph record` leaves when it stores a passed run in a chat's shell: <home>/closed/<session>.json = {"t": ms};
+  // `body` replaces the file's text as it is
+  h.markerPath = (sid = main.sid) => path.join(home, "closed", `${sid}.json`);
+  h.close = (sid = main.sid, t = Date.now(), body = null) => {
+    fs.mkdirSync(path.join(home, "closed"), { recursive: true }); fs.writeFileSync(h.markerPath(sid), body !== null ? body : JSON.stringify({ t }));
   };
   h.has = (event, re) => h.logRows().some((r) => r.event === event && (!re || re.test(r.reason || "")));
   h.stop = () => dispose && dispose();
@@ -220,6 +194,24 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
     return event;
   };
   return h;
+}
+
+// AGENTGRAPH_ROLLOVER_HOME / XDG_DATA_HOME values: [value, absolute on Windows, absolute elsewhere]; tests/test_ledger.py holds the same table
+const ABS_HOME_TABLE = [["C:\\x", true, false], ["C:/x", true, false], ["c:\\", true, false], ["C:x", false, false], ["C:", false, false], ["\\x", false, false],
+  ["/x", false, true], ["\\\\srv\\s", true, false], ["//srv/s", true, true], ["\\\\\\x", false, false], ["///x", false, true], ["x/y", false, false],
+  ["~/x", false, false], ["", false, false], [null, false, false]];
+
+// a real `agentgraph record` of one passed graph, in a graph folder and a ledger of their own under `dir`, run with `env` (a chat's shell); its output
+let realRecords = 0;
+function realRecord(dir, env) {
+  realRecords += 1;
+  const graphs = path.join(dir, "graph-" + realRecords); fs.mkdirSync(graphs, { recursive: true });
+  fs.writeFileSync(path.join(graphs, "demo.json"), JSON.stringify({ task: "demo", goal: "Deliver the change", status: "passed", created: 1, updated: 2,
+    objectives: [{ id: "o1", text: "One objective", nodes: ["n1"] }],
+    nodes: [{ id: "n1", type: "implement", agent: "fixer", goal: "Make a change", status: "passed", attempts: 1, done_when: "Tests pass", evidence: "Tests passed" }] }));
+  const args = ["-m", "agentgraph.ledger", "record", "--home", path.join(dir, "ledger-" + realRecords), "--dir", graphs, "--db", path.join(dir, "missing.sqlite")];
+  const r = cp.spawnSync(findPython(), args, { cwd: path.join(__dirname, ".."), env, encoding: "utf8", timeout: 60000, windowsHide: true });
+  assert.equal(r.status, 0, r.stderr); return r.stdout;
 }
 
 const cases = {
@@ -1270,18 +1262,18 @@ const cases = {
     const r = await harness({ ask_at: 150000, hard_at: 600000, chat_ask_at: 550000 }); const o = r.add("ses_root", { parent: null, agent: "orchestrator" });
     await r.step(560000, "tool-calls", o.sid); await r.step(610000, "tool-calls", o.sid);
     assert.equal(r.calls.synthetic.length, 0); assert.equal(r.calls.compact.length, 0); assert.equal(r.state(o.sid), null, "chat_agents empty: a root chat is never touched"); r.stop();
-  },  // ---- task-close rollover: a listed chat that records a task (`agentgraph record`) rolls over below ask_at ----
+  },  // ---- task-close rollover: a listed chat whose `agentgraph record` stored a passed run (it leaves a marker file) rolls over below ask_at ----
   async "task close: a listed chat that records a task is asked below ask_at and rolls over once its notes cover the context (one ask, one compaction, the chat summary)"() {
-    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }), chat = (x) => x.sessionID === c.sid;
-    assert.deepEqual(h.toolRegs.map((r) => r.name), ["execute.after"], "one execute.after tool hook");
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }), chat = (x) => x.sessionID === c.sid;
     await h.step(140000, "tool-calls", c.sid); assert.equal(h.calls.synthetic.length, 0, "below ask_at: no ask");
-    await h.tool("~/.config/opencode/orchestration/bin/agentgraph record --task demo", { sid: c.sid });
-    assert.ok(h.has("task_closed")); assert.ok(h.state(c.sid).taskClosedAt > 0, "the pending close is saved as a time");
+    h.close(c.sid); assert.ok(!h.has("task_closed"), "the marker is read at the next step end, not before");
     await h.step(150000, "stop", c.sid);
-    assert.equal(h.calls.synthetic.filter(chat).length, 1, "the chat ask goes out at the step end");
+    assert.ok(h.has("task_closed")); assert.ok(h.state(c.sid).taskClosedAt > 0, "the pending close is saved as a time");
+    assert.ok(!fs.existsSync(h.markerPath(c.sid)), "the marker is removed once read");
+    assert.equal(h.calls.synthetic.filter(chat).length, 1, "the chat ask goes out at that step end");
     const text = h.calls.synthetic[0].text;
     assert.ok(/task was just recorded as closed/.test(text) && /user's own messages/.test(text) && text.includes("ses_chat.md"), "the chat ask, with the task-close lead");
-    await h.step(152000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "not asked again at once (the reask limits hold)");
+    await h.step(152000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "not asked again at once (the task-close budget holds)");
     h.notes(c.sid, 0, 400); await h.step(153000, "stop", c.sid);
     assert.equal(h.calls.compact.filter(chat).length, 1, "the notes cover the context: one compaction"); assert.ok(h.has("roll_requested", /task closed/));
     const ev = { sessionID: c.sid, agent: "orchestrator" }; await h.hooks.compaction(ev);
@@ -1291,247 +1283,678 @@ const cases = {
     for (const ctx of [120000, 160000, 200000]) await h.step(ctx, "stop", c.sid);
     assert.equal(h.calls.synthetic.length, 1); assert.equal(h.calls.compact.length, 1, "nothing more until the next close (or ask_at)"); h.stop();
   },
+  async "task close: a real `agentgraph record` in the chat's shell (OPENCODE_SESSION_ID set) leaves the marker the plugin reads; a skipped or abandoned task, or no session id, leaves none"() {
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const closed = path.join(h.home, "closed");
+    if (PY_FAKES) h.close(c.sid);      // the Windows-style run has no real ledger to call: the marker as the ledger writes it
+    else {
+      const graphs = path.join(h.dir, "graph"); fs.mkdirSync(graphs, { recursive: true });
+      const graph = (status) => fs.writeFileSync(path.join(graphs, "demo.json"), JSON.stringify({ task: "demo", goal: "Deliver the change", status, created: 1, updated: 2,
+        objectives: [{ id: "o1", text: "One objective", nodes: ["n1"] }],
+        nodes: [{ id: "n1", type: "implement", agent: "fixer", goal: "Make a change", status: "passed", attempts: 1, done_when: "Tests pass", evidence: "Tests passed" }] }));
+      let k = 0;     // a ledger of its own for every run, so each one stores its run
+      const record = (extra, env) => {
+        k += 1;
+        const args = ["-m", "agentgraph.ledger", "record", "--home", path.join(h.dir, "ledger" + k), "--dir", graphs, "--db", path.join(h.dir, "missing.sqlite"), ...extra];
+        const r = cp.spawnSync(findPython(), args, { cwd: path.join(__dirname, ".."), env, encoding: "utf8", timeout: 60000, windowsHide: true });
+        assert.equal(r.status, 0, r.stderr); return r.stdout;
+      };
+      const chatEnv = { ...process.env, OPENCODE_SESSION_ID: c.sid, AGENTGRAPH_ROLLOVER_HOME: h.home };
+      const noSession = { ...chatEnv }; delete noSession.OPENCODE_SESSION_ID;
+      const none = () => !fs.existsSync(closed) || fs.readdirSync(closed).length === 0;
+      graph("running");
+      assert.match(record([], chatEnv), /skipped demo/); assert.ok(none(), "a skipped task: no marker");
+      record(["--abandoned", "--task", "demo"], chatEnv); assert.ok(none(), "an abandoned task: no marker");
+      graph("passed");
+      assert.match(record([], noSession), /^recorded demo:/m); assert.ok(none(), "no session id: no marker");
+      assert.match(record([], chatEnv), /^recorded demo:/m);
+      assert.deepEqual(fs.readdirSync(closed), ["ses_chat.json"]);
+      assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(h.markerPath(c.sid), "utf8"))), ["t"], "a time and nothing else");
+    }
+    await h.step(141000, "stop", c.sid);
+    assert.ok(h.has("task_closed")); assert.equal(h.calls.synthetic.length, 1); assert.match(h.calls.synthetic[0].text, /task was just recorded as closed/);
+    assert.ok(!fs.existsSync(h.markerPath(c.sid))); h.stop();
+  },
+  async "task close: the marker folder ignores state_dir: with state_dir set the marker is read from <data home>/agentgraph/rollover/closed, where a real `agentgraph record` writes it, and a marker under state_dir is never read"() {
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const xdg = path.join(h.dir, "xdg"), ruleHome = path.join(xdg, "agentgraph", "rollover"), marker = path.join(ruleHome, "closed", `${c.sid}.json`);
+    fs.writeFileSync(h.settingsFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(h.settingsFile, "utf8")), state_dir: h.home }));
+    const later = Date.now() / 1000 + 5; fs.utimesSync(h.settingsFile, later, later);
+    const had = process.env.AGENTGRAPH_ROLLOVER_HOME;
+    process.env.XDG_DATA_HOME = xdg; delete process.env.AGENTGRAPH_ROLLOVER_HOME;    // a data home of this test's own: the real one is never touched
+    try {
+      await h.step(140000, "tool-calls", c.sid); assert.ok(h.state(c.sid), "the state goes to state_dir");
+      h.close(c.sid); await h.step(141000, "stop", c.sid);
+      assert.ok(fs.existsSync(h.markerPath(c.sid)), "a marker under state_dir/closed is not read");
+      assert.ok(!h.has("task_closed") && !h.has("task_close_dropped")); assert.equal(h.calls.synthetic.length, 0);
+      if (PY_FAKES) { fs.mkdirSync(path.dirname(marker), { recursive: true }); fs.writeFileSync(marker, JSON.stringify({ t: Date.now() })); }
+      else {
+        const env = { ...process.env, OPENCODE_SESSION_ID: c.sid, XDG_DATA_HOME: xdg }; delete env.AGENTGRAPH_ROLLOVER_HOME;
+        assert.match(realRecord(h.dir, env), /^recorded demo:/m); assert.ok(fs.existsSync(marker), "the real record writes it by the rule");
+      }
+      await h.step(142000, "stop", c.sid);
+      assert.ok(h.has("task_closed")); assert.equal(h.calls.synthetic.length, 1); assert.match(h.calls.synthetic[0].text, /task was just recorded as closed/);
+      assert.ok(!fs.existsSync(marker), "read and removed");
+      assert.ok(!fs.existsSync(path.join(ruleHome, "state")) && !fs.existsSync(path.join(ruleHome, "rollover.log")), "state and log stay under state_dir");
+    } finally { delete process.env.XDG_DATA_HOME; if (had !== undefined) process.env.AGENTGRAPH_ROLLOVER_HOME = had; h.stop(); }
+  },
+  async "task close: the armed close is already in the saved state when the marker is removed"() {
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync }, seen = [];
+    const spy = (fn) => function (p, ...rest) { if (path.resolve(String(p)) === path.resolve(h.markerPath(c.sid))) { const st = h.state(c.sid); seen.push(st ? st.taskClosedAt : null); } return fn.call(this, p, ...rest); };
+    Object.assign(fs, { rmSync: spy(real.rm), unlinkSync: spy(real.unlink) });
+    try {
+      await h.step(140000, "tool-calls", c.sid); h.close(c.sid); await h.step(141000, "stop", c.sid);
+      assert.ok(h.has("task_closed")); assert.equal(seen.length, 1, "removed once");
+      assert.ok(seen[0] > 0, "the state file holds the close at the moment the marker goes: " + seen[0]);
+    } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink }); h.stop(); }
+  },
   async "task close: below chat_task_min nothing happens and the pending close is dropped, so a small chat is never asked for it"() {
-    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await h.step(50000, "tool-calls", c.sid); await h.tool("agentgraph record --task demo", { sid: c.sid }); assert.ok(h.has("task_closed"));
-    await h.step(60000, "stop", c.sid);
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(50000, "tool-calls", c.sid); h.close(c.sid); await h.step(60000, "stop", c.sid);
+    assert.ok(h.has("task_closed"));
     assert.equal(h.calls.synthetic.length, 0); assert.equal(h.calls.compact.length, 0);
     assert.equal(h.state(c.sid).taskClosedAt, 0, "dropped"); assert.ok(h.has("task_close_dropped"));
     h.notes(c.sid, 0, 400); await h.step(150000, "stop", c.sid); await h.step(151000, "stop", c.sid);
     assert.equal(h.calls.synthetic.length, 0); assert.equal(h.calls.compact.length, 0, "a dropped close does not come back when the chat grows"); h.stop();
-    const m = await harness({ ...TC, chat_task_min: 200000 }, { toolHook: true }); const d = m.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await m.step(140000, "tool-calls", d.sid); await m.tool("agentgraph record", { sid: d.sid }); await m.step(150000, "stop", d.sid);
+    const m = await harness({ ...TC, chat_task_min: 200000 }); const d = m.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await m.step(140000, "tool-calls", d.sid); m.close(d.sid); await m.step(150000, "stop", d.sid);
     assert.equal(m.calls.synthetic.length, 0, "150k is under a chat_task_min of 200k"); assert.equal(m.state(d.sid).taskClosedAt, 0); m.stop();
   },
-  async "task close: a lane, or an unlisted root chat, that runs the same command is untouched"() {
-    const h = await harness(TC, { toolHook: true });     // the main session is a lane
-    await h.step(140000); await h.tool("agentgraph record --task demo", { agent: "impl-openai" });
-    await h.step(150000); h.notes(); await h.step(151000);
-    assert.equal(h.calls.synthetic.length, 0); assert.equal(h.calls.compact.length, 0); assert.ok(!h.has("task_closed")); assert.ok(!h.state().taskClosedAt); h.stop();
-    const r = await harness({ ask_at: 300000, hard_at: 600000 }, { toolHook: true }); const o = r.add("ses_root", { parent: null, agent: "orchestrator" });
-    await r.step(140000, "tool-calls", o.sid); await r.tool("agentgraph record", { sid: o.sid }); await r.step(150000, "stop", o.sid);
-    assert.equal(r.calls.synthetic.length, 0); assert.equal(r.state(o.sid), null, "chat_agents empty: nothing written for a root chat"); r.stop();
+  async "task close: a lane, an unlisted root chat or a chat with chat_task_min 0 never looks at its marker (no stat, the file stays, no row, no ask); a listed chat looks once per step end"() {
+    const real = { lstat: fs.lstatSync, stat: fs.statSync, read: fs.readFileSync, open: fs.openSync }; let looks = 0;
+    const inClosed = (p) => String(p).includes(path.sep + "closed" + path.sep);
+    fs.lstatSync = function (p, ...rest) { if (inClosed(p)) looks += 1; return real.lstat.call(this, p, ...rest); };
+    fs.openSync = function (p, ...rest) { if (inClosed(p)) looks += 1; return real.open.call(this, p, ...rest); };
+    fs.statSync = function (p, ...rest) { if (inClosed(p)) looks += 1; return real.stat.call(this, p, ...rest); };
+    fs.readFileSync = function (p, ...rest) { if (inClosed(p)) looks += 1; return real.read.call(this, p, ...rest); };
+    try {
+      const h = await harness(TC);     // the main session is a lane
+      await h.step(140000); h.close(); await h.step(150000); h.notes(); await h.step(151000);
+      assert.equal(h.calls.synthetic.length, 0); assert.equal(h.calls.compact.length, 0); assert.ok(!h.has("task_closed") && !h.has("task_close_dropped"));
+      assert.ok(!h.state().taskClosedAt); assert.ok(fs.existsSync(h.markerPath()), "a lane's marker is left alone"); h.stop();
+      const r = await harness({ ask_at: 300000, hard_at: 600000 }); const o = r.add("ses_root", { parent: null, agent: "orchestrator" });
+      await r.step(140000, "tool-calls", o.sid); r.close(o.sid); await r.step(150000, "stop", o.sid);
+      assert.equal(r.calls.synthetic.length, 0); assert.equal(r.state(o.sid), null, "chat_agents empty: nothing written for a root chat");
+      assert.ok(fs.existsSync(r.markerPath(o.sid))); r.stop();
+      const z = await harness({ ...TC, chat_task_min: 0 }); const d = z.add("ses_chat", { parent: null, agent: "orchestrator" });
+      await z.step(140000, "tool-calls", d.sid); z.close(d.sid); await z.step(150000, "stop", d.sid);
+      assert.equal(z.calls.synthetic.length, 0); assert.ok(!z.has("task_closed") && !z.has("task_close_dropped")); assert.ok(fs.existsSync(z.markerPath(d.sid)), "the feature off: left alone"); z.stop();
+      assert.equal(looks, 0, "no marker was looked at");
+      const on = await harness(TC); const e = on.add("ses_chat", { parent: null, agent: "orchestrator" });
+      await on.step(140000, "tool-calls", e.sid); await on.step(141000, "tool-calls", e.sid);
+      assert.equal(looks, 2, "a listed chat with the feature on: one open per step end (no marker: nothing more)");
+      assert.ok(!on.has("error"), "and no error row"); on.stop();
+    } finally { Object.assign(fs, { lstatSync: real.lstat, statSync: real.stat, readFileSync: real.read, openSync: real.open }); }
   },
-  async "task close: only a successful agentgraph record arms it; a failed, backgrounded or help run, an abandoned task and the words in a string or another command do not"() {
-    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await h.step(140000, "tool-calls", c.sid);
-    const armed = () => h.logRows().filter((r) => r.event === "task_closed").length;
-    const no = [
-      ["agentgraph record --task demo", { exitCode: 1 }], ["agentgraph record --task demo", { status: "error" }], ["agentgraph record --task demo", { background: true }],
-      ["agentgraph record --task demo", { tool: "read" }], ["agentgraph record --help", {}], ["agentgraph record -h", {}], ["agentgraph --help record", {}],
-      ["agentgraph record --task demo --abandoned", {}], ['echo "agentgraph record --task demo"', {}], ["grep -rn 'agentgraph record' docs", {}],
-      ["git commit -m 'agentgraph record'", {}], ["echo done # agentgraph record", {}], ["cat <<EOF > notes.txt\nagentgraph record --task demo\nEOF", {}],
-      ["agentgraph records", {}], ["agentgraph check && echo record", {}], ["agentgraph feedback record", {}], ["myagentgraph record", {}], ["", {}],
-      ["python3 -m agentgraph.views record", {}],
-    ];
-    for (const [cmd, o] of no) { await h.tool(cmd, { sid: c.sid, ...o }); assert.equal(armed(), 0, "armed by " + JSON.stringify([cmd, o])); }
-    await h.step(150000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 0);
-    const yes = [
-      ["agentgraph record", {}], ["~/.config/opencode/orchestration/bin/agentgraph record --task demo", {}],
-      ["cd /tmp/x && AGENTGRAPH_X=1 /opt/ag/bin/agentgraph --home /tmp/h record --task demo 2>&1 | tail -3", {}],
-      ["agentgraph record --home /tmp/h --task demo; echo ok", {}], ["agentgraph --home=/tmp/h record", {}],
-      ['"C:\\Program Files\\ag\\bin\\agentgraph.cmd" record --task demo', {}], ["python3 -m agentgraph.ledger record --task demo", {}],
-      ["agentgraph record --task 'the --help page'", {}], ["agentgraph record --task demo", { tool: "bash" }],
-    ];
-    let count = 0;
-    for (const [cmd, o] of yes) { await h.tool(cmd, { sid: c.sid, ...o }); count += 1; assert.equal(armed(), count, "not armed by " + JSON.stringify([cmd, o])); }
-    h.stop();
-  },
-  async "task close: only a run whose own output has a line starting `recorded ` arms it (a skipped record, no output or output that is not text do not)"() {
-    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await h.step(140000, "tool-calls", c.sid);
-    const armed = () => h.logRows().filter((r) => r.event === "task_closed").length;
-    const cmd = "agentgraph record --task demo";
-    const no = [
-      { output: "skipped demo: unfinished (running)\n" }, { output: null }, { output: "" }, { output: null, contentOnly: true },
-      { output: "skipped demo: unfinished (running)\nnot recorded: demo\n" }, { output: "nothing recorded\n" }, { output: "Recorded demo: 1/1\n" },
-      { output: "recorded:demo\n" }, { output: "skipped a: unfinished (running)\nsee: recorded b earlier\n" },
-    ];
-    for (const o of no) { await h.tool(cmd, { sid: c.sid, ...o }); assert.equal(armed(), 0, "armed by " + JSON.stringify(o)); }
-    // the output is a string field or a part of content; neither as text (a number, an object, parts that are not text) is no close
-    for (const result of [{ output: { exitCode: 0, output: 42 }, content: [{ type: "image", text: "recorded demo: 1/1 nodes passed" }] },
-      { output: { exitCode: 0, output: { text: "recorded demo" } }, content: "x" }, { output: { exitCode: 0 } }]) {
-      await h.toolHooks["execute.after"]({ tool: "shell", sessionID: c.sid, input: { command: cmd }, status: "completed", result });
-      await new Promise((r) => setImmediate(r)); await h.dispose.idle();
-      assert.equal(armed(), 0, "armed by " + JSON.stringify(result));
+  async "task close: a stale marker (older than 10 minutes, or as far in the future) is removed with one task_close_dropped row (marker_stale) and arms nothing"() {
+    for (const offset of [-11 * 60000, 11 * 60000]) {
+      const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      await h.step(140000, "tool-calls", c.sid); h.close(c.sid, Date.now() + offset); await h.step(150000, "stop", c.sid);
+      assert.ok(!fs.existsSync(h.markerPath(c.sid)), "removed");
+      assert.deepEqual(h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => [r.event, r.reason]), [["task_close_dropped", "marker_stale"]]);
+      assert.equal(h.calls.synthetic.length, 0); assert.ok(!h.state(c.sid).taskClosedAt);
+      await h.step(151000, "stop", c.sid); assert.equal(h.logRows().filter((r) => r.event === "task_close_dropped").length, 1, "one row"); h.stop();
     }
-    await h.step(150000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 0, "a skipped record never asks");
-    const yes = [
-      { output: "recorded demo: 2/2 nodes passed (0 failed)\n" }, { output: "  recorded demo: 1/1 nodes passed\n" }, { output: "\trecorded demo: 1/1\r\n" },
-      { output: "skipped a: unfinished (running)\nrecorded b: 3/3 nodes passed\n" },
-      { output: "recorded demo: 1/1 nodes passed\n", contentOnly: true },
-    ];
-    let count = 0;
-    for (const o of yes) { await h.tool(cmd, { sid: c.sid, ...o }); count += 1; assert.equal(armed(), count, "not armed by " + JSON.stringify(o)); }
-    // a chain: an earlier command prints text, the record prints its line
-    await h.tool("echo hello && agentgraph record --task demo", { sid: c.sid, output: "hello\nrecorded demo: 1/1 nodes passed\n" }); count += 1;
-    assert.equal(armed(), count, "the chain whose record says recorded arms it");
-    await h.tool("echo recorded demo && agentgraph record --task demo", { sid: c.sid, output: "recorded demo\nskipped demo: unfinished (running)\n" }); count += 1;
-    assert.equal(armed(), count, "the line is matched in the output, not traced to a command (documented)");
-    h.stop();
-  },
-  async "task close: an error event that still carries exit code 0 and a recorded line does not arm it"() {
-    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await h.step(140000, "tool-calls", c.sid);
-    const ev = await h.tool("agentgraph record --task demo", { sid: c.sid, status: "error", withResult: true });
-    assert.equal(ev.result.output.exitCode, 0); assert.match(ev.result.output.output, /^recorded /);
-    await h.step(150000, "stop", c.sid);
-    assert.ok(!h.has("task_closed"), "status error: no close"); assert.equal(h.state(c.sid).taskClosedAt, 0); assert.equal(h.calls.synthetic.length, 0);
-    h.stop();
-  },
-  async "task close: a recorded-task command that is not counted writes one task_close_skipped row with a fixed code word, one per cause"() {
-    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await h.step(140000, "tool-calls", c.sid);
-    const cmd = "agentgraph record --task demo";
-    const cases = [
-      ["not_completed", { status: "error" }], ["not_completed", { status: "error", withResult: true }],
-      ["exit_not_zero", { exitCode: 1 }], ["exit_not_zero", { exitCode: null }],
-      ["backgrounded", { background: true }],
-      ["no_recorded_line", { output: "skipped demo: unfinished (running)\n" }], ["no_recorded_line", { output: null }], ["no_recorded_line", { output: "" }],
-      ["unexpected_shape", { result: null }],                                                               // completed with no result
-      ["unexpected_shape", { result: { output: "recorded demo: 1/1 nodes passed\n", content: [] } }],       // result.output a plain string
-      ["unexpected_shape", { result: { output: { output: "recorded demo: 1/1 nodes passed\n" } } }],      // no exit code
-      ["unexpected_shape", { result: { output: { exitCode: "0", output: "recorded demo\n" } } }],         // the exit code not a number
-      ["unexpected_shape", { result: { output: { exitCode: 0, output: 42 }, content: [{ type: "image" }] } }],   // no output as text
-      ["unexpected_shape", { result: "recorded demo: 1/1 nodes passed" }],
-    ];
-    let n = 0;
-    for (const [word, o] of cases) {
-      await h.tool(cmd, { sid: c.sid, ...o });
-      n += 1;
-      const rows = h.logRows().filter((r) => r.event === "task_close_skipped");
-      assert.equal(rows.length, n, "one row for " + JSON.stringify(o)); assert.equal(rows[n - 1].reason, word, JSON.stringify(o));
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid); h.close(c.sid, Date.now() - 9 * 60000); await h.step(150000, "stop", c.sid);
+    assert.ok(h.has("task_closed"), "9 minutes old is still fresh"); h.stop();
+    // the bound to the millisecond, with the clock held still for the step end: exactly 10 minutes either way is fresh, one ms more is stale
+    for (const [offset, fresh] of [[-600000, true], [-600001, false], [600000, true], [600001, false]]) {
+      const b = await harness(TC); const d = b.add("ses_chat", { parent: null, agent: "orchestrator" });
+      await b.step(140000, "tool-calls", d.sid);
+      const realNow = Date.now, T = realNow(); b.close(d.sid, T + offset);
+      Date.now = () => T; try { await b.step(150000, "stop", d.sid); } finally { Date.now = realNow; }
+      assert.equal(b.has("task_closed"), fresh, `${offset} ms: ${fresh ? "fresh" : "stale"}`); assert.equal(b.has("task_close_dropped", /^marker_stale$/), !fresh); b.stop();
     }
-    assert.ok(!h.has("task_closed"), "nothing was armed");
-    const words = new Set(h.logRows().filter((r) => r.event === "task_close_skipped").map((r) => r.reason));
-    assert.deepEqual([...words].sort(), ["backgrounded", "exit_not_zero", "no_recorded_line", "not_completed", "unexpected_shape"]);
-    // a command that is not a record, another tool, a counted close: no skipped row
-    await h.tool("ls -la", { sid: c.sid, exitCode: 1 }); await h.tool(cmd, { sid: c.sid, tool: "read", status: "error" }); await h.tool(cmd, { sid: c.sid });
-    assert.equal(h.logRows().filter((r) => r.event === "task_close_skipped").length, n); assert.ok(h.has("task_closed"));
-    h.stop();
   },
-  async "task close: a lane, an unlisted root chat or chat_task_min 0 writes no task_close_skipped row"() {
-    const h = await harness(TC, { toolHook: true });     // the main session is a lane
-    await h.step(140000); await h.tool("agentgraph record --task demo", { agent: "impl-openai", output: "skipped demo: unfinished (running)\n" });
-    await h.tool("agentgraph record --task demo", { agent: "impl-openai", exitCode: 1 });
-    assert.ok(!h.has("task_close_skipped"), "a lane writes nothing"); assert.ok(!h.state().taskClosedAt); h.stop();
-    const r = await harness({ ask_at: 300000, hard_at: 600000 }, { toolHook: true }); const o = r.add("ses_root", { parent: null, agent: "orchestrator" });
-    await r.step(140000, "tool-calls", o.sid); await r.tool("agentgraph record", { sid: o.sid, exitCode: 1 });
-    assert.ok(!r.has("task_close_skipped"), "an unlisted root chat writes nothing"); r.stop();
-    const z = await harness({ ...TC, chat_task_min: 0 }, { toolHook: true }); const d = z.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await z.step(140000, "tool-calls", d.sid); await z.tool("agentgraph record", { sid: d.sid, exitCode: 1 });
-    assert.ok(!z.has("task_close_skipped"), "the feature off: nothing"); z.stop();
-  },
-  async "task close: a tool.hook that throws at once or rejects, with any value (an Error, no prototype, a throwing toString or message, a Symbol, a revoked Proxy), writes one error row; setup completes, steps work, nothing is unhandled"() {
-    const revoked = Proxy.revocable({}, {}); revoked.revoke();
-    const values = {
-      error: new Error("no tool hooks here"), bare: Object.create(null), string: "refused",
-      toString: { toString() { throw new Error("x"); } }, message: Object.defineProperty({}, "message", { get() { throw new Error("x"); } }),
-      symbol: Symbol("nope"), proxy: revoked.proxy, nothing: undefined,
+  async "task close: an unreadable marker (bad JSON, no positive time, over 4 KB, a folder, a pipe with data waiting, a pipe whose writer left a valid marker, a link) is removed with one task_close_dropped row (marker_unreadable) and arms nothing; every form is tried"() {
+    const bodies = { "not json": "{t: 1", "a list": "[1]", "no time": "{}", "a text time": '{"t": "1"}', "zero": '{"t": 0}', "negative": '{"t": -5}',
+      "empty": "", "over 4 KB": JSON.stringify({ t: Date.now(), pad: "x".repeat(5000) }) };
+    const forms = Object.entries(bodies).map(([label, body]) => [label, (h, sid) => h.close(sid, 0, body)]);
+    forms.push(["a folder", (h, sid) => fs.mkdirSync(h.markerPath(sid), { recursive: true })]);
+    let pipe = null;     // POSIX: a pipe that holds a valid marker's bytes, kept open by the test so they stay waiting
+    if (!IS_WIN) forms.push(["a pipe with data waiting", (h, sid) => {
+      fs.mkdirSync(path.dirname(h.markerPath(sid)), { recursive: true }); assert.equal(cp.spawnSync("mkfifo", [h.markerPath(sid)]).status, 0, "mkfifo");
+      pipe = fs.openSync(h.markerPath(sid), fs.constants.O_RDWR | fs.constants.O_NONBLOCK); fs.writeSync(pipe, JSON.stringify({ t: Date.now() }));
+    }]);
+    let writer = null;   // POSIX: a pipe with no writer yet; one opens it after 1.5 s, so an open that waits for a writer returns only then
+    if (!IS_WIN) forms.push(["a pipe with no writer yet", (h, sid) => {
+      fs.mkdirSync(path.dirname(h.markerPath(sid)), { recursive: true }); assert.equal(cp.spawnSync("mkfifo", [h.markerPath(sid)]).status, 0, "mkfifo");
+      writer = cp.spawn("sh", ["-c", 'sleep 1.5; [ -p "$0" ] && exec 3>"$0"', h.markerPath(sid)], { stdio: "ignore" });
+    }]);
+    let held = null;     // POSIX: the test's own reader, so the bytes a writer that has gone leaves in the pipe stay there for the plugin
+    if (!IS_WIN) forms.push(["a pipe whose writer left a valid marker", (h, sid) => {
+      const fifo = h.markerPath(sid);
+      fs.mkdirSync(path.dirname(fifo), { recursive: true }); assert.equal(cp.spawnSync("mkfifo", [fifo]).status, 0, "mkfifo");
+      held = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+      const w = cp.spawnSync("sh", ["-c", 'printf %s "$1" > "$0"', fifo, JSON.stringify({ t: Date.now() })], { timeout: 5000 });
+      assert.equal(w.status, 0, "the writer wrote its bytes and exited before the step end");
+    }]);
+    if (!IS_WIN) forms.push(["a link to a good marker", (h, sid) => {
+      const target = path.join(h.dir, "elsewhere.json"); fs.writeFileSync(target, JSON.stringify({ t: Date.now() }));
+      fs.mkdirSync(path.dirname(h.markerPath(sid)), { recursive: true }); fs.symlinkSync(target, h.markerPath(sid));
+    }]);
+    const real = { open: fs.openSync, close: fs.closeSync, read: fs.readSync }; let opens = 0, closes = 0, reads = 0, refused = []; const fds = new Set();
+    const inClosed = (p) => String(p).includes(path.sep + "closed" + path.sep);
+    fs.openSync = function (p, ...rest) {
+      let fd; try { fd = real.open.call(this, p, ...rest); } catch (e) { if (inClosed(p)) refused.push(e.code); throw e; }
+      if (inClosed(p) && fd !== pipe) { opens += 1; fds.add(fd); } return fd;
     };
-    const forms = [];
-    for (const [name, v] of Object.entries(values)) forms.push(["throwSync " + name, { throwSync: v }], ["reject " + name, { reject: v }]);
-    const problems = [];      // every form is tried, so one failing form does not hide another
-    for (const [label, toolHook] of forms) {
+    fs.closeSync = function (fd, ...rest) { if (fds.delete(fd)) closes += 1; return real.close.call(this, fd, ...rest); };
+    fs.readSync = function (fd, ...rest) { if (fds.has(fd)) reads += 1; return real.read.call(this, fd, ...rest); };
+    const problems = [];     // every form runs, and all failures are reported together: one form cannot hide another
+    try { for (const [label, make] of forms) {
       let h = null;
       try {
-      const unhandled = await unhandledDuring(async () => {
-        h = await harness(TC, { toolHook });
-        const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-        await h.step(300000, "stop", c.sid); h.notes(c.sid, 0, 400); await h.step(301000, "stop", c.sid);
-        assert.equal(h.calls.synthetic.length, 1, label + ": the chat is asked at ask_at as before"); assert.equal(h.calls.compact.length, 1, label + ": and rolled");
-      });
-      assert.equal(unhandled.length, 0, label + ": no unhandled rejection");
-      const errors = h.logRows().filter((r) => r.event === "error");
-      assert.equal(errors.length, 1, label + ": exactly one error row"); assert.match(errors[0].reason, /^tool hook not registered: .+; the task-close rollover is off$/, label);
-      } catch (e) {     // the thrown value may be one of the odd ones above: its text is read safely
-        let why = "setup or a check threw"; try { if (e instanceof Error) why = e.message.split("\n")[0]; } catch { /* keep the fixed text */ }
-        problems.push(label + ": " + why);
-      } finally { if (h) h.stop(); }
+      h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      await h.step(140000, "tool-calls", c.sid); make(h, c.sid); opens = 0; closes = 0; reads = 0; refused = [];
+      const t0 = Date.now(); await h.step(150000, "stop", c.sid); const took = Date.now() - t0;
+      // the outcome first, so a form that arms a close says so before any count
+      let gone = true; try { fs.lstatSync(h.markerPath(c.sid)); gone = false; } catch { /* removed */ }
+      assert.ok(gone, label + ": removed");
+      const rows = h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => [r.event, r.reason]);
+      assert.deepEqual(rows, [["task_close_dropped", "marker_unreadable"]], `${label}: one marker_unreadable row, saw ${JSON.stringify(rows)}`);
+      assert.equal(h.calls.synthetic.length, 0, label + ": no ask"); assert.ok(!h.state(c.sid).taskClosedAt, label + ": nothing armed");
+      assert.equal(closes, opens, label + ": every handle is closed"); assert.ok(took < 1000, `${label}: the step end took ${took} ms`);
+      if (["over 4 KB", "a folder", "a pipe with data waiting", "a pipe with no writer yet", "a pipe whose writer left a valid marker"].includes(label)) assert.deepEqual([opens, reads], [1, 0], label + ": known from the handle, never read");
+      if (label === "a link to a good marker") assert.deepEqual([opens, refused], [0, ["ELOOP"]], label + ": refused by the open");
+      if (label === "a link to a good marker") assert.ok(fs.existsSync(path.join(h.dir, "elsewhere.json")), "the link is removed, not what it points to");
+      } catch (e) {
+        const why = e instanceof Error ? e.message.split("\n")[0] : String(e);
+        problems.push(why.startsWith(label) ? why : label + ": " + why);
+      } finally {
+        for (const fd of [pipe, held]) if (fd !== null) { fds.delete(fd); real.close(fd); }
+        pipe = null; held = null;
+        if (writer !== null) { writer.kill("SIGKILL"); writer = null; }
+        if (h) h.stop();
+      }
+    } } finally { Object.assign(fs, { openSync: real.open, closeSync: real.close, readSync: real.read }); }
+    assert.deepEqual(problems, [], problems.join(" / "));
+  },
+  async "task close: a marker from before the last rollover is removed with one task_close_dropped row (marker_before_rollover); a later one arms"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(150000, "tool-calls", c.sid); h.notes(c.sid, 0, 400); await h.step(151000, "stop", c.sid); assert.equal(h.calls.compact.length, 1);
+    await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await h.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+    const rolledAt = h.state(c.sid).lastRollover; assert.ok(rolledAt > 0);
+    const asks = h.calls.synthetic.length;
+    h.close(c.sid, rolledAt); await h.step(110000, "stop", c.sid);
+    assert.ok(h.has("task_close_dropped", /^marker_before_rollover$/)); assert.ok(!h.has("task_closed")); assert.ok(!fs.existsSync(h.markerPath(c.sid)));
+    assert.equal(h.calls.synthetic.length, asks, "the rollover already covered that task");
+    await sleep(3); h.close(c.sid); await h.step(111000, "stop", c.sid);
+    assert.ok(h.has("task_closed")); assert.equal(h.calls.synthetic.length, asks + 1, "a close after the rollover asks"); h.stop();
+  },
+  async "task close: a marker that cannot be removed is acted on once: one removal attempt, a good one is not renewed, a bad one writes no row"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync }; let removals = 0;
+    const keep = (fn) => function (p, ...rest) {
+      if (String(p).includes(path.sep + "closed" + path.sep)) { removals += 1; throw Object.assign(new Error("busy"), { code: "EBUSY" }); }
+      return fn.call(this, p, ...rest);
+    };
+    Object.assign(fs, { rmSync: keep(real.rm), unlinkSync: keep(real.unlink), rmdirSync: keep(real.rmdir) });
+    try {
+      await h.step(100000, "tool-calls", c.sid); h.close(c.sid); await h.step(101000, "stop", c.sid);
+      assert.ok(fs.existsSync(h.markerPath(c.sid)), "it stays"); assert.equal(h.calls.synthetic.length, 1);
+      for (const ctx of [102000, 103000]) await h.step(ctx, "stop", c.sid);
+      assert.equal(h.logRows().filter((r) => r.event === "task_closed" || r.event === "task_close_renewed").length, 1, "read once, not renewed at every step end");
+      assert.equal(removals, 1, "a good marker that stays: one removal attempt over three step ends");
+      removals = 0; h.close(c.sid, 0, "not json"); await h.step(104000, "stop", c.sid); await h.step(105000, "stop", c.sid);
+      assert.equal(removals, 1, "a bad marker that stays: one removal attempt over two step ends");
+      assert.deepEqual(h.logRows().filter((r) => r.event === "task_close_dropped" && /^marker_/.test(r.reason)).map((r) => r.reason), [], "a bad one that stays is not removed: no marker drop row");
+    } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); h.stop(); }
+  },
+  async "task close: the size bound: a valid marker of exactly 4096 bytes arms; one of 4097 bytes, valid JSON, is unreadable and never read"() {
+    const real = { open: fs.openSync, read: fs.readSync }; let fds = new Set(), reads = 0;
+    fs.openSync = function (p, ...rest) { const fd = real.open.call(this, p, ...rest); if (String(p).includes(path.sep + "closed" + path.sep)) fds.add(fd); return fd; };
+    fs.readSync = function (fd, ...rest) { if (fds.has(fd)) reads += 1; return real.read.call(this, fd, ...rest); };
+    try {
+      for (const [size, arms] of [[4096, true], [4097, false]]) {
+        const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+        await h.step(140000, "tool-calls", c.sid); fds = new Set(); reads = 0;
+        const body = JSON.stringify({ t: Date.now() }); h.close(c.sid, 0, body + " ".repeat(size - body.length));
+        assert.equal(fs.statSync(h.markerPath(c.sid)).size, size);
+        await h.step(150000, "stop", c.sid);
+        assert.equal(h.has("task_closed"), arms, `${size} bytes`); assert.equal(h.has("task_close_dropped", /^marker_unreadable$/), !arms, `${size} bytes`);
+        assert.equal(reads > 0, arms, `${size} bytes: read ${reads} times`); h.stop();
+      }
+    } finally { Object.assign(fs, { openSync: real.open, readSync: real.read }); }
+  },
+  async "task close: a read that returns short (as on a network file system) is read on to the end: a valid 3000-byte marker arms"() {
+    const real = { open: fs.openSync, read: fs.readSync }; const fds = new Set(); let reads = 0;
+    fs.openSync = function (p, ...rest) { const fd = real.open.call(this, p, ...rest); if (String(p).includes(path.sep + "closed" + path.sep)) fds.add(fd); return fd; };
+    fs.readSync = function (fd, buf, off, len, pos) {
+      if (!fds.has(fd)) return real.read.call(this, fd, buf, off, len, pos);
+      reads += 1; return real.read.call(this, fd, buf, off, Math.min(len, 1000), pos);
+    };
+    const h = await harness(TC);
+    try {
+      const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      await h.step(140000, "tool-calls", c.sid);
+      const body = JSON.stringify({ t: Date.now() }); h.close(c.sid, 0, body + " ".repeat(3000 - body.length));
+      await h.step(150000, "stop", c.sid);
+      assert.ok(h.has("task_closed"), "armed"); assert.equal(h.has("task_close_dropped"), false, "not dropped");
+      assert.equal(reads, 4, "three short reads and one that finds the end");
+    } finally { Object.assign(fs, { openSync: real.open, readSync: real.read }); h.stop(); }
+  },
+  async "task close: a valid marker that grows past 4 KB after it was checked (between the handle check and the read) is unreadable: no close armed"() {
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const file = path.resolve(h.markerPath(c.sid)), real = { open: fs.openSync, fstat: fs.fstatSync }; let markerFd = null, grown = false;
+    fs.openSync = function (p, ...rest) { const fd = real.open.call(this, p, ...rest); if (typeof p === "string" && path.resolve(p) === file) markerFd = fd; return fd; };
+    fs.fstatSync = function (fd, ...rest) { const st = real.fstat.call(this, fd, ...rest); if (fd === markerFd && !grown) { grown = true; fs.appendFileSync(file, " ".repeat(5000)); } return st; };
+    try {
+      await h.step(140000, "tool-calls", c.sid); h.close(c.sid); await h.step(150000, "stop", c.sid);
+      assert.ok(grown, "the file grew after its handle was checked");
+      assert.ok(!h.has("task_closed"), "nothing armed from the grown file"); assert.ok(h.has("task_close_dropped", /^marker_unreadable$/));
+      assert.equal(h.calls.synthetic.length, 0); assert.ok(!fs.existsSync(file));
+    } finally { Object.assign(fs, { openSync: real.open, fstatSync: real.fstat }); h.stop(); }
+  },
+  async "task close: a marker seen while one that cannot be removed is still there counts when it differs in its file id, its size or its modification time only"() {
+    const T = Math.floor(Date.now() / 1000) - 60;
+    const forms = {
+      "file id": (file) => { const tmp = file + ".new"; fs.writeFileSync(tmp, JSON.stringify({ t: Date.now() + 1 })); fs.utimesSync(tmp, T, T); fs.renameSync(tmp, file); },
+      "size": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() }) + " "); fs.utimesSync(file, T, T); },
+      "modification time": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() + 1 })); fs.utimesSync(file, T + 5, T + 5); },
+    };
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync };
+    const keep = (fn) => function (p, ...rest) { if (String(p).includes(path.sep + "closed" + path.sep) && !String(p).endsWith(".new")) throw Object.assign(new Error("busy"), { code: "EBUSY" }); return fn.call(this, p, ...rest); };
+    Object.assign(fs, { rmSync: keep(real.rm), unlinkSync: keep(real.unlink), rmdirSync: keep(real.rmdir) });
+    try {
+      for (const [label, change] of Object.entries(forms)) {
+        const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }); const file = h.markerPath(c.sid);
+        try {
+          await h.step(100000, "tool-calls", c.sid); h.close(c.sid); fs.utimesSync(file, T, T); await h.step(101000, "stop", c.sid);
+          assert.ok(h.has("task_closed") && fs.existsSync(file), label + ": armed, and it stays");
+          change(file); await h.step(102000, "stop", c.sid);
+          assert.ok(h.has("task_close_renewed"), label + ": a new marker");
+        } finally { h.stop(); }
+      }
+    } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); }
+  },
+  async "task close: a folder that cannot be searched is an I/O error: the marker is kept, nothing armed, one error row, and the next step end after it is fixed arms"() {
+    if (IS_WIN || (process.getuid && process.getuid() === 0)) return;
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }); const closed = path.dirname(h.markerPath(c.sid));
+    await h.step(100000, "tool-calls", c.sid); h.close(c.sid); fs.chmodSync(closed, 0o000);
+    try {
+      await h.step(101000, "stop", c.sid); await h.step(102000, "stop", c.sid);
+      assert.ok(!h.has("task_closed") && !h.has("task_close_dropped"), "nothing armed, no marker row");
+      assert.deepEqual(h.logRows().filter((r) => r.event === "error").map((r) => r.reason), ["task close: marker not read (EACCES), kept for the next step end"], "one error row for two step ends");
+    } finally { fs.chmodSync(closed, 0o755); }
+    assert.ok(fs.existsSync(h.markerPath(c.sid)), "kept");
+    await h.step(103000, "stop", c.sid); assert.ok(h.has("task_closed"), "tried again: armed"); h.stop();
+  },
+  async "task close: an I/O error on the open, the handle check or the read (EMFILE, EIO) keeps a fresh marker without a marker row, and the next step end arms the close from it"() {
+    for (const [label, call, code] of [["open", "openSync", "EMFILE"], ["handle check", "fstatSync", "EIO"], ["read", "readSync", "EIO"]]) {
+      const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      const file = path.resolve(h.markerPath(c.sid)), real = { openSync: fs.openSync, [call]: fs[call] }; let fd = null, failed = 0;
+      const ours = (a) => (call === "openSync" ? typeof a === "string" && path.resolve(a) === file : a === fd);
+      fs.openSync = function (p, ...rest) { const r = real.openSync.call(this, p, ...rest); if (typeof p === "string" && path.resolve(p) === file) fd = r; return r; };
+      const open = fs.openSync;
+      const fail = (fn) => function (a, ...rest) { if (ours(a) && fs.existsSync(file) && failed < 2) { failed += 1; throw Object.assign(new Error(code + ": test"), { code }); } return fn.call(this, a, ...rest); };
+      if (call === "openSync") fs.openSync = fail(open); else fs[call] = fail(real[call]);
+      try {
+        await h.step(100000, "tool-calls", c.sid); h.close(c.sid);
+        await h.step(101000, "stop", c.sid); await h.step(102000, "stop", c.sid);
+        assert.equal(failed, 2, label);
+        assert.ok(fs.existsSync(file), label + ": kept"); assert.ok(!h.has("task_closed") && !h.has("task_close_dropped"), label + ": nothing armed, no marker row");
+        assert.deepEqual(h.logRows().filter((r) => r.event === "error").map((r) => r.reason), [`task close: marker not read (${code}), kept for the next step end`], label + ": one error row for two step ends");
+        await h.step(103000, "stop", c.sid);
+        assert.ok(h.has("task_closed"), label + ": the next step end arms it"); assert.equal(h.calls.synthetic.length, 1, label); assert.ok(!fs.existsSync(file), label);
+      } finally { Object.assign(fs, real); h.stop(); }
+    }
+  },
+  async "task close: a marker that cannot be read and whose modification time is past the freshness bound is removed as stale (one marker_stale row), a folder too; one inside the bound is kept"() {
+    for (const [age, removed, folder] of [[11 * 60000, true, false], [9 * 60000, false, false], [-11 * 60000, true, false], [11 * 60000, true, true]]) {
+      const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      const file = path.resolve(h.markerPath(c.sid)), real = fs.openSync;
+      fs.openSync = function (p, ...rest) { if (typeof p === "string" && path.resolve(p) === file) throw Object.assign(new Error("EIO: test"), { code: "EIO" }); return real.call(this, p, ...rest); };
+      try {
+        await h.step(100000, "tool-calls", c.sid); if (folder) fs.mkdirSync(file, { recursive: true }); else h.close(c.sid);
+        const when = (Date.now() - age) / 1000; fs.utimesSync(file, when, when);
+        await h.step(101000, "stop", c.sid);
+        assert.equal(!fs.existsSync(file), removed, `${age} ms old${folder ? ", a folder" : ""}`);
+        assert.deepEqual(h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => r.reason), removed ? ["marker_stale"] : [], `${age} ms old`);
+        assert.ok(!h.has("task_closed"));
+      } finally { fs.openSync = real; h.stop(); }
+    }
+  },
+  async "task close: a marker already gone when the plugin removes it counts as removed (one drop row); any other failure to remove writes none"() {
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync };
+    const inClosed = (p) => String(p).includes(path.sep + "closed" + path.sep);
+    const problems = [];
+    for (const [how, rows] of [["gone already (ENOENT)", ["marker_unreadable"]], ["refused (EACCES)", []]]) {
+      const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }); let removals = 0;
+      // the first removes the file itself just before the plugin's own call, so that call really fails with ENOENT
+      const stub = (fn) => function (p, ...rest) {
+        if (!inClosed(p)) return fn.call(this, p, ...rest);
+        removals += 1;
+        if (how.startsWith("gone")) { real.rm(p, { recursive: true }); return fn.call(this, p, ...rest); }
+        throw Object.assign(new Error("EACCES: test"), { code: "EACCES" });
+      };
+      try {
+        await h.step(100000, "tool-calls", c.sid); h.close(c.sid, 0, "not json");
+        Object.assign(fs, { rmSync: stub(real.rm), unlinkSync: stub(real.unlink), rmdirSync: stub(real.rmdir) });
+        await h.step(101000, "stop", c.sid); await h.step(102000, "stop", c.sid);
+        const got = h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => r.reason);
+        if (JSON.stringify(got) !== JSON.stringify(rows)) problems.push(`${how}: rows ${JSON.stringify(got)}, wanted ${JSON.stringify(rows)}`);
+        if (removals !== 1) problems.push(`${how}: ${removals} removal attempts, wanted 1`);
+      } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); h.stop(); }
     }
     assert.deepEqual(problems, [], problems.join(" / "));
   },
-  async "task close: setup does not wait on the tool hook: one that never settles still sets up and steps work; one that settles late works and is ended by dispose"() {
-    const h = await harness(TC, { toolHook: "never" }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await h.step(300000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "the chat is asked at ask_at as before");
-    h.notes(c.sid, 0, 400); await h.step(301000, "stop", c.sid); assert.equal(h.calls.compact.length, 1, "and rolled"); h.stop();
-    const l = await harness(TC, { toolHook: "late" }); const d = l.add("ses_chat", { parent: null, agent: "orchestrator" });
-    assert.equal(l.toolRegs.length, 0, "not settled yet"); await l.step(140000, "tool-calls", d.sid);
-    await l.settleHook(); assert.equal(l.toolRegs.length, 1);
-    await l.tool("agentgraph record", { sid: d.sid }); assert.ok(l.has("task_closed"), "a registration that settles late works");
-    l.stop(); assert.ok(l.toolRegs[0].disposed, "and dispose ends it");
-    const e = await harness(TC, { toolHook: "late" }); const f = e.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await e.step(140000, "tool-calls", f.sid); e.stop(); await e.settleHook();
-    assert.equal(e.toolRegs.length, 1); assert.ok(e.toolRegs[0].disposed, "a registration that settles after dispose is ended at once");
-    await e.tool("agentgraph record", { sid: f.sid }); assert.ok(!e.has("task_closed"));
+  async "task close: a marker that cannot be removed writes no drop row, at any of several step ends (unreadable, stale time, stale after an I/O error, before the last rollover)"() {
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync, open: fs.openSync };
+    const inClosed = (p) => String(p).includes(path.sep + "closed" + path.sep);
+    const keep = (fn) => function (p, ...rest) { if (inClosed(p)) throw Object.assign(new Error("busy"), { code: "EBUSY" }); return fn.call(this, p, ...rest); };
+    const problems = [];
+    for (const kind of ["unreadable", "stale time", "stale after an I/O error", "before the last rollover"]) {
+      const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      try {
+        if (kind === "before the last rollover") {
+          await h.step(150000, "tool-calls", c.sid); h.notes(c.sid, 0, 400); await h.step(151000, "stop", c.sid);
+          await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await h.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+          h.close(c.sid, h.state(c.sid).lastRollover);
+        } else {
+          await h.step(100000, "tool-calls", c.sid);
+          if (kind === "unreadable") h.close(c.sid, 0, "not json");
+          else if (kind === "stale time") h.close(c.sid, Date.now() - 11 * 60000);
+          else { h.close(c.sid); const when = (Date.now() - 11 * 60000) / 1000; fs.utimesSync(h.markerPath(c.sid), when, when); }
+        }
+        Object.assign(fs, { rmSync: keep(real.rm), unlinkSync: keep(real.unlink), rmdirSync: keep(real.rmdir) });
+        if (kind === "stale after an I/O error") fs.openSync = function (p, ...rest) { if (inClosed(p)) throw Object.assign(new Error("EIO: test"), { code: "EIO" }); return real.open.call(this, p, ...rest); };
+        for (const ctx of [110000, 111000, 112000]) await h.step(ctx, "stop", c.sid);
+        if (!fs.existsSync(h.markerPath(c.sid))) problems.push(kind + ": the marker was removed after all");
+        const rows = h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => r.event + " " + (r.reason || ""));
+        if (rows.length) problems.push(kind + ": " + rows.join(", "));
+      } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir, openSync: real.open }); h.stop(); }
+    }
+    assert.deepEqual(problems, [], problems.join(" / "));
   },
-  async "task close: the command text is matched in memory only: it is in no log line, no state file and nothing sent"() {
-    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    const secret = "TaskNameSecret42";
-    const outSecret = "OutputSecret77";
-    await h.step(140000, "tool-calls", c.sid);
-    await h.tool(`agentgraph record --task ${secret} --dir /tmp/${secret}`, { sid: c.sid, output: `building ${outSecret}\nrecorded ${outSecret}: 4/4 nodes passed (${outSecret})\n` });
-    await h.step(150000, "stop", c.sid); h.notes(c.sid, 0, 400); await h.step(151000, "stop", c.sid); await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" });
-    assert.equal(h.calls.synthetic.length, 1); assert.equal(h.calls.compact.length, 1);
+  async "task close: a marker check that throws (the home lookup fails) writes one error row and the step end goes on as if there were no marker"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    fs.writeFileSync(h.settingsFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(h.settingsFile, "utf8")), state_dir: h.home }));
+    const later = Date.now() / 1000 + 5; fs.utimesSync(h.settingsFile, later, later);
+    const had = process.env.AGENTGRAPH_ROLLOVER_HOME, realHome = os.homedir;
+    delete process.env.AGENTGRAPH_ROLLOVER_HOME; os.homedir = () => { throw new Error("no home"); };   // the marker folder needs the home; state_dir keeps the rest off it
+    try {
+      await h.step(100000, "tool-calls", c.sid);
+      assert.deepEqual(h.logRows().filter((r) => r.event === "error").map((r) => r.reason), ["task close: no home"], "one error row");
+      await h.step(150000, "stop", c.sid);
+      assert.equal(h.calls.synthetic.length, 1, "the step end went on: the normal ask at ask_at");
+      assert.equal(h.logRows().filter((r) => r.event === "error").length, 2, "one row per step end");
+    } finally { os.homedir = realHome; if (had !== undefined) process.env.AGENTGRAPH_ROLLOVER_HOME = had; h.stop(); }
+  },
+  async "task close: only a session id of ses_ and at least one more character is looked at (chat1 and ses_ are not, ses_a is)"() {
+    const real = fs.openSync; let looks = [];
+    fs.openSync = function (p, ...rest) { if (String(p).includes(path.sep + "closed" + path.sep)) looks.push(path.basename(String(p))); return real.call(this, p, ...rest); };
+    try {
+      for (const [sid, looked] of [["chat1", false], ["ses_", false], ["ses_a", true]]) {
+        const h = await harness(TC); const c = h.add(sid, { parent: null, agent: "orchestrator" }); looks = [];
+        await h.step(140000, "tool-calls", c.sid); h.close(c.sid); await h.step(150000, "stop", c.sid);
+        assert.deepEqual(looks.length > 0, looked, sid + ": " + looks.join(","));
+        assert.equal(h.has("task_closed"), looked, sid); assert.equal(fs.existsSync(h.markerPath(c.sid)), !looked, sid); h.stop();
+      }
+    } finally { fs.openSync = real; }
+  },
+  async "task close: the marker folder: a relative AGENTGRAPH_ROLLOVER_HOME is passed over for XDG_DATA_HOME, a relative XDG_DATA_HOME for <home>/.local/share"() {
+    for (const xdgAbsolute of [true, false]) {
+      const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      fs.writeFileSync(h.settingsFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(h.settingsFile, "utf8")), state_dir: h.home }));
+      const later = Date.now() / 1000 + 5; fs.utimesSync(h.settingsFile, later, later);
+      const fakeHome = path.join(h.dir, "user"), xdg = path.join(h.dir, "xdg");
+      const data = xdgAbsolute ? xdg : path.join(fakeHome, ".local", "share"), marker = path.join(data, "agentgraph", "rollover", "closed", `${c.sid}.json`);
+      const had = process.env.AGENTGRAPH_ROLLOVER_HOME, realHome = os.homedir;
+      process.env.AGENTGRAPH_ROLLOVER_HOME = "relative-rollover"; process.env.XDG_DATA_HOME = xdgAbsolute ? xdg : "relative-data"; os.homedir = () => fakeHome;
+      try {
+        await h.step(140000, "tool-calls", c.sid);
+        fs.mkdirSync(path.dirname(marker), { recursive: true }); fs.writeFileSync(marker, JSON.stringify({ t: Date.now() }));
+        await h.step(141000, "stop", c.sid);
+        assert.ok(h.has("task_closed"), `xdg ${xdgAbsolute ? "absolute" : "relative"}: read from ${path.relative(h.dir, marker)}`); assert.ok(!fs.existsSync(marker));
+        assert.ok(!fs.existsSync(path.resolve("relative-rollover")) && !fs.existsSync(path.resolve("relative-data")), "nothing under the relative names");
+      } finally { os.homedir = realHome; delete process.env.XDG_DATA_HOME; if (had !== undefined) process.env.AGENTGRAPH_ROLLOVER_HOME = had; h.stop(); }
+    }
+  },
+  async "task close: AGENTGRAPH_ROLLOVER_HOME and XDG_DATA_HOME count as absolute by one rule, the same in agentgraph (handoff.absolute_home) on both platforms' forms"() {
+    const line = fs.readFileSync(path.join(__dirname, "index.js"), "utf8").match(/^const absHome = .*;$/m)[0];    // the rule as written, not exported
+    const absHome = new Function("path", line + "\nreturn absHome;")(path);
+    assert.equal(absHome(root), true, "this platform's temp folder, by the default rule");
+    const table = ABS_HOME_TABLE.map(([v, win, posix]) => [v, win, posix, absHome(v, true), absHome(v, false)]);
+    assert.deepEqual(table.filter(([, w, p, gw, gp]) => w !== gw || p !== gp), [], "the plugin");
+    const code = "import json, sys\nfrom agentgraph.handoff import absolute_home\nrows = json.load(sys.stdin)\nprint(json.dumps([[absolute_home(v, True), absolute_home(v, False)] for v, _, _ in rows]))";
+    const r = cp.spawnSync(findPython(), ["-c", code], { cwd: path.join(__dirname, ".."), input: JSON.stringify(ABS_HOME_TABLE), encoding: "utf8", timeout: 60000, windowsHide: true });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), ABS_HOME_TABLE.map(([, w, p]) => [w, p]), "agentgraph gives the same answers");
+  },
+  async "task close: the rows are fixed words: task_closed and task_close_renewed carry the usual fields only, and nothing but the time is read from the marker"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(100000, "tool-calls", c.sid);
+    h.close(c.sid, 0, JSON.stringify({ t: Date.now(), task: "TaskNameSecret42" })); await h.step(101000, "stop", c.sid);
+    await sleep(3); h.close(c.sid); await h.step(102000, "stop", c.sid);
+    const rows = h.logRows().filter((r) => r.event === "task_closed" || r.event === "task_close_renewed");
+    assert.deepEqual(rows.map((r) => r.event), ["task_closed", "task_close_renewed"]);
+    for (const r of rows) { assert.equal(r.session, c.sid); assert.deepEqual(Object.keys(r).sort(), ["agent", "context", "event", "session", "t"], "an event name and the session (with the usual context and agent)"); }
     const stateDir = path.join(h.home, "state");
-    const all = [fs.readFileSync(path.join(h.home, "rollover.log"), "utf8"), ...fs.readdirSync(stateDir).map((f) => fs.readFileSync(path.join(stateDir, f), "utf8")),
-      JSON.stringify(h.calls), h.buildArgs().join("\n")].join("\n");
-    assert.ok(!all.includes(secret) && !/agentgraph record/.test(all), "the command text is nowhere");
-    assert.ok(!all.includes(outSecret) && !/nodes passed/.test(all), "the output text is nowhere");
-    // a run that is not counted writes one task_close_skipped row: the usual fields and a fixed code word, nothing of the command or the output
-    await h.tool(`agentgraph record --task ${secret}`, { sid: c.sid, output: `skipped ${outSecret}: unfinished (running)\n` });
-    await h.tool(`agentgraph record --task ${secret}`, { sid: c.sid, exitCode: 3, output: `${outSecret} failed\n` });
-    const again = [fs.readFileSync(path.join(h.home, "rollover.log"), "utf8"), ...fs.readdirSync(stateDir).map((f) => fs.readFileSync(path.join(stateDir, f), "utf8"))].join("\n");
-    assert.ok(!again.includes(secret) && !again.includes(outSecret) && !/agentgraph record|unfinished|failed/.test(again), "nothing of a skipped run is kept");
-    const skipped = h.logRows().filter((r) => r.event === "task_close_skipped");
-    assert.deepEqual(skipped.map((r) => r.reason), ["no_recorded_line", "exit_not_zero"]);
-    for (const r of skipped) assert.deepEqual(Object.keys(r).sort(), ["agent", "context", "event", "reason", "session", "t"], "the usual fields and the code word");
-    const row = h.logRows().find((r) => r.event === "task_closed");
-    assert.equal(row.session, c.sid); assert.deepEqual(Object.keys(row).sort(), ["agent", "context", "event", "session", "t"], "an event name and the session (with the usual context and agent)");
-    h.stop();
+    const all = [fs.readFileSync(path.join(h.home, "rollover.log"), "utf8"), ...fs.readdirSync(stateDir).map((f) => fs.readFileSync(path.join(stateDir, f), "utf8")), JSON.stringify(h.calls)].join("\n");
+    assert.ok(!all.includes("TaskNameSecret42"), "nothing else of the marker is kept"); h.stop();
   },
   async "task close: chat_task_min 0 turns it off; under 20,000 it is refused with one log line; the default is 100,000 in the code and in rollover.json"() {
-    const h = await harness({ ...TC, chat_task_min: 0 }, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await h.step(140000, "tool-calls", c.sid); await h.tool("agentgraph record", { sid: c.sid }); await h.step(150000, "stop", c.sid);
+    const h = await harness({ ...TC, chat_task_min: 0 }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid); h.close(c.sid); await h.step(150000, "stop", c.sid);
     assert.equal(h.calls.synthetic.length, 0); assert.ok(!h.has("task_closed")); h.stop();
-    const bad = await harness({ ...TC, chat_task_min: 5000 }, { toolHook: true }); const b = bad.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const bad = await harness({ ...TC, chat_task_min: 5000 }); const b = bad.add("ses_chat", { parent: null, agent: "orchestrator" });
     await bad.step(140000, "tool-calls", b.sid); assert.ok(bad.has("settings_invalid", /chat_task_min/));
-    await bad.tool("agentgraph record", { sid: b.sid }); await bad.step(150000, "stop", b.sid);
+    bad.close(b.sid); await bad.step(150000, "stop", b.sid);
     assert.equal(bad.calls.synthetic.length, 1, "the default (100,000) is used instead"); bad.stop();
     assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8")).chat_task_min, 100000);
     assert.ok(/\n  chat_task_min: 100000,/.test(fs.readFileSync(path.join(__dirname, "index.js"), "utf8")));
   },
   async "task close: a chat at or above ask_at is asked and rolled as today"() {
-    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await h.step(290000, "tool-calls", c.sid); await h.tool("agentgraph record", { sid: c.sid }); await h.step(310000, "stop", c.sid);
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(290000, "tool-calls", c.sid); h.close(c.sid); await h.step(310000, "stop", c.sid);
     assert.equal(h.calls.synthetic.length, 1); assert.ok(!/task was just recorded/.test(h.calls.synthetic[0].text), "the ask of today");
     h.notes(c.sid, 0, 400); await h.step(311000, "stop", c.sid); assert.equal(h.calls.compact.length, 1); assert.ok(h.has("roll_requested", /^context 311000$/)); h.stop();
   },
-  async "task close: a host without tool.hook (or whose tool.hook fails) sets up and works as before; dispose ends the registration"() {
-    const h = await harness({ chat_agents: ["orchestrator"] }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await h.step(105000, "tool-calls", c.sid); await h.tool("agentgraph record", { sid: c.sid }); await h.step(110000, "stop", c.sid);
-    assert.equal(h.calls.synthetic.length, 0, "no tool hook: the feature is off");
-    await h.step(116000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "the chat is asked at ask_at as before");
-    h.notes(c.sid, 0, 400); await h.step(117000, "stop", c.sid); assert.equal(h.calls.compact.length, 1); h.stop();
-    const t = await harness({ chat_agents: ["orchestrator"] }, { toolHook: "throws" }); const d = t.add("ses_chat", { parent: null, agent: "orchestrator" });
-    assert.ok(t.has("error", /tool hook/)); await t.step(116000, "stop", d.sid); assert.equal(t.calls.synthetic.length, 1); t.stop();
-    const g = await harness(TC, { toolHook: true }); const e = g.add("ses_chat", { parent: null, agent: "orchestrator" });
-    await g.step(140000, "tool-calls", e.sid); g.stop(); assert.equal(g.toolRegs.length, 1); assert.ok(g.toolRegs[0].disposed, "the registration is disposed");
-    await g.tool("agentgraph record", { sid: e.sid }); assert.ok(!g.has("task_closed"), "a disposed instance arms nothing");
+  async "task close: the plugin registers no tool hook"() {
+    const src = fs.readFileSync(path.join(__dirname, "index.js"), "utf8");
+    assert.ok(!/ctx\.tool\b|tool\.hook|execute\.after/.test(src), "the close is read from the marker only");
   },
   async "task close: the pending close survives a reload by a second process and is not acted on twice"() {
-    const a = await harness(TC, { toolHook: true }); const c = a.add("ses_chat", { parent: null, agent: "orchestrator" });
-    const b = await harness(TC, { from: a, toolHook: true }); b.add("ses_chat", { parent: null, agent: "orchestrator", folder: c.work });
+    const a = await harness(TC); const c = a.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const b = await harness(TC, { from: a }); b.add("ses_chat", { parent: null, agent: "orchestrator", folder: c.work });
     await a.step(140000, "tool-calls", c.sid); await b.step(140000, "tool-calls", c.sid);
-    await a.tool("agentgraph record --task demo", { sid: c.sid }); assert.ok(a.state(c.sid).taskClosedAt > 0);
-    await b.step(150000, "stop", c.sid); assert.equal(b.calls.synthetic.length, 1, "B reads A's pending close and asks");
-    await a.step(150000, "stop", c.sid); assert.equal(a.calls.synthetic.length, 0, "A sees B's ask and does not ask again");
+    a.close(c.sid);
+    await b.step(150000, "stop", c.sid); assert.equal(b.calls.synthetic.length, 1, "B reads the marker at its step end and asks");
+    assert.ok(b.state(c.sid).taskClosedAt > 0); assert.ok(!fs.existsSync(a.markerPath(c.sid)));
+    await a.step(150000, "stop", c.sid); assert.equal(a.calls.synthetic.length, 0, "A sees B's state and does not ask again");
     a.notes(c.sid, 0, 400); await a.step(151000, "stop", c.sid); assert.equal(a.calls.compact.length, 1);
     await b.step(151000, "stop", c.sid); assert.equal(b.calls.compact.length, 0, "B sees A's request and does not compact again");
     const ev = { sessionID: c.sid, agent: "orchestrator" }; await a.hooks.compaction(ev); assert.equal(ev.result && ev.result.summary.trim(), "SUMMARY");
     await a.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid }); assert.equal(a.state(c.sid).taskClosedAt, 0);
     for (const ctx of [150000, 160000]) { await b.step(ctx, "stop", c.sid); await a.step(ctx + 500, "stop", c.sid); }
     assert.equal(a.calls.synthetic.length + b.calls.synthetic.length, 1); assert.equal(a.calls.compact.length + b.calls.compact.length, 1, "the close was acted on once"); a.stop(); b.stop();
+  },
+  // ---- the task-close asks have their own budget, and a pending close expires (TASK_CLOSE_WINDOW step ends after the last task-close ask) ----
+  async "task close: its asks have their own budget: one ask with the lead, one more only when the notes come back thin, and askCount, asked and firstAskAt stay untouched"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(100000, "tool-calls", c.sid); h.close(c.sid);
+    await h.step(102000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 1, "the task-close ask"); assert.match(h.calls.synthetic[0].text, /task was just recorded as closed/);
+    let st = h.state(c.sid); assert.equal(st.askCount, 0, "not counted toward max_asks"); assert.equal(st.asked, null); assert.equal(st.firstAskAt, 0);
+    await h.step(113000, "stop", c.sid); await h.step(124000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 1, "no re-ask for steps or growth (reask_steps, reask_growth): the budget is one ask");
+    h.notes(c.sid); await h.step(125000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 2, "the notes came back thin: one more ask");
+    const thin = h.calls.synthetic[1].text;
+    assert.ok(/too short to carry on from/.test(thin) && !/task was just recorded/.test(thin), "the thin-notes text, without the lead");
+    h.notes(c.sid); await h.step(126000, "stop", c.sid); h.notes(c.sid); await h.step(127000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 2, "thin again: no third ask");
+    st = h.state(c.sid); assert.equal(st.askCount, 0); assert.equal(st.asked, null); assert.equal(st.firstAskAt, 0);
+    assert.equal(st.taskAsk && st.taskAsk.n, 2, "the task-close asks are counted on their own, in the state file");
+    assert.deepEqual(h.logRows().filter((r) => r.event === "asked").map((r) => r.task_asks), [1, 2]);
+    h.stop();
+  },
+  async "task close: a close whose notes never cover the context is dropped 4 step ends after the last task-close ask (one task_close_dropped row, window_passed), and notes written later roll nothing below ask_at"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(100000, "tool-calls", c.sid); h.close(c.sid);
+    await h.step(101000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1);
+    for (const ctx of [102000, 103000, 104000]) await h.step(ctx, "stop", c.sid);
+    assert.ok(h.state(c.sid).taskClosedAt > 0, "still pending 3 step ends after the ask"); assert.ok(!h.has("task_close_dropped"));
+    await h.step(105000, "stop", c.sid);
+    const dropped = h.logRows().filter((r) => r.event === "task_close_dropped");
+    assert.equal(dropped.length, 1); assert.equal(dropped[0].reason, "window_passed", "one fixed code word");
+    const st = h.state(c.sid); assert.equal(st.taskClosedAt, 0); assert.equal(st.taskAsk, null, "all task-close state is cleared");
+    h.notes(c.sid, 0, 400); await h.step(106000, "stop", c.sid); await h.step(107000, "stop", c.sid);
+    assert.equal(h.calls.compact.length, 0, "late notes: no compaction once the close is dropped"); assert.ok(!h.has("roll_requested"));
+    assert.equal(h.calls.synthetic.length, 1, "and no further ask");
+    assert.equal(h.logRows().filter((r) => r.event === "task_close_dropped").length, 1, "dropped once"); h.stop();
+  },
+  async "task close: after a dropped close the chat is as if it had never been asked: at ask_at it gets the same asks (count, spacing, text) and log rows as a chat that closed nothing"() {
+    const ctxs = [90000, 100000, 102000, 104000, 106000, 108000, 110000, 112000, 120000, 130000, 140000, 150000, 152000, 160000, 162000, 170000, 172000, 180000, 182000, 190000, 200000, 210000];
+    const run = async (close) => {
+      const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      const askedAt = [];
+      for (const ctx of ctxs) {
+        const before = h.calls.synthetic.length;
+        await h.step(ctx, "stop", c.sid);
+        if (h.calls.synthetic.length > before) askedAt.push(ctx);
+        if (close && ctx === 100000) h.close(c.sid);
+      }
+      const texts = h.calls.synthetic.map((a) => a.text.split(h.dir).join("<dir>"));
+      const rows = h.logRows().map(({ t, ...r }) => r);
+      h.stop();
+      return { askedAt, texts, rows };
+    };
+    const a = await run(true), b = await run(false);
+    assert.deepEqual(b.askedAt, [150000, 160000, 170000, 180000], "the chat that closed nothing: max_asks (4) asks from ask_at on");
+    assert.equal(a.askedAt[0], 102000, "the task-close ask"); assert.match(a.texts[0], /task was just recorded as closed/);
+    assert.deepEqual(a.askedAt.slice(1), b.askedAt, "the same asks at the same steps");
+    assert.deepEqual(a.texts.slice(1), b.texts, "the same texts (no lead sentence)");
+    assert.ok(b.texts.every((t) => !/task was just recorded/.test(t)));
+    const own = (r) => r.event.startsWith("task_") || (r.event === "asked" && /^task closed/.test(r.reason || ""));
+    assert.deepEqual(a.rows.filter((r) => !own(r)), b.rows, "the same log rows, apart from the task-close ones");
+    assert.ok(a.rows.some((r) => r.event === "task_close_dropped" && r.reason === "window_passed"), "the close was dropped");
+  },
+  async "task close: a second close while one is pending only renews its time (task_close_renewed): no extra ask, the window stays; a close after a drop is a new one with a fresh budget"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(100000, "tool-calls", c.sid); h.close(c.sid);
+    await h.step(101000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1);
+    const first = h.state(c.sid).taskClosedAt;
+    await sleep(5); h.close(c.sid); await h.step(112000, "stop", c.sid);
+    assert.ok(h.state(c.sid).taskClosedAt > first, "the second close renews the time"); assert.ok(h.has("task_close_renewed"));
+    for (const ctx of [123000, 124000]) await h.step(ctx, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 1, "no extra ask inside the same window");
+    await h.step(125000, "stop", c.sid);
+    assert.ok(h.has("task_close_dropped", /^window_passed$/), "the window is counted from the last ask, not from the second close");
+    h.close(c.sid); await h.step(126000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 2, "a close after the drop: a fresh ask"); assert.match(h.calls.synthetic[1].text, /task was just recorded as closed/);
+    assert.equal(h.state(c.sid).taskAsk.n, 1, "a fresh budget"); assert.equal(h.state(c.sid).askCount, 0);
+    assert.equal(h.logRows().filter((r) => r.event === "task_closed").length, 2); h.stop();
+  },
+  async "task close: a new close starts a fresh ask budget even when the saved state still holds task-close asks without a pending close"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(100000, "tool-calls", c.sid);
+    const f = path.join(h.home, "state", `${c.sid}.json`); const v = JSON.parse(fs.readFileSync(f, "utf8"));
+    await sleep(10); fs.writeFileSync(f, JSON.stringify({ ...v, taskClosedAt: 0, taskAsk: { at: Date.now(), step: v.steps, n: 2 } }));   // a used budget left without a close
+    h.close(c.sid); await h.step(101000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 1, "the new close is asked for"); assert.match(h.calls.synthetic[0].text, /task was just recorded as closed/);
+    assert.equal(h.state(c.sid).taskAsk.n, 1, "a fresh budget"); h.stop();
+  },
+  async "task close: at or above ask_at a pending close is ignored and the normal cycle runs as for a chat never asked; the rollover clears the task-close state"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid); h.close(c.sid);
+    await h.step(141000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "the task-close ask");
+    await h.step(150000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 2, "ask_at: the normal first ask, as for a chat never asked"); assert.ok(!/task was just recorded/.test(h.calls.synthetic[1].text));
+    assert.equal(h.state(c.sid).askCount, 1); assert.ok(h.state(c.sid).taskClosedAt > 0, "the close is ignored here, not dropped");
+    for (const ctx of [151000, 152000, 153000, 154000, 155000]) await h.step(ctx, "stop", c.sid);
+    assert.ok(!h.has("task_close_dropped"), "no window counted at or above ask_at");
+    h.notes(c.sid, 0, 400); await h.step(156000, "stop", c.sid);
+    assert.equal(h.calls.compact.length, 1); assert.ok(h.has("roll_requested", /^context 156000$/), "the normal roll");
+    await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await h.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+    const st = h.state(c.sid); assert.equal(st.taskClosedAt, 0); assert.equal(st.taskAsk, null, "the rollover clears all task-close state"); h.stop();
+  },
+  async "task close: chat_task_min at or above the chat's ask threshold logs a settings_invalid warning and is kept as written"() {
+    const warn = /chat_task_min \(100000\) is at or above .*every task close is dropped.*kept as written/;
+    const h = await harness({ chat_agents: ["orchestrator"], ask_at: 90000, hard_at: 600000 });
+    assert.ok(h.has("settings_invalid", warn), JSON.stringify(h.logRows()));
+    assert.ok(!h.has("settings_invalid", /defaults are used/), "a warning, not a correction");
+    const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(85000, "tool-calls", c.sid); h.close(c.sid); await h.step(86000, "stop", c.sid);
+    assert.ok(h.has("task_close_dropped", /chat_task_min \(100000\)/), "the setting is kept as written"); h.stop();
+    const k = await harness({ chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000, chat_ask_at: 100000 });
+    assert.ok(k.has("settings_invalid", /chat_task_min \(100000\) is at or above the chat's ask threshold \(100000\)/), "chat_ask_at is the chat's threshold"); k.stop();
+    const f = await harness({ chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000, families: { opus: { chat_ask_at: 90000 } } });
+    assert.ok(f.has("settings_invalid", /families\.opus: chat_task_min/), "a family's threshold too"); f.stop();
+    const bad = await harness({ chat_agents: ["orchestrator"], ask_at: 90000, hard_at: 600000, max_asks: 0 });
+    assert.ok(bad.has("settings_invalid", /max_asks.*defaults are used for these; .*kept as written/), "problems first, then the warning"); bad.stop();
+    for (const s of [TC, { ask_at: 90000, hard_at: 600000 }, { chat_agents: ["orchestrator"], ask_at: 90000, hard_at: 600000, chat_task_min: 0 },
+      { chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000, chat_ask_at: 700000 }]) {
+      const ok = await harness(s); assert.ok(!ok.has("settings_invalid"), "no warning for " + JSON.stringify(s)); ok.stop();
+    }
+  },
+  // ---- gaps: another location, a compaction in flight, a session given up on ----
+  async "task close: an instance of another location leaves the marker alone (no row, no ask); the chat's own location reads it"() {
+    const own = await harness(TC150, { location: "main" }); const c = own.add("ses_chat", { parent: null, agent: "orchestrator", folder: own.work });
+    const other = await harness(TC150, { from: own, location: path.join(own.dir, "elsewhere-1") });
+    other.add("ses_chat", { parent: null, agent: "orchestrator", folder: c.work });
+    for (const h of [own, other]) await h.step(100000, "tool-calls", c.sid);
+    own.close(c.sid); await other.step(102000, "stop", c.sid);
+    assert.ok(fs.existsSync(own.markerPath(c.sid)), "another location's instance leaves the marker alone");
+    assert.ok(!own.has("task_closed") && !own.has("task_close_dropped"), "and writes no row"); assert.ok(!own.state(c.sid).taskClosedAt);
+    assert.equal(other.calls.synthetic.length, 0, "no ask");
+    for (const h of [other, own]) await h.step(103000, "stop", c.sid);
+    assert.equal(own.logRows().filter((r) => r.event === "task_closed").length, 1, "its own location arms it");
+    assert.equal(own.calls.synthetic.length, 1); assert.equal(other.calls.synthetic.length, 0); own.stop(); other.stop();
+  },
+  async "task close: a close that arrives while a compaction is in flight is cleared by that rollover and asks nothing"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(150000, "tool-calls", c.sid); h.notes(c.sid, 0, 400); await h.step(151000, "stop", c.sid);
+    assert.equal(h.calls.compact.length, 1, "a compaction is in flight");
+    const asks = h.calls.synthetic.length;
+    h.close(c.sid); await h.step(152000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, asks, "no ask while the compaction runs");
+    await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await h.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+    assert.equal(h.state(c.sid).taskClosedAt, 0, "cleared by the rollover");
+    for (const ctx of [110000, 120000, 130000]) await h.step(ctx, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, asks, "no task-close ask after it"); assert.equal(h.calls.compact.length, 1); h.stop();
+  },
+  async "task close: a close in a session given up on (3 failed compactions) asks and compacts nothing"() {
+    const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(90000, "tool-calls", c.sid);
+    for (let i = 0; i < 3; i += 1) await h.emit("session.compaction.failed", { error: { type: "x" } }, { sid: c.sid });
+    assert.ok(h.has("gave_up")); assert.equal(h.state(c.sid).givenUp, true);
+    h.close(c.sid);
+    for (const ctx of [100000, 110000, 120000, 130000, 140000]) await h.step(ctx, "stop", c.sid);
+    h.notes(c.sid, 0, 400); await h.step(141000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 0); assert.equal(h.calls.compact.length, 0); assert.ok(!h.has("task_close_dropped")); h.stop();
+  },
+  // ---- an error text never throws ----
+  async "a compaction request that rejects with any value (an Error, no prototype, a throwing toString or message, a Symbol, a revoked Proxy, a string, undefined) counts one failure with one compaction_failed row; nothing is unhandled"() {
+    const revoked = Proxy.revocable({}, {}); revoked.revoke();
+    const values = {
+      error: new Error("refused"), bare: Object.create(null), string: "refused",
+      toString: { toString() { throw new Error("x"); } }, message: Object.defineProperty({}, "message", { get() { throw new Error("x"); } }),
+      symbol: Symbol("nope"), proxy: revoked.proxy, nothing: undefined,
+    };
+    const problems = [];      // every value is tried, so one failing value does not hide another
+    for (const [label, v] of Object.entries(values)) {
+      let h = null;
+      try {
+        const unhandled = await unhandledDuring(async () => {
+          h = await harness({}, { compactReject: [v] });
+          await h.step(116000); h.notes(); await h.step(117000);
+          assert.equal(h.calls.compact.length, 1, label + ": one request");
+        });
+        assert.equal(unhandled.length, 0, label + ": no unhandled rejection");
+        const rows = h.logRows().filter((r) => r.event === "compaction_failed");
+        assert.equal(rows.length, 1, label + ": one compaction_failed row"); assert.match(rows[0].reason, /^compact: \S/, label);
+        const st = h.state(); assert.equal(st.failures, 1, label + ": one failure"); assert.equal(st.rollingAt, 0, label + ": nothing pending");
+      } catch (e) {     // the thrown value may be one of the odd ones above: its text is read safely
+        let why = "a check threw"; try { if (e instanceof Error) why = e.message.split("\n")[0]; } catch { /* keep the fixed text */ }
+        problems.push(why.startsWith(label + ":") ? why : label + ": " + why);
+      } finally { if (h) h.stop(); }
+    }
+    assert.deepEqual(problems, [], problems.join(" / "));
   },
 };
 
