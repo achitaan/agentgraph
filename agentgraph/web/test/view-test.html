@@ -11419,7 +11419,7 @@
         assert(getComputedStyle(bkCard(root, 'body.3').querySelector('.ag-bk-tools')).opacity === '1', 'focus in the card does not show its tools');
         // (the tools fade out over .15 s once the focus has left the card: a busy machine reads a half-faded value, so wait up to a second for it)
         for (let i = 0; i < 50 && getComputedStyle(bkCard(root, 'body.0').querySelector('.ag-bk-tools')).opacity !== '0'; i++) await sleep(20);
-        assert(getComputedStyle(bkCard(root, 'body.0').querySelector('.ag-bk-tools')).opacity === '0', 'a card without hover or focus shows its tools at a wide view (opacity ' + getComputedStyle(bkCard(root, 'body.0').querySelector('.ag-bk-tools')).opacity + ', hover none ' + matchMedia('(hover: none)').matches + ', hovered ' + bkCard(root, 'body.0').matches(':hover') + ', focus within ' + bkCard(root, 'body.0').matches(':focus-within') + ', card width ' + bkCard(root, 'body.0').getBoundingClientRect().width + ', focused ' + (document.activeElement?.className || document.activeElement?.tagName) + ')');
+        assert(getComputedStyle(bkCard(root, 'body.0').querySelector('.ag-bk-tools')).opacity === '0', 'a card without hover or focus shows its tools at a wide view');
         // Move down, down again; the focus stays on the button of the moved block, then on the card at the end.
         bkTool(root, 'body.0', 'down').focus(); bkTool(root, 'body.0', 'down').click(); await settle();
         assert(JSON.stringify(bkIds(bkJson(root).body)) === '["both","plan","ladder","last"]', 'move down: ' + bkIds(bkJson(root).body));
