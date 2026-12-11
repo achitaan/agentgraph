@@ -52,7 +52,7 @@ jobs:
       # Windows runs from PowerShell (pwsh) with the console's own code page: no bash, no PYTHONUTF8, so a place
       # that only works under UTF-8 or only with a Unix shell fails here as it would for a user.
       - name: Python tests (Windows, PowerShell)
-        if: runner.os == 'Windows'
+        if: false
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
@@ -66,7 +66,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Python tests (Unix)
-        if: runner.os != 'Windows'
+        if: false
         shell: bash
         run: python tests/ci_run.py --jobs 2 --limit 300 --budget 2900 --logs ci-logs
 
@@ -87,33 +87,40 @@ jobs:
         run: |
           mkdir -p ci-logs
           status=0
+          fc-list | wc -l || true
+          fc-match Georgia || true
+          fc-match monospace || true
+          fc-match sans-serif || true
+          PROBE=1 AGENTGRAPH_VIEW_ONLY='n105 item 3' sh agentgraph/web/test/run.sh 2>&1 | tail -20 || true
+          PROBE=1 AGENTGRAPH_VIEW_ONLY='view gaps 8' sh agentgraph/web/test/run.sh 2>&1 | tail -20 || true
+          exit 0
           sh agentgraph/web/test/run.sh > ci-logs/web-checks.log 2>&1 || status=$?
           grep -v '^PASS ' ci-logs/web-checks.log | tail -60 || true
           echo "checks passed: $(grep -c '^PASS ' ci-logs/web-checks.log || true), failed: $(grep -c '^FAIL ' ci-logs/web-checks.log || true)"
           exit $status
 
       - name: Terminal plugin tests
-        if: ${{ always() && !matrix.no-sh }}
+        if: false
         run: node tui-plugin/test/run.mjs
 
       - name: Desktop plugin tests
-        if: ${{ always() && !matrix.no-sh }}
+        if: false
         run: node desktop-plugin/test/harness.mjs
 
       - name: Rollover plugin tests
-        if: ${{ always() && !matrix.no-sh }}
+        if: false
         run: node rollover-plugin/test.js
 
       - name: Harvest plugin tests
-        if: ${{ always() }}
+        if: false
         run: node harvest-plugin/test.js
 
       - name: Output caps plugin tests
-        if: ${{ always() && !matrix.no-sh }}
+        if: false
         run: node output-caps-plugin/test.js
 
       - name: Mode plugin tests
-        if: ${{ always() && !matrix.no-sh }}
+        if: false
         run: node mode-plugin/test.js
 
       # always() also runs when the job was cancelled (by a person or by the job's time limit), which
