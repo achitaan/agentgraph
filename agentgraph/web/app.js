@@ -6582,7 +6582,8 @@
       bkNotes.set(flow, { kind: 'info', text: 'Working…' }); lcRedraw('', true);
       ask(bkAction, request).then(reply => {
         bkNotes.set(flow, { kind: 'info', text: said(reply) });
-        if (request.op !== 'start') bkDrafts.delete(flow);
+        // Saved (or replaced, or removed): the draft is gone, and so are the steps that led to it, so undo never brings one back.
+        if (request.op !== 'start') { bkDrafts.delete(flow); bkForget(flow); }
         if (request.op === 'start' && reply.run) bkOpen = reply.run;
       }, error => {
         bkNotes.set(flow, { kind: 'error', text: sentence(text(error?.message) || 'The change was refused') + (error?.status === 409 ? ' ' + STALE_SAID : '') });
@@ -6691,11 +6692,21 @@
       bkScope = null;
       bkRedraw(focus);
     }
+    // Undo puts back the draft from before the step. JSON typed after a tree action is a step of its own (bkTyped), so undo
+    // takes back the typing first and the tree action next, never the two at once.
     function bkUndo(last) {
       if (last.before === null) bkDrafts.delete(last.flow); else bkDrafts.set(last.flow, last.before);
       bkFolds.set(last.flow, new Set(last.folds)); bkScope = null;
-      if (selected?.type === 'flow' && selected.key === last.flow) bkRedraw(last.focus);
+      const here = detailScroll.contains(document.activeElement) ? document.activeElement.closest('[data-loop-control]')?.dataset.loopControl || '' : '';
+      if (selected?.type === 'flow' && selected.key === last.flow) bkRedraw(last.typed ? here : last.focus);
     }
+    // The first keystroke in the JSON box after a tree action of this flow opens one typing step (what the box held before it);
+    // more typing joins that step until the next tree action.
+    function bkTyped(flow, before) {
+      const top = flowHistory.at(-1);
+      if (top?.op === 'blocks' && top.flow === flow && !top.typed) remember({ op: 'blocks', flow, typed: true, before, folds: [...(bkFolds.get(flow) || [])], focus: '' });
+    }
+    function bkForget(flow) { for (let i = flowHistory.length - 1; i >= 0; i--) if (flowHistory[i].op === 'blocks' && flowHistory[i].flow === flow) flowHistory.splice(i, 1); }
     // Move up or down among its siblings in the same arm, never into or out of a container. The focus follows the block.
     const bkMove = (ctx, key, step, how) => bkEdit(ctx.flow, ctx.entry, doc => {
       const arm = bkArmOf(key), list = bkAt(doc, arm), i = bkIndexOf(key), j = i + step;
@@ -6902,7 +6913,7 @@
       item.append(host);
       box.value = bkDraftOf(entry); box.rows = 14; box.spellcheck = false; box.dataset.loopField = 'blocks';
       box.setAttribute('aria-label', 'Blocks as JSON');
-      box.addEventListener('input', () => { bkDrafts.set(flow.id, box.value); paint(); });
+      box.addEventListener('input', () => { bkTyped(flow.id, bkDrafts.has(flow.id) ? bkDrafts.get(flow.id) : null); bkDrafts.set(flow.id, box.value); paint(); });
       item.append(box, jsonNote);
       buttons.append(save, count);
       buttons.append(setupButton(entry.blocks ? 'Replace with the drawing' : 'Start from the drawing', { blocksControl: 'init' }, () =>

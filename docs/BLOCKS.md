@@ -69,7 +69,9 @@ Run, and the flow's block runs step by step.
   that counts what is inside.
 - **On each block:** move up, move down (among its siblings in the same arm; never into or out of a container), duplicate
   (directly below, every id in the copy made new as `ID-2`, `ID-3`, ..., and a branch in the copy that named a block in the copy
-  naming that block's copy) and remove. With the focus on a block, Alt+Up and Alt+Down move it. Ctrl/Cmd+Z undoes one action.
+  naming that block's copy) and remove, as 24 CSS px buttons (shown a step smaller where a narrow details sheet zooms out). With
+  the focus on a block, Alt+Up and Alt+Down move it. Ctrl/Cmd+Z undoes one action; JSON typed after a tree action is a step of its
+  own, undone before that action. A successful Save, Remove or Start from the drawing clears these steps.
 - **Adding:** every arm ends with a slot named after it (**+ Add to then**, **+ Add to lane 2**, **+ Add to rung 1**, ...), which
   opens the palette for that arm; the body ends with **+ Add block**; a `parallel` has **+ Add lane** and an `escalate` **+ Add
   rung** (an empty rung two attempts after the last). A slot is as tall as a block while its arm is empty and a slim line once the

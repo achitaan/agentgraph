@@ -11442,7 +11442,7 @@
       });
     });
 
-    await test('blocks editor 4: Alt+Up and Alt+Down move the focused card among its siblings and the focus follows; Ctrl/Cmd+Z undoes one action at a time', async () => {
+    await test('blocks editor 4: Alt+Up and Alt+Down move the focused card among its siblings and the focus follows; Ctrl/Cmd+Z undoes one action at a time, and JSON typed after a tree action is its own step (never undone with it)', async () => {
       await bkUsing(bkNested(), async root => {
         assert(bkCard(root, 'body.1').getAttribute('aria-keyshortcuts') === 'Alt+ArrowUp Alt+ArrowDown' && bkCard(root, 'body.1').tabIndex === 0, 'a card is not a keyboard stop with its shortcuts');
         bkCard(root, 'body.1').focus();
@@ -11476,6 +11476,15 @@
         bkTool(root, 'body.0', 'down').click(); await settle();
         press(bkSect(root).querySelector('[data-loop-field="blocks"]'), 'z', { ctrlKey: true }); await settle();
         assert(bkJson(root).body[0].id === 'both', 'Ctrl+Z in the JSON box undid a tree action');
+        // JSON typed after a tree action is a step of its own: Ctrl+Z on a card first takes back the typing (the move stays),
+        // then the move; the two never go together.
+        const typed = bkJson(root); typed.body[1].task = 'Typed by hand.'; bkType(root, typed); await settle();
+        bkCard(root, 'body.0').focus(); press(document.activeElement, 'z', { ctrlKey: true }); await settle();
+        const once = bkJson(root);
+        assert(JSON.stringify(bkIds(once.body)) === '["both","plan","ladder","last"]', 'Ctrl+Z undid the move together with the typing: ' + bkIds(once.body) + ' / ' + once.body.find(block => block.id === 'plan').task);
+        assert(once.body[1].task === 'Plan the work.' && bkFocusKey() === 'body.0', 'the typing was not its own step: ' + once.body[1].task + ', focus on ' + bkFocusKey());
+        press(document.activeElement, 'z', { ctrlKey: true }); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","both","ladder","last"]', 'the second Ctrl+Z did not undo the move: ' + bkIds(bkJson(root).body));
       });
     });
 
@@ -11557,6 +11566,11 @@
         assert(!bkSave(root).disabled, 'Save waits on a valid body');
         bkSave(root).click();
         assert(await loopUntil(() => fake.saves.length === 1), 'not saved');
+        // Saved: the edits before it are no longer steps to undo (Ctrl+Z changes nothing and leaves no draft).
+        assert(await loopUntil(() => bkSect(root)?.textContent.includes('Saved.')), 'no Saved. line');
+        const saved = bkCanon(bkJson(root));
+        press(bkCard(root, 'body.0'), 'z', { ctrlKey: true }); await settle();
+        assert(bkCanon(bkJson(root)) === saved && bkSect(root).querySelector('[data-blocks-control="discard"]').hidden, 'Ctrl+Z after Save went back to a draft');
       });
       const agent = { kind: 'agent', agent: 'impl-openai', task: 'Work toward the goal: {goal}' }, judge = { kind: 'agent', agent: 'impl-openai', task: 'Judge the work against the goal from the files themselves.', verdict: true, session: 'fresh' };
       const expected = { repeat: { attempts: 3, until: 'body' }, body: [agent,
@@ -11566,7 +11580,7 @@
       assert(bkCanon(fake.saves[0]) === bkCanon(expected), 'saved: ' + JSON.stringify(fake.saves[0]));
     });
 
-    await test('blocks editor 8: at 300, 360 and 440 px three levels fit with no sideways scroll, the tools always show at 24 px and labels never run into them; a slot in an arm with blocks (and + Add lane / rung) is 24 px, the slot of an empty arm as tall as a one-line card, and slots never wrap', async () => {
+    await test('blocks editor 8: at 300, 360 and 440 px three levels fit with no sideways scroll, the tools always show at 24 CSS px (a step smaller under the narrow-sheet zoom) and labels never run into them; a slot in an arm with blocks (and + Add lane / rung) is 24 CSS px, the slot of an empty arm as tall as a one-line card, and slots never wrap', async () => {
       const problems = [];
       for (const width of [300, 360, 440]) {
         await bkUsing(bkNested(), async root => {
@@ -11581,7 +11595,7 @@
             if (getComputedStyle(tools).opacity !== '1') problems.push(width + ': ' + key + ' hides its tools');
             if (head.right > row.left + 1) problems.push(width + ': ' + key + ' text runs into its tools');
             if (box.right > frame.right + .5 || row.right > box.right + .5) problems.push(width + ': ' + key + ' is cut off at the right');
-            // 24 px each (the details sheet itself zooms out a step below 360 px, as everything in it does).
+            // 24 CSS px each (the details sheet zooms out a step below 360 px, so they show at about 22 px there, as all in it does).
             tools.querySelectorAll('button').forEach(button => { const style = getComputedStyle(button); if (Math.round(parseFloat(style.width)) !== 24 || Math.round(parseFloat(style.height)) !== 24) problems.push(width + ': ' + key + ' tool is ' + style.width + 'x' + style.height); });
           });
           // The slots: compact ones 24 px like the tools (in CSS px; the sheet zooms below 360 px), an empty arm's as tall as a card.
