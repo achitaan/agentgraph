@@ -4,7 +4,7 @@
 // of every turn, telling the agents the user opted out of clarifying questions, plan confirmations and permission pauses. In "ask" (the default, and the
 // answer to a missing or damaged file) it adds nothing at all. The file is checked by modification time on every turn (one stat), so a
 // change made in the page applies on the very next turn, with no restart. The entry goes last so the start of the prompt (the cached
-// prefix) is never changed. It is never added twice. Nothing here throws into OpenCode. Off switch: AGENTGRAPH_MODE_PLUGIN=off. See README.md.
+// prefix) is never changed. It is never added twice. When the file gives no usable mode, the "mode" section of agentgraph-plugins.json (one settings file for the four plugins, in the same folder) supplies one, else "ask". Nothing here throws into OpenCode. Off switch: AGENTGRAPH_MODE_PLUGIN=off. See README.md.
 // The same hook also tells the `council` agent which seats exist: the seat NAMES (the keys of the active council preset in
 // oh-my-opencode-slim.json, beside the mode file) become one line at the end of its system prompt, so seats added, removed or renamed in
 // the page need no edit of the council's prompt. Only the key names are kept; prompts, models and every other setting are never exposed.
@@ -52,6 +52,52 @@ const METER_SESSIONS = 200;            // sessions whose step figures are kept i
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
+// ---- shared settings file (this block is the same in all four plugins; a test compares the copies) ----
+// agentgraph-plugins.json in OpenCode's config folder ($OPENCODE_CONFIG_DIR when it is set and absolute, else <home>/.config/opencode) is an optional
+// place for the settings of the four behaviour plugins: {"rollover": {...}, "output_caps": {...}, "mode": {...}, "harvest": {...}}. Each plugin reads its own
+// section once at setup. Per key the order is: environment variable, the plugin's own file, this file's section, the default. It never throws:
+// a file that is missing is no change; one that is too big (over 256 KB), unreadable or not JSON is ignored with one warning, and so is
+// an unknown section or a section that is not an object (a plugin only reports on its own section's shape).
+const SHARED_FILE = "agentgraph-plugins.json";
+const SHARED_LIMIT = 256 * 1024;
+const SHARED_SECTIONS = ["rollover", "output_caps", "mode", "harvest"];
+// an absolute folder by the rule the agentgraph tools use: on Windows a drive letter with a separator or a UNC prefix, elsewhere a leading /
+// a key of the file as it may appear in a warning: short, printable
+const sharedKey = (k) => String(k).slice(0, 40).replace(/[^\x20-\x7e]/g, "?");
+const sharedAbs = (v, win) => typeof v === "string" && (win ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(v) : v.startsWith("/"));
+// where the file is, or null when there is no usable folder (no absolute home)
+function sharedFilePath(env = process.env, home = os.homedir(), win = path.sep === "\\") {
+  const pm = win ? path.win32 : path.posix;
+  const given = env && env.OPENCODE_CONFIG_DIR;
+  if (sharedAbs(given, win)) return pm.join(given, SHARED_FILE);
+  return sharedAbs(home, win) ? pm.join(home, ".config", "opencode", SHARED_FILE) : null;
+}
+// {values: the section as written (undefined when there is none), warnings: lines to report}
+function readSharedSettings(section, opts = {}) {
+  const out = { values: undefined, warnings: [] };
+  try {
+    const file = sharedFilePath(opts.env, opts.home, opts.win);
+    if (!file) return out;
+    let st;
+    try { st = fs.statSync(file); } catch (e) { if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) return out; throw e; }
+    if (!st.isFile()) { out.warnings.push(`${SHARED_FILE}: not a file; ignored`); return out; }
+    if (st.size > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    const buf = fs.readFileSync(file);
+    if (buf.length > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    let doc;
+    try { doc = JSON.parse(buf.toString("utf8").replace(/^\uFEFF/, "")); } catch { out.warnings.push(`${SHARED_FILE}: does not parse as JSON; ignored`); return out; }
+    if (!isObj(doc)) { out.warnings.push(`${SHARED_FILE}: not an object; ignored`); return out; }
+    for (const key of Object.keys(doc)) {
+      if (!SHARED_SECTIONS.includes(key)) out.warnings.push(`${SHARED_FILE}: unknown section "${sharedKey(key)}"; ignored`);
+    }
+    if (Object.prototype.hasOwnProperty.call(doc, section)) {
+      if (isObj(doc[section])) out.values = doc[section]; else out.warnings.push(`${SHARED_FILE} ${section}: not an object; ignored`);
+    }
+  } catch { out.values = undefined; out.warnings.push(`${SHARED_FILE}: cannot be read; ignored`); }
+  return out;
+}
+// ---- end of the shared settings file block ----
+
 // where the mode file is: options.file, else $AGENTGRAPH_MODE_FILE, else <home>/.config/opencode/agentgraph-mode.json (as agentgraph/mode.py)
 function modeFile(options) {
   if (isObj(options) && typeof options.file === "string" && options.file) return options.file;
@@ -60,23 +106,36 @@ function modeFile(options) {
   return path.join(os.homedir(), ".config", "opencode", FILE_NAME);
 }
 
-// the mode a file's text names: "auto" only for exactly that value, anything else is "ask"
+// the mode a file's text names: "auto" or "ask" when the file says exactly that, else null (the file says nothing usable, so the shared
+// settings file's value, and then "ask", decides)
 function parseMode(text) {
   try {
     const doc = JSON.parse(text);
-    return isObj(doc) && doc.mode === "auto" ? "auto" : "ask";
-  } catch { return "ask"; }
+    return isObj(doc) && (doc.mode === "auto" || doc.mode === "ask") ? doc.mode : null;
+  } catch { return null; }
+}
+
+// the mode section of the shared settings file: the keys the mode file has (mode, and the version and updated stamps the page writes);
+// returns {mode} ("auto" or "ask", undefined when not set) and adds a line to `warnings` for every key or value that is not understood
+function sharedMode(values, warnings) {
+  const out = {};
+  for (const [k, v] of Object.entries(values)) {
+    if (k === "mode") {
+      if (v === "auto" || v === "ask") out.mode = v; else warnings.push(`${SHARED_FILE} mode.mode: must be "ask" or "auto"; ignored`);
+    } else if (k !== "version" && k !== "updated") warnings.push(`${SHARED_FILE} mode.${sharedKey(k)}: unknown setting; ignored`);
+  }
+  return out;
 }
 
 // a reader that keeps the last answer until the file's modification time (or size) changes; never throws
 function makeReader(file) {
-  let cache = { stamp: null, mode: "ask" };
+  let cache = { stamp: null, mode: null };
   return () => {
     try {
       let stamp = "missing";
       try { const st = fs.statSync(file); stamp = st.isFile() ? st.mtimeMs + ":" + st.size : "other"; } catch (e) { if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) throw e; }
       if (stamp !== cache.stamp) {
-        let mode = "ask";
+        let mode = null;
         if (stamp !== "missing" && stamp !== "other") {
           const fd = fs.openSync(file, "r");
           try {
@@ -392,10 +451,19 @@ module.exports = {
   seatsText,
   groupText,
   meterText,
+  sharedFilePath,
+  readSharedSettings,
   async setup(ctx) {
     const options = isObj(ctx) ? ctx.options : undefined;
     const file = modeFile(options);
     const read = makeReader(file);
+    // the shared settings file (agentgraph-plugins.json, section "mode"), read once: used when the mode file has no usable mode of its own
+    const sharedRead = readSharedSettings("mode");
+    const warnings = sharedRead.warnings.slice();
+    const shared = sharedRead.values ? sharedMode(sharedRead.values, warnings) : {};
+    for (const line of warnings) {
+      try { if (isObj(options) && typeof options.warn === "function") options.warn(line); else console.warn("agentgraph-mode: " + line); } catch { /* a warning is best effort */ }
+    }
     const readSeats = makeSeatReader(path.join(path.dirname(file), CONFIG_NAME));
     const readTeams = makeTeamReader(() => structureDir(options, path.dirname(file)));
     const off = () => String(process.env.AGENTGRAPH_MODE_PLUGIN || "").toLowerCase() === "off";
@@ -435,7 +503,7 @@ module.exports = {
       try {
         applySeats(event, readSeats);
         applyGroups(event, readTeams);
-        applyMode(event, read());
+        applyMode(event, read() || shared.mode || "ask");
       } catch { /* never into OpenCode */ }
       try { applyMeter(event, meterLine(event)); } catch { /* the meter is optional: a failure leaves the prompt as it was */ }
     };
@@ -450,6 +518,7 @@ module.exports = {
     try { registration = await ctx.session.hook("context", handler); } catch { /* no hook: the agents run as they always did */ }
     const dispose = () => { try { stop.abort(); } catch { /* nothing */ } try { if (registration && typeof registration.dispose === "function") registration.dispose(); } catch { /* nothing */ } registration = null; };
     dispose.handler = handler;   // so a test can call it directly
+    dispose.warnings = warnings;
     return dispose;
   },
 };

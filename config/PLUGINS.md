@@ -149,13 +149,37 @@ plugin find Python, or give the absolute path to your `python.exe`. The Desktop 
 "compaction": { "background": false }
 ```
 
+## One settings file for all four
+
+The four behaviour plugins (harvest, mode, output caps, rollover) can read their settings from one optional file, so
+every setting is in one place: `agentgraph-plugins.json` in the config folder (`$OPENCODE_CONFIG_DIR` when that is set
+and absolute, else `~/.config/opencode`; on Windows `%USERPROFILE%\.config\opencode`). The file is optional: without it
+every plugin behaves exactly as before, and the installer does not create it. Each section takes the keys the plugin's
+own file takes (for harvest, the one key `enabled`, with the meaning of `AGENTGRAPH_HARVEST`; for mode, `mode`):
+
+```json
+{
+  "rollover": { "ask_at": 90000 },
+  "output_caps": { "other_chars": 15000 },
+  "mode": { "mode": "ask" },
+  "harvest": { "enabled": true }
+}
+```
+
+For each key the order is: the environment variable (where there is one), then the plugin's own file, then this file's
+section, then the default. A plugin's own file that lacks a key lets the shared value through. A bad key, an unknown
+section or key, a section that is not an object, a file that is not valid JSON or is larger than 256 KB each give one
+warning (in the plugin's own log, or on the console for harvest and mode) and are ignored; nothing is thrown into
+OpenCode. The file is read once when a plugin starts, so restart OpenCode after changing it. Note that the shipped
+`output-caps.json` and `rollover.json` already list every key, so a key in the shared file takes effect only once it is removed from the plugin's own file (or the whole own file is deleted).
+
 ## Settings and switches
 
 | Plugin | Settings file | Environment variables |
 |---|---|---|
 | `desktop-plugin` | the entry's `options`: `python`, `home`, `intervalMs`, `demo` | none of its own; it runs `agentgraph` with OpenCode's environment, so `agentgraph`'s variables (such as `AGENTGRAPH_PERSONAL`) apply |
 | `tui-plugin` | the entry's `options`: `python`, `home`, `mode`, `intervalMs`, `reducedMotion`, `picture`, `demo` | `AGENTGRAPH_TUI_HOME`, `AGENTGRAPH_TUI_DEMO`, `AGENTGRAPH_TUI_NOSEND`, `AGENTGRAPH_TUI_DEBUG` |
-| `harvest-plugin` | none (defaults in the code) | `AGENTGRAPH_HARVEST=off` turns it off; `AGENTGRAPH_BIN` (absolute) names the `agentgraph` launcher |
+| `harvest-plugin` | none (defaults in the code); the optional shared file's `harvest` section | `AGENTGRAPH_HARVEST=off` turns it off; `AGENTGRAPH_BIN` (absolute) names the `agentgraph` launcher |
 | `mode-plugin` | `agentgraph-mode.json` in the config folder (written by the view and the Desktop app) | `AGENTGRAPH_MODE_PLUGIN=off`, `AGENTGRAPH_MODE_FILE`, `AGENTGRAPH_MODE_METER=on\|off`, `AGENTGRAPH_PERSONAL` |
 | `output-caps-plugin` | `plugins/agentgraph-output-caps/output-caps.json` (the caps) | `AGENTGRAPH_OUTPUT_CAPS=off`, `AGENTGRAPH_OUTPUT_CAPS_HOME` (the log folder; default `<XDG_DATA_HOME or ~/.local/share>/agentgraph/output-caps/`) |
 | `rollover-plugin` | `plugins/agentgraph-rollover/rollover.json` | `AGENTGRAPH_ROLLOVER=off`, `AGENTGRAPH_ROLLOVER_HOME`, `AGENTGRAPH_ROLLOVER_DEBUG`, `AGENTGRAPH_BIN`, `AGENTGRAPH_PYTHON` (Windows), `XDG_DATA_HOME` |

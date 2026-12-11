@@ -26,6 +26,9 @@ not make it shorter, it is left as it is. When `content` is empty and `output` i
 happens, the result is left exactly as it was and an `error` line goes to the log with only the error's class name (for example `TypeError`) or a fixed code, never any part of its message. It never throws into OpenCode.
 
 **Files**
+
+Every setting of the four behaviour plugins can also go in one optional file, `agentgraph-plugins.json`; see [One settings file for all four](../config/PLUGINS.md#one-settings-file-for-all-four) (the variable wins, then this plugin's own file, then the shared file).
+
 - `index.js`: the plugin (`module.exports = {id, setup(ctx)}`); plain Node, no packages.
 - `output-caps.json`: settings. A missing file means the defaults; a bad value means the default for that key plus one `settings_invalid` log line.
   `enabled` (true), `read_chars` (40000), `other_chars` (20000), `head_share` (0.7: the share kept from the start), `exempt_tools` (the list above),

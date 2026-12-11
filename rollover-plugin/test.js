@@ -17,6 +17,10 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "rollover-test-"));
   Object.assign(process.env, { HOME: scratchHome, USERPROFILE: scratchHome, LOCALAPPDATA: path.join(scratchHome, "AppData", "Local"), APPDATA: path.join(scratchHome, "AppData", "Roaming") });
 }
 let n = 0;
+// the shared settings file lives in OPENCODE_CONFIG_DIR: here a scratch folder with no file, unless a case puts one in its own
+const SCRATCH_CONFIG = path.join(root, "no-config");
+const SHARED_NAME = "agentgraph-plugins.json";
+process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stepData = (context, finish = "tool-calls") => ({ finish, tokens: { input: 5, output: 10, cache: { read: context - 15, write: 10 } } });
 // one global event delivered to several plugin instances at once (OpenCode gives every loaded instance every session's events), then all are waited for
@@ -107,10 +111,14 @@ run(BUILD or "echo SUMMARY")
 // `location`: ctx.location of this instance (null: none, as before OpenCode gave one; "main": the main session's folder; a path; or {directory, workspaceID}).
 // `delays`: ms the fake synthetic / compact calls take before they return.
 // `compactReject`: [v] makes the fake compact call reject with v (any value, also undefined).
-async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null, location = null, delays = {}, compactReject = null } = {}) {
+// `shared`: the text (or object) of the shared settings file (agentgraph-plugins.json) for this copy, read at setup (undefined: none);
+// `configEnv`: the value of OPENCODE_CONFIG_DIR during setup instead of the case's own empty folder.
+async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null, location = null, delays = {}, compactReject = null, shared = undefined, configEnv = undefined } = {}) {
   const dir = from ? from.dir : path.join(root, `case${n++}`);
   const home = path.join(dir, "home");
   process.env.AGENTGRAPH_ROLLOVER_HOME = home;
+  process.env.OPENCODE_CONFIG_DIR = configEnv !== undefined ? configEnv : path.join(dir, "config");
+  if (shared !== undefined) { fs.mkdirSync(process.env.OPENCODE_CONFIG_DIR, { recursive: true }); fs.writeFileSync(path.join(process.env.OPENCODE_CONFIG_DIR, SHARED_NAME), typeof shared === "string" ? shared : JSON.stringify(shared)); }
   fs.mkdirSync(path.join(dir, "plugin"), { recursive: true });
   fs.copyFileSync(path.join(__dirname, "index.js"), path.join(dir, "plugin", "index.js"));
   const argsFile = path.join(dir, "build-args.txt");
@@ -157,7 +165,8 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
     },
   };
   const fresh = require(path.join(dir, "plugin", "index.js"));
-  const dispose = await fresh.setup(fakeCtx);
+  let dispose;
+  try { dispose = await fresh.setup(fakeCtx); } finally { process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG; }
   await dispose.idle();   // `agentgraph handoff leads` is read once at start; events wait for it
   const h = { dir, home, main, sid: main.sid, work: main.work, calls, hooks, dispose, fail: (k) => failures.add(k), add, argsFile, settingsFile };
   // `wait` is a fixed time in ms (only where a test needs one session to be still busy); by default the plugin is waited for until it is idle
@@ -2015,6 +2024,99 @@ const cases = {
       } finally { if (h) h.stop(); }
     }
     assert.deepEqual(problems, [], problems.join(" / "));
+  },
+  // ---- the shared settings file (agentgraph-plugins.json, section "rollover") ----
+  async "shared file: the four plugins carry the same shared-settings block"() {
+    const blocks = ["harvest", "mode", "output-caps", "rollover"].map((q) => {
+      const text = fs.readFileSync(path.join(__dirname, "..", q + "-plugin", "index.js"), "utf8");
+      const a = text.indexOf("// ---- shared settings file (this block"), mark = "// ---- end of the shared settings file block ----";
+      assert.ok(a >= 0 && text.indexOf(mark) > a, q + ": block markers");
+      return text.slice(a, text.indexOf(mark) + mark.length);
+    });
+    for (const b of blocks.slice(1)) assert.equal(b, blocks[0]);
+  },
+  async "shared file: where it is looked for (table)"() {
+    const { sharedFilePath } = require("./index.js");
+    const F = "agentgraph-plugins.json";
+    const rows = [   // [env, home, windows, expected]
+      [{}, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "/etc/oc" }, "/home/someone", false, "/etc/oc/" + F],
+      [{ OPENCODE_CONFIG_DIR: "rel/dir" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "C:\\cfg" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{}, "", false, null], [{}, "relative", false, null],
+      [{}, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "D:\\cfg" }, "C:\\Users\\someone", true, "D:\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\\\srv\\share\\cfg" }, "C:\\Users\\someone", true, "\\\\srv\\share\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{}, "\\Users\\someone", true, null],
+    ];
+    for (const [env, home, win, want] of rows) assert.equal(sharedFilePath(env, home, win), want, JSON.stringify([env, home, win]));
+  },
+  async "shared file: none means today's behaviour and no log line"() {
+    const h = await harness({}); await h.step(31000); assert.equal(h.calls.synthetic.length, 0, "ask_at is the default 115,000");
+    await h.step(116000); assert.equal(h.calls.synthetic.length, 1); assert.equal(h.logRows().filter((r) => r.event === "settings_invalid").length, 0); h.stop();
+  },
+  async "shared file: a shared key applies when the own file lacks it (or has no file at all)"() {
+    const h = await harness({}, { shared: { rollover: { ask_at: 30000, hard_at: 600000 } } });
+    await h.step(31000); assert.equal(h.calls.synthetic.length, 1, "ask_at 30,000 from the shared file"); assert.equal(h.logRows().filter((r) => r.event === "settings_invalid").length, 0); h.stop();
+    const own = await harness({ hard_at: 500000 }, { shared: { rollover: { ask_at: 30000 } } });
+    await own.step(31000); assert.equal(own.calls.synthetic.length, 1, "the own file gives hard_at, the shared file ask_at"); own.stop();
+    const off = await harness({}, { shared: { rollover: { enabled: false } } });
+    await off.step(116000); assert.equal(off.calls.synthetic.length, 0, "enabled: false from the shared file"); off.stop();
+    const fam = await harness({}, { shared: { rollover: { families: { opus: { ask_at: 50000, hard_at: 70000 } } } } });
+    await fam.emit("session.step.started", { agent: "impl-openai", model: { id: "claude-opus-5" } });
+    await fam.step(55000); assert.equal(fam.calls.synthetic.length, 1, "a family override from the shared file"); fam.stop();
+    const famOwn = await harness({ families: { opus: { ask_at: 60000, hard_at: 70000 } } }, { shared: { rollover: { families: { opus: { ask_at: 50000, hard_at: 65000 } } } } });
+    await famOwn.emit("session.step.started", { agent: "impl-openai", model: { id: "claude-opus-5" } });
+    await famOwn.step(55000); assert.equal(famOwn.calls.synthetic.length, 0, "the own family override wins"); await famOwn.step(61000); assert.equal(famOwn.calls.synthetic.length, 1); famOwn.stop();
+    // a lane file is read again when it changes, and the shared values stay under it
+    const live = await harness({}, { shared: { rollover: { ask_at: 30000 } } });
+    fs.writeFileSync(live.settingsFile, JSON.stringify({ agentgraph_bin: JSON.parse(fs.readFileSync(live.settingsFile, "utf8")).agentgraph_bin, ask_at: 90000 }));
+    const t = new Date(Date.now() + 5000); fs.utimesSync(live.settingsFile, t, t);
+    await live.step(31000); assert.equal(live.calls.synthetic.length, 0, "the own file's ask_at 90,000 wins once it is there");
+    fs.writeFileSync(live.settingsFile, JSON.stringify({ agentgraph_bin: "/nowhere" })); const t2 = new Date(Date.now() + 10000); fs.utimesSync(live.settingsFile, t2, t2);
+    await live.step(32000); assert.equal(live.calls.synthetic.length, 1, "and the shared ask_at shows again when it is gone"); live.stop();
+  },
+  async "shared file: the own file's key wins over the shared one"() {
+    const h = await harness({ ask_at: 50000, hard_at: 600000 }, { shared: { rollover: { ask_at: 30000, hard_at: 400000 } } });
+    await h.step(31000); assert.equal(h.calls.synthetic.length, 0, "not at the shared 30,000");
+    await h.step(51000); assert.equal(h.calls.synthetic.length, 1, "at the own 50,000"); h.stop();
+    const bad = await harness({ ask_at: "soon" }, { shared: { rollover: { ask_at: 30000 } } });
+    await bad.step(31000); assert.equal(bad.calls.synthetic.length, 1, "an own value that is not valid does not hide the shared one"); assert.ok(bad.has("settings_invalid", /ask_at/)); bad.stop();
+  },
+  async "shared file: a variable wins over both files"() {
+    const h = await harness({ state_dir: path.join(root, "own-state") }, { shared: { rollover: { ask_at: 30000, state_dir: path.join(root, "shared-state") } } });
+    await h.step(31000); assert.equal(h.calls.synthetic.length, 1);
+    assert.ok(h.state(), "AGENTGRAPH_ROLLOVER_HOME holds the state"); assert.ok(!fs.existsSync(path.join(root, "own-state")) && !fs.existsSync(path.join(root, "shared-state")));
+    process.env.AGENTGRAPH_ROLLOVER = "off";
+    try { await h.step(32000); await h.step(60000); assert.equal(h.calls.synthetic.length, 1, "AGENTGRAPH_ROLLOVER=off wins over the shared settings"); } finally { delete process.env.AGENTGRAPH_ROLLOVER; }
+    h.stop();
+  },
+  async "shared file: bad JSON, a non-object file, a non-object section, an unknown section and an unknown key each give one warning and change nothing else"() {
+    const big = JSON.stringify({ rollover: { ask_at: 30000 }, pad: "x".repeat(300 * 1024) });
+    const table = [["bad JSON", "{ nope", /does not parse/, 0], ["a list", "[1]", /not an object/, 0], ["oversize", big, /larger than 256 KB/, 0],
+      ["a section that is not an object", { rollover: [1] }, /rollover: not an object/, 0], ["an unknown section", { rollover: { ask_at: 30000 }, extras: {} }, /unknown section "extras"/, 1],
+      ["an unknown key", { rollover: { ask_at: 30000, nope: 1 } }, /rollover\.nope: unknown setting/, 1], ["a bad value", { rollover: { ask_at: "soon", max_asks: 2 } }, /rollover\.ask_at: must be a number/, 0],
+      ["an unknown family", { rollover: { ask_at: 30000, families: { gpt: {} } } }, /rollover\.families\.gpt: unknown family/, 1]];
+    for (const [label, shared, re, asks] of table) {
+      const h = await harness({}, { shared });
+      await h.step(31000);
+      const rows = h.logRows().filter((r) => r.event === "settings_invalid");
+      assert.equal(rows.length, 1, label + ": " + JSON.stringify(rows)); assert.match(rows[0].reason, re, label);
+      assert.equal(h.calls.synthetic.length, asks, label); h.stop();
+    }
+  },
+  async "shared file: a relative OPENCODE_CONFIG_DIR is ignored, the file under the home folder is used"() {
+    const homeCfg = path.join(os.homedir(), ".config", "opencode");
+    fs.mkdirSync(homeCfg, { recursive: true });
+    const file = path.join(homeCfg, SHARED_NAME);
+    fs.writeFileSync(file, JSON.stringify({ rollover: { ask_at: 30000 } }));
+    try {
+      const h = await harness({}); await h.step(31000); assert.equal(h.calls.synthetic.length, 0, "an absolute folder with no file: nothing"); h.stop();
+      const g = await harness({}, { configEnv: "relative-config-folder" }); await g.step(31000); assert.equal(g.calls.synthetic.length, 1, "a relative folder is not used: the home folder's file is"); g.stop();
+    } finally { fs.rmSync(file, { force: true }); }
   },
 };
 

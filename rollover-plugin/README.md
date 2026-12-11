@@ -5,6 +5,7 @@ and no model call. Full description, settings and measurements: `docs/ROLLOVER.m
 
 - `index.js`: the plugin (`module.exports = {id, setup(ctx)}`); plain Node, no packages.
 - `rollover.json`: settings (every key with its default; a missing file means the same; a bad value means the default plus one log line).
+- Every setting of the four behaviour plugins can also go in one optional file, `agentgraph-plugins.json`; see [One settings file for all four](../config/PLUGINS.md#one-settings-file-for-all-four) (the variable wins, then this plugin's own file, then the shared file).
 - `test.js`: no-network test with fake events: `node rollover-plugin/test.js`.
 
 **Install:** copy this folder to `<opencode config>/plugins/agentgraph-rollover/`, add the one needed setting
