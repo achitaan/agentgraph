@@ -413,6 +413,23 @@ def _load_roster(config_dir: Path, *, config_path: Path | None = None,
 
 # --- graphs ---------------------------------------------------------------
 
+READ_TRIES = 10  # looks at a file that cannot be opened for a moment: on Windows a file being replaced is briefly refused (PermissionError)
+READ_PAUSE = 0.05  # seconds between them: about half a second in all
+
+
+def retry_refused(call):
+    """`call()`, tried again a few times over a short, bounded time when it raises PermissionError (and only that), then
+    raised as it is. The controller and the editors replace a graph while others read it, and Windows refuses an open in that
+    instant; elsewhere it never happens. `call` must be the whole read, with every check in it, so that each try makes them all."""
+    for attempt in range(READ_TRIES):
+        try:
+            return call()
+        except PermissionError:
+            if attempt == READ_TRIES - 1:
+                raise
+            time.sleep(READ_PAUSE)
+    raise AssertionError("unreachable")
+
 
 def read_graph_text(path: Path) -> str:
     """Read one bounded regular graph file without following its symlink (from the current cache, `use_cache`, while
@@ -447,7 +464,12 @@ def _read_graph_text(path: Path) -> str:
 
 def _graph_text_at(root, name) -> tuple[str, os.stat_result]:
     """(the text of a bounded regular file in the open folder `root`, the `fstat` of the handle it came from); a link,
-    a file that is not regular and one over the limit raise OSError."""
+    a file that is not regular and one over the limit raise OSError. A PermissionError is tried again (`retry_refused`)
+    with the whole of it, so every check is made on every try."""
+    return retry_refused(lambda: _graph_text_once(root, name))
+
+
+def _graph_text_once(root, name) -> tuple[str, os.stat_result]:
     fd = osfs.open(name, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK | osfs.O_BINARY, dir_fd=root)
     try:
         info = osfs.fstat(fd)

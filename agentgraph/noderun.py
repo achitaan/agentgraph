@@ -114,26 +114,9 @@ def _locate(task: str, directory) -> tuple[Path, Path]:
     return path, project
 
 
-READ_TRIES = 10  # looks at a graph that cannot be opened for a moment: on Windows a file that is being replaced is briefly refused (PermissionError)
-READ_PAUSE = 0.05  # seconds between them: about half a second in all
-
-
-def _read_bytes(path: Path) -> bytes:
-    """The file's bytes. A PermissionError (and only that) is tried again a few times over a short, bounded time before it is raised: the
-    controller replaces the graph while others read it, and Windows refuses an open in that instant. Elsewhere it never happens."""
-    for attempt in range(READ_TRIES):
-        try:
-            return path.read_bytes()
-        except PermissionError:
-            if attempt == READ_TRIES - 1:
-                raise
-            time.sleep(READ_PAUSE)
-    raise AssertionError("unreachable")
-
-
 def _read(path: Path) -> dict:
     try:
-        return outputs._parse(_read_bytes(path), path.name)
+        return outputs._parse(sources.retry_refused(path.read_bytes), path.name)
     except (OSError, outputs.OutputError) as exc:
         raise NodeRefused(f"cannot read {path.name}: {exc}") from None
 
