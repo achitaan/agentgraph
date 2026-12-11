@@ -1151,7 +1151,9 @@ class ReadsThroughTheCache(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.skills = self.root / "skills"
         self.structure = self.root / "structure"
-        shutil.copytree(Path(__file__).resolve().parent.parent / "structure", self.structure)
+        source = Path(__file__).resolve().parent.parent / "structure"
+        # Not the source's `flows/`: it is git-ignored and, in a checkout, holds the user's own saved flows, which the test must not read.
+        shutil.copytree(source, self.structure, ignore=lambda folder, names: ["flows"] if Path(folder) == source else [])
         (self.structure / "flows").mkdir(exist_ok=True)
         for name in ("alpha", "beta", "gamma"):
             self.skill(name, f"Does {name} work.")
