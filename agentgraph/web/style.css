@@ -1558,6 +1558,25 @@
 .agentgraph .ag-hub-context[data-level="ask"] .ag-ctx-fill { stroke: var(--ag-work); opacity: .85; }
 .agentgraph .ag-hub-context[data-level="hard"] .ag-ctx-fill { stroke: var(--ag-danger); opacity: .95; stroke-width: 2; }
 @media (prefers-reduced-motion: reduce) { .agentgraph .ag-ctx-fill { transition: none; } }
+/* n_cost: the rollover tick on the orchestrator's context arc, and a thin band over the arc that carries its hover text. */
+.agentgraph .ag-hub-context .ag-ctx-tick { display: none; stroke: var(--ag-ink); stroke-width: 1.4; stroke-linecap: round; opacity: .55; pointer-events: none; }
+.agentgraph .ag-hub-context .ag-ctx-tick[data-shown="true"] { display: initial; }
+.agentgraph .ag-hub-context circle.ag-ctx-hit { display: none; fill: none; stroke: transparent; stroke-width: 7; pointer-events: stroke; cursor: default; }
+.agentgraph .ag-hub-context circle.ag-ctx-hit[data-shown="true"] { display: initial; }
+/* n_cost: the main chat's prompt cache, one quiet line under the orchestrator's name (amber in its last minute). */
+.agentgraph .ag-hub-cache { fill: var(--ag-muted); font-size: 10px; font-weight: 400; font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--ag-bg); stroke-width: 6px; stroke-linejoin: round; pointer-events: none; }
+.agentgraph .ag-hub-cache[data-state="amber"] { fill: var(--ag-work); }
+.agentgraph .ag-hub-cache:not([data-state]), .agentgraph .ag-hub-cache[data-state=""] { display: none; }
+/* n_cost: the main chat against the workers (a two-part bar), and the cost check's one line, in the Spend limit section. */
+.agentgraph .ag-spend-split { display: flex; height: 3px; margin: 4px 0 3px; border-radius: 2px; background: var(--ag-divider); overflow: hidden; }
+.agentgraph .ag-spend-split i { display: block; height: 100%; min-width: 0; }
+.agentgraph .ag-spend-split i:first-child { background: var(--ag-ink); opacity: .7; }
+.agentgraph .ag-spend-split i:last-child { background: var(--ag-work); opacity: .8; }
+.agentgraph .ag-detail-section .ag-cost-check { margin: 2px 0 0; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; cursor: default; }
+.agentgraph .ag-cost-check[data-verdict="worse"] .ag-cost-verdict { color: var(--ag-work); }
+/* n_cost: no OpenCode data store found: said once, quietly, low in the canvas. */
+.agentgraph .ag-nostore { position: absolute; left: 10px; bottom: 10px; z-index: 2; max-width: calc(50% - 22px); margin: 0; color: var(--ag-muted); font-size: 11px; line-height: 1.4; pointer-events: none; }
+.agentgraph .ag-nostore[hidden] { display: none; }
 .agentgraph .ag-tele-agents .ag-spend-row { grid-template-columns: minmax(108px, 44%) minmax(0, 1fr) auto; }
 .agentgraph .ag-tools { right: 12px; }
 @container (max-width: 299px) { .agentgraph .ag-tools { right: 8px; } }
