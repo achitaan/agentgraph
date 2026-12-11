@@ -6533,7 +6533,7 @@
     // ---- end v4 ----
     // ---- blocks: a loop body built from control blocks (agentgraph.blocks; GET/POST /api/blocks, GET /api/blocks/run) ----
     // Under a flow's Loop section: the flow's blocks as a tree edited in place (a container's arms nested under it; on each card
-    // move up, move down, duplicate and remove; "+ Add inside" at the end of every arm opens the palette for that arm; undo with
+    // move up, move down, duplicate and remove; "+ Add to <arm>" at the end of every arm opens the palette for that arm; undo with
     // Ctrl/Cmd+Z), the problems the page can see before Save, the body as JSON (the escape hatch, in step with the tree), Save /
     // Remove / Start from the drawing, Run with a goal, and the flow's runs. Everything shown is what the back end last said; a refusal is its own words beside the form.
     const bkFetch = async request => {
@@ -6761,7 +6761,7 @@
         : '';
     }
     // One block as a card: a coloured strip with what it does and, at its right edge, move up, move down, duplicate and remove. A
-    // container's arms sit under it, tabbed in with a guide line per level, each with its label and its "+ Add inside" slot; a
+    // container's arms sit under it, tabbed in with a guide line per level, each with its label and its "+ Add to <arm>" slot; a
     // container folds to one line that counts what is inside.
     function bkNode(ctx, block, key, index, siblings) {
       const kind = bkKind(block), node = el('div', 'ag-bk-node'), card = el('div', 'ag-bk-block ag-bk-' + kind.replace(/[^a-z_]/g, ''));
@@ -6806,30 +6806,31 @@
       });
       node.append(card);
       if (arms.length && !folded) {
-        const box = el('div', 'ag-bk-arms');
-        arms.forEach(arm => box.append(bkArm(ctx, bkAt(block, arm.at), key + '.' + arm.at, arm)));
+        const box = el('div', 'ag-bk-arms'), owner = bkWord(block) + (block.id ? ' #' + text(block.id) : '');
+        arms.forEach(arm => box.append(bkArm(ctx, bkAt(block, arm.at), key + '.' + arm.at, { ...arm, owner })));
         if (block.kind === 'parallel' || block.kind === 'escalate') {
           const lanes = block.kind === 'parallel', full = arms.length >= BK_MOST || (!lanes && (Number(block.ladder.at(-1)?.after) || 0) >= 50);
-          const grow = setupButton(lanes ? '+ Add lane' : '+ Add rung', { loopControl: 'bk:grow:' + key, bkGrow: lanes ? 'lane' : 'rung' }, () => bkGrow(ctx, key), 'ag-bk-slot ag-bk-grow');
-          grow.disabled = !ctx.live || full; if (full) grow.title = lanes ? 'At most ' + BK_MOST + ' lanes' : 'At most ' + BK_MOST + ' rungs, the last after at most 50 attempts';
+          const grow = setupButton(lanes ? '+ Add lane' : '+ Add rung', { loopControl: 'bk:grow:' + key, bkGrow: lanes ? 'lane' : 'rung' }, () => bkGrow(ctx, key), 'ag-bk-slot ag-bk-slot-compact ag-bk-grow');
+          grow.setAttribute('aria-label', (lanes ? 'Add lane to ' : 'Add rung to ') + owner); grow.disabled = !ctx.live || full; if (full) grow.title = lanes ? 'At most ' + BK_MOST + ' lanes' : 'At most ' + BK_MOST + ' rungs, the last after at most 50 attempts';
           box.append(grow);
         }
         node.append(box);
       }
       return node;
     }
-    // An arm: its label (plain text), its blocks, and the dashed slot that opens the palette for it.
+    // An arm: its label (plain text), its blocks, and the dashed slot that opens the palette for it, named after the arm: as tall
+    // as a card while the arm is empty (it is all the arm holds), compact (24 px, quieter) once the arm has a block.
     function bkArm(ctx, list, armKey, arm) {
       const box = el('div', 'ag-bk-arm'); box.dataset.bkArm = armKey;
       if (arm) box.append(el('p', 'ag-bk-label', arm.label));
       const blocks = Array.isArray(list) ? list : [];
       blocks.forEach((block, i) => box.append(bkNode(ctx, block, armKey + '.' + i, i, blocks.length)));
-      box.append(...bkSlot(ctx, armKey, arm ? 'Add inside' : 'Add block', arm ? 'Add inside ' + arm.word : 'Add a block at the end of the body'));
+      box.append(...bkSlot(ctx, armKey, arm ? 'Add to ' + arm.word : 'Add block', arm ? 'Add to ' + arm.word + ' of ' + arm.owner : 'Add a block at the end of the body', blocks.length > 0));
       return box;
     }
-    function bkSlot(ctx, armKey, label, name) {
+    function bkSlot(ctx, armKey, label, name, compact) {
       const open = bkScope?.flow === ctx.flow.id && bkScope.arm === armKey;
-      const slot = setupButton('+ ' + label, { loopControl: 'bk:slot:' + armKey, bkSlot: armKey }, () => { bkScope = open ? null : { flow: ctx.flow.id, arm: armKey }; bkRedraw(open ? 'bk:slot:' + armKey : 'bk:add:agent'); }, 'ag-bk-slot');
+      const slot = setupButton('+ ' + label, { loopControl: 'bk:slot:' + armKey, bkSlot: armKey }, () => { bkScope = open ? null : { flow: ctx.flow.id, arm: armKey }; bkRedraw(open ? 'bk:slot:' + armKey : 'bk:add:agent'); }, compact ? 'ag-bk-slot ag-bk-slot-compact' : 'ag-bk-slot');
       slot.setAttribute('aria-expanded', String(open)); slot.setAttribute('aria-label', name); slot.disabled = !ctx.live;
       if (!open || !ctx.live) return [slot];
       const palette = el('div', 'ag-bk-palette'); palette.setAttribute('role', 'group'); palette.setAttribute('aria-label', 'Blocks to add');

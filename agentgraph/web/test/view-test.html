@@ -11262,7 +11262,7 @@
     });
 
 
-    // ==== blocks editor (n_blocks): the tree edited in place: nested arms, move / duplicate / remove on each card, "+ Add inside"
+    // ==== blocks editor (n_blocks): the tree edited in place: nested arms, move / duplicate / remove on each card, "+ Add to <arm>"
     // per arm, the problems the page can see before Save, undo, the JSON in step both ways, and the narrow widths ====
     const BKF = 'fix-loop';
     // The blocks action as agentgraph.blocksapi answers it, fix-loop's saved body given; every save is kept (a copy) and answered
@@ -11322,7 +11322,7 @@
       box.focus(); box.value = typeof value === 'string' ? value : JSON.stringify(value, null, 2); box.dispatchEvent(new Event('input', { bubbles: true }));
     }
 
-    await test('blocks editor 1: a nested body is a tree: each arm under its container, tabbed in with a guide line, labelled in plain text and ending in a + Add inside button; a container folds to one counted line; nothing edited, Save sends the saved body back unchanged', async () => {
+    await test('blocks editor 1: a nested body is a tree: each arm under its container, tabbed in with a guide line, labelled in plain text and ending in a + Add to <arm> button (compact once the arm has a block); a container folds to one counted line; nothing edited, Save sends the saved body back unchanged', async () => {
       const body = bkNested();
       const fake = await bkUsing(body, async root => {
         const sect = bkSect(root);
@@ -11337,7 +11337,15 @@
         assert(line.borderLeftStyle === 'solid' && line.borderLeftWidth === '1px', 'an arm has no thin guide line: ' + line.borderLeft);
         const slots = [...sect.querySelectorAll('.ag-bk-arm > .ag-bk-slot')];
         assert(slots.length === 10 && slots.every(slot => slot.tagName === 'BUTTON' && slot.type === 'button'), 'every arm and the body end in a slot button (' + slots.length + ')');
-        assert(bkSlot(root, 'body.1.lanes.1').getAttribute('aria-label') === 'Add inside lane 2' && bkSlot(root, 'body.1.lanes.1').textContent === '+ Add inside', 'the lane 2 slot is not named: ' + bkSlot(root, 'body.1.lanes.1').getAttribute('aria-label'));
+        assert(bkSlot(root, 'body.1.lanes.1').getAttribute('aria-label') === 'Add to lane 2 of At once #both' && bkSlot(root, 'body.1.lanes.1').textContent === '+ Add to lane 2', 'the lane 2 slot is not named: ' + bkSlot(root, 'body.1.lanes.1').getAttribute('aria-label'));
+        // Each slot says its arm, as the label above the arm says it (less the rung's attempt); compact once the arm has a block.
+        sect.querySelectorAll('.ag-bk-arm').forEach(arm => {
+          const label = arm.querySelector(':scope > .ag-bk-label'), slot = arm.querySelector(':scope > .ag-bk-slot'), filled = !!arm.querySelector(':scope > .ag-bk-node');
+          if (label) assert(slot.textContent === '+ Add to ' + label.textContent.split(' · ')[0] && slot.getAttribute('aria-label').startsWith('Add to ' + label.textContent.split(' · ')[0] + ' of '), 'a slot does not name its arm: ' + slot.textContent + ' / ' + slot.getAttribute('aria-label'));
+          assert(slot.classList.contains('ag-bk-slot-compact') === filled, arm.dataset.bkArm + ': compact is ' + slot.classList.contains('ag-bk-slot-compact') + ' with blocks ' + filled);
+        });
+        assert(bkSlot(root, 'body.2.ladder.1.body').textContent === '+ Add to rung 2', 'the rung 2 slot: ' + bkSlot(root, 'body.2.ladder.1.body').textContent);
+        assert(sect.querySelector('[data-bk-grow="lane"]').getAttribute('aria-label') === 'Add lane to At once #both' && sect.querySelector('[data-bk-grow="lane"]').classList.contains('ag-bk-slot-compact'), '+ Add lane is not named or not compact');
         assert(bkSlot(root, 'body').textContent === '+ Add block', 'the body does not end in + Add block');
         assert(getComputedStyle(bkSlot(root, 'body.2.ladder.0.body')).borderTopStyle === 'dashed', 'a slot is not dashed');
         assert(bkSlot(root, 'body.2.ladder.0.body').getBoundingClientRect().width >= bkCard(root, 'body.2.ladder.0.body.0').getBoundingClientRect().width - 1, 'a slot is not full width');
@@ -11404,7 +11412,7 @@
       });
     });
 
-    await test('blocks editor 3: "+ Add inside" opens the palette for that arm and appends there; + Add lane and + Add rung grow the container; Escape closes the palette', async () => {
+    await test('blocks editor 3: "+ Add to <arm>" opens the palette for that arm and appends there; + Add lane and + Add rung grow the container; Escape closes the palette', async () => {
       await bkUsing(bkNested(), async root => {
         const slot = bkSlot(root, 'body.1.lanes.1');
         slot.click(); await settle();
@@ -11558,7 +11566,7 @@
       assert(bkCanon(fake.saves[0]) === bkCanon(expected), 'saved: ' + JSON.stringify(fake.saves[0]));
     });
 
-    await test('blocks editor 8: at 300, 360 and 440 px three levels fit with no sideways scroll, the tools always show at 24 px and labels never run into them', async () => {
+    await test('blocks editor 8: at 300, 360 and 440 px three levels fit with no sideways scroll, the tools always show at 24 px and labels never run into them; a slot in an arm with blocks (and + Add lane / rung) is 24 px, the slot of an empty arm as tall as a one-line card, and slots never wrap', async () => {
       const problems = [];
       for (const width of [300, 360, 440]) {
         await bkUsing(bkNested(), async root => {
@@ -11576,6 +11584,11 @@
             // 24 px each (the details sheet itself zooms out a step below 360 px, as everything in it does).
             tools.querySelectorAll('button').forEach(button => { const style = getComputedStyle(button); if (Math.round(parseFloat(style.width)) !== 24 || Math.round(parseFloat(style.height)) !== 24) problems.push(width + ': ' + key + ' tool is ' + style.width + 'x' + style.height); });
           });
+          // The slots: compact ones 24 px like the tools (in CSS px; the sheet zooms below 360 px), an empty arm's as tall as a card.
+          const compact = [...bkSect(root).querySelectorAll('.ag-bk-slot-compact')], card = parseFloat(getComputedStyle(bkCard(root, 'body.1')).height);
+          if (compact.length < 7) problems.push(width + ': only ' + compact.length + ' compact slots');
+          compact.forEach(slot => { const height = parseFloat(getComputedStyle(slot).height); if (Math.round(height) !== 24) problems.push(width + ': ' + slot.textContent + ' is ' + height + ' px tall'); });
+          ['body.1.lanes.0.0.body.0.else', 'body.3.else'].forEach(arm => { const slot = bkSlot(root, arm), height = parseFloat(getComputedStyle(slot).height); if (slot.classList.contains('ag-bk-slot-compact') || Math.abs(height - card) > 1 || height < 28) problems.push(width + ': the empty ' + arm + ' slot is ' + height + ' px, a card ' + card); });
           bkSect(root).querySelectorAll('.ag-bk-slot, .ag-bk-label').forEach(item => { const b = item.getBoundingClientRect(); if (b.width && b.right > frame.right + .5) problems.push(width + ': ' + item.textContent + ' is cut off'); });
           bkSect(root).querySelectorAll('.ag-bk-label, .ag-bk-slot').forEach(item => { const range = document.createRange(); range.selectNodeContents(item); if (new Set([...range.getClientRects()].map(r => Math.round(r.top))).size > 1) problems.push(width + ': ' + item.textContent + ' wraps'); });
         }, width, 900);

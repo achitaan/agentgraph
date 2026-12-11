@@ -1268,14 +1268,18 @@
 .agentgraph .ag-bk-count { margin: 0 0 2px; color: var(--ag-muted); font-size: 0.9em; }
 .agentgraph .ag-bk-arms { margin: 0 0 6px 7px; padding-left: 10px; border-left: 1px solid var(--ag-tree-line, var(--ag-line)); min-width: 0; }
 .agentgraph .ag-bk-arm { min-width: 0; }
-.agentgraph .ag-bk-arm + .ag-bk-arm, .agentgraph .ag-bk-arm + .ag-bk-grow { margin-top: 6px; }
+.agentgraph .ag-bk-arm + .ag-bk-arm { margin-top: 6px; }
 .agentgraph .ag-bk-arm > .ag-bk-label { margin: 4px 0 0; }
 @container (max-width: 440px) { .agentgraph .ag-bk-arms { margin-left: 4px; padding-left: 7px; } }
-/* "+ Add inside", "+ Add block", "+ Add lane", "+ Add rung": dashed, full width, a button. */
-.agentgraph .ag-bk-slot { display: block; width: 100%; box-sizing: border-box; margin: 4px 0 0; padding: 3px 8px; border: 1px dashed var(--ag-control-border); border-radius: 4px; background: none; color: var(--ag-muted); font: inherit; font-size: 0.92em; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* "+ Add to <arm>", "+ Add block", "+ Add lane", "+ Add rung": dashed, full width, a button; as tall as a one-line card
+   (3 + 24 + 3 px) while it is all its arm holds. */
+.agentgraph .ag-bk-slot { display: block; width: 100%; box-sizing: border-box; margin: 4px 0 0; padding: 0 8px; border: 1px dashed var(--ag-control-border); border-radius: 4px; background: none; color: var(--ag-muted); font: inherit; font-size: 0.92em; line-height: 28px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agentgraph .ag-bk-slot:hover:not(:disabled) { border-color: var(--ag-work); color: var(--ag-ink); background: var(--ag-control-hover); }
 .agentgraph .ag-bk-slot:disabled { opacity: .5; cursor: default; }
 .agentgraph .ag-bk-slot[aria-expanded="true"] { border-style: solid; border-color: var(--ag-work); color: var(--ag-ink); }
+/* Once its arm holds a block (and "+ Add lane", "+ Add rung"): compact, as tall as a tool, quieter until hovered or focused. */
+.agentgraph .ag-bk-slot-compact { height: 24px; margin: 4px 0; padding: 0 8px; border-color: var(--ag-line); font-size: 10px; line-height: 22px; }
+.agentgraph .ag-bk-slot-compact:focus-visible { border-color: var(--ag-control-border); color: var(--ag-ink); }
 .agentgraph .ag-bk-problems { color: var(--ag-danger); }
 .agentgraph .ag-bk-kind { font-weight: 600; color: var(--ag-bk, var(--ag-ink)); }
 .agentgraph .ag-bk-what { color: var(--ag-ink); overflow-wrap: anywhere; min-width: 0; }
