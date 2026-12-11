@@ -1,7 +1,21 @@
 #!/bin/sh
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-CHROME=${CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}
+# A browser: $CHROME if set, else the macOS app, else the first of these names found on the PATH.
+if [ -z "${CHROME:-}" ]; then
+  MAC_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+  if [ -x "$MAC_CHROME" ]; then
+    CHROME=$MAC_CHROME
+  else
+    for NAME in google-chrome google-chrome-stable chromium chromium-browser; do
+      if FOUND=$(command -v "$NAME" 2>/dev/null); then CHROME=$FOUND; break; fi
+    done
+  fi
+fi
+if [ -z "${CHROME:-}" ]; then
+  echo "run.sh: no Chrome or Chromium found; install one or set CHROME to its path" >&2
+  exit 1
+fi
 BASE=${TMPDIR:-/tmp}
 WORK=$(mktemp -d "$BASE/agentgraph-view.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
