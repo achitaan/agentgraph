@@ -1076,6 +1076,8 @@ class _Server(ThreadingHTTPServer):
     that is already in use (the opposite of what it means on POSIX), so there the port is taken exclusively and a second `serve`
     on it fails with an error."""
 
+    request_queue_size = 64   # the standard library's 5 resets connections when several tabs and pollers connect at once
+
     if os.name == "nt":
         allow_reuse_address = False
 
