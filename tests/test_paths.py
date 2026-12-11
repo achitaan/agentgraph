@@ -138,6 +138,18 @@ class Init(PathsCase):
         self.assertFalse(self.default.exists())
         self.assertEqual(self.resolve("structure", {paths.ENV: str(self.env_folder)}).source, "env")
 
+    def test_a_named_folder_wins_over_the_env_and_the_default(self):
+        """The installer names the folder itself (the config folder it installs into); init fills that one."""
+        named = self.base / "config" / "agentgraph-personal"
+        lines = []
+        code = paths.init({paths.ENV: str(self.env_folder)}, self.home, self.repo, out=lines.append, folder=named)
+        self.assertEqual(code, 0)
+        self.assertEqual((named / "SKILLS.md").read_text(encoding="utf-8"), "repo skills\n")
+        self.assertTrue((named / "setups").is_dir())
+        self.assertFalse(self.env_folder.exists())
+        self.assertFalse(self.default.exists())
+        self.assertTrue(any("Not active yet" in line for line in lines))
+
 
 class Cli(PathsCase):
     def run_cli(self, *args, env=None):
