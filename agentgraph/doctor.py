@@ -217,7 +217,7 @@ def check_data(ctx):
     note = ""
     if absent_optional or absent:
         note = f"; older store, without {_names(absent_optional + absent, 3)}"
-    return OK, f"{shown} opens read-only, every table and column is there{note}", None
+    return OK, f"{shown}: read-only, every table and column is there{note}", None
 
 
 def _plugin_status(ctx):
