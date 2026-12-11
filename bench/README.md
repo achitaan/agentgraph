@@ -91,6 +91,11 @@ tool definitions come before the system prompt in the request and the nonce cann
   use `none`: they count the prompt as it is, and a nonce would add a few tokens.
 - Each row has `cache_start` (`cold` or `uncontrolled`) and `first_turn_cache_read`: the cache read of the first
   request of the root session, the state the run really started from. Compare it with the nonce's promise: with the nonce at work it should be small for both arms.
+- `cache_start` says what the harness asked for (it is set from the nonce it put in the environment), not what it saw: nothing
+  in a row proves the plugin ran. The evidence is `first_turn_cache_read` in each row, and the check is the card's warning for a gap of
+  more than 1,000 tokens between the setups' median reads. A plugin that did not run shows up there, not in `cache_start`.
+- The plugin never throws into OpenCode: with no nonce, no session API, a missing or frozen system list or a first block that
+  is not text, it changes nothing; run twice on one request it adds its line once. `tests/test_bench.py` runs it in `node` (skipped when `node` is absent).
 - The hook name (`context`, with the system blocks in `event.system`) was read from the OpenCode 2.5.1 app, and no model was run to try
   it. If a later version stops passing the system blocks, the plugin does nothing and the rows show it in `first_turn_cache_read`.
 - `bench card` flags, and does not refuse, a comparison in which the setups started from different states (or one side's rows

@@ -533,17 +533,25 @@ CACHE_NONCE_ENV = "AGENTGRAPH_BENCH_NONCE"
 CACHE_PLUGIN = "agentgraph-bench-cache"
 CACHE_STARTS = ("cold", "none")   # `cold`: a nonce per run; `none`: the cache is left alone (recorded as "uncontrolled")
 CACHE_PLUGIN_JS = f"""// agentgraph bench: puts a per-run nonce at the very start of the system prompt, so no run finds another run's cache.
-// It adds no tool, prompt text or setting; with no nonce in the environment it does nothing.
+// It adds no tool, prompt text or setting; with no nonce in the environment it does nothing, and it never throws into OpenCode:
+// a missing session API, a missing, frozen or odd system array and a first block that is not text leave everything as it was.
+// Running the hook twice on one event adds the line once.
 "use strict";
 module.exports = {{
   id: "{CACHE_PLUGIN}",
   async setup(ctx) {{
-    const nonce = process.env.{CACHE_NONCE_ENV};
-    if (!nonce) return;
-    await ctx.session.hook("context", async (event) => {{
-      const first = event && Array.isArray(event.system) ? event.system[0] : null;
-      if (first && typeof first.text === "string") event.system[0] = {{ ...first, text: `bench run ${{nonce}}\\n\\n${{first.text}}` }};
-    }});
+    try {{
+      const nonce = process.env.{CACHE_NONCE_ENV};
+      if (!nonce || !ctx || !ctx.session || typeof ctx.session.hook !== "function") return;
+      const line = `bench run ${{nonce}}`;
+      await ctx.session.hook("context", async (event) => {{
+        try {{
+          const first = event && Array.isArray(event.system) ? event.system[0] : null;
+          if (!first || typeof first.text !== "string" || first.text.startsWith(line + "\\n")) return;
+          event.system[0] = {{ ...first, text: `${{line}}\\n\\n${{first.text}}` }};
+        }} catch {{ /* the prompt is left as it was */ }}
+      }});
+    }} catch {{ /* no hook, no nonce */ }}
   }},
 }};
 """

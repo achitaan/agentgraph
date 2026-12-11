@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -906,6 +907,56 @@ class CacheStartTests(Base):
             bench.run_scenarios(["t1"], label="lab", config=self.tk, executable=str(self.cli), db_path=self.db, sandbox=False,
                                 results=self.results, scenarios_root=self.scenarios, live=self.live, cache_start="warm")
         self.assertFalse((self.cli_dir / "calls.jsonl").exists())
+
+    def plugin_file(self):
+        return bench.install_cache_plugin(bench.open_scratch(self.tk, live=self.live))
+
+    def run_plugin(self, body, nonce="abc123"):
+        """Load the written plugin in node with a fake `ctx`; `body` is JavaScript that sees `plugin`, `hooks` (what `ctx.session.hook`
+        registered) and `out(value)`. Returns the printed JSON."""
+        env = {k: v for k, v in os.environ.items() if k != bench.CACHE_NONCE_ENV}
+        if nonce is not None:
+            env[bench.CACHE_NONCE_ENV] = nonce
+        script = ("const plugin = require(process.argv[1]); const hooks = {}; const out = (v) => console.log(JSON.stringify(v));\n"
+                  "(async () => {" + body + "})().catch((e) => { console.log(JSON.stringify({threw: String(e)})); });")
+        done = subprocess.run(["node", "-e", script, str(self.plugin_file())], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    REGISTER = "await plugin.setup({ session: { hook: async (name, fn) => { hooks[name] = fn; } } });"
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_plugin_prefixes_the_first_system_block_with_the_nonce_from_the_environment(self):
+        got = self.run_plugin(self.REGISTER + "const e = {system: [{text: 'hi', cache: 1}, {text: 'two'}]}; await hooks.context(e); out({e, names: Object.keys(hooks)});")
+        self.assertEqual(got["names"], ["context"])
+        self.assertEqual(got["e"]["system"], [{"text": "bench run abc123\n\nhi", "cache": 1}, {"text": "two"}])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_plugin_does_nothing_without_the_variable(self):
+        got = self.run_plugin("let called = 0; await plugin.setup({ session: { hook: async () => { called++; } } }); out({called});", nonce=None)
+        self.assertEqual(got, {"called": 0})
+        got = self.run_plugin("let called = 0; await plugin.setup({ session: { hook: async () => { called++; } } }); out({called});", nonce="")
+        self.assertEqual(got, {"called": 0})
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_running_the_hook_twice_on_one_event_adds_the_line_once(self):
+        got = self.run_plugin(self.REGISTER + "const e = {system: [{text: 'hi'}]}; await hooks.context(e); await hooks.context(e); out(e);")
+        self.assertEqual(got["system"], [{"text": "bench run abc123\n\nhi"}])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_plugin_never_throws_and_changes_nothing_it_cannot_change(self):
+        got = self.run_plugin("await plugin.setup(); await plugin.setup({}); await plugin.setup({session: {}}); "
+                              "await plugin.setup({session: {hook: async () => { throw new Error('no'); }}}); out('ok');")
+        self.assertEqual(got, "ok")                                                  # no session API, a hook that fails: no throw
+        cases = ("undefined", "null", "{}", "{system: null}", "{system: 'x'}", "{system: []}", "{system: [null]}", "{system: [{text: 5}]}",
+                 "{system: [{}]}", "{system: [{text: undefined}]}", "{system: Object.freeze([{text: 'hi'}])}",
+                 "Object.freeze({system: Object.freeze([Object.freeze({text: 'hi'})])})")
+        for case in cases:
+            with self.subTest(event=case):
+                got = self.run_plugin(self.REGISTER + f"const e = {case}; const before = JSON.stringify(e); await hooks.context(e); out({{same: JSON.stringify(e) === before}});")
+                self.assertEqual(got, {"same": True})
+        got = self.run_plugin(self.REGISTER + "const e = {system: [Object.freeze({text: 'hi'})]}; await hooks.context(e); out(e);")   # a frozen block is replaced, not edited
+        self.assertEqual(got["system"], [{"text": "bench run abc123\n\nhi"}])
 
     def test_the_command_line_defaults_to_cold_for_run_and_suite(self):
         for argv, name in ((["run", "t1", "--label", "L", "--config", "x"], "run_scenarios"),
