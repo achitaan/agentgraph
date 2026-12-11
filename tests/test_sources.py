@@ -1142,7 +1142,117 @@ class StampCacheTests(unittest.TestCase):
         self.assertEqual(len(self.cache), 1)
         with self.assertRaises(OSError):  # not followed: the link itself is no regular file, the loader refuses it
             self.cache.read(link, sources._read_graph_text, follow=False)
-        self.assertEqual(len(self.cache), 0)  # and what was kept for that name is gone
+        self.assertEqual(len(self.cache), 1)  # an entry belongs to its loader: the other loader's is not touched
+        loads = self.cache.loads
+        self.cache.read(link, self.load, follow=False)  # the same loader, not following: the link is never served
+        self.assertEqual(self.cache.loads, loads)  # (it is no regular file: the loader ran, nothing was counted or kept)
+        self.assertEqual(len(self.cache), 0)  # and the entry that stood for that name and loader is gone
+
+
+    # -- a file read by its name inside an open folder (`read_at`)
+
+    def need_dir_fd(self):
+        if os.stat not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+            self.skipTest("no folder handles here (the writers use agentgraph.osfs's portable backend)")
+
+    def folder_reader(self, folder):
+        """What a reader of a file inside an open folder gives `read_at`: a probe (lstat through the folder handle), a
+        loader that opens without following a link and returns (text, fstat of its handle)."""
+        self.need_dir_fd()
+        fd = os.open(folder, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+
+        def probe(name):
+            return lambda: os.lstat(name, dir_fd=fd)
+
+        def load(name):
+            def run():
+                self.calls.append(name)
+                try:
+                    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                except FileNotFoundError:
+                    return None, None
+                with os.fdopen(handle, "rb") as stream:
+                    return stream.read().decode(), os.fstat(stream.fileno())
+            return run
+
+        return lambda name: self.cache.read_at(f"{folder}\0{name}", probe(name), load(name))
+
+    @needs_symlinks
+    def test_a_file_read_inside_a_folder_is_opened_once_and_a_link_in_its_place_is_refused(self):
+        self.make("a.txt", "one")
+        read = self.folder_reader(self.dir)
+        self.assertEqual([read("a.txt") for _ in range(3)], ["one"] * 3)
+        self.assertEqual(self.calls, ["a.txt"])
+        link = self.dir / "a.txt.swap"
+        os.symlink(self.dir / "a.txt", link)
+        os.replace(link, self.dir / "a.txt")  # a link to the very same bytes: it is no regular file, never served
+        with self.assertRaises(OSError):
+            read("a.txt")
+        self.assertEqual(self.calls, ["a.txt", "a.txt"])
+        self.assertEqual(len(self.cache), 0)
+
+    def test_a_missing_file_is_answered_without_an_open_and_a_new_one_is_seen(self):
+        read = self.folder_reader(self.dir)
+        self.assertIsNone(read("late.txt"))
+        self.assertEqual(self.calls, [])  # absent: the probe said so, nothing was opened
+        self.make("late.txt", "here")
+        self.assertEqual(read("late.txt"), "here")
+        (self.dir / "late.txt").unlink()
+        self.assertIsNone(read("late.txt"))
+        self.assertEqual(self.calls, ["late.txt"])
+
+    def test_a_file_read_inside_a_folder_is_read_again_when_its_stamp_or_age_says_so(self):
+        path = self.make("a.txt", "one")
+        read = self.folder_reader(self.dir)
+        self.assertEqual(read("a.txt"), "one")
+        path.write_text("two", encoding="utf-8")
+        age(path, 200)
+        self.assertEqual(read("a.txt"), "two")
+        self.assertEqual(read("a.txt"), "two")
+        self.assertEqual(self.calls, ["a.txt", "a.txt"])
+        fresh = self.dir / "fresh.txt"
+        for text in ("aa", "bb", "cc"):  # changed a moment ago: never kept, so every rewrite of the size is seen
+            fresh.write_text(text, encoding="utf-8")
+            self.assertEqual(read("fresh.txt"), text)
+
+    def test_what_the_handle_read_must_be_what_the_probe_saw(self):
+        self.need_dir_fd()
+        path = self.make("a.txt", "one")
+        fd = os.open(self.dir, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+
+        def probe():
+            return os.lstat("a.txt", dir_fd=fd)
+
+        def other_file():  # the file was replaced between the probe and the open
+            return "other", os.stat(self.make("b.txt", "other-longer"))
+
+        self.assertEqual(self.cache.read_at("k", probe, other_file), "other")
+        self.assertEqual(len(self.cache), 0)
+        self.assertEqual(self.cache.read_at("k", probe, lambda: ("one", os.stat(path))), "one")
+        self.assertEqual(len(self.cache), 1)
+
+    def test_without_a_cache_or_with_it_disabled_the_loader_runs_every_time(self):
+        self.make("a.txt", "one")
+        read = self.folder_reader(self.dir)
+        self.cache.enabled = False
+        self.assertEqual([read("a.txt"), read("a.txt")], ["one", "one"])
+        self.assertEqual(self.calls, ["a.txt", "a.txt"])
+        self.need_dir_fd()
+        fd = os.open(self.dir, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        calls = []
+        load = lambda: (calls.append(1), ("one", None))[1]  # noqa: E731
+        self.assertEqual(sources.stamped_at("k", lambda: os.lstat("a.txt", dir_fd=fd), load), "one")  # no current cache
+        self.assertEqual(calls, [1])
+
+    def test_two_loaders_of_one_path_do_not_share_an_entry(self):
+        path = self.make("a.txt", "one")
+        self.assertEqual(self.cache.read(path, self.load), "one")
+        self.assertEqual(self.cache.read(path, lambda target: Path(target).read_bytes()), b"one")
+        self.assertEqual(self.cache.read(path, self.load), "one")
+        self.assertEqual(len(self.cache), 2)
 
     def test_the_table_is_bounded_in_files_and_in_weight(self):
         small = StampCache(max_entries=3)

@@ -1009,14 +1009,22 @@ class SnapshotPollTests(unittest.TestCase):
         self.assertEqual(status, 200, body[:300])
         return body
 
-    def counted_poll(self):
+    def counted_poll(self, everywhere=False):
+        """The opens of one poll: (path, the package's functions on the stack). A file opened by its name inside an
+        open folder (`dir_fd`) shows with that bare name, so `everywhere` keeps those too."""
         global _OPENS
         _OPENS = []
         try:
             self.body()
-            return [(path, names) for path, names in _OPENS if path.startswith(str(self.root))]
+            return [(path, names) for path, names in _OPENS if everywhere or path.startswith(str(self.root))]
         finally:
             _OPENS = None
+
+    def markdown_opens(self):
+        """What one poll opens of skills, agent files and the structure folder's files (all `.md`, by path or by name
+        inside a folder): the fixture's SKILLS.md is not one of them (there is none: the open fails)."""
+        return sorted(os.path.basename(path) for path, _ in self.counted_poll(everywhere=True)
+                      if path.endswith(".md") and os.path.basename(path) != "SKILLS.md")
 
     def cached_opens(self, opens):
         """The opens of the files the cache stands for (the skills' heads, the structure's agent files and flows, the
@@ -1092,6 +1100,194 @@ class SnapshotPollTests(unittest.TestCase):
             body = self.body()
             self.assertIn(f"Skill number {letter}.".encode(), body)
             self.assertIn(f"goal {letter}".encode(), body)
+
+    def test_the_second_poll_opens_no_skill_agent_or_structure_file(self):
+        self.need_cache()
+        first = self.markdown_opens()
+        second = self.markdown_opens()
+        self.assertGreater(len(first), 40, "the detector sees nothing")
+        self.assertEqual(second, [])
+        self.assertEqual(self.markdown_opens(), [])
+        self.cache.enabled = False
+        plain = self.markdown_opens()  # no cache: every reader opens its file again, the skills and agents several times
+        self.assertGreaterEqual(len(plain), len(first))
+        self.assertTrue(set(first) <= set(plain))
+
+    def test_a_changed_file_is_the_only_one_opened_again(self):
+        self.need_cache()
+        self.markdown_opens()
+        self.markdown_opens()
+        changes = {"skill": (self.skill, ("skill-04", "Rewritten line.")),
+                   "agent": (self.agent, ("added-one", "openai/other-model"))}
+        for name, (write, args) in changes.items():
+            with self.subTest(change=name):
+                write(*args)
+                again = self.markdown_opens()
+                self.assertTrue(again and set(again) == {"SKILL.md" if name == "skill" else "added-one.md"}, again)
+                self.assertEqual(self.markdown_opens(), [])
+        agent = next(self.structure.glob("*/impl-openai.md"))
+        agent.write_text(agent.read_text(encoding="utf-8") + "\nAnd more words.\n", encoding="utf-8")
+        settle(agent, 500)
+        self.assertEqual(set(self.markdown_opens()), {"impl-openai.md"})
+        self.assertEqual(self.markdown_opens(), [])
+        flow = self.structure / "flows" / "build-it.md"
+        flow.write_text(FLOW_TEXT.replace("Build it", "Make it"), encoding="utf-8")
+        settle(flow, 500)
+        self.assertEqual(set(self.markdown_opens()), {"build-it.md"})
+        self.assertEqual(self.markdown_opens(), [])
+
+    def test_a_new_removed_or_renamed_agent_file_shows_on_the_next_poll(self):
+        self.need_cache()
+        self.markdown_opens()
+        self.markdown_opens()
+        group = next(self.structure.glob("*/impl-openai.md")).parent
+        cache = self.cache
+
+        def same_as_uncached():
+            warm = self.body()
+            cache.enabled = False
+            plain = self.body()
+            cache.enabled = True
+            self.assertEqual(warm, plain)
+            return warm
+
+        before = same_as_uncached()
+        (group / "newcomer.md").write_text((group / "impl-openai.md").read_text(encoding="utf-8"), encoding="utf-8")
+        settle(group / "newcomer.md", 500)
+        self.assertIn("newcomer.md", sorted(os.path.basename(path) for path, _ in self.counted_poll(everywhere=True)))
+        same_as_uncached()
+        (group / "newcomer.md").rename(group / "renamed.md")
+        self.assertIn("renamed.md", self.markdown_opens())  # a name not seen before is read; nothing else is
+        self.assertEqual(self.markdown_opens(), [])
+        same_as_uncached()
+        (group / "renamed.md").unlink()
+        self.assertEqual(same_as_uncached(), before)
+        self.assertEqual(self.markdown_opens(), [])
+        self.agent("added-five", "openai/z")
+        self.assertIn(b"added-five", self.body())
+        (self.config / "agents" / "added-five.md").unlink()
+        self.assertNotIn(b"added-five", self.body())
+
+    def links(self):
+        """Swaps of a file or a folder for a link, each one a file the readers open without following a link."""
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(exist_ok=True)
+
+        def swap(path, target):
+            path = Path(path)
+            temp = path.with_name(path.name + ".swap")
+            os.symlink(target, temp)
+            os.replace(temp, path)
+
+        def skill():
+            copy = elsewhere / "SKILL.md"
+            shutil.copyfile(self.config / "skills" / "skill-02" / "SKILL.md", copy)
+            swap(self.config / "skills" / "skill-02" / "SKILL.md", copy)
+
+        def agent_file():
+            copy = elsewhere / "added-two.md"
+            shutil.copyfile(self.config / "agents" / "added-two.md", copy)
+            swap(self.config / "agents" / "added-two.md", copy)
+
+        def structure_file():
+            path = next(self.structure.glob("*/impl-openai.md"))
+            copy = elsewhere / "impl-openai.md"
+            shutil.copyfile(path, copy)
+            swap(path, copy)
+
+        def agents_folder():
+            moved = self.root / "agents-moved"
+            shutil.copytree(self.config / "agents", moved)
+            shutil.rmtree(self.config / "agents")
+            os.symlink(moved, self.config / "agents")
+
+        def group_folder():
+            group = next(self.structure.glob("*/impl-openai.md")).parent
+            moved = self.root / "group-moved"
+            shutil.copytree(group, moved)
+            shutil.rmtree(group)
+            os.symlink(moved, group)
+
+        def preset_file():
+            copy = elsewhere / "preset.json"
+            shutil.copyfile(self.preset, copy)
+            swap(self.preset, copy)
+
+        return dict(skill=skill, agent_file=agent_file, structure_file=structure_file, agents_folder=agents_folder,
+                    group_folder=group_folder, preset_file=preset_file)
+
+    @unittest.skipUnless(CAN_SYMLINK, "needs symbolic links")
+    def test_a_file_or_folder_replaced_by_a_link_is_seen_with_the_cache_warm(self):
+        cache = self.need_cache()
+        for name, change in self.links().items():
+            with self.subTest(link=name):
+                cache.clear()
+                cache.enabled = True
+                before = self.body()
+                self.assertEqual(before, self.body())
+                self.assertGreater(cache.hits, 0)
+                self.assertGreater(len(cache), 30, "the cache is not warm")
+                change()
+                warm = self.body()
+                cache.enabled = False
+                plain = self.body()
+                cache.enabled = True
+                self.assertEqual(warm, plain, "the cache served what the uncached readers refuse or read differently")
+                self.assertNotEqual(warm, before, "the link changed nothing in the document: the case proves nothing")
+
+    def test_the_comparison_fails_when_an_entry_is_served_stale(self):
+        cache = self.need_cache()
+        real_read, real_read_at = sources.StampCache.read, sources.StampCache.read_at
+        kept, kept_at = {}, {}
+
+        def stale_read(self_, path, loader, **kwargs):  # first answer for a path, whatever happens to the file
+            if not self_.enabled:
+                return real_read(self_, path, loader, **kwargs)
+            return kept.setdefault((loader.__qualname__, os.fspath(path)), real_read(self_, path, loader, **kwargs))
+
+        def stale_read_at(self_, key, probe, load, **kwargs):
+            if not self_.enabled:
+                return real_read_at(self_, key, probe, load, **kwargs)
+            return kept_at.setdefault(key, real_read_at(self_, key, probe, load, **kwargs))
+
+        self.body()
+        with patch.object(sources.StampCache, "read", stale_read), patch.object(sources.StampCache, "read_at", stale_read_at):
+            self.body()  # fills what the stale versions keep
+            seen = 0
+            for name, change in self.mutations().items():
+                if name in ("database", "mcp", "preset"):
+                    continue  # (the readers that are not the cache's, or not read by name inside a folder)
+                with self.subTest(change=name):
+                    change()
+                    warm = self.body()
+                    cache.enabled = False
+                    plain = self.body()
+                    cache.enabled = True
+                    if warm != plain:
+                        seen += 1
+        self.assertGreaterEqual(seen, 3, "the same-bytes comparison does not notice a stale entry")
+
+    def test_the_comparison_fails_when_a_file_read_inside_a_folder_is_served_stale(self):
+        cache = self.need_cache()
+        real = sources.StampCache.read_at
+        kept = {}
+
+        def stale(self_, key, probe, load, **kwargs):
+            if not self_.enabled:
+                return real(self_, key, probe, load, **kwargs)
+            return kept.setdefault(key, real(self_, key, probe, load, **kwargs))
+
+        self.body()
+        with patch.object(sources.StampCache, "read_at", stale):
+            self.body()
+            for name in ("native_agent", "structure_agent"):  # the agent file and the structure folder's agent file
+                with self.subTest(change=name):
+                    self.mutations()[name]()
+                    warm = self.body()
+                    cache.enabled = False
+                    plain = self.body()
+                    cache.enabled = True
+                    self.assertNotEqual(warm, plain, "a stale agent file is not noticed")
 
     def mutations(self):
         def skill():

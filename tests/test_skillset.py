@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from agentgraph import skillset
+from agentgraph import sources as read_cache
 from tests.winskip import needs_fifo, needs_symlinks, posix_only
 from agentgraph.snapshot_json import skills_document
 
@@ -429,6 +430,72 @@ class SkillsetTest(unittest.TestCase):
         self.assertIn("Warning: task-profiles.md", text)
         self.assertIn("after a restart", text)
 
+
+
+class ReadThroughTheServersCache(unittest.TestCase):
+    """Inside a snapshot request the readers use the server's cache; outside one they read the file every time."""
+
+    def setUp(self):
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        directory = tempfile.TemporaryDirectory(dir=SCRATCH)
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.config, self.map, self.profiles = (self.root / skillset.CONFIG.name, self.root / "SKILLS.md",
+                                                self.root / "task-profiles.md")
+        for source, target in ((skillset.CONFIG, self.config), (skillset.MAP, self.map),
+                               (skillset.PROFILES, self.profiles)):
+            shutil.copyfile(source, target)
+        self.cache = read_cache.StampCache(young=0)
+        self.reads = []
+        real = skillset._read_file
+        self.enterContext(patch.object(skillset, "_read_file",
+                                       side_effect=lambda path, label: (self.reads.append(Path(path).name), real(path, label))[1]))
+
+    def test_an_unchanged_file_is_read_once_and_a_changed_one_again(self):
+        with read_cache.use_cache(self.cache):
+            first = [skillset._read(self.map, "SKILLS.md") for _ in range(3)]
+            self.assertEqual(first[0], first[2])
+            self.assertEqual(self.reads, ["SKILLS.md"])
+            self.map.write_bytes(self.map.read_bytes() + b"\nextra line\n")
+            self.assertIn("extra line", skillset._read(self.map, "SKILLS.md")[0])
+            self.assertEqual(self.reads, ["SKILLS.md", "SKILLS.md"])
+
+    def test_without_a_cache_every_read_opens_the_file(self):
+        for _ in range(3):
+            skillset._read(self.map, "SKILLS.md")
+        self.assertEqual(self.reads, ["SKILLS.md"] * 3)
+
+    def test_the_mode_is_part_of_what_is_kept(self):
+        with read_cache.use_cache(self.cache):
+            before = skillset._read(self.config, "config")
+            os.chmod(self.config, stat.S_IMODE(os.stat(self.config).st_mode) ^ 0o040)
+            after = skillset._read(self.config, "config")
+        self.assertEqual(before[0], after[0])
+        if os.name != "nt":
+            self.assertNotEqual(before[1], after[1])
+
+    @needs_symlinks
+    def test_a_link_in_place_of_the_file_is_refused_with_the_cache_warm(self):
+        with read_cache.use_cache(self.cache):
+            skillset._read(self.map, "SKILLS.md")
+            skillset._read(self.map, "SKILLS.md")
+            copy = self.root / "copy.md"
+            shutil.copyfile(self.map, copy)
+            link = self.root / "swap.md"
+            os.symlink(copy, link)
+            os.replace(link, self.map)  # the same bytes behind a link
+            with self.assertRaisesRegex(skillset.SkillsetError, "regular file"):
+                skillset._read(self.map, "SKILLS.md")
+
+    def test_the_profiles_file_is_read_once_while_it_is_unchanged(self):
+        real = Path.read_text
+        calls = []
+        with patch.object(Path, "read_text", lambda self_, *a, **k: (calls.append(self_.name), real(self_, *a, **k))[1]):
+            with read_cache.use_cache(self.cache):
+                first = skillset._profile_refs(self.profiles, {"code-assurance"})
+                self.assertEqual(skillset._profile_refs(self.profiles, {"code-assurance"}), first)
+            self.assertEqual(calls.count(self.profiles.name), 1)
+            self.assertEqual(skillset._profile_refs(self.root / "none.md", {"x"}), [])  # missing: no references
 
 
 class ProjectInterviewListed(unittest.TestCase):

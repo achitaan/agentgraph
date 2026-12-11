@@ -129,9 +129,11 @@ class StampCache:
         the way the loader does (the stamp is the link's own, and a link is never kept)."""
         if not self.enabled:
             return loader(path)
-        key = os.fspath(path)
+        file = os.fspath(path)
+        # What is kept is what the loader made of the file, so two loaders (two places in the code) never share an entry.
+        key = f"r\0{getattr(loader, '__qualname__', '')}\0{file}"
         try:
-            info = os.stat(key) if follow else os.lstat(key)
+            info = os.stat(file) if follow else os.lstat(file)
         except (OSError, ValueError):
             with self._lock:
                 self._drop(key)
@@ -151,7 +153,7 @@ class StampCache:
         with self._lock:
             self.loads += 1
         try:
-            after = os.stat(key) if follow else os.lstat(key)
+            after = os.stat(file) if follow else os.lstat(file)
             again = (after.st_mtime_ns, after.st_size, after.st_ino, after.st_dev, after.st_ctime_ns)
         except (OSError, ValueError):
             again = None
@@ -166,6 +168,66 @@ class StampCache:
                     _, (_, _, gone) = self._items.popitem(last=False)
                     self._bytes -= gone
         return value
+
+
+    def read_at(self, key, probe, load, *, weight=None):
+        """For a file read by a name inside an open folder (`dir_fd`), where the loader must keep refusing a link.
+
+        `probe()` is one `lstat` of the file through the same folder handle (no open); `load()` is the original
+        reader, which opens the file without following a link, reads it and returns `(value, info)`: the value and
+        the `fstat` of the handle it read. The answer is kept only when the handle's modification time and size are
+        the probe's, a second probe after the read is the first one, and the file is not young (as in `read`).
+
+        A file the probe finds missing gives `None` without an open (what the reader returns for it). A probe that
+        fails otherwise, or finds anything but a regular file (a link, a folder, a device), runs `load()` as it
+        always ran, which raises its own refusal; such a file is never kept, so a file replaced by a link is
+        refused on the next call."""
+        if not self.enabled:
+            return load()[0]
+        key = f"a\0{key}"
+        try:
+            info = probe()
+        except FileNotFoundError:
+            with self._lock:
+                self._drop(key)
+            return None
+        except (OSError, ValueError):
+            info = None
+        if info is None or not stat.S_ISREG(info.st_mode):
+            with self._lock:
+                self._drop(key)
+            return load()[0]
+        stamp = _stamp(info)
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is not None and entry[0] == stamp:
+                self._items.move_to_end(key)
+                self.hits += 1
+                return entry[1]
+        value, handle = load()
+        with self._lock:
+            self.loads += 1
+        try:
+            again = _stamp(probe())
+        except (OSError, ValueError):
+            again = None
+        keep = (handle is not None and stat.S_ISREG(handle.st_mode)
+                and (handle.st_mtime_ns, handle.st_size) == stamp[:2] and again == stamp
+                and time.time_ns() - info.st_mtime_ns >= self.young_ns)
+        size = (weight(value) if weight is not None else _weight(value)) + len(key)
+        with self._lock:
+            self._drop(key)
+            if keep and value is not None and size <= self.max_bytes:
+                self._items[key] = (stamp, value, size)
+                self._bytes += size
+                while len(self._items) > self.max_entries or self._bytes > self.max_bytes:
+                    _, (_, _, gone) = self._items.popitem(last=False)
+                    self._bytes -= gone
+        return value
+
+
+def _stamp(info) -> tuple:
+    return (info.st_mtime_ns, info.st_size, info.st_ino, info.st_dev, info.st_ctime_ns, stat.S_IFMT(info.st_mode))
 
 
 _CURRENT_CACHE: contextvars.ContextVar = contextvars.ContextVar("agentgraph_read_cache", default=None)
@@ -186,6 +248,13 @@ def stamped(path, loader, *, follow: bool = True, weight=None):
     there is none."""
     cache = _CURRENT_CACHE.get()
     return loader(path) if cache is None else cache.read(path, loader, follow=follow, weight=weight)
+
+
+def stamped_at(key, probe, load, *, weight=None):
+    """`load()[0]`, from the current cache (`use_cache`) while the file, probed by name inside its open folder, is
+    unchanged (`StampCache.read_at`); plain `load()[0]` when there is none."""
+    cache = _CURRENT_CACHE.get()
+    return load()[0] if cache is None else cache.read_at(key, probe, load, weight=weight)
 
 
 def _read_text(path) -> str:
