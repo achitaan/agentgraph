@@ -173,7 +173,9 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 
 **A bad value never breaks it.** A key that is not a number in its range (a string, null, too small), a malformed `rollover.json`, a
 bad family override, or thresholds that are not in order give the defaults (both thresholds, `ask_at` and `hard_at`, when the order is wrong) and one
-`settings_invalid` line in the log that names the keys.
+`settings_invalid` line in the log that names the keys. One setting that is valid but cannot work as meant gets a warning on the same line and is kept as
+written: `chat_task_min` above 0 and at or above the chat's ask threshold (`chat_ask_at` when it is below `hard_at`, else `ask_at`) while `chat_agents`
+is not empty, since every task close would then be dropped.
 
 ## Install and turn off
 
@@ -282,11 +284,11 @@ what it removes is the model summary and the dependence on what that summary kee
 A listed chat would otherwise carry every finished task until `chat_ask_at`. When the chat itself runs `agentgraph record` (the ledger command the
 orchestrator runs when it closes a task graph) and the command's output says it recorded the task, the plugin notes the time of that close (`taskClosedAt` in the state file;
 `task_closed` in the log, with the session and nothing of the command). At the next step end where the context is at or above `chat_task_min`
-(default 100,000) and still below `ask_at`, the chat gets the usual chat ask with one sentence in front saying a task was just recorded as closed,
-under the usual limits (`max_asks`, `reask_steps`, `reask_growth`, the notes floor); at the first step end where its notes cover the context the
-compaction is requested (reason `task closed <context>`) through the same path, guards and `handoff build --chat` summary as any chat rollover. The
-chat keeps its session. Below `chat_task_min` the close is dropped at that step end (`task_close_dropped`), so a small chat is never asked for it;
-at or above `ask_at` the chat is asked and rolled exactly as before.
+(default 100,000) and still below `ask_at`, the chat gets the usual chat ask with one sentence in front saying a task was just recorded as closed;
+at the first step end where its notes cover the context the compaction is requested (reason `task closed <context>`) through the same path, guards
+and `handoff build --chat` summary as any chat rollover. The chat keeps its session. Below `chat_task_min` the close is dropped at that step end
+(`task_close_dropped`), so a small chat is never asked for it; at or above `ask_at` a pending close is ignored and the chat is asked and rolled
+exactly as before.
 
 - **Seen through OpenCode's tool hook** (`ctx.tool.hook("execute.after")`, OpenCode 2.5): the tool is `shell`, the command is in `input.command`,
   success is status `completed` with `result.output.exitCode` 0 (a non-zero exit is also `completed`), the session is `sessionID`, and the command's
@@ -302,9 +304,13 @@ at or above `ask_at` the chat is asked and rolled exactly as before.
   records nothing (`skipped <task>: unfinished (running)`), and such a run must never roll the chat over in the middle of its task. No such line, no
   output, or output that is not text is no close; so is a huge output whose preview was cut before the line (the safe side). The line is looked for
   in the output of the whole shell line, so another command of the same line that prints a line starting `recorded ` counts too. Not counted
-  either: a failed or backgrounded run, `--help` / `-h`, `--abandoned` (a task given up, not finished: the chat may well go on with the same work),
-  the words inside quotes (`echo "agentgraph record"`, `grep 'agentgraph record'`), a comment or a here-document body. The command text and the
-  output are matched in memory only: neither is ever logged, saved or sent.
+  either: a failed or backgrounded run, `--help` / `-h`, `--abandoned` or any shortened form argparse takes for it (`--a` to `--abandone`, also
+  with `=value`: a task given up, not finished, so the chat may well go on with the same work), the words inside quotes (`echo "agentgraph record"`,
+  `grep 'agentgraph record'`), a comment or a here-document body (a here-string `<<<` is not one: the lines after it are commands). A line
+  continued by a backslash, a cmd caret `^` or a PowerShell backtick right before its end (LF or CRLF) is one command; a backtick that closes sh
+  command substitution splits as before, and one that opens it at the very end of a line is read as a PowerShell continuation. Output with both
+  a `recorded A` line and a `skipped B: unfinished` line is a close: task A did close, and another graph of the project that is unfinished (often
+  an old one) must not switch the feature off. The command text and the output are matched in memory only: neither is ever logged, saved or sent.
 - **A record run that is not counted is logged** (`task_close_skipped`), so a feature that a host change has quietly turned off shows in the log.
   It is written when a listed chat with the feature on (the same rules as `task_closed`: chats only, `chat_task_min` above 0, in this location)
   runs a shell line that the command rule above accepts but the run is not a close. Its `reason` is one fixed code word and nothing else; nothing of
@@ -316,13 +322,16 @@ at or above `ask_at` the chat is asked and rolled exactly as before.
   | `exit_not_zero` | `result.output.exitCode` is a number other than 0, or `null` (killed or timed out) |
   | `backgrounded` | the command went to the background (`shellID`): its exit is not known yet |
   | `no_recorded_line` | the output is text but has no line starting `recorded ` (a skipped record, no output) |
-  | `unexpected_shape` | the exit code or the output is not where OpenCode 2.5 puts it: no `result`, `result.output` not an object (a plain string), the exit code missing or not a number, or no output as text |
+  | `unexpected_shape` | the exit code or the output is not where OpenCode 2.5 puts it: no `result`, `result.output` not an object (a plain string), the exit code missing or not a number, or no output as text; also a `shell` or `bash` event with no session id or no `input.command` string (then one row per plugin instance at most, with no session) |
 
   Rows of `unexpected_shape` after an OpenCode update mean the event changed and the task close is off until the plugin reads the new shape. A lane,
-  an unlisted root chat, or `chat_task_min: 0` writes no such row.
-- **How long a close stays pending.** Until the rollover (which clears it) or a step end below `chat_task_min` (which drops it). A chat that never
-  writes notes is not asked forever: the task-close asks count toward `max_asks` like any other ask in the cycle, and after that no more asks go out
-  until a rollover (OpenCode's own compaction remains the backstop). A second close while one is pending only moves its time.
+  an unlisted root chat, or `chat_task_min: 0` writes no such row. Still not detectable: a shell tool renamed to something other than `shell` or
+  `bash` (its events look like any other tool's and are dropped before the settings are read).
+- **Its own budget, and the close expires.** Task-close asks have their own budget and do not count toward `max_asks`: one ask with the lead
+  sentence, then one more (the thin-notes text, without the lead) only if the notes that come back are thin. If the notes do not cover the
+  context within 4 step ends after the last task-close ask, the close is dropped (`task_close_dropped`, reason `window_passed`) and all its state is
+  cleared; it is also cleared by a rollover and dropped at a step end below `chat_task_min`. A second close while one is pending only moves its time;
+  a close after a drop is a new one with a fresh budget.
 - Lanes are never affected (a lane that runs the same command is left as it is); with `chat_agents` empty nothing changes. Several processes share the
   pending close through the state file, and the existing rules (an ask and a request are saved before they are sent) keep it from being acted on twice.
 

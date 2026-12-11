@@ -32,6 +32,7 @@ async function unhandledDuring(run) {
   return seen;
 }
 const TC = { chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000 };   // a listed chat with ask_at far above chat_task_min (default 100,000)
+const TC150 = { chat_agents: ["orchestrator"], ask_at: 150000, hard_at: 600000 };   // the shipped ask_at: chat_task_min (100,000) to 150,000 is the task-close range
 const registryOf = () => globalThis[Symbol.for("agentgraph.rollover.active")];
 
 // The plugin runs the `agentgraph` command two ways. On Unix it runs bin/agentgraph itself (a /bin/sh script), and the
@@ -1281,7 +1282,7 @@ const cases = {
     assert.equal(h.calls.synthetic.filter(chat).length, 1, "the chat ask goes out at the step end");
     const text = h.calls.synthetic[0].text;
     assert.ok(/task was just recorded as closed/.test(text) && /user's own messages/.test(text) && text.includes("ses_chat.md"), "the chat ask, with the task-close lead");
-    await h.step(152000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "not asked again at once (the reask limits hold)");
+    await h.step(152000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "not asked again at once (the task-close budget holds)");
     h.notes(c.sid, 0, 400); await h.step(153000, "stop", c.sid);
     assert.equal(h.calls.compact.filter(chat).length, 1, "the notes cover the context: one compaction"); assert.ok(h.has("roll_requested", /task closed/));
     const ev = { sessionID: c.sid, agent: "orchestrator" }; await h.hooks.compaction(ev);
@@ -1532,6 +1533,229 @@ const cases = {
     await a.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid }); assert.equal(a.state(c.sid).taskClosedAt, 0);
     for (const ctx of [150000, 160000]) { await b.step(ctx, "stop", c.sid); await a.step(ctx + 500, "stop", c.sid); }
     assert.equal(a.calls.synthetic.length + b.calls.synthetic.length, 1); assert.equal(a.calls.compact.length + b.calls.compact.length, 1, "the close was acted on once"); a.stop(); b.stop();
+  },
+  // ---- the task-close asks have their own budget, and a pending close expires (TASK_CLOSE_WINDOW step ends after the last task-close ask) ----
+  async "task close: its asks have their own budget: one ask with the lead, one more only when the notes come back thin, and askCount, asked and firstAskAt stay untouched"() {
+    const h = await harness(TC150, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(100000, "tool-calls", c.sid); await h.tool("agentgraph record --task demo", { sid: c.sid });
+    await h.step(102000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 1, "the task-close ask"); assert.match(h.calls.synthetic[0].text, /task was just recorded as closed/);
+    let st = h.state(c.sid); assert.equal(st.askCount, 0, "not counted toward max_asks"); assert.equal(st.asked, null); assert.equal(st.firstAskAt, 0);
+    await h.step(113000, "stop", c.sid); await h.step(124000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 1, "no re-ask for steps or growth (reask_steps, reask_growth): the budget is one ask");
+    h.notes(c.sid); await h.step(125000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 2, "the notes came back thin: one more ask");
+    const thin = h.calls.synthetic[1].text;
+    assert.ok(/too short to carry on from/.test(thin) && !/task was just recorded/.test(thin), "the thin-notes text, without the lead");
+    h.notes(c.sid); await h.step(126000, "stop", c.sid); h.notes(c.sid); await h.step(127000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 2, "thin again: no third ask");
+    st = h.state(c.sid); assert.equal(st.askCount, 0); assert.equal(st.asked, null); assert.equal(st.firstAskAt, 0);
+    assert.equal(st.taskAsk && st.taskAsk.n, 2, "the task-close asks are counted on their own, in the state file");
+    assert.deepEqual(h.logRows().filter((r) => r.event === "asked").map((r) => r.task_asks), [1, 2]);
+    h.stop();
+  },
+  async "task close: a close whose notes never cover the context is dropped 4 step ends after the last task-close ask (one task_close_dropped row, window_passed), and notes written later roll nothing below ask_at"() {
+    const h = await harness(TC150, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(100000, "tool-calls", c.sid); await h.tool("agentgraph record --task demo", { sid: c.sid });
+    await h.step(101000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1);
+    for (const ctx of [102000, 103000, 104000]) await h.step(ctx, "stop", c.sid);
+    assert.ok(h.state(c.sid).taskClosedAt > 0, "still pending 3 step ends after the ask"); assert.ok(!h.has("task_close_dropped"));
+    await h.step(105000, "stop", c.sid);
+    const dropped = h.logRows().filter((r) => r.event === "task_close_dropped");
+    assert.equal(dropped.length, 1); assert.equal(dropped[0].reason, "window_passed", "one fixed code word");
+    const st = h.state(c.sid); assert.equal(st.taskClosedAt, 0); assert.equal(st.taskAsk, null, "all task-close state is cleared");
+    h.notes(c.sid, 0, 400); await h.step(106000, "stop", c.sid); await h.step(107000, "stop", c.sid);
+    assert.equal(h.calls.compact.length, 0, "late notes: no compaction once the close is dropped"); assert.ok(!h.has("roll_requested"));
+    assert.equal(h.calls.synthetic.length, 1, "and no further ask");
+    assert.equal(h.logRows().filter((r) => r.event === "task_close_dropped").length, 1, "dropped once"); h.stop();
+  },
+  async "task close: after a dropped close the chat is as if it had never been asked: at ask_at it gets the same asks (count, spacing, text) and log rows as a chat that closed nothing"() {
+    const ctxs = [90000, 100000, 102000, 104000, 106000, 108000, 110000, 112000, 120000, 130000, 140000, 150000, 152000, 160000, 162000, 170000, 172000, 180000, 182000, 190000, 200000, 210000];
+    const run = async (close) => {
+      const h = await harness(TC150, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      const askedAt = [];
+      for (const ctx of ctxs) {
+        const before = h.calls.synthetic.length;
+        await h.step(ctx, "stop", c.sid);
+        if (h.calls.synthetic.length > before) askedAt.push(ctx);
+        if (close && ctx === 100000) await h.tool("agentgraph record --task demo", { sid: c.sid });
+      }
+      const texts = h.calls.synthetic.map((a) => a.text.split(h.dir).join("<dir>"));
+      const rows = h.logRows().map(({ t, ...r }) => r);
+      h.stop();
+      return { askedAt, texts, rows };
+    };
+    const a = await run(true), b = await run(false);
+    assert.deepEqual(b.askedAt, [150000, 160000, 170000, 180000], "the chat that closed nothing: max_asks (4) asks from ask_at on");
+    assert.equal(a.askedAt[0], 102000, "the task-close ask"); assert.match(a.texts[0], /task was just recorded as closed/);
+    assert.deepEqual(a.askedAt.slice(1), b.askedAt, "the same asks at the same steps");
+    assert.deepEqual(a.texts.slice(1), b.texts, "the same texts (no lead sentence)");
+    assert.ok(b.texts.every((t) => !/task was just recorded/.test(t)));
+    const own = (r) => r.event.startsWith("task_") || (r.event === "asked" && /^task closed/.test(r.reason || ""));
+    assert.deepEqual(a.rows.filter((r) => !own(r)), b.rows, "the same log rows, apart from the task-close ones");
+    assert.ok(a.rows.some((r) => r.event === "task_close_dropped" && r.reason === "window_passed"), "the close was dropped");
+  },
+  async "task close: a second close while one is pending grants no extra ask and does not move the window; a close after a drop is a new one with a fresh budget"() {
+    const h = await harness(TC150, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(100000, "tool-calls", c.sid); await h.tool("agentgraph record --task demo", { sid: c.sid });
+    await h.step(101000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1);
+    const first = h.state(c.sid).taskClosedAt;
+    await new Promise((r) => setTimeout(r, 5)); await h.tool("agentgraph record --task other", { sid: c.sid });
+    assert.ok(h.state(c.sid).taskClosedAt > first, "the second close renews the time");
+    for (const ctx of [112000, 123000, 124000]) await h.step(ctx, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 1, "no extra ask inside the same window");
+    await h.step(125000, "stop", c.sid);
+    assert.ok(h.has("task_close_dropped", /^window_passed$/), "the window is counted from the last ask, not from the second close");
+    await h.tool("agentgraph record --task third", { sid: c.sid }); await h.step(126000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 2, "a close after the drop: a fresh ask"); assert.match(h.calls.synthetic[1].text, /task was just recorded as closed/);
+    assert.equal(h.state(c.sid).taskAsk.n, 1, "a fresh budget"); assert.equal(h.state(c.sid).askCount, 0); h.stop();
+  },
+  async "task close: at or above ask_at a pending close is ignored and the normal cycle runs as for a chat never asked; the rollover clears the task-close state"() {
+    const h = await harness(TC150, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid); await h.tool("agentgraph record --task demo", { sid: c.sid });
+    await h.step(141000, "stop", c.sid); assert.equal(h.calls.synthetic.length, 1, "the task-close ask");
+    await h.step(150000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 2, "ask_at: the normal first ask, as for a chat never asked"); assert.ok(!/task was just recorded/.test(h.calls.synthetic[1].text));
+    assert.equal(h.state(c.sid).askCount, 1); assert.ok(h.state(c.sid).taskClosedAt > 0, "the close is ignored here, not dropped");
+    for (const ctx of [151000, 152000, 153000, 154000, 155000]) await h.step(ctx, "stop", c.sid);
+    assert.ok(!h.has("task_close_dropped"), "no window counted at or above ask_at");
+    h.notes(c.sid, 0, 400); await h.step(156000, "stop", c.sid);
+    assert.equal(h.calls.compact.length, 1); assert.ok(h.has("roll_requested", /^context 156000$/), "the normal roll");
+    await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await h.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+    const st = h.state(c.sid); assert.equal(st.taskClosedAt, 0); assert.equal(st.taskAsk, null, "the rollover clears all task-close state"); h.stop();
+  },
+  // ---- what counts: abbreviations, here-strings, continued lines ----
+  async "task close: --abandoned shortened to any prefix argparse accepts (--a ... --abandone, also with =value) is no close; a shortened other option still is"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const armed = () => h.logRows().filter((r) => r.event === "task_closed").length;
+    for (const opt of ["--a", "--ab", "--aban", "--abandon", "--abandone", "--abandoned", "--a=1", "--abandon=yes", "--abandoned="]) {
+      await h.tool(`agentgraph record --task demo ${opt}`, { sid: c.sid }); assert.equal(armed(), 0, "armed by " + opt);
+    }
+    let count = 0;
+    for (const cmd of ["agentgraph record --ta demo", "agentgraph record --task demo --di .opencode/graph", "agentgraph record --task demo --db x.db"]) {
+      await h.tool(cmd, { sid: c.sid }); count += 1; assert.equal(armed(), count, "not armed by " + cmd);
+    }
+    h.stop();
+  },
+  async "task close: a here-string (<<<) is not a here-document: a record run on a later line is counted"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const armed = () => h.logRows().filter((r) => r.event === "task_closed").length;
+    await h.tool("cat <<< 'EOF'\nagentgraph record --task demo", { sid: c.sid }); assert.equal(armed(), 1, "here-string, then a record line");
+    await h.tool("grep x <<<\"agentgraph record\"\nagentgraph record --task demo\nEOF", { sid: c.sid }); assert.equal(armed(), 2);
+    await h.tool("cat <<< 'agentgraph record --task demo'", { sid: c.sid }); assert.equal(armed(), 2, "the here-string's own text is a quoted word");
+    await h.tool("cat <<EOF\nagentgraph record --task demo\nEOF", { sid: c.sid }); assert.equal(armed(), 2, "a here-document body is still left out");
+    h.stop();
+  },
+  async "task close: a line continued by a backslash, a cmd caret or a PowerShell backtick (LF or CRLF) is one command; a backtick of sh command substitution splits as before"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const armed = () => h.logRows().filter((r) => r.event === "task_closed").length;
+    let count = 0;
+    for (const cmd of [
+      "agentgraph \\\n  record --task demo", "agentgraph \\\r\n  record --task demo", "agentgraph record \\\r\n  --task demo",
+      "agentgraph ^\n  record --task demo", "agentgraph ^\r\n  record --task demo", "agentgraph.cmd ^\r\n record ^\r\n --task demo",
+      "agentgraph `\n  record --task demo", "agentgraph `\r\n  record --task demo", "& agentgraph.exe `\r\n record `\r\n --task demo",
+      "echo `agentgraph record --task demo`", "x=`agentgraph record --task demo`\necho done",
+      "echo `agentgraph --version`\nagentgraph record --task demo", "echo `agentgraph --version`\r\nagentgraph record --task demo",
+      "echo ` agentgraph --version `\nagentgraph record --task demo", "echo ` agentgraph --version `\r\nagentgraph record --task demo",
+    ]) { await h.tool(cmd, { sid: c.sid }); count += 1; assert.equal(armed(), count, "not armed by " + JSON.stringify(cmd)); }
+    for (const cmd of ["echo agentgraph \\\r\n record", "agentgraph check ^\r\n record", "agentgraph check `\n record"]) {
+      await h.tool(cmd, { sid: c.sid }); assert.equal(armed(), count, "armed by " + JSON.stringify(cmd));
+    }
+    h.stop();
+  },
+  // ---- the host's event shape, the settings check, the cost on every tool call ----
+  async "task close: a shell event with no session id or no command writes one task_close_skipped row (unexpected_shape) per instance, with nothing from the event"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const fire = async (ev) => { await h.toolHooks["execute.after"](ev); await new Promise((r) => setImmediate(r)); await h.dispose.idle(); };
+    const rows = () => h.logRows().filter((r) => r.event === "task_close_skipped");
+    await fire({ tool: "read", sessionID: 42, input: {} }); assert.equal(rows().length, 0, "another tool: nothing");
+    await fire({ tool: "shell", sessionID: c.sid, input: { cmd: "agentgraph record --task demo" }, status: "completed" });
+    assert.equal(rows().length, 1); const r = rows()[0];
+    assert.equal(r.reason, "unexpected_shape"); assert.equal(r.session, null);
+    assert.deepEqual(Object.keys(r).sort(), ["agent", "context", "event", "reason", "session", "t"], "nothing from the event");
+    await fire({ tool: "bash", input: { command: "agentgraph record --task demo" }, status: "completed" });
+    await fire({ tool: "shell", sessionID: { id: c.sid }, input: { command: "ls" } }); await fire({ tool: "shell", sessionID: c.sid });
+    assert.equal(rows().length, 1, "at most once per instance");
+    const z = await harness({ ask_at: 300000, hard_at: 600000 }, { toolHook: true });
+    await z.toolHooks["execute.after"]({ tool: "shell", input: {} }); await z.dispose.idle();
+    assert.ok(!z.has("task_close_skipped"), "chat_agents empty: the feature is off, no row"); z.stop();
+    const o = await harness({ ...TC, chat_task_min: 0 }, { toolHook: true });
+    await o.toolHooks["execute.after"]({ tool: "shell", input: {} }); await o.dispose.idle();
+    assert.ok(!o.has("task_close_skipped"), "chat_task_min 0: no row"); o.stop(); h.stop();
+  },
+  async "task close: chat_task_min at or above the chat's ask threshold logs a settings_invalid warning and is kept as written"() {
+    const warn = /chat_task_min \(100000\) is at or above .*every task close is dropped.*kept as written/;
+    const h = await harness({ chat_agents: ["orchestrator"], ask_at: 90000, hard_at: 600000 }, { toolHook: true });
+    assert.ok(h.has("settings_invalid", warn), JSON.stringify(h.logRows()));
+    assert.ok(!h.has("settings_invalid", /defaults are used/), "a warning, not a correction");
+    const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(85000, "tool-calls", c.sid); await h.tool("agentgraph record --task demo", { sid: c.sid }); await h.step(86000, "stop", c.sid);
+    assert.ok(h.has("task_close_dropped", /chat_task_min \(100000\)/), "the setting is kept as written"); h.stop();
+    const k = await harness({ chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000, chat_ask_at: 100000 });
+    assert.ok(k.has("settings_invalid", /chat_task_min \(100000\) is at or above the chat's ask threshold \(100000\)/), "chat_ask_at is the chat's threshold"); k.stop();
+    const f = await harness({ chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000, families: { opus: { chat_ask_at: 90000 } } });
+    assert.ok(f.has("settings_invalid", /families\.opus: chat_task_min/), "a family's threshold too"); f.stop();
+    const bad = await harness({ chat_agents: ["orchestrator"], ask_at: 90000, hard_at: 600000, max_asks: 0 });
+    assert.ok(bad.has("settings_invalid", /max_asks.*defaults are used for these; .*kept as written/), "problems first, then the warning"); bad.stop();
+    for (const s of [TC, { ask_at: 90000, hard_at: 600000 }, { chat_agents: ["orchestrator"], ask_at: 90000, hard_at: 600000, chat_task_min: 0 },
+      { chat_agents: ["orchestrator"], ask_at: 300000, hard_at: 600000, chat_ask_at: 700000 }]) {
+      const ok = await harness(s); assert.ok(!ok.has("settings_invalid"), "no warning for " + JSON.stringify(s)); ok.stop();
+    }
+  },
+  async "task close: an event of another tool, or with no command, is dropped before the settings are read"() {
+    const h = await harness(TC, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(140000, "tool-calls", c.sid);
+    const real = fs.statSync; let reads = 0;
+    fs.statSync = function (p, ...rest) { if (String(p).endsWith(path.join("plugin", "rollover.json"))) reads += 1; return real.call(this, p, ...rest); };
+    try {
+      for (const ev of [{ tool: "read", sessionID: c.sid, input: { filePath: "x" } }, { tool: "edit", sessionID: c.sid, input: { command: "agentgraph record" } }, null, 7,
+        { sessionID: c.sid, input: { command: "agentgraph record" } }]) h.toolHooks["execute.after"](ev);
+      assert.equal(reads, 0, "no settings read for an event that cannot be a close");
+      h.toolHooks["execute.after"]({ tool: "shell", sessionID: c.sid, input: { command: "ls" }, status: "completed" });
+      assert.ok(reads > 0, "a shell command is checked against the settings (the counter works)");
+    } finally { fs.statSync = real; }
+    await h.dispose.idle(); h.stop();
+  },
+  // ---- gaps: another location, a compaction in flight, a session given up on ----
+  async "task close: an instance of another location ignores the close (no row, no ask)"() {
+    const own = await harness(TC150, { toolHook: true, location: "main" }); const c = own.add("ses_chat", { parent: null, agent: "orchestrator", folder: own.work });
+    const other = await harness(TC150, { from: own, toolHook: true, location: path.join(own.dir, "elsewhere-1") });
+    other.add("ses_chat", { parent: null, agent: "orchestrator", folder: c.work });
+    for (const h of [own, other]) await h.step(100000, "tool-calls", c.sid);
+    await other.tool("agentgraph record --task demo", { sid: c.sid }); await other.tool("agentgraph record --task demo", { sid: c.sid, exitCode: 1 });
+    assert.ok(!own.has("task_closed") && !own.has("task_close_skipped"), "the other location writes no row");
+    assert.ok(!own.state(c.sid).taskClosedAt);
+    for (const h of [other, own]) await h.step(102000, "stop", c.sid);
+    assert.equal(other.calls.synthetic.length + own.calls.synthetic.length, 0, "no ask");
+    await own.tool("agentgraph record --task demo", { sid: c.sid }); assert.equal(own.logRows().filter((r) => r.event === "task_closed").length, 1, "its own location arms it");
+    for (const h of [other, own]) await h.step(103000, "stop", c.sid);
+    assert.equal(own.calls.synthetic.length, 1); assert.equal(other.calls.synthetic.length, 0); own.stop(); other.stop();
+  },
+  async "task close: a close that arrives while a compaction is in flight is cleared by that rollover and asks nothing"() {
+    const h = await harness(TC150, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(150000, "tool-calls", c.sid); h.notes(c.sid, 0, 400); await h.step(151000, "stop", c.sid);
+    assert.equal(h.calls.compact.length, 1, "a compaction is in flight");
+    const asks = h.calls.synthetic.length;
+    await h.tool("agentgraph record --task demo", { sid: c.sid }); await h.step(152000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, asks, "no ask while the compaction runs");
+    await h.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await h.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+    assert.equal(h.state(c.sid).taskClosedAt, 0, "cleared by the rollover");
+    for (const ctx of [110000, 120000, 130000]) await h.step(ctx, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, asks, "no task-close ask after it"); assert.equal(h.calls.compact.length, 1); h.stop();
+  },
+  async "task close: a close in a session given up on (3 failed compactions) asks and compacts nothing"() {
+    const h = await harness(TC150, { toolHook: true }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    await h.step(90000, "tool-calls", c.sid);
+    for (let i = 0; i < 3; i += 1) await h.emit("session.compaction.failed", { error: { type: "x" } }, { sid: c.sid });
+    assert.ok(h.has("gave_up")); assert.equal(h.state(c.sid).givenUp, true);
+    await h.tool("agentgraph record --task demo", { sid: c.sid });
+    for (const ctx of [100000, 110000, 120000, 130000, 140000]) await h.step(ctx, "stop", c.sid);
+    h.notes(c.sid, 0, 400); await h.step(141000, "stop", c.sid);
+    assert.equal(h.calls.synthetic.length, 0); assert.equal(h.calls.compact.length, 0); assert.ok(!h.has("task_close_dropped")); h.stop();
   },
 };
 

@@ -21,7 +21,7 @@ subagent sessions, the open nodes of the task graphs, then the notes. `chat_ask_
 user messages and subagent reports newer than the notes are quoted and marked; chat notes under 300 characters (or naming fewer than 3 of the ask's topics) are asked for again; an unreadable database (exit 5) is a
 one-off model summary, not a switch-off; `unseen_step` in the log marks a step whose end was not seen (the one-step bound). See `docs/ROLLOVER.md`, "Main chats".
 **Task close:** when such a chat runs `agentgraph record` and the output has a line starting `recorded ` (it closed a task; exit 0 alone is not enough), it is asked for notes and rolled over below `ask_at` once the context is at
-least `chat_task_min` (default 100,000; `0` is off); a smaller chat is left alone. Seen through OpenCode's tool hook; the command and its output are never logged or saved. See `docs/ROLLOVER.md`, "Task close".
+least `chat_task_min` (default 100,000; `0` is off); a smaller chat is left alone. These asks have their own budget (one, plus one if the notes come back thin), do not count toward `max_asks`, and the close expires 4 step ends after the last of them. Seen through OpenCode's tool hook; the command and its output are never logged or saved. See `docs/ROLLOVER.md`, "Task close".
 
 **What it never touches:** `opencode.json`, the lane's code, git, root sessions (unless listed in `chat_agents`), the agents in `skip_agents` (shipped `rollover.json`: orchestrator,
 build, plan, side-chat, council, reviewer, verifier, researcher, oracle, oracle-lite; the first five when the key is missing) and the hubs, council leads and team leads that `agentgraph handoff leads` prints (read once at start;

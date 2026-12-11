@@ -70,6 +70,9 @@ const LOG_MAX = 5 * 1024 * 1024, LOG_KEEP = 1024 * 1024;   // a decision log ove
 const LOOKUP_RETRY = 60000;           // a failed session lookup is not repeated sooner than this
 const WAIT_STEPS = 5;                 // steps to wait after the first failed compaction; doubled after each one
 const GIVE_UP_AFTER = 3;              // failures in a row after which the session is left alone until a compaction ends well
+// step ends after the last task-close ask within which the notes must cover the context, else the pending close is dropped: one for an answer
+// already in flight, one or two to write the notes, one spare
+const TASK_CLOSE_WINDOW = 4;
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -94,11 +97,12 @@ function normDir(d) {
 const ACTIVE = Symbol.for("agentgraph.rollover.active");
 
 // Whether a shell command runs `agentgraph record` (or `python -m agentgraph.ledger record`): read in memory only, never kept, logged or sent.
-// Every simple command in it (split at ; & | ( ) ` and new lines outside quotes; comments and here-document bodies left out) is looked at: after
+// Every simple command in it (split at ; & | ( ) ` and new lines outside quotes; comments and here-document bodies left out; a line continued by a
+// backslash, a cmd caret or a PowerShell backtick before its end is one line; a here-string <<< is a word, not a here-document) is looked at: after
 // NAME=value words and wrappers (env, exec, ...) its program must be named agentgraph (any folder; .cmd, .exe, .bat on Windows) or be python with
 // -m agentgraph.ledger / agentgraph.cli, and its first word that is not an option (--home takes a value) must be `record`. A quoted string is one
 // word, so `echo "agentgraph record"` or `grep 'agentgraph record'` is no close. Neither is a run with --help / -h (nothing is recorded) or with
-// --abandoned (a task given up, not finished: the chat may well go on with the same work).
+// --abandoned or any prefix of it argparse takes (--a ... --abandone, also with =value: a task given up, not finished; the chat may well go on with the same work).
 // the text a shell result shows: result.output.output (OpenCode 2.5.1: the combined stdout and stderr), else the text parts of result.content; null when neither is text
 const RECORDED_LINE = /^[ \t]*recorded /m;
 function outputText(result) {
@@ -123,7 +127,7 @@ function closeVerdict(event) {
 }
 const PREFIX_WORDS = new Set(["env", "exec", "command", "time", "nohup", "!", "{", "if", "then", "else", "elif", "do", "while", "until"]);
 function simpleCommands(text) {
-  const out = []; let words = [], word = null, heredocs = [], i = 0;
+  const out = []; let words = [], word = null, heredocs = [], i = 0, inTick = false;   // inTick: inside sh command substitution `...`
   const endWord = () => { if (word !== null) { words.push(word); word = null; } };
   const endCmd = () => { endWord(); if (words.length) out.push(words); words = []; };
   while (i < text.length) {
@@ -136,11 +140,17 @@ function simpleCommands(text) {
     }
     if (ch === "\\") {
       if (text[i + 1] === "\n") { i += 2; continue; }                                   // a continued line
+      if (text[i + 1] === "\r" && text[i + 2] === "\n") { i += 3; continue; }             // the same with a Windows line end
       if (text[i + 1] === "'" || text[i + 1] === '"') { word = (word || "") + text[i + 1]; i += 2; continue; }
       word = (word || "") + ch; i += 1; continue;                                       // a Windows path keeps its backslashes
     }
     if (ch === "#" && word === null) { while (i < text.length && text[i] !== "\n") i += 1; continue; }
-    if (ch === "<" && text[i + 1] === "<" && text[i + 2] !== "<") {                     // a here-document: its body is text, not commands
+    // a cmd caret or a PowerShell backtick at the start of a word, right before a line end (LF or CRLF), continues the command on the next line.
+    // A backtick that closes sh command substitution splits as before (as does one inside a word, e.g. x=`...)
+    const eol = text[i + 1] === "\n" ? 1 : text[i + 1] === "\r" && text[i + 2] === "\n" ? 2 : 0;
+    if (eol && word === null && (ch === "^" || (ch === "`" && !inTick))) { i += 1 + eol; continue; }
+    if (ch === "<" && text[i + 1] === "<" && text[i + 2] === "<") { endWord(); while (text[i] === "<") i += 1; continue; }   // a here-string: the next word is text for the command
+    if (ch === "<" && text[i + 1] === "<") {                                             // a here-document: its body is text, not commands
       endWord(); let j = i + 2; if (text[j] === "-") j += 1;
       while (text[j] === " " || text[j] === "\t") j += 1;
       const m = /^(?:'([^'\n]*)'|"([^"\n]*)"|([^\s;&|<>()]+))/.exec(text.slice(j));
@@ -154,13 +164,16 @@ function simpleCommands(text) {
       }
       heredocs = []; continue;
     }
-    if (";&|()`".includes(ch)) { endCmd(); i += 1; continue; }
+    if (ch === "`") { inTick = !inTick; endCmd(); i += 1; continue; }
+    if (";&|()".includes(ch)) { endCmd(); i += 1; continue; }
     if (ch === " " || ch === "\t" || ch === "\r") { endWord(); i += 1; continue; }
     word = (word || "") + ch; i += 1;
   }
   endCmd();
   return out;
 }
+// --abandoned as argparse reads it: the `record` options are --dir, --task, --db, --abandoned (and -h), so any prefix from --a on is --abandoned
+const abandonedOption = (w) => { const opt = w.split("=")[0]; return opt.length >= 3 && "--abandoned".startsWith(opt); };
 function recordsTask(command) {
   if (typeof command !== "string" || !command || command.length > 100000) return false;
   return simpleCommands(command).some((words) => {
@@ -177,7 +190,7 @@ function recordsTask(command) {
     const rest = words.slice(k);
     let j = 0;
     while (j < rest.length && rest[j].startsWith("-")) j += rest[j] === "--home" ? 2 : 1;
-    return rest[j] === "record" && !rest.some((w) => w === "--help" || w === "-h" || w === "--abandoned");
+    return rest[j] === "record" && !rest.some((w) => w === "--help" || w === "-h" || abandonedOption(w));
   });
 }
 
@@ -218,7 +231,7 @@ function validated(raw, label, problems) {
   return out;
 }
 
-// the settings in force: defaults plus valid keys; {cfg, problems}
+// the settings in force: defaults plus valid keys; {cfg, problems, warnings}. A warning is a setting kept as written that cannot work as meant
 function resolveSettings(raw) {
   const problems = [];
   const top = validated(raw, "rollover.json", problems);
@@ -238,7 +251,16 @@ function resolveSettings(raw) {
       cfg.families[name] = eff;
     }
   }
-  return { cfg, problems };
+  // a listed chat is asked anyway at its ask threshold (chat_ask_at when it is below hard_at, else ask_at): a chat_task_min at or above it drops every close
+  const warnings = [];
+  const taskMinTooHigh = (c, label) => {
+    const at = isNum(c.chat_ask_at) && c.chat_ask_at < c.hard_at ? c.chat_ask_at : c.ask_at;
+    if (!cfg.chat_agents.length || !(num(c.chat_task_min) > 0) || c.chat_task_min < at) return false;
+    warnings.push(`${label}: chat_task_min (${c.chat_task_min}) is at or above the chat's ask threshold (${at}), so every task close is dropped`);
+    return true;
+  };
+  if (!taskMinTooHigh(cfg, "rollover.json")) for (const [name, eff] of Object.entries(cfg.families)) taskMinTooHigh(eff, `families.${name}`);
+  return { cfg, problems, warnings };
 }
 
 function askText(notesFile) {
@@ -291,7 +313,10 @@ module.exports = {
             const r = resolveSettings(raw);
             cache = { mtime: m, cfg: r.cfg };
             problems = problems.concat(r.problems);
-            if (problems.length) log(null, "settings_invalid", { reason: problems.join("; ").slice(0, 600) + "; defaults are used for these" });
+            const parts = [];
+            if (problems.length) parts.push(problems.join("; ").slice(0, 600) + "; defaults are used for these");
+            if (r.warnings.length) parts.push(r.warnings.join("; ").slice(0, 400) + "; kept as written");
+            if (parts.length) log(null, "settings_invalid", { reason: parts.join("; ") });
           }
         }
       } catch { /* an unreadable settings file leaves the last settings in force */ }
@@ -337,6 +362,7 @@ module.exports = {
         s.rolledMark = typeof v.rolledMark === "string" ? v.rolledMark.slice(0, 64) : null;
         s.failures = num(v.failures); s.waitSteps = num(v.waitSteps); s.givenUp = v.givenUp === true;
         s.rollingAt = num(v.rollingAt); s.taskClosedAt = num(v.taskClosedAt);
+        s.taskAsk = isObj(v.taskAsk) ? { at: num(v.taskAsk.at), step: num(v.taskAsk.step), n: num(v.taskAsk.n) } : null;
       } catch { /* none yet */ }
     };
     const saveState = (s) => {
@@ -346,7 +372,7 @@ module.exports = {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(tmp, JSON.stringify({ lastEnd: s.lastEnd, lastCtx: s.lastCtx, lastRollover: s.lastRollover, steps: s.steps, notesMtime: s.notesMtime,
           notesCtx: s.notesCtx, asked: s.asked, firstAskAt: s.firstAskAt, askCount: s.askCount, failures: s.failures, waitSteps: s.waitSteps, givenUp: s.givenUp, rolledMark: s.rolledMark,
-          rollingAt: s.rollingAt, taskClosedAt: s.taskClosedAt }));
+          rollingAt: s.rollingAt, taskClosedAt: s.taskClosedAt, taskAsk: s.taskAsk }));
         fs.renameSync(tmp, file);     // a reader never sees half a file
         s.stamp = stamp(s.sid);
       } catch { try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ } }
@@ -370,7 +396,7 @@ module.exports = {
       if (!s) {
         s = { sid, info: null, infoFailAt: 0, scoped: false, agent: null, model: null, family: "other", lastCtx: 0, lastEnd: 0, touched: Date.now(), steps: 0,
           asked: null, firstAskAt: 0, askCount: 0, rolling: null, rollingAt: 0, supplied: null, ownRoll: null, lastStart: 0, lastSummary: null, noTask: false, stamp: "", fellBack: false, lastRollover: 0, notesMtime: 0, notesCtx: null,
-          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, mark: null, substantive: false }, rolledMark: null, taskClosedAt: 0 };
+          failures: 0, waitSteps: 0, givenUp: false, skipped: new Set(), boundary: { m: 0, mark: null, substantive: false }, rolledMark: null, taskClosedAt: 0, taskAsk: null };
         sessions.set(sid, s);
       }
       s.touched = Date.now();
@@ -455,10 +481,12 @@ module.exports = {
     };
     // a marker that has not rolled the lane yet, in notes that hold more than the marker
     const boundaryReady = (s) => { const b = boundaryOf(s, s.notesMtime); return !!b.mark && b.substantive && b.mark !== s.rolledMark; };
-    const thinNotes = (s) => {
-      if (!isChat(s) || !s.asked) return false;
-      try { const st = fs.statSync(notesFile(s)); return st.size > 0 && Math.floor(st.mtimeMs) > s.asked.at && notesThin(fs.readFileSync(notesFile(s), "utf8")); } catch { return false; }
+    // a chat's notes written after `since` (an ask) are there but under the floor
+    const thinSince = (s, since) => {
+      if (!isChat(s)) return false;
+      try { const st = fs.statSync(notesFile(s)); return st.size > 0 && Math.floor(st.mtimeMs) > since && notesThin(fs.readFileSync(notesFile(s), "utf8")); } catch { return false; }
     };
+    const thinNotes = (s) => !!s.asked && thinSince(s, s.asked.at);
     // a step that began after the request (or, with no request, is running now) and whose end the plugin has not seen: what it added is not in the growth the hook checks
     const unseenStep = (s, since) => s.lastStart > s.lastEnd && s.lastStart > since;
     // one rule for the roll and the pause: the notes were written after the previous step ended and the context has grown past them by at most `notes_gap`
@@ -654,7 +682,7 @@ module.exports = {
       if (isObj(d.model) && d.model.id) { s.model = d.model.id; s.family = family(d.model.id); }
     };
 
-    const maybeAsk = async (s, lim, turnContinues, taskClosed = false) => {
+    const maybeAsk = async (s, lim, turnContinues) => {
       if (disposed) return;
       const ctxNow = s.lastCtx;
       const thin = thinNotes(s);          // a chat whose notes are under the floor is asked again at once (the ask limits below still hold)
@@ -668,8 +696,23 @@ module.exports = {
       saveState(s);     // written before the ask is sent, so another process that handles this step meanwhile does not ask again
       try {
         ensureFolder(s);
-        await ctx.session.synthetic({ sessionID: s.sid, text: isChat(s) ? chatAskText(notesFile(s), thin, taskClosed) : askText(notesFile(s)), description: "rollover: write handoff notes", metadata: { source: SOURCE }, delivery: "steer" });
-        log(s, "asked", { notes: path.basename(notesFile(s)), reason: (taskClosed ? "task closed; " : "") + notWhy(s, lim), count: s.askCount });
+        await ctx.session.synthetic({ sessionID: s.sid, text: isChat(s) ? chatAskText(notesFile(s), thin) : askText(notesFile(s)), description: "rollover: write handoff notes", metadata: { source: SOURCE }, delivery: "steer" });
+        log(s, "asked", { notes: path.basename(notesFile(s)), reason: notWhy(s, lim), count: s.askCount });
+      } catch (e) { log(s, "error", { reason: "ask: " + shortError(e) }); }
+    };
+    // the task-close asks have a budget of their own (never askCount, asked or firstAskAt, so the cycle at ask_at runs as for a chat never asked):
+    // one ask with the task-close lead, then one more only when the notes written since come back thin. The last one starts the window.
+    const taskCloseAsk = async (s, lim) => {
+      if (disposed) return;
+      const n = s.taskAsk ? s.taskAsk.n : 0;
+      const thin = n === 1 && thinSince(s, s.taskAsk.at);
+      if (n !== 0 && !thin) return;
+      s.taskAsk = { at: Date.now(), step: s.steps, n: n + 1 };
+      saveState(s);     // written before the ask is sent, so another process that handles this step meanwhile does not ask again
+      try {
+        ensureFolder(s);
+        await ctx.session.synthetic({ sessionID: s.sid, text: chatAskText(notesFile(s), thin, !thin), description: "rollover: write handoff notes", metadata: { source: SOURCE }, delivery: "steer" });
+        log(s, "asked", { notes: path.basename(notesFile(s)), reason: (thin ? "task closed, notes too thin; " : "task closed; ") + notWhy(s, lim), task_asks: n + 1 });
       } catch (e) { log(s, "error", { reason: "ask: " + shortError(e) }); }
     };
 
@@ -700,14 +743,17 @@ module.exports = {
       // a subtask boundary: fresh notes that cover the context and say the lane has just finished a subtask roll it over now, below ask_at, once the context is
       // worth replacing (boundary_min); the lane's own notes are the summary, built by `handoff build` as for any other roll. Lanes only: a chat's notes are not marked this way.
       if (isCovered && !isChat(s) && num(lim.boundary_min) > 0 && ctxNow >= num(lim.boundary_min) && ctxNow < num(lim.ask_at) && boundaryReady(s)) { requestCompaction(s, "boundary " + ctxNow, s.boundary.mark); return; }
-      // a task closed in a listed chat (it ran `agentgraph record`, see onTaskClosed): below ask_at, from chat_task_min on, the chat is asked (under the usual
-      // limits: max_asks, reask_steps, reask_growth, thin notes) and rolled over once its notes cover the context; the close stays pending until the rollover.
-      // Under chat_task_min (or when the feature is off for this session) the close is dropped, so a small chat is never asked for it. At or above ask_at: as before.
+      // a task closed in a listed chat (it ran `agentgraph record`, see onTaskClosed): below ask_at, from chat_task_min on, the chat gets the task-close
+      // asks (taskCloseAsk, a budget of their own) and is rolled over once its notes cover the context. The close is dropped under chat_task_min (or when
+      // the feature is off for this session), so a small chat is never asked for it, and when TASK_CLOSE_WINDOW step ends pass after the last task-close
+      // ask with no notes that cover the context. A dropped close leaves no trace in the normal cycle. At or above ask_at: as before (the close is ignored).
       if (s.taskClosedAt && ctxNow < num(lim.ask_at)) {
         const min = isChat(s) ? num(lim.chat_task_min) : 0;
-        if (!min || ctxNow < min) { s.taskClosedAt = 0; saveState(s); log(s, "task_close_dropped", { reason: min ? `the context is under chat_task_min (${min})` : "the task-close rollover is off for this session" }); return; }
+        const drop = (reason) => { s.taskClosedAt = 0; s.taskAsk = null; saveState(s); log(s, "task_close_dropped", { reason }); };
+        if (!min || ctxNow < min) { drop(min ? `the context is under chat_task_min (${min})` : "the task-close rollover is off for this session"); return; }
         if (isCovered) { requestCompaction(s, "task closed " + ctxNow); return; }
-        await maybeAsk(s, lim, true, true);
+        if (s.taskAsk && s.steps - s.taskAsk.step >= TASK_CLOSE_WINDOW) { drop("window_passed"); return; }
+        await taskCloseAsk(s, lim);
         return;
       }
       if (ctxNow >= num(lim.hard_at) && !isCovered && !s.fellBack) { s.fellBack = true; log(s, "fell_back", { reason: notWhy(s, lim) + " at hard_at; OpenCode's own compaction will run, with a model summary" }); }
@@ -727,7 +773,7 @@ module.exports = {
     };
 
     const resetCycle = (s) => {
-      s.rolling = null; s.rollingAt = 0; s.supplied = null; s.asked = null; s.firstAskAt = 0; s.askCount = 0; s.fellBack = false; s.skipped.clear(); s.taskClosedAt = 0;
+      s.rolling = null; s.rollingAt = 0; s.supplied = null; s.asked = null; s.firstAskAt = 0; s.askCount = 0; s.fellBack = false; s.skipped.clear(); s.taskClosedAt = 0; s.taskAsk = null;
       s.failures = 0; s.waitSteps = 0; s.givenUp = false;
       s.lastRollover = Date.now(); s.lastEnd = s.lastRollover; s.lastCtx = 0; s.notesCtx = null; s.notesMtime = readNotes(s);
     };
@@ -794,18 +840,28 @@ module.exports = {
       if (disposed || !(await inScope(s))) return;
       if (!isChat(s) || !(num(limits(s).chat_task_min) > 0)) return;     // chats only; chat_task_min 0 = off
       if (why) { log(s, "task_close_skipped", { reason: why }); return; }
-      s.taskClosedAt = Date.now(); saveState(s);
-      log(s, "task_closed");
+      const pending = s.taskClosedAt > 0;     // a second close while one is pending only moves its time: no new ask budget, the window stays
+      s.taskClosedAt = Date.now(); if (!pending) s.taskAsk = null; saveState(s);
+      log(s, "task_closed", pending ? { reason: "a close was pending: only its time moved" } : {});
     };
     // the event (OpenCode 2.5.1): {tool, sessionID, input: {command, ...}, status: "completed", result: {output: {exitCode, output, ...}, content}} or
     // status "error"; a non-zero exit is still "completed" (exitCode != 0), a backgrounded command has a shellID and no exit code yet: neither is a close.
     // `agentgraph record` exits 0 also when it records nothing (`skipped <task>: unfinished (running)`), so the run's own output must have a line that
     // starts with `recorded ` (result.output.output, the combined stdout and stderr; else the text parts of result.content). No such line, or no
     // output as text: no close. The output, like the command, is matched here in memory only; a record run that is not counted logs only a code word
+    // This runs on every tool call: anything but a shell event is dropped before the settings are read. A shell event with no session id or no
+    // command (not the shape of OpenCode 2.5.1) writes one task_close_skipped row (unexpected_shape) per instance while the feature is on, nothing of the event
+    let shapeLogged = false;
+    const taskCloseOn = () => { const c = settings(); return c.chat_agents.length > 0 && [c, ...Object.values(c.families)].some((f) => num(f.chat_task_min) > 0); };
     const onToolAfter = (event) => {
       try {
-        if (!active() || !isObj(event) || !validId(event.sessionID) || (event.tool !== "shell" && event.tool !== "bash")) return;
-        if (!isObj(event.input) || !recordsTask(event.input.command)) return;
+        if (!isObj(event) || (event.tool !== "shell" && event.tool !== "bash")) return;
+        const command = isObj(event.input) ? event.input.command : undefined;
+        if (!validId(event.sessionID) || typeof command !== "string") {
+          if (!shapeLogged && active() && taskCloseOn()) { shapeLogged = true; log(null, "task_close_skipped", { reason: "unexpected_shape" }); }
+          return;
+        }
+        if (!active() || !recordsTask(command)) return;
         const why = closeVerdict(event), sid = event.sessionID;
         enqueue(sid, why ? "task close skipped" : "task close", () => onTaskClosed(state(sid), why));
       } catch { /* nothing here throws into OpenCode */ }
