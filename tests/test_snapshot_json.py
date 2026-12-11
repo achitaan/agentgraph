@@ -1346,6 +1346,45 @@ class ClockFieldsTests(unittest.TestCase):
         self.assertLess(len(server._clock_header(self.document(1.0))), 200)
 
 
+class CostSignalsInTheDocumentTests(unittest.TestCase):
+    """The cost signals (`spend.signals`) send absolute times only: none is a clock field, and an unchanged tree built a
+    few seconds later has the same validator. Temp store and temp settings only."""
+
+    def test_the_cost_signals_do_not_move_the_tag(self):
+        from agentgraph import server, spend
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "opencode.db"
+            db.write_bytes(b"")
+            result = {"overall": "same", "worse": [], "checks": [{"id": "a", "label": "per turn", "verdict": "same", "line": "per turn: same"}]}
+            with patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": str(Path(folder) / "config")}), \
+                    patch.object(spend, "_run_check", lambda db_path, now: result):
+                def build(now):
+                    snapshot = demo_snapshot(1000)
+                    document = snapshot_json.snapshot_document(snapshot, "demo")
+                    document["generated"] = now
+                    return spend.signals(document, root=snapshot.root, db_path=db, now=now)
+                build(5000.0)
+                deadline = time.time() + 5
+                while spend._checks.get(str(db), {}).get("running") and time.time() < deadline:
+                    time.sleep(0.01)
+                first, second = build(5000.0), build(5004.0)
+            spend._checks.pop(str(db), None)
+        for key in ("cache", "rollover", "store_found", "cost_check"):
+            self.assertIn(key, first)
+            self.assertNotIn((key,), snapshot_json.CLOCK_FIELDS)
+        self.assertEqual(first["rollover"], {"threshold": 150_000, "source": "default"})
+        self.assertIs(first["store_found"], True)
+        self.assertEqual(server._document_tag(first), server._document_tag(second))
+
+    def test_no_store_says_so(self):
+        from agentgraph import spend
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": folder}):
+            document = spend.signals({}, root=None, db_path=Path(folder) / "missing.db", now=1.0)
+        self.assertIs(document["store_found"], False)
+        self.assertIsNone(document["cache"])
+        self.assertNotIn("cost_check", document)
+
+
 class FlowFileLineEndingsTests(unittest.TestCase):
     """A flow file saved on Windows (CRLF), or by an old Mac editor (CR), reads as the same flow."""
 

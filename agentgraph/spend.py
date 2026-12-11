@@ -17,6 +17,14 @@ no limit is enforced: the view only reads the spend against it. A write is stage
 (the two add up to `totals.cost`). `rate` is dollars an hour over the last 30 minutes: the cost of the tree's assistant
 messages created in that time (`session_message.time_created`, `data.cost`) times two; `null` when the database has no
 such table or column. It is one indexed read of the messages of the last half hour; nothing else is read. Never raises.
+
+**The cost signals** (`signals`, added by `annotate` beside `spend`; WEB_API.md has the shapes): `cache` (the main chat's
+last turn end, `cache_seconds`, its context and what reading that context uncached would cost; absolute figures, never
+a countdown), `rollover` (the context at which the main chat is asked to roll over, read the way the rollover plugin
+reads its settings), `store_found` (whether OpenCode's database exists) and `cost_check` (the summary of `agentgraph
+cost --check`, computed at most once a minute per database, the first time at once and then in the background; its
+`checked` is when the shown result was found, kept by a later check that finds the same; absent when the last one
+failed).
 """
 from __future__ import annotations
 
@@ -31,6 +39,7 @@ import secrets
 import sqlite3
 import stat
 import sys
+import threading
 import time
 
 try:  # `python agentgraph/spend.py` runs it as a script, outside the package
@@ -253,12 +262,221 @@ def figures(project, root, sessions, db_path, now: float | None = None) -> dict:
             "chat": round(chat, 6), "workers": round(workers, 6)}
 
 
-def annotate(document: dict, *, project=None, db_path=None, root=None, sessions=(), now: float | None = None) -> dict:
-    """Add `spend` to a snapshot document. Never raises."""
+# --- the cost signals: cache warmth, the rollover threshold, the cost check, whether the store exists ---------------
+
+ROLLOVER_DEFAULTS = {"ask_at": 150_000, "hard_at": 600_000, "chat_ask_at": None, "cache_seconds": 300}
+_ROLLOVER_RANGES = {"ask_at": (20_000, 5e6), "hard_at": (20_000, 5e6), "cache_seconds": (0, 86_400)}
+_ROLLOVER_FAMILIES = ("opus", "sonnet", "other")
+ROLLOVER_FOLDER = "agentgraph-rollover"  # installer.FOLDER_PLUGINS: the plugin's folder under <config>/plugins/
+SHARED_FILE = "agentgraph-plugins.json"
+SHARED_LIMIT = 256 * 1024
+COLD_FROM = 100_000  # tokens: a cold cache is worth a word from this much context on (the page's rule; documented here)
+CHECK_EVERY = 60.0   # seconds: the cost check is computed at most this often per database
+
+
+def config_folder() -> Path | None:
+    """OpenCode's config folder by the plugins' rule: `$OPENCODE_CONFIG_DIR` when it is absolute, else
+    `<home>/.config/opencode`; None without an absolute home."""
+    given = os.environ.get("OPENCODE_CONFIG_DIR", "")
+    if given and os.path.isabs(given):
+        return Path(given)
+    try:
+        home = Path.home()
+    except (RuntimeError, KeyError, OSError):
+        return None
+    return home / ".config" / "opencode" if home.is_absolute() else None
+
+
+def _json_object(target: Path):
+    """The JSON object a small plain file holds (a BOM is dropped), or None: missing, not a file, over 256 KB,
+    unreadable, not JSON or not an object. Never raises, never says what the file holds."""
+    try:
+        info = target.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > SHARED_LIMIT:
+            return None
+        with target.open("rb") as stream:
+            raw = stream.read(SHARED_LIMIT + 1)
+        if len(raw) > SHARED_LIMIT:
+            return None
+        data = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _rollover_keys(raw) -> dict:
+    """The valid keys of a rollover settings object that the view reads (the plugin's own checks for them)."""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, (low, high) in _ROLLOVER_RANGES.items():
+        value = raw.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and low <= value <= high:
+            out[key] = value
+    value = raw.get("chat_ask_at", ...)
+    if value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                         and 20_000 <= value <= 5e6):
+        out["chat_ask_at"] = value
+    return out
+
+
+def rollover_settings(family: str | None = None, folder: Path | None = None) -> dict:
+    """The rollover settings the plugin works with, read the way it reads them (read-only): per key the plugin's own
+    `<config>/plugins/agentgraph-rollover/rollover.json`, then the `rollover` section of `<config>/agentgraph-plugins.json`,
+    then the defaults; `ask_at < hard_at` must hold (else both defaults); a model family's overrides (`families.<name>`)
+    apply when they keep that order. Answers {ask_at, hard_at, chat_ask_at, cache_seconds, threshold, source}: `threshold`
+    is where the main chat is asked to roll over (`chat_ask_at` when it is below `hard_at`, else `ask_at`) and `source`
+    the layer it came from ("rollover.json", "shared" or "default"). Never raises."""
+    folder = config_folder() if folder is None else Path(folder)
+    own = _json_object(folder / "plugins" / ROLLOVER_FOLDER / "rollover.json") if folder is not None else None
+    shared_doc = _json_object(folder / SHARED_FILE) if folder is not None else None
+    shared = shared_doc.get("rollover") if isinstance(shared_doc, dict) else None
+    own, shared = (own if isinstance(own, dict) else {}), (shared if isinstance(shared, dict) else {})
+    cfg, where = dict(ROLLOVER_DEFAULTS), dict.fromkeys(ROLLOVER_DEFAULTS, "default")
+    for layer, name in ((shared, "shared"), (own, "rollover.json")):
+        for key, value in _rollover_keys(layer).items():
+            cfg[key], where[key] = value, name
+    if not cfg["ask_at"] < cfg["hard_at"]:
+        for key in ("ask_at", "hard_at"):
+            cfg[key], where[key] = ROLLOVER_DEFAULTS[key], "default"
+    if family in _ROLLOVER_FAMILIES:
+        effective, sources = dict(cfg), dict(where)
+        for layer, name in ((shared, "shared"), (own, "rollover.json")):
+            families = layer.get("families")
+            for key, value in _rollover_keys(families.get(family) if isinstance(families, dict) else None).items():
+                effective[key], sources[key] = value, name
+        if effective["ask_at"] < effective["hard_at"]:
+            cfg, where = effective, sources
+    chat = cfg["chat_ask_at"]
+    key = "chat_ask_at" if isinstance(chat, (int, float)) and chat < cfg["hard_at"] else "ask_at"
+    return {**cfg, "threshold": int(cfg[key]), "source": where[key]}
+
+
+def _family(root) -> str:
+    try:
+        from . import costreplay
+        return costreplay.family_of(getattr(root, "model_spec", "") or getattr(root, "model", "") or "")
+    except Exception:  # noqa: BLE001
+        return "other"
+
+
+def _context(root):
+    value = getattr(root, "context", None)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        wear = getattr(root, "wear", None)
+        value = wear.get("context") if isinstance(wear, dict) else None
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else None
+
+
+def cache_signal(root, settings: dict) -> dict | None:
+    """The snapshot's `cache`: absolute figures only (no countdown, so the document does not change by itself while
+    nothing happens). {busy, last_turn_end: epoch seconds the main chat's last turn ended (None while busy),
+    cache_seconds, context: its tokens, cold_cost: dollars to read that context uncached at its model's input price
+    (None when the price is not known)}; None without a main chat."""
+    if root is None or not getattr(root, "id", None):
+        return None
+    from . import costreplay
+    busy = bool(getattr(root, "busy", False))
+    last = None
+    if not busy:
+        for value in (getattr(root, "idle_since", None), getattr(root, "updated", None)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+                last = round(float(value), 3)
+                break
+    context = _context(root)
+    price = costreplay.INPUT_PRICE.get(_family(root))
+    cold = round(context * price, 2) if price and context else None
+    return {"busy": busy, "last_turn_end": last, "cache_seconds": int(settings["cache_seconds"]), "context": context,
+            "cold_cost": cold}
+
+
+_checks: dict = {}
+_checks_lock = threading.Lock()
+
+
+def _run_check(db_path, now: float) -> dict:
+    """`agentgraph cost --check`'s result without its log line (nothing is written)."""
+    from . import cost, costcheck
+    sessions, compactions = costcheck.load(Path(db_path), now)
+    rows = costcheck.read_rollover_log(costcheck.rollover_log_path())
+    return costcheck.check(sessions, compactions, rows, cost.load_history(cost.SETTINGS_LOG), now=now)
+
+
+def check_summary(result: dict, checked: float) -> dict:
+    """{verdict, worse: how many checks are worse, outliers: at most two rows (worse first, then better) as {label,
+    verdict, line}, checked: epoch seconds}."""
+    rows = [row for row in result.get("checks") or [] if isinstance(row, dict)]
+    rank = {"worse": 0, "better": 1}
+    picked = sorted((row for row in rows if row.get("verdict") in rank), key=lambda row: rank[row["verdict"]])[:2]
+    return {"verdict": str(result["overall"]), "worse": sum(row.get("verdict") == "worse" for row in rows),
+            "outliers": [{"label": str(row.get("label", ""))[:80], "verdict": row["verdict"],
+                          "line": str(row.get("line", ""))[:200]} for row in picked],
+            "checked": int(checked)}
+
+
+def _refresh_check(key: str, db_path, runner, started: float, clock) -> None:
+    try:
+        summary = check_summary(runner(db_path, started), clock())
+    except Exception:  # noqa: BLE001  a check that cannot run leaves the line out until the next try
+        summary = None
+    with _checks_lock:
+        before = (_checks.get(key) or {}).get("result")
+        # A check that finds what the last one found keeps it, `checked` included: the document (and its tag) moves
+        # only when the result does, never once a minute by itself.
+        if summary is not None and before is not None and {**summary, "checked": 0} == {**before, "checked": 0}:
+            summary = before
+        _checks[key] = {"at": started, "result": summary, "running": False}
+
+
+def cost_check(db_path, *, now: float | None = None, runner=None, background: bool = True, clock=time.time) -> dict | None:
+    """The last cost check summary for `db_path` (check_summary), or None when the last one failed. The first for a
+    database runs at once (so the document does not change by itself a moment later); after that a new one starts when
+    the last started CHECK_EVERY seconds ago or more, in a daemon thread unless `background` is False: a poll never
+    waits for it and never runs it twice at once."""
+    if db_path is None:
+        return None
+    key, moment = str(db_path), clock() if now is None else now
+    with _checks_lock:
+        entry = _checks.get(key)
+        due = entry is None or (not entry["running"] and moment - entry["at"] >= CHECK_EVERY)
+        if due:
+            _checks[key] = {"at": moment, "result": entry["result"] if entry else None, "running": True}
+    if due:
+        job = (key, db_path, runner or _run_check, moment, clock)
+        if background and entry is not None:
+            threading.Thread(target=_refresh_check, args=job, name="agentgraph-cost-check", daemon=True).start()
+        else:
+            _refresh_check(*job)
+    with _checks_lock:
+        return _checks[key]["result"]
+
+
+def signals(document: dict, *, root=None, db_path=None, now: float | None = None, check: bool = True) -> dict:
+    """Add `cache`, `rollover`, `store_found` and (once a check has finished) `cost_check` to a document."""
+    settings = rollover_settings(_family(root) if root is not None else None)
+    document["cache"] = cache_signal(root, settings)
+    document["rollover"] = {"threshold": settings["threshold"], "source": settings["source"]}
+    document["store_found"] = bool(db_path is not None and Path(db_path).is_file())
+    found = cost_check(db_path, now=now) if check and document["store_found"] else None
+    if found is not None:
+        document["cost_check"] = found
+    else:
+        document.pop("cost_check", None)
+    return document
+
+
+def annotate(document: dict, *, project=None, db_path=None, root=None, sessions=(), now: float | None = None,
+             check: bool = True) -> dict:
+    """Add `spend` and the cost signals (`signals`) to a snapshot document. Never raises."""
     try:
         document["spend"] = figures(project, root, list(sessions), db_path, now)
     except Exception:  # noqa: BLE001
         document["spend"] = {"limit": None, "warn": None, "rate": None, "chat": 0.0, "workers": 0.0}
+    try:
+        signals(document, root=root, db_path=db_path, now=now, check=check)
+    except Exception:  # noqa: BLE001
+        for key in ("cache", "rollover", "cost_check", "store_found"):
+            document.pop(key, None)
     return document
 
 
@@ -286,7 +504,7 @@ def _live(args) -> dict:
     db = args.db if args.db is not None else DB_PATH
     snapshot = build_snapshot(root_id=args.session, cwd=args.dir, db_path=db)
     document = annotate({}, project=args.dir, db_path=db, root=snapshot.root, sessions=snapshot.sessions,
-                        now=snapshot.now)
+                        now=snapshot.now, check=False)
     spent = sum(item.cost for item in [snapshot.root, *snapshot.sessions] if item is not None)
     return {**document["spend"], "spent": round(spent, 6)}
 

@@ -14293,6 +14293,80 @@
       for (const [data, what] of [[make(60000, 0, 0), 'no ceiling'], [make(60000, 0, 180000), 'only the hard line'], [make(60000, 150000, 0), 'only the ask line']]) await using(data, async root => { const arc = arcOf(root); if (what === 'no ceiling') assert(arc.dataset.shown === 'false' && getComputedStyle(arc).display === 'none', 'an arc without a ceiling'); else assert(arc.dataset.shown === 'true' && Math.abs(parseFloat(arc.querySelector('.ag-ctx-fill').getAttribute('stroke-dasharray')) / (2 * Math.PI * Number(arc.querySelector('.ag-ctx-fill').getAttribute('r'))) - 60000 / (what === 'only the hard line' ? 180000 : 150000)) < .01, what + ': wrong fill'); });
       await using(uiFixture(), async root => { assert(arcOf(root).dataset.shown === 'false', 'an arc without the wear fields'); });
     });
+    await test('n_cost signals: under the orchestrator a quiet cache line counts down (amber in its last minute), says cold with the price of the next turn only from 100k, and nothing while busy; the context arc has a rollover tick and says how far it is; the Spend limit section splits the main chat from the workers with a two-part bar and gives the cost check in one line; no OpenCode store is said once in the canvas; a 304 keeps the document and only moves the clock (at 300, 360 and 440 px)', async () => {
+      const now = Date.now() / 1000;
+      const make = (cache = {}, extra = {}) => {
+        const data = teleFixture(teleDays()); data.generated = now;
+        data.root = { agent: 'orchestrator', context: 142000, wear: { context: 142000, window: 200000, ask_at: 150000, hard_at: 180000, summaries: 0, turns: 10, history: [142000] } };
+        data.cache = { busy: false, last_turn_end: now - 60, cache_seconds: 300, context: 142000, cold_cost: 0.43, ...cache };
+        data.rollover = { threshold: 150000, source: 'default' }; data.store_found = true;
+        data.cost_check = { verdict: 'worse', worse: 2, checked: now - 20, outliers: [{ label: 'code', verdict: 'worse', line: 'code: $0.41 a task, was $0.30' }, { label: 'docs', verdict: 'better', line: 'docs: $0.10 a task, was $0.20' }, { label: 'tests', verdict: 'worse', line: 'tests: $0.50 a task, was $0.40' }] };
+        return Object.assign(data, extra);
+      };
+      const cacheOf = root => root.querySelector('.ag-hub .ag-hub-cache');
+      const cacheSaid = root => { const tag = cacheOf(root); return tag && getComputedStyle(tag).display !== 'none' ? tag.textContent : ''; };
+      const fillOf = item => getComputedStyle(item).fill;
+      const inside = (box, vp) => box.width > 0 && box.left >= vp.left - 1 && box.right <= vp.right + 1 && box.top >= vp.top - 1 && box.bottom <= vp.bottom + 1;
+      const meets = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      for (const width of [300, 360, 440]) await using(make(), async root => {
+        await resizeTo(root, width, 700); await settled();
+        const tag = cacheOf(root), name = root.querySelector('.ag-hub > .ag-agent-name'), vp = root.querySelector('.ag-viewport').getBoundingClientRect();
+        assert(/^cache warm · [34]:\d\d$/.test(cacheSaid(root)) && tag.dataset.state === 'warm', width + ': the warm line reads "' + cacheSaid(root) + '"');
+        assert(fillOf(tag) === 'rgb(' + dsVar(root, '--ag-muted').join(', ') + ')' && getComputedStyle(tag).pointerEvents === 'none', width + ': the cache line is not quiet: ' + fillOf(tag));
+        const box = tag.getBoundingClientRect(), nameBox = name.getBoundingClientRect();
+        assert(box.top >= nameBox.bottom - 4 && Math.abs((box.left + box.right) / 2 - (nameBox.left + nameBox.right) / 2) < 3, width + ': the cache line is not under the name');
+        assert(inside(box, vp), width + ': the cache line leaves the canvas');
+        const others = [...root.querySelectorAll('.ag-agent:not(.ag-hub) > .ag-agent-name')].filter(item => item.style.opacity !== '0' && item.dataset.shown !== '0').map(item => item.getBoundingClientRect());
+        assert(!others.some(other => meets(other, box)), width + ': the cache line meets another name');
+        [...root.querySelectorAll('.ag-controls, .ag-usage, .ag-run-button')].forEach(item => { const r = item.getBoundingClientRect(); assert(!r.width || !meets(r, box), width + ': the cache line is under ' + item.className); });
+        const tick = root.querySelector('.ag-hub .ag-ctx-tick'), hit = root.querySelector('.ag-hub .ag-ctx-hit'), fill = root.querySelector('.ag-hub .ag-ctx-fill');
+        assert(tick.dataset.shown === 'true' && getComputedStyle(tick).display !== 'none' && hit.querySelector('title').textContent === '142k of 150k before the chat rolls over', width + ': the tick or its hover text: ' + hit.querySelector('title').textContent);
+        const mid = [(Number(tick.getAttribute('x1')) + Number(tick.getAttribute('x2'))) / 2, (Number(tick.getAttribute('y1')) + Number(tick.getAttribute('y2'))) / 2], at = (Math.atan2(mid[1], mid[0]) + 2 * Math.PI) % (2 * Math.PI);
+        assert(Math.abs(Math.hypot(...mid) - Number(fill.getAttribute('r'))) < .5 && Math.abs(at - 2 * Math.PI * 150000 / 180000) < .02, width + ': the tick is not on the arc at the threshold');
+        assert(getComputedStyle(hit).pointerEvents === 'stroke' && getComputedStyle(hit).cursor !== 'pointer', width + ': the hover band is not plain');
+        assert(root.querySelector('.ag-nostore').hidden && !root.querySelector('.ag-nostore').textContent, width + ': the no-store line shows with a store');
+        await n10Open(root);
+        const split = n10Q(root, '[data-spend-split]'), bar = n10Q(root, '[data-spend-split-bar]'), check = n10Q(root, '[data-cost-check]'), detailBox = n10Detail(root).getBoundingClientRect();
+        assert(split.textContent === 'main chat $2.41 · workers $5.24' && bar && bar.querySelectorAll('i').length === 2 && Math.abs(parseFloat(bar.querySelector('i').style.width) - 31.5) < .2, width + ': the split: ' + split.textContent);
+        assert(check && check.textContent === 'cost check: worse · code worse, docs better' && /Since \d\d:\d\d/.test(check.title) && /code: \$0\.41/.test(check.title), width + ': the cost check: ' + check?.textContent + ' / ' + check?.title);
+        assert(!check.closest('button, a') && getComputedStyle(check).cursor === 'default' && getComputedStyle(check.querySelector('.ag-cost-verdict')).color === 'rgb(' + dsVar(root, '--ag-work').join(', ') + ')', width + ': the verdict line looks clickable or is not amber when worse');
+        [bar, ...bar.querySelectorAll('i'), check].forEach(item => { const r = item.getBoundingClientRect(); assert(r.left >= detailBox.left - 1 && r.right <= detailBox.right + 1, width + ': ' + item.className + ' leaves the details'); ['color', 'backgroundColor'].forEach(key => assert(!chatGreen(getComputedStyle(item)[key]), width + ': green in ' + item.className)); });
+      });
+      // The last minute is amber; expired from 100k says cold (with the price when there is one); under 100k, or busy, nothing.
+      await using(make({ last_turn_end: now - 270 }), async root => { assert(/^cache warm · 0:[23]\d$/.test(cacheSaid(root)) && cacheOf(root).dataset.state === 'amber' && fillOf(cacheOf(root)) === 'rgb(' + dsVar(root, '--ag-work').join(', ') + ')', 'amber: ' + cacheSaid(root)); });
+      await using(make({ last_turn_end: now - 400 }), async root => { assert(cacheSaid(root) === 'cache cold · next turn ≈ $0.43' && cacheOf(root).dataset.state === 'cold', 'cold: ' + cacheSaid(root)); });
+      await using(make({ last_turn_end: now - 400, cold_cost: null }), async root => { assert(cacheSaid(root) === 'cache cold', 'cold without a price: ' + cacheSaid(root)); });
+      await using(make({ last_turn_end: now - 400, context: 90000 }), async root => { assert(cacheSaid(root) === '', 'cold under 100k: ' + cacheSaid(root)); });
+      await using(make({ busy: true, last_turn_end: null }), async root => { assert(cacheSaid(root) === '', 'busy: ' + cacheSaid(root)); });
+      await using(make({}, { cost_check: undefined }), async root => { await n10Open(root); assert(!n10Q(root, '[data-cost-check]') && n10Q(root, '[data-spend-split-bar]'), 'a check that did not run still has a line'); });
+      // No OpenCode store: one quiet line low in the canvas (clear of the controls), or the empty canvas says it.
+      for (const width of [300, 440]) await using(make({}, { store_found: false }), async root => {
+        await resizeTo(root, width, 700); await settled();
+        const line = root.querySelector('.ag-nostore'), box = line.getBoundingClientRect(), vp = root.querySelector('.ag-viewport').getBoundingClientRect();
+        assert(!line.hidden && line.textContent === 'No live OpenCode session found: showing task graphs only.' && root.querySelectorAll('.ag-nostore').length === 1, width + ': no no-store line');
+        assert(inside(box, vp) && !meets(box, root.querySelector('.ag-controls').getBoundingClientRect()) && getComputedStyle(line).pointerEvents === 'none', width + ': the no-store line is clipped, under the controls or takes the pointer');
+      });
+      await using(make({}, { store_found: false, agents: [] }), async root => { assert(root.querySelector('.ag-empty').textContent === 'No live OpenCode session found: showing task graphs only.' && root.querySelector('.ag-nostore').hidden, 'the empty canvas: ' + root.querySelector('.ag-empty').textContent); });
+      // The page side of the 304: the last ETag goes out; a 304 keeps the document, writes the clock in and redraws only the countdown.
+      const doc = make(), sent = []; let mode = 200, tag = '"t1"', body = JSON.stringify(doc), clock = null;
+      const fakeFetch = async (url, init) => { sent.push([url, init?.headers?.['If-None-Match'] || '']); return mode === 304 ? { status: 304, ok: false, headers: new Headers({ ETag: tag, 'X-Agentgraph-Clock': JSON.stringify(clock) }), text: async () => '' } : { status: 200, ok: true, headers: new Headers({ ETag: tag }), text: async () => body }; };
+      await using(null, async (root, app) => {
+        const hubNode = root.querySelector('.ag-hub'), before = cacheSaid(root), seconds = said => { const m = /(\d+):(\d\d)$/.exec(said); return m ? Number(m[1]) * 60 + Number(m[2]) : NaN; };
+        assert(sent.length === 1 && sent[0][1] === '' && /^cache warm/.test(before), 'the first request: ' + JSON.stringify(sent) + ' ' + before);
+        mode = 304; clock = { generated: doc.generated + 30 }; await settled(); await sleep(400); await settled();
+        const changes = []; const watch = new MutationObserver(list => changes.push(...list)); watch.observe(root.querySelector('.ag-viewport'), { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true });
+        await app.refresh(); await settled(); watch.disconnect();
+        assert(sent.length === 2 && sent[1][0] === '/api/snapshot' && sent[1][1] === '"t1"', 'the 304 request did not send the tag: ' + JSON.stringify(sent));
+        assert(root.querySelector('.ag-hub') === hubNode && seconds(cacheSaid(root)) <= seconds(before) - 29 && seconds(cacheSaid(root)) >= seconds(before) - 32, 'the countdown did not take the clock: ' + before + ' -> ' + cacheSaid(root));
+        const stray = changes.filter(item => !(item.target.closest ? item.target : item.target.parentElement)?.closest('.ag-hub-cache, .ag-freshness'));
+        assert(!stray.length, 'a 304 redrew more than the clock: ' + stray.slice(0, 3).map(item => item.type + ' ' + (item.target.getAttribute?.('class') || item.target.nodeName) + ' ' + (item.attributeName || '') + ' ' + (item.oldValue || '') + '>' + (item.attributeName ? item.target.getAttribute(item.attributeName) : '')).join(', '));
+        // (A 200 of the same document is drawn again in full: the check above can see a redraw.)
+        mode = 200; tag = '"t2"'; const full = []; const look = new MutationObserver(list => full.push(...list)); look.observe(root.querySelector('.ag-nodes'), { subtree: true, attributes: true });
+        await app.refresh(); await settled(); look.disconnect(); assert(full.some(item => item.target.classList?.contains('ag-hub')), 'a 200 did not draw the graph again');
+        mode = 304; await app.refresh();
+        assert(sent[2][1] === '"t1"' && sent[3][1] === '"t2"', 'a 200 did not replace the tag: ' + JSON.stringify(sent));
+      }, { fetchSnapshot: AgentGraph.snapshotFetcher('/api/snapshot', fakeFetch) });
+    });
     // ==== 3D planet craft: paint order, terminator, rim, atmosphere, sun, rings, glyph plates ====
     const tcUntil = async (condition, ms = 4000) => { const end = performance.now() + ms; while (!condition() && performance.now() < end) await sleep(15); return condition(); };
     const tc3d = root => root.dataset.agView === '3d' && root.dataset.agBlend === '1';

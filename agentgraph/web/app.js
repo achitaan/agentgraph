@@ -66,7 +66,8 @@
     if (!ceiling) return null;
     return { share: Math.min(1, info.context / ceiling), level: hard && info.context >= hard * .9 ? 'hard' : ask && info.context >= ask * .85 ? 'ask' : 'ok', context: info.context, ceiling };
   }
-  function contextRing() { const ring = svg('g', { class: 'ag-hub-context', 'aria-hidden': 'true', transform: 'rotate(-90)' }); ring.append(svg('circle', { class: 'ag-ctx-track' }), svg('circle', { class: 'ag-ctx-fill' })); return ring; }
+  // (n_cost: a tick where the main chat is asked to roll over, and a thin band round the arc whose hover text says how far it is)
+  function contextRing() { const ring = svg('g', { class: 'ag-hub-context', 'aria-hidden': 'true', transform: 'rotate(-90)' }), hit = svg('circle', { class: 'ag-ctx-hit' }); hit.append(svg('title')); ring.append(svg('circle', { class: 'ag-ctx-track' }), svg('circle', { class: 'ag-ctx-fill' }), svg('line', { class: 'ag-ctx-tick' }), hit); return ring; }
   function plural(count, one, many) { return count + ' ' + (count === 1 ? one : many); }
   function wearTip(info) {
     const wear = info.wear, turns = Math.max(0, Math.floor(Number(wear.turns) || 0));
@@ -457,7 +458,77 @@
     return size < 1024 ? size + ' B' : size < 1048576 ? (size / 1024).toFixed(size < 10240 ? 1 : 0) + ' KB' : (size / 1048576).toFixed(1) + ' MB';
   }
 
+  // ---- n_cost: the cost signals (snapshot.cache, snapshot.rollover, snapshot.cost_check, snapshot.store_found) ----
+  const COLD_FROM = 100000, NO_STORE = 'No live OpenCode session found: showing task graphs only.';
+  // Where the main chat is asked to roll over (snapshot.rollover.threshold, tokens), or 0 when the snapshot does not say.
+  function rolloverAt(data) { const at = Number(data?.rollover?.threshold); return data?.rollover && Number.isFinite(at) && at > 0 ? at : 0; }
+  function kTokens(count) { return Math.round(Math.max(0, Number(count) || 0) / 1000) + 'k'; }
+  // The main chat's prompt cache at `nowSeconds` (the server's clock): {state: 'warm' | 'amber' | 'cold', text}, or null for
+  // nothing (busy, no figures, or cold under COLD_FROM tokens). The server sends absolute times only; the countdown is made here.
+  function cacheLineOf(data, nowSeconds) {
+    const found = data && typeof data.cache === 'object' && data.cache && !Array.isArray(data.cache) ? data.cache : null;
+    if (!found || found.busy === true || data.root?.busy === true || found.last_turn_end == null) return null;
+    const last = Number(found.last_turn_end), span = Number(found.cache_seconds);
+    if (!Number.isFinite(last) || !Number.isFinite(span) || span <= 0 || !Number.isFinite(nowSeconds)) return null;
+    const left = Math.ceil(last + span - nowSeconds);
+    if (left > 0) return { state: left < 60 ? 'amber' : 'warm', text: 'cache warm · ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') };
+    if (!(Number(found.context) >= COLD_FROM)) return null;
+    const price = found.cold_cost == null ? NaN : Number(found.cold_cost);
+    return { state: 'cold', text: 'cache cold' + (Number.isFinite(price) && price > 0 ? ' · next turn ≈ ' + cost(price) : '') };
+  }
+  // The cost check summary (snapshot.cost_check), checked: {verdict, outliers: [{label, verdict, line}] (two at most), checked}, or null.
+  function costCheckOf(data) {
+    const found = data && typeof data.cost_check === 'object' && data.cost_check && !Array.isArray(data.cost_check) ? data.cost_check : null;
+    const verdicts = ['better', 'same', 'worse', 'not enough data'];
+    if (!found || !verdicts.includes(found.verdict)) return null;
+    const words = value => (typeof value === 'string' ? value : '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const outliers = (Array.isArray(found.outliers) ? found.outliers : []).filter(row => row && typeof row === 'object' && verdicts.includes(row.verdict) && words(row.label))
+      .slice(0, 2).map(row => ({ label: words(row.label).slice(0, 80), verdict: row.verdict, line: words(row.line).slice(0, 200) }));
+    const checked = Number(found.checked);
+    return { verdict: found.verdict, outliers, checked: Number.isFinite(checked) && checked > 0 ? checked : null };
+  }
+  // ---- the snapshot as a conditional GET (WEB_API.md §3): the last ETag goes out as If-None-Match; a 304 keeps the document,
+  // with the values of its X-Agentgraph-Clock header written in (the clock fields only), and hands back the same object, marked
+  // unchanged (NOT_MODIFIED), so the view redraws only what those fields drive; a 200 replaces the document and the tag. ----
+  const CLOCK_PATHS = [['generated'], ['loop_health', 'age_seconds'], ['loop_health', 'summary'], ['learning', 'harvest', 'age_seconds']];
+  const NOT_MODIFIED = new WeakSet();
+  function applyClock(doc, clock) {
+    const plain = value => value && typeof value === 'object' && !Array.isArray(value);
+    if (!plain(doc) || !plain(clock)) return doc;
+    CLOCK_PATHS.forEach(path => {
+      let from = clock, into = doc;
+      for (const key of path.slice(0, -1)) { from = plain(from) ? from[key] : undefined; into = plain(into) ? into[key] : undefined; }
+      const key = path[path.length - 1];
+      if (plain(from) && Object.prototype.hasOwnProperty.call(from, key) && plain(into)) into[key] = from[key];
+    });
+    return doc;
+  }
+  function snapshotFetcher(url, fetchImpl) {
+    let tag = '', last = null;
+    const failed = (message, status) => Object.assign(new Error(message + ' (' + status + ')'), { responseError: true });
+    return async () => {
+      const go = typeof fetchImpl === 'function' ? fetchImpl : (...args) => window.fetch(...args);
+      const response = await go(url, { cache: 'no-store', headers: tag && last ? { 'If-None-Match': tag } : {} });
+      if (response.status === 304) {
+        if (!last) throw failed('Snapshot request failed', 304);
+        let clock = null;
+        try { clock = JSON.parse(response.headers.get('X-Agentgraph-Clock') || 'null'); } catch (_) { clock = null; }
+        tag = response.headers.get('ETag') || tag;
+        NOT_MODIFIED.add(last);
+        return applyClock(last, clock);
+      }
+      const body = await response.text();
+      let data;
+      try { data = JSON.parse(body); } catch (_) { throw failed(response.ok ? 'Snapshot response was not valid JSON' : 'Snapshot request failed', response.status); }
+      if (!response.ok) throw Object.assign(new Error(data?.error || 'Snapshot request failed (' + response.status + ')'), { responseError: true });
+      tag = response.headers.get('ETag') || ''; last = data && typeof data === 'object' ? data : null;
+      return data;
+    };
+  }
+
   function mount(root, options) {
+    // A page may give the snapshot's URL instead of its own fetch: the conditional GET above is used then.
+    if (options && typeof options.fetchSnapshot !== 'function' && typeof options.snapshotUrl === 'string') options = { ...options, fetchSnapshot: snapshotFetcher(options.snapshotUrl) };
     if (!root || !options || typeof options.fetchSnapshot !== 'function') throw new Error('A root and fetchSnapshot are required');
     let READABLE = readableFor(root.clientWidth); // the smallest scale the automatic view uses; follows the panel's width
     let alive = true, snapshot = null, pending = null, selected = null, selectedOrigin = null;
@@ -635,7 +706,10 @@
     stage.append(flareLayer, edgeLayer, edgeHitLayer, teamLayer, loopLayer, routeLayer, trailLayer, wire, sideBack, senateLayer, nodeLayer, sideLayer, chipLayer, draftLayer); drawing.append(defs, stage);
     const teamLines = new Map(); // "id\nmember" -> { group, hit, line, team, member }
     const empty = el('div', 'ag-empty', 'Loading');
-    viewport.append(drawing, empty);
+    // (n_cost) No OpenCode data store where the server looked (snapshot.store_found false): said once, quietly, in the canvas.
+    const noStore = el('p', 'ag-nostore');
+    noStore.hidden = true;
+    viewport.append(drawing, empty, noStore);
     const panCue = el('button', 'ag-pan-cue');
     panCue.type = 'button'; panCue.hidden = true;
     viewport.append(panCue);
@@ -956,8 +1030,10 @@
       parent.append(grid);
     }
     function showEmpty() {
+      const missing = snapshot?.store_found === false && root.dataset.state !== 'loading' && root.dataset.state !== 'error';
       empty.hidden = visibleAgents.length > 0;
-      empty.textContent = root.dataset.state === 'loading' ? 'Loading' : root.dataset.state === 'error' ? 'Unavailable' : 'No agents';
+      empty.textContent = root.dataset.state === 'loading' ? 'Loading' : root.dataset.state === 'error' ? 'Unavailable' : missing ? NO_STORE : 'No agents';
+      noStore.hidden = !(missing && visibleAgents.length > 0); noStore.textContent = noStore.hidden ? '' : NO_STORE;
     }
 
     // Names kept inside the canvas depend on where the camera is: when it moves they are placed again (narrow panels, implementers' names).
@@ -2341,6 +2417,15 @@
     // to the right of the name whose centre is at x and whose width is `width`.
     const COST_GAP = 4;
     const costSizes = new Map();
+    // (n_cost) The orchestrator's cache line sits one line under its name, in 2D (the 3D view leaves it out).
+    const CACHE_DY = 14, cacheSizes = new Map();
+    function cacheTagOf(node) { const tag = node?.querySelector(':scope > .ag-hub-cache'); return tag && tag.dataset.state ? tag : null; }
+    function cacheWidth(tag) {
+      const key = tag.textContent.replace(/\d/g, '0');
+      let width = cacheSizes.get(key);
+      if (width === undefined) { width = tag.getBBox().width; if (!(width > 0)) return 0; if (cacheSizes.size > 50) cacheSizes.clear(); cacheSizes.set(key, width); }
+      return width;
+    }
     function costExtra(node) {
       const label = node.querySelector(':scope > .ag-agent-cost'), words = label ? label.textContent : '';
       if (!words) return 0;
@@ -2483,8 +2568,8 @@
         const seat = !!p.parent && t.id !== hubName;
         const tier = t.id === hubName ? 0 : needs ? 1 : node.dataset.iloop ? 1.5 : busy ? 2 : chosen ? 3 : seat ? 5 : 4;
         const core = ((Number(p.r) || 0) + (node.dataset.iloop ? IMPL_REACH - 25 : 0)) * s, extra = costExtra(node);
-        const ls = flat3d ? 1 : s;
-        return { id: t.id, extra, w: (size.w + extra + 2 * LABEL_PAD) * ls, h: (size.h + LABEL_PAD) * ls, asc: (size.asc + LABEL_PAD / 2) * ls, cx: p.x, cy: p.y, r: core + (t.id === hubName ? 0 : (node.dataset.iloop ? 1 : 4) * s), cr: core, z: t.z, tier, forced: chosen || (needs && !node.dataset.iloop && !(in3d && root.clientWidth < 520)), asked: chosen, claim: t.id === hubName, dx: (Number(p.labelShift) || 0) * ls,
+        const ls = flat3d ? 1 : s, cacheTag = t.id === hubName && !in3d ? cacheTagOf(node) : null, cacheW = cacheTag ? cacheWidth(cacheTag) : 0;
+        return { id: t.id, extra, w: (Math.max(size.w + extra, cacheW) + 2 * LABEL_PAD) * ls, h: (size.h + LABEL_PAD + (cacheW ? CACHE_DY : 0)) * ls, asc: (size.asc + LABEL_PAD / 2) * ls, cx: p.x, cy: p.y, r: core + (t.id === hubName ? 0 : (node.dataset.iloop ? 1 : 4) * s), cr: core, z: t.z, tier, forced: chosen || (needs && !node.dataset.iloop && !(in3d && root.clientWidth < 520)), asked: chosen, claim: t.id === hubName, dx: (Number(p.labelShift) || 0) * ls,
           // The orchestrator's name has the spot under it. A seat above its lead has its name above it first (in 2D, where that is where the layout put it).
           places: t.id === hubName ? ['below'] : !in3d && p.labelUp ? labelOrder(['above', 'below', 'right', 'left']) : node.dataset.iloop ? ['below', ...LABEL_SLIDES] : undefined, prev: labelState.get(t.id), size,
           // An implementer's name is long: in a view wide enough for no bounds it still stays inside the canvas sideways.
@@ -2517,6 +2602,13 @@
         if (label.getAttribute('x') !== fx) label.setAttribute('x', fx);
         if (label.getAttribute('y') !== fy) label.setAttribute('y', fy);
         if (extra) costPlace(thing.node, x, item.size.w);
+        const cacheTag = item.id === hubName ? thing.node.querySelector(':scope > .ag-hub-cache') : null;
+        if (cacheTag) {
+          const cx = (((found.x + found.w / 2) - p.x) / ls).toFixed(2), cy = (y + CACHE_DY).toFixed(2), hide = in3d ? 'none' : '';
+          if (cacheTag.getAttribute('x') !== cx) cacheTag.setAttribute('x', cx);
+          if (cacheTag.getAttribute('y') !== cy) cacheTag.setAttribute('y', cy);
+          if (cacheTag.style.display !== hide) cacheTag.style.display = hide;
+        }
         const counter = flat ? 'scale(' + (1 / s).toFixed(4) + ')' : '';
         if (counter) { if (label.getAttribute('transform') !== counter) label.setAttribute('transform', counter); label.dataset.flat = '1'; } else if (label.hasAttribute('transform')) { label.removeAttribute('transform'); delete label.dataset.flat; }
         const shown = found.shown;
@@ -2687,6 +2779,17 @@
           ctxRing.querySelector('.ag-ctx-fill').setAttribute('stroke-dasharray', (aroundCtx * ctxArc.share).toFixed(2) + ' ' + aroundCtx.toFixed(2));
           ctxRing.dataset.level = ctxArc.level; node.dataset.contextShare = ctxArc.share.toFixed(3);
         } else delete node.dataset.contextShare;
+        // The rollover tick (only inside the arc's ceiling) and the hover text, on the orchestrator only.
+        const rollAt = ctxArc ? rolloverAt(snapshot) : 0, tick = ctxRing.querySelector('.ag-ctx-tick'), ctxHit = ctxRing.querySelector('.ag-ctx-hit');
+        tick.dataset.shown = String(!!rollAt && rollAt < ctxArc.ceiling); ctxHit.dataset.shown = String(!!rollAt);
+        if (rollAt) {
+          const reachCtx = p.r + 34, angle = 2 * Math.PI * Math.min(1, rollAt / ctxArc.ceiling), cos = Math.cos(angle), sin = Math.sin(angle);
+          tick.setAttribute('x1', ((reachCtx - 3.5) * cos).toFixed(2)); tick.setAttribute('y1', ((reachCtx - 3.5) * sin).toFixed(2));
+          tick.setAttribute('x2', ((reachCtx + 3.5) * cos).toFixed(2)); tick.setAttribute('y2', ((reachCtx + 3.5) * sin).toFixed(2));
+          const said = kTokens(ctxArc.context) + ' of ' + kTokens(rollAt) + ' before the chat rolls over', tip = ctxHit.querySelector('title');
+          if (tip.textContent !== said) tip.textContent = said;
+          node.dataset.rollover = String(rollAt);
+        } else { delete node.dataset.rollover; const tip = ctxHit.querySelector('title'); if (tip.textContent) tip.textContent = ''; }
         p.labelUp = !!p.parent && p.dy < -1;
         node.querySelector('.ag-agent-name').setAttribute('y', p.labelUp ? -p.r - 8 : p.r + 20);
         const badge = node.querySelector('.ag-busy-count'), corner = (p.r + 10) * Math.SQRT1_2;
@@ -4519,7 +4622,26 @@
       // The rate (over the last 30 minutes) and the chat-against-workers split, on one short muted line.
       const facts = el('p', 'ag-wear-fact ag-spend-facts');
       if (figures.rate != null && Number.isFinite(Number(figures.rate))) { const rate = el('span', '', cost(figures.rate) + '/hr'); rate.dataset.spendRate = ''; rate.title = 'Spend rate over the last 30 minutes'; facts.append(rate, ' · '); }
-      const split = el('span', '', 'chat ' + cost(figures.chat) + ' · workers ' + cost(figures.workers)); split.dataset.spendSplit = ''; facts.append(split); block.append(facts);
+      const split = el('span', '', 'main chat ' + cost(figures.chat) + ' · workers ' + cost(figures.workers)); split.dataset.spendSplit = ''; facts.append(split); block.append(facts);
+      // (n_cost) The same split as a two-part bar (the main chat, then the workers), and the cost check's verdict, checked on the
+      // server at most once a minute; a check that could not run leaves its line out.
+      const chatPart = Math.max(0, Number(figures.chat) || 0), workPart = Math.max(0, Number(figures.workers) || 0);
+      if (chatPart + workPart > 0) {
+        const parts = el('span', 'ag-spend-split'), a = el('i'), b = el('i');
+        parts.dataset.spendSplitBar = ''; parts.setAttribute('aria-hidden', 'true');
+        a.style.width = (chatPart / (chatPart + workPart) * 100).toFixed(1) + '%'; b.style.width = (workPart / (chatPart + workPart) * 100).toFixed(1) + '%';
+        parts.append(a, b); block.append(parts);
+      }
+      const check = costCheckOf(snapshot);
+      if (check) {
+        const said = el('p', 'ag-wear-fact ag-cost-check'), verdict = el('span', 'ag-cost-verdict', check.verdict);
+        said.dataset.costCheck = ''; said.dataset.verdict = check.verdict;
+        said.append('cost check: ', verdict);
+        if (check.outliers.length) said.append(' · ' + check.outliers.map(row => row.label + ' ' + row.verdict).join(', '));
+        const when = check.checked ? new Date(check.checked * 1000) : null, pad = n => String(n).padStart(2, '0');
+        said.title = [...check.outliers.map(row => row.line).filter(Boolean), when ? 'Since ' + pad(when.getHours()) + ':' + pad(when.getMinutes()) : ''].filter(Boolean).join('\n');
+        block.append(said);
+      }
       if (!spendAction) return;
       if (!limitOpen) { setupSaid(block, 'limit'); return; }
       const field = el('label', 'ag-field ag-limit-field'), box = el('input', 'ag-input'); box.type = 'text'; box.inputMode = 'decimal'; box.autocomplete = 'off'; box.maxLength = 12;
@@ -12030,7 +12152,7 @@
       const plain = value => value && typeof value === 'object' && !Array.isArray(value) ? value : null;
       const beat = plain(data.loop_health) ? { ...data.loop_health, age_seconds: 0 } : data.loop_health;
       const learned = plain(data.learning) ? { ...data.learning, harvest: plain(data.learning.harvest) ? { ...data.learning.harvest, age_seconds: 0 } : data.learning.harvest } : data.learning;
-      const stamp = JSON.stringify([data.agents, data.graph, data.warnings, data.totals, data.escalation, data.root?.wear, data.structure, data.skill_warnings, data.skills, data.roster, data.mcp, data.sidechat, data.spend, data.setup, beat, learned, data.implementer_loops]);
+      const stamp = JSON.stringify([data.agents, data.graph, data.warnings, data.totals, data.escalation, data.root?.wear, data.structure, data.skill_warnings, data.skills, data.roster, data.mcp, data.sidechat, data.spend, data.setup, beat, learned, data.implementer_loops, data.cache, data.rollover, data.cost_check, data.store_found]);
       if (stamp !== renderStamp) { renderStamp = stamp; renderRevision++; }
       // The host's answer stands for an agent's skills only until a snapshot shows the same list.
       skillOverride.forEach((list, name) => { const agent = (data.agents || []).find(item => item?.name === name); if (!agent || JSON.stringify(agent.skills) === JSON.stringify(list)) skillOverride.delete(name); });
@@ -12057,6 +12179,7 @@
       }
       root.dataset.state = visibleAgents.length || graph ? 'ready' : 'empty';
       showEmpty();
+      paintCache();
       if (initialSelection) {
         const key = initialSelection, step = graph?.nodes.find(n => n.id === key);
         initialSelection = '';
@@ -12148,10 +12271,28 @@
     // the picture is marked stale (root data-stale), every animation holds still (style.css), and a pill in the top bar
     // says how old it is. The next good snapshot clears all of it.
     const STALE_MISSES = 2, STALE_MS = 15000;
-    let lastFreshAt = 0, pollMisses = 0;
+    let lastFreshAt = 0, pollMisses = 0, lastDocument = null;
     function ageWords(ms) {
       const seconds = Math.max(1, Math.round(ms / 1000));
       return seconds < 60 ? seconds + 's' : seconds < 3600 ? Math.floor(seconds / 60) + 'm' : Math.floor(seconds / 3600) + 'h';
+    }
+    // (n_cost) The server's clock, as far as the last snapshot (or 304) says: the cache countdown is made against it.
+    let clockSkew = 0, cacheGroup = '', cacheNode = null;
+    function takeClock(data) { const at = Number(data?.generated); if (Number.isFinite(at) && at > 0) clockSkew = at - Date.now() / 1000; }
+    function paintCache() {
+      if (!alive) return;
+      const hubNode = hubName && snapshot ? nodes.get(hubName) : null;
+      nodes.forEach((node, name) => { if (name !== hubName) node.querySelector(':scope > .ag-hub-cache')?.remove(); });
+      const line = hubNode ? cacheLineOf(snapshot, Date.now() / 1000 + clockSkew) : null;
+      let tag = hubNode ? hubNode.querySelector(':scope > .ag-hub-cache') : null;
+      if (!tag && line) { tag = svg('text', { class: 'ag-hub-cache', 'text-anchor': 'middle' }); hubNode.append(tag); }
+      const state = line ? line.state : '', words = line ? line.text : '';
+      if (tag) {
+        if (tag.textContent !== words) tag.textContent = words;
+        if ((tag.dataset.state || '') !== state) tag.dataset.state = state;
+      }
+      const group = state === 'amber' ? 'warm' : state;
+      if (group !== cacheGroup || tag !== cacheNode) { cacheGroup = group; cacheNode = tag; labelsPlace(); }
     }
     function paintFresh() {
       if (!alive) return;
@@ -12179,6 +12320,15 @@
           throw error;
         }
         lastFreshAt = Date.now(); pollMisses = 0;
+        // A 304 (snapshotFetcher): the same document with its clock fields written in. Only what they drive is drawn again
+        // (the cache countdown, the freshness pill, the details as a 200 with the same content would); the graph stays as it is.
+        const unchanged = NOT_MODIFIED.has(data); NOT_MODIFIED.delete(data);
+        if (unchanged && snapshot && data === lastDocument && root.dataset.state !== 'error') {
+          renderedFetch = number; snapshot = { ...data, agents: snapshot.agents }; takeClock(data);
+          renderDetail(); paintCache(); notice.hidden = true; paintFresh();
+          return;
+        }
+        lastDocument = data; takeClock(data);
         renderedFetch = number; render(data); notice.hidden = true; paintFresh();
       }).catch(error => {
         if (!alive || requestGeneration !== generation) return;
@@ -12225,7 +12375,7 @@
     const timer = setInterval(() => { if (!document.hidden) refresh(); }, Math.max(250, Number(options.intervalMs) || 1500));
     listen(document, 'visibilitychange', () => { if (!document.hidden) refresh(); });
     // The age on the pill moves between polls; checked each second (not while the page is hidden, when nothing polls).
-    const freshTimer = setInterval(() => { if (!document.hidden) paintFresh(); }, 1000);
+    const freshTimer = setInterval(() => { if (!document.hidden) { paintFresh(); paintCache(); } }, 1000);
     refresh();
     return { refresh, reset, asciiGraph, spotlight: setSpotlight, openPalette: paletteOpen, destroy() {
       if (!alive) return;
@@ -12234,5 +12384,5 @@
       pointers.clear(); teamViews.clear(); root.replaceChildren(); root.classList.remove('agentgraph', 'ag-compact', 'ag-canvas-compact', 'ag-details-open'); root.style.removeProperty('--ag-sheet-height'); root.style.removeProperty('--ag-detail-width'); root.style.removeProperty('--ag-header-height'); delete root.dataset.state; delete root.dataset.stale; delete root.dataset.blockerLens; delete root.dataset.team; delete root.dataset.agScheme; delete root.dataset.agSchemeSource; delete root.dataset.agMotion; delete root.dataset.agFlows; delete root.dataset.agTrail;
     } };
   }
-  window.AgentGraph = { mount, placeLabels, placeChip, labelOrder };
+  window.AgentGraph = { mount, placeLabels, placeChip, labelOrder, snapshotFetcher };
 })();
