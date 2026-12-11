@@ -6532,9 +6532,10 @@
     }
     // ---- end v4 ----
     // ---- blocks: a loop body built from control blocks (agentgraph.blocks; GET/POST /api/blocks, GET /api/blocks/run) ----
-    // Under a flow's Loop section: the flow's saved blocks drawn as nested blocks (a C-shaped block holds the blocks it runs), a
-    // palette that adds a block to the end of the body, the body as JSON to edit, Save / Remove / Start from the drawing, Run with a
-    // goal, and the flow's runs. Everything shown is what the back end last said; a refusal is its own words beside the form.
+    // Under a flow's Loop section: the flow's blocks as a tree edited in place (a container's arms nested under it; on each card
+    // move up, move down, duplicate and remove; "+ Add to <arm>" at the end of every arm opens the palette for that arm; undo with
+    // Ctrl/Cmd+Z), the problems the page can see before Save, the body as JSON (the escape hatch, in step with the tree), Save /
+    // Remove / Start from the drawing, Run with a goal, and the flow's runs. Everything shown is what the back end last said; a refusal is its own words beside the form.
     const bkFetch = async request => {
       const read = request.op === 'read';
       const response = await fetch(read ? (request.run ? '/api/blocks/run?id=' + encodeURIComponent(request.run) : '/api/blocks') : '/api/blocks', read ? { cache: 'no-store' }
@@ -6546,7 +6547,11 @@
     };
     const bkAction = action('blocks') || (options.actions && typeof fetch === 'function' && /^https?:$/.test(typeof location === 'object' ? location.protocol : '') ? bkFetch : null);
     const bk = { data: null, at: 0, loading: false, error: '' }, bkDrafts = new Map(), bkNotes = new Map(), bkGoals = new Map(), bkRuns = new Map();
-    let bkOpen = '', bkTimer = null;
+    // The revision the JSON box's text is based on, per flow: the one it was last drawn from with no draft, or the one this page's
+    // own write returned. A background read never changes it, so a change made elsewhere meanwhile is refused (409), not overwritten.
+    const bkBase = new Map();
+    const bkGood = new Map(), bkFolds = new Map(); // flow -> the last draft that parsed; flow -> keys of folded containers
+    let bkOpen = '', bkTimer = null, bkScope = null, bkNoteSeq = 0; // bkScope: the arm whose palette is open, {flow, arm}
     const BK_TEMPLATES = {
       agent: () => ({ kind: 'agent', agent: '', task: 'Work toward the goal: {goal}' }),
       judge: () => ({ kind: 'agent', agent: '', task: 'Judge the work against the goal from the files themselves.', verdict: true, session: 'fresh' }),
@@ -6576,36 +6581,109 @@
     function bkReadRun(run) {
       ask(bkAction, { op: 'read', run }).then(reply => { bkRuns.set(run, reply); }, error => { bkRuns.set(run, { error: sentence(text(error?.message)) }); }).then(() => lcRedraw('', false));
     }
+    // The status line under the JSON box, drawn with the section and repainted in place, since the section is held while the box has the focus.
+    function bkPaintNote(line, note) {
+      line.hidden = !note; line.textContent = note ? note.text : '';
+      line.className = note?.kind === 'error' ? 'ag-form-error' : 'ag-form-reason';
+      line.setAttribute('role', note?.kind === 'error' ? 'alert' : 'status');
+    }
+    function bkNoteNow(flow) {
+      const line = detailScroll.querySelector('[data-blocks-for="' + flow + '"] [data-bk-note]');
+      if (line) bkPaintNote(line, bkNotes.get(flow));
+    }
     function bkWrite(flow, request, said) {
-      bkNotes.set(flow, { kind: 'info', text: 'Working…' }); lcRedraw('', true);
+      const sent = bkDrafts.has(flow) ? bkDrafts.get(flow) : null; // the draft as it was when the request left
+      bkNotes.set(flow, { kind: 'info', text: 'Working…' }); lcRedraw('', true); bkNoteNow(flow);
       ask(bkAction, request).then(reply => {
-        bkNotes.set(flow, { kind: 'info', text: said(reply) });
-        if (request.op !== 'start') bkDrafts.delete(flow);
+        // Saved (or replaced, or removed): the draft goes, and so do the steps that led to it, so undo never brings one back.
+        // JSON typed while the request was on its way stays a draft on top of the new version, to be saved next.
+        const typed = request.op !== 'start' && (bkDrafts.has(flow) ? bkDrafts.get(flow) : null) !== sent;
+        bkNotes.set(flow, { kind: 'info', text: said(reply) + (typed ? ' What you typed meanwhile is kept as an edit: Save again to keep it.' : '') });
+        if (request.op !== 'start') { if (!typed) bkDrafts.delete(flow); bkForget(flow); if (typeof reply?.rev === 'string') bkBase.set(flow, reply.rev); }
         if (request.op === 'start' && reply.run) bkOpen = reply.run;
       }, error => {
-        bkNotes.set(flow, { kind: 'error', text: sentence(text(error?.message) || 'The change was refused') + (error?.status === 409 ? ' ' + STALE_SAID : '') });
-      }).then(() => bkLoad(true));
+        // Changed elsewhere with an edit open: the edit stays and is now based on that version, so Save again replaces it, having been told.
+        const kept = isStale(error) && bkDrafts.has(flow) && typeof error?.rev === 'string';
+        if (kept) bkBase.set(flow, error.rev);
+        bkNotes.set(flow, { kind: 'error', text: sentence(text(error?.message) || 'The change was refused') + (kept ? ' ' + BK_KEPT_SAID : isStale(error) ? ' ' + STALE_SAID : '') });
+      }).then(() => { bkNoteNow(flow); bkLoad(true); });
     }
-    // One block as the page draws it: a coloured strip with what it does; a block that holds others draws them inside it.
-    function bkBlock(block) {
-      const kind = block?.kind === 'agent' && block.verdict ? 'judge' : text(block?.kind);
-      const box = el('div', 'ag-bk-block ag-bk-' + kind.replace(/[^a-z_]/g, '')), head = el('div', 'ag-bk-head');
-      head.append(el('span', 'ag-bk-kind', BK_WORDS[kind] || kind));
-      const what = kind === 'agent' || kind === 'judge' ? text(block.agent) + ': ' + text(block.task).split('\n')[0]
-        : kind === 'check' ? text(block.command) : kind === 'call' ? text(block.flow) + (block.goal ? ' · ' + text(block.goal) : '')
-        : kind === 'branch' ? 'if ' + (block.if?.last ? 'the last block ' + (block.if.last === 'pass' ? 'passed' : 'failed') : text(block.if?.block) + ' ' + (block.if?.is === 'pass' ? 'passed' : 'failed'))
-        : kind === 'parallel' ? 'join ' + text(block.join || 'all') : kind === 'for_each' ? text(block.as || 'item') + ' in ' + (Array.isArray(block.items) ? block.items.map(text).join(', ') : '')
-        : '';
-      if (what) head.append(el('span', 'ag-bk-what', Array.from(what).slice(0, 140).join('')));
-      if (block?.id) head.append(el('span', 'ag-bk-id', '#' + text(block.id)));
-      if (block?.keep_going) head.append(el('span', 'ag-bk-id', 'keeps going'));
-      box.append(head);
-      const mouth = (label, blocks) => { const inner = el('div', 'ag-bk-mouth'); if (label) inner.append(el('p', 'ag-bk-label', label)); (Array.isArray(blocks) ? blocks : []).slice(0, 60).forEach(child => inner.append(bkBlock(child))); if (!blocks?.length) inner.append(el('p', 'ag-bk-empty', 'empty')); box.append(inner); };
-      if (kind === 'branch') { mouth('then', block.then); mouth('else', block.else); }
-      else if (kind === 'parallel') (block.lanes || []).forEach((lane, i) => mouth('lane ' + (i + 1), lane));
-      else if (kind === 'for_each') mouth('', block.body);
-      else if (kind === 'escalate') (block.ladder || []).forEach(rung => mouth('from attempt ' + ((Number(rung.after) || 0) + 1), rung.body));
-      return box;
+    const BK_KEPT_SAID = 'Your edit is kept: Discard edits to see the other version, or Save again to replace it with yours.';
+    // A place in the body is a key, the property names and indexes from the top: an arm (a list of blocks) is "body",
+    // "body.1.then", "body.1.lanes.0", "body.2.body" or "body.3.ladder.1.body"; a block is its arm's key and its index there.
+    const bkPath = key => key.split('.').map(part => /^\d+$/.test(part) ? Number(part) : part);
+    const bkAt = (doc, key) => bkPath(key).reduce((at, part) => at !== null && typeof at === 'object' ? at[part] : undefined, doc);
+    const bkArmOf = key => key.slice(0, key.lastIndexOf('.'));
+    const bkIndexOf = key => Number(key.slice(key.lastIndexOf('.') + 1));
+    const bkKind = block => block?.kind === 'agent' && block.verdict ? 'judge' : text(block?.kind);
+    const bkWord = block => BK_WORDS[bkKind(block)] || text(block?.kind) || 'block';
+    const BK_MOST = 8; // lanes of a parallel, rungs of a ladder (agentgraph/blocks.py)
+    // The arms of a container: where its blocks are (from the container), the plain word shown above them, and whether a saved
+    // file needs a block there (agentgraph/blocks.py: a lane, a for-each body and a rung do; a branch needs one in then or else).
+    function bkArms(block) {
+      if (!block || typeof block !== 'object') return [];
+      if (block.kind === 'branch') return [{ at: 'then', word: 'then', label: 'then' }, { at: 'else', word: 'else', label: 'else' }];
+      if (block.kind === 'parallel') return (Array.isArray(block.lanes) ? block.lanes : []).map((_, i) => ({ at: 'lanes.' + i, word: 'lane ' + (i + 1), label: 'lane ' + (i + 1), needed: true }));
+      if (block.kind === 'for_each') return [{ at: 'body', word: 'each', label: 'each', needed: true }];
+      if (block.kind === 'escalate') return (Array.isArray(block.ladder) ? block.ladder : []).map((rung, i) => ({ at: 'ladder.' + i + '.body', word: 'rung ' + (i + 1), label: 'rung ' + (i + 1) + ' · from attempt ' + ((Number(rung?.after) || 0) + 1), needed: true }));
+      return [];
+    }
+    // Every block of a list and of the lists inside it, in the order the page draws them.
+    function bkEach(list, key, fn) {
+      (Array.isArray(list) ? list : []).forEach((block, i) => { const at = key + '.' + i; fn(block, at); bkArms(block).forEach(arm => bkEach(bkAt(block, arm.at), at + '.' + arm.at, fn)); });
+    }
+    // The rules of agentgraph/blocks.py that editing the tree can break, checked as it checks them: an id used twice, a branch that
+    // names a block it cannot see (none has that id, a sibling lane, the other arm, another rung, later or inside it), an empty lane,
+    // for-each body or rung, a branch with both arms empty. Answers block key -> short lines; the server still has the last word.
+    function bkCheck(doc) {
+      const lines = new Map(), add = (key, line) => { if (!lines.has(key)) lines.set(key, []); lines.get(key).push(line); };
+      const first = new Map(), seen = new Set();
+      bkEach(doc?.body, 'body', (block, key) => { if (typeof block?.id === 'string' && block.id && !first.has(block.id)) first.set(block.id, { key, block }); });
+      const why = (from, id) => {
+        const target = first.get(id);
+        if (!target) return 'Names #' + id + ', but no block has that id';
+        const name = bkWord(target.block) + ' #' + id, a = bkPath(from), b = bkPath(target.key);
+        let n = 0; while (n < a.length && n < b.length && a[n] === b[n]) n++;
+        if (n === a.length) return 'Names ' + name + ', which is inside it';
+        if (a[n - 1] === 'lanes') return 'Names ' + name + ', in a sibling lane';
+        if (a[n - 1] === 'ladder') return 'Names ' + name + ', in another rung';
+        if ((a[n] === 'then' || a[n] === 'else') && (b[n] === 'then' || b[n] === 'else')) return 'Names ' + name + ', in the other arm';
+        return 'Names ' + name + ', which comes after it';
+      };
+      const one = (block, key, visible, names) => {
+        const ids = [];
+        if (!block || typeof block !== 'object') return ids;
+        if (typeof block.id === 'string' && block.id) {
+          if (seen.has(block.id)) add(key, '#' + block.id + ' is also the id of the ' + bkWord(first.get(block.id).block) + ' above');
+          else { seen.add(block.id); ids.push(block.id); }
+        }
+        if (block.kind === 'branch' && block.if && typeof block.if === 'object' && typeof block.if.block === 'string' && !visible.has(block.if.block)) add(key, why(key, block.if.block));
+        bkArms(block).forEach(arm => {
+          const list = bkAt(block, arm.at);
+          if (arm.needed && Array.isArray(list) && !list.length) add(key, arm.word + ' needs a block');
+          ids.push(...seq(list, key + '.' + arm.at, visible, block.kind === 'for_each' ? new Set([...names, text(block.as || 'item')]) : names));
+        });
+        const empty = name => !Array.isArray(block[name]) || !block[name].length;
+        if (block.kind === 'branch' && empty('then') && empty('else')) add(key, 'then or else needs a block');
+        if (block.kind === 'for_each' && names.has(text(block.as || 'item'))) add(key, 'Uses the name ' + text(block.as || 'item') + ' of the for each around it: rename it in the JSON');
+        if (block.kind === 'for_each' && empty('items')) add(key, 'Needs items: list them in the JSON');
+        if (block.kind === 'check' && !text(block.command).trim()) add(key, 'Needs a command: write it in the JSON');
+        if (block.kind === 'call' && !text(block.flow).trim()) add(key, 'Needs a flow id: write it in the JSON');
+        return ids;
+      };
+      const seq = (list, key, visible, names) => {
+        const known = new Set(visible), ids = [];
+        (Array.isArray(list) ? list : []).forEach((block, i) => { const got = one(block, key + '.' + i, known, names); got.forEach(id => known.add(id)); ids.push(...got); });
+        return ids;
+      };
+      seq(doc?.body, 'body', new Set(), new Set());
+      const order = []; bkEach(doc?.body, 'body', (_, key) => { if (lines.has(key)) order.push(key); });
+      return { lines, order, count: order.reduce((sum, key) => sum + lines.get(key).length, 0) };
+    }
+    // A copy's id: the id with its "-N" ending (if any) dropped, then "-2", "-3", ... until no block has it.
+    function bkFreshId(id, taken) {
+      const stem = Array.from(id.replace(/-\d+$/, '') || 'block').slice(0, 72).join('');
+      for (let n = 2; ; n++) if (!taken.has(stem + '-' + n)) { taken.add(stem + '-' + n); return stem + '-' + n; }
     }
     function bkDraftOf(entry) {
       if (bkDrafts.has(entry.flow)) return bkDrafts.get(entry.flow);
@@ -6613,6 +6691,188 @@
       if (saved) { delete saved.version; delete saved.flow; }
       return saved ? JSON.stringify(saved, null, 2) : '';
     }
+    // The details drawn again, the focus on the control named (its data-loop-control), as a redraw of the Loop section does.
+    function bkRedraw(wanted) { if (!alive || selected?.type !== 'flow') return; lcWanted = wanted ? 'c:' + wanted : ''; forceDetail(); }
+    // One edit of the tree: the draft parsed, changed by `change` (which answers the control that takes the focus, or false when
+    // nothing changed), written back as the JSON and remembered for undo (Ctrl/Cmd+Z), one step per edit. Folded containers stay
+    // folded wherever the edit moved them.
+    function bkEdit(flow, entry, change) {
+      const draft = bkDraftOf(entry);
+      let doc = null;
+      try { doc = draft.trim() ? JSON.parse(draft) : null; } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'Fix the JSON before changing the blocks.' }); bkRedraw(''); return; }
+      doc = doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : { repeat: { attempts: 5, until: 'body' }, body: [] };
+      if (!Array.isArray(doc.body)) doc.body = [];
+      const folds = bkFolds.get(flow.id) || new Set(), held = new Set([...folds].map(key => bkAt(doc, key)).filter(item => item && typeof item === 'object'));
+      const focus = change(doc);
+      if (focus === false) return;
+      const focused = detailScroll.contains(document.activeElement) ? document.activeElement.closest('[data-loop-control]')?.dataset.loopControl || '' : '';
+      remember({ op: 'blocks', flow: flow.id, before: bkDrafts.has(flow.id) ? bkDrafts.get(flow.id) : null, base: bkBase.get(flow.id), folds: [...folds], focus: focused });
+      bkDrafts.set(flow.id, JSON.stringify(doc, null, 2));
+      const kept = new Set(); bkEach(doc.body, 'body', (block, key) => { if (held.has(block)) kept.add(key); }); bkFolds.set(flow.id, kept);
+      bkScope = null;
+      bkRedraw(focus);
+    }
+    // Undo puts back the draft from before the step, with the revision that draft was based on (a refusal since may have moved
+    // the base on; the older draft keeps its own, so its Save is refused too). With no draft, the box is drawn from the latest read.
+    // JSON typed after a tree action is a step of its own (bkTyped), so undo takes back the typing first and the tree action next.
+    function bkUndo(last) {
+      if (last.before === null) bkDrafts.delete(last.flow); else bkDrafts.set(last.flow, last.before);
+      if (typeof last.base === 'string') bkBase.set(last.flow, last.base);
+      bkFolds.set(last.flow, new Set(last.folds)); bkScope = null;
+      const here = detailScroll.contains(document.activeElement) ? document.activeElement.closest('[data-loop-control]')?.dataset.loopControl || '' : '';
+      if (selected?.type === 'flow' && selected.key === last.flow) bkRedraw(last.typed ? here : last.focus);
+    }
+    // The first keystroke in the JSON box after a tree action of this flow opens one typing step (what the box held before it);
+    // more typing joins that step until the next tree action.
+    function bkTyped(flow, before) {
+      const top = flowHistory.at(-1);
+      if (top?.op === 'blocks' && top.flow === flow && !top.typed) remember({ op: 'blocks', flow, typed: true, before, base: bkBase.get(flow), folds: [...(bkFolds.get(flow) || [])], focus: '' });
+    }
+    function bkForget(flow) { for (let i = flowHistory.length - 1; i >= 0; i--) if (flowHistory[i].op === 'blocks' && flowHistory[i].flow === flow) flowHistory.splice(i, 1); }
+    // Move up or down among its siblings in the same arm, never into or out of a container. The focus follows the block.
+    const bkMove = (ctx, key, step, how) => bkEdit(ctx.flow, ctx.entry, doc => {
+      const arm = bkArmOf(key), list = bkAt(doc, arm), i = bkIndexOf(key), j = i + step;
+      if (!Array.isArray(list) || j < 0 || j >= list.length) return false;
+      [list[i], list[j]] = [list[j], list[i]];
+      // From a button, the focus stays on that button of the moved card, or on the card once the button is disabled at an end.
+      const end = (how === 'up' && j === 0) || (how === 'down' && j === list.length - 1);
+      return 'bk:' + arm + '.' + j + (how && !end ? ':' + how : '');
+    });
+    // A copy directly below, its ids new and the names inside it of blocks inside it following them to their copies.
+    const bkCopy = (ctx, key) => bkEdit(ctx.flow, ctx.entry, doc => {
+      const arm = bkArmOf(key), list = bkAt(doc, arm), i = bkIndexOf(key);
+      if (!Array.isArray(list) || !list[i]) return false;
+      const copy = JSON.parse(JSON.stringify(list[i])), taken = new Set(), renamed = new Map();
+      bkEach(doc.body, 'body', block => { if (typeof block?.id === 'string') taken.add(block.id); });
+      bkEach([copy], 'copy', block => { if (typeof block?.id === 'string' && block.id) { const id = bkFreshId(block.id, taken); renamed.set(block.id, id); block.id = id; } });
+      bkEach([copy], 'copy', block => { if (block?.kind === 'branch' && block.if && typeof block.if === 'object' && renamed.has(block.if.block)) block.if.block = renamed.get(block.if.block); });
+      list.splice(i + 1, 0, copy);
+      return 'bk:' + arm + '.' + (i + 1);
+    });
+    // Removing the last block of an arm leaves the arm, empty, with its slot.
+    const bkRemove = (ctx, key) => bkEdit(ctx.flow, ctx.entry, doc => {
+      const arm = bkArmOf(key), list = bkAt(doc, arm), i = bkIndexOf(key);
+      if (!Array.isArray(list) || i >= list.length) return false;
+      list.splice(i, 1);
+      return list.length ? 'bk:' + arm + '.' + Math.min(i, list.length - 1) : 'bk:slot:' + arm;
+    });
+    // The palette's block appended to an arm (a branch's missing then or else is made).
+    const bkInsert = (ctx, arm, kind) => bkEdit(ctx.flow, ctx.entry, doc => {
+      let list = bkAt(doc, arm);
+      if (!Array.isArray(list)) {
+        const owner = bkAt(doc, bkArmOf(arm)), name = arm.slice(arm.lastIndexOf('.') + 1);
+        if (!owner || typeof owner !== 'object' || Array.isArray(owner) || list !== undefined) return false;
+        list = owner[name] = [];
+      }
+      const block = BK_TEMPLATES[kind](); if ('agent' in block) block.agent = text(ctx.flow.path[0]);
+      list.push(block);
+      return 'bk:' + arm + '.' + (list.length - 1);
+    });
+    // A new lane (empty) or a new rung (empty, two attempts after the last one) at the container's own level.
+    const bkGrow = (ctx, key) => bkEdit(ctx.flow, ctx.entry, doc => {
+      const block = bkAt(doc, key);
+      if (block?.kind === 'parallel' && Array.isArray(block.lanes) && block.lanes.length < BK_MOST) { block.lanes.push([]); return 'bk:slot:' + key + '.lanes.' + (block.lanes.length - 1); }
+      if (block?.kind === 'escalate' && Array.isArray(block.ladder) && block.ladder.length < BK_MOST) {
+        const last = Number(block.ladder.at(-1)?.after) || 0;
+        if (last >= 50) return false;
+        block.ladder.push({ after: Math.min(50, last + 2), body: [] }); return 'bk:slot:' + key + '.ladder.' + (block.ladder.length - 1) + '.body';
+      }
+      return false;
+    });
+    const BK_ICONS = { up: 'M6 9.5v-7M3 5.5l3-3 3 3', down: 'M6 2.5v7M3 6.5l3 3 3-3', copy: 'M4.5 4.5h5v5h-5zM7.5 2.5h-5v5', remove: 'M3 3l6 6M9 3l-6 6' };
+    function bkIcon(name) {
+      const icon = svg('svg', { viewBox: '0 0 12 12', width: 12, height: 12, 'aria-hidden': 'true', focusable: 'false' });
+      icon.append(svg('path', { d: BK_ICONS[name], fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+      return icon;
+    }
+    // One line of what a block does, as the card shows it.
+    function bkWhat(block, kind) {
+      return kind === 'agent' || kind === 'judge' ? text(block.agent) + ': ' + text(block.task).split('\n')[0]
+        : kind === 'check' ? text(block.command) : kind === 'call' ? text(block.flow) + (block.goal ? ' · ' + text(block.goal) : '')
+        : kind === 'branch' ? 'if ' + (block.if?.last ? 'the last block ' + (block.if.last === 'pass' ? 'passed' : 'failed') : text(block.if?.block) + ' ' + (block.if?.is === 'pass' ? 'passed' : 'failed'))
+        : kind === 'parallel' ? 'join ' + text(block.join || 'all') : kind === 'for_each' ? text(block.as || 'item') + ' in ' + (Array.isArray(block.items) ? block.items.map(text).join(', ') : '')
+        : '';
+    }
+    // One block as a card: a coloured strip with what it does and, at its right edge, move up, move down, duplicate and remove. A
+    // container's arms sit under it, tabbed in with a guide line per level, each with its label and its "+ Add to <arm>" slot; a
+    // container folds to one line that counts what is inside.
+    function bkNode(ctx, block, key, index, siblings) {
+      const kind = bkKind(block), node = el('div', 'ag-bk-node'), card = el('div', 'ag-bk-block ag-bk-' + kind.replace(/[^a-z_]/g, ''));
+      const arms = bkArms(block), folded = arms.length > 0 && ctx.folds.has(key), said = ctx.check?.lines.get(key) || [];
+      node.dataset.bkKey = key; card.tabIndex = 0; card.dataset.loopControl = 'bk:' + key; card.setAttribute('role', 'group');
+      card.setAttribute('aria-label', bkWord(block) + (block?.id ? ' #' + text(block.id) : '') + ', ' + (index + 1) + ' of ' + siblings);
+      if (ctx.live) card.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
+      const row = el('div', 'ag-bk-row'), head = el('div', 'ag-bk-head');
+      if (arms.length) {
+        const fold = el('button', 'ag-bk-fold'); fold.type = 'button'; fold.dataset.loopControl = 'bk:' + key + ':fold';
+        fold.setAttribute('aria-expanded', String(!folded)); fold.setAttribute('aria-label', folded ? 'Expand' : 'Collapse'); fold.title = folded ? 'Expand' : 'Collapse';
+        fold.append(el('span', '', folded ? '▸' : '▾')); fold.firstChild.setAttribute('aria-hidden', 'true');
+        fold.addEventListener('click', () => { const set = bkFolds.get(ctx.flow.id) || new Set(); if (folded) set.delete(key); else set.add(key); bkFolds.set(ctx.flow.id, set); bkRedraw('bk:' + key + ':fold'); });
+        row.append(fold);
+      }
+      head.append(el('span', 'ag-bk-kind', BK_WORDS[kind] || kind));
+      const what = bkWhat(block || {}, kind);
+      if (what) head.append(el('span', 'ag-bk-what', Array.from(what).slice(0, 140).join('')));
+      if (block?.id) head.append(el('span', 'ag-bk-id', '#' + text(block.id)));
+      if (block?.keep_going) head.append(el('span', 'ag-bk-id', 'keeps going'));
+      const tools = el('div', 'ag-bk-tools');
+      [['up', 'Move up', index === 0, () => bkMove(ctx, key, -1, 'up')], ['down', 'Move down', index === siblings - 1, () => bkMove(ctx, key, 1, 'down')],
+        ['copy', 'Duplicate', false, () => bkCopy(ctx, key)], ['remove', 'Remove', false, () => bkRemove(ctx, key)]].forEach(([act, label, end, run]) => {
+        const button = el('button', 'ag-bk-tool'); button.type = 'button'; button.dataset.bkAct = act; button.dataset.loopControl = 'bk:' + key + ':' + act;
+        button.setAttribute('aria-label', label); button.title = label; button.disabled = !ctx.live || end; button.append(bkIcon(act));
+        button.addEventListener('click', run); tools.append(button);
+      });
+      row.append(head, tools); card.append(row);
+      const ids = [];
+      said.forEach(line => { const note = el('p', 'ag-bk-problem', line); note.id = 'ag-bk-note-' + (++bkNoteSeq); ids.push(note.id); card.append(note); });
+      if (ids.length) { card.setAttribute('aria-describedby', ids.join(' ')); card.dataset.bkProblem = String(ids.length); }
+      if (folded) {
+        let inside = 0, troubled = 0;
+        arms.forEach(arm => bkEach(bkAt(block, arm.at), key + '.' + arm.at, (_, at) => { inside++; troubled += ctx.check?.lines.get(at)?.length || 0; }));
+        const parts = [block.kind === 'parallel' ? plural(arms.length, 'lane', 'lanes') : block.kind === 'escalate' ? plural(arms.length, 'rung', 'rungs') : '', inside ? plural(inside, 'block', 'blocks') + ' inside' : 'empty', troubled ? plural(troubled, 'problem', 'problems') + ' inside' : ''];
+        card.append(el('p', 'ag-bk-count', parts.filter(Boolean).join(' · ')));
+      }
+      card.addEventListener('keydown', event => {
+        if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+        event.preventDefault(); event.stopPropagation();
+        if (ctx.live) bkMove(ctx, key, event.key === 'ArrowUp' ? -1 : 1, '');
+      });
+      node.append(card);
+      if (arms.length && !folded) {
+        const box = el('div', 'ag-bk-arms'), owner = bkWord(block) + (block.id ? ' #' + text(block.id) : '');
+        arms.forEach(arm => box.append(bkArm(ctx, bkAt(block, arm.at), key + '.' + arm.at, { ...arm, owner })));
+        if (block.kind === 'parallel' || block.kind === 'escalate') {
+          const lanes = block.kind === 'parallel', full = arms.length >= BK_MOST || (!lanes && (Number(block.ladder.at(-1)?.after) || 0) >= 50);
+          const grow = setupButton(lanes ? '+ Add lane' : '+ Add rung', { loopControl: 'bk:grow:' + key, bkGrow: lanes ? 'lane' : 'rung' }, () => bkGrow(ctx, key), 'ag-bk-slot ag-bk-slot-compact ag-bk-grow');
+          grow.setAttribute('aria-label', (lanes ? 'Add lane to ' : 'Add rung to ') + owner); grow.disabled = !ctx.live || full; if (full) grow.title = lanes ? 'At most ' + BK_MOST + ' lanes' : 'At most ' + BK_MOST + ' rungs, the last after at most 50 attempts';
+          box.append(grow);
+        }
+        node.append(box);
+      }
+      return node;
+    }
+    // An arm: its label (plain text), its blocks, and the dashed slot that opens the palette for it, named after the arm: as tall
+    // as a card while the arm is empty (it is all the arm holds), compact (24 px, quieter) once the arm has a block.
+    function bkArm(ctx, list, armKey, arm) {
+      const box = el('div', 'ag-bk-arm'); box.dataset.bkArm = armKey;
+      if (arm) box.append(el('p', 'ag-bk-label', arm.label));
+      const blocks = Array.isArray(list) ? list : [];
+      blocks.forEach((block, i) => box.append(bkNode(ctx, block, armKey + '.' + i, i, blocks.length)));
+      box.append(...bkSlot(ctx, armKey, arm ? 'Add to ' + arm.word : 'Add block', arm ? 'Add to ' + arm.word + ' of ' + arm.owner : 'Add a block at the end of the body', blocks.length > 0));
+      return box;
+    }
+    function bkSlot(ctx, armKey, label, name, compact) {
+      const open = bkScope?.flow === ctx.flow.id && bkScope.arm === armKey;
+      const slot = setupButton('+ ' + label, { loopControl: 'bk:slot:' + armKey, bkSlot: armKey }, () => { bkScope = open ? null : { flow: ctx.flow.id, arm: armKey }; bkRedraw(open ? 'bk:slot:' + armKey : 'bk:add:agent'); }, compact ? 'ag-bk-slot ag-bk-slot-compact' : 'ag-bk-slot');
+      slot.setAttribute('aria-expanded', String(open)); slot.setAttribute('aria-label', name); slot.disabled = !ctx.live;
+      if (!open || !ctx.live) return [slot];
+      const palette = el('div', 'ag-bk-palette'); palette.setAttribute('role', 'group'); palette.setAttribute('aria-label', 'Blocks to add');
+      Object.keys(BK_TEMPLATES).forEach(kind => palette.append(setupButton('+ ' + BK_WORDS[kind], { blocksAdd: kind, loopControl: 'bk:add:' + kind }, () => bkInsert(ctx, armKey, kind), 'ag-text-button ag-bk-add')));
+      palette.addEventListener('keydown', event => { if (event.key !== 'Escape') return; event.preventDefault(); event.stopPropagation(); bkScope = null; bkRedraw('bk:slot:' + armKey); });
+      return [slot, palette];
+    }
+    // The flow's blocks: the tree (Repeat, then the body), the JSON (the escape hatch, in step with the tree both ways), Save with
+    // the problems the page can see, the drawing, Run and the runs.
     function bkSection(flow) {
       if (!bkAction) return null;
       bkLoad(false);
@@ -6623,44 +6883,71 @@
       if (bk.error) { const line = el('p', 'ag-form-error', bk.error); line.setAttribute('role', 'alert'); item.append(line); }
       if (!entry) { item.append(el('p', 'ag-run-empty', bk.data ? 'This flow is not in the list yet.' : 'Reading the blocks…')); return item; }
       if (entry.problem) item.append(el('p', 'ag-form-error', 'The saved blocks cannot be used: ' + sentence(text(entry.problem))));
-      const draft = bkDraftOf(entry);
-      let parsed = null, parseError = '';
-      if (draft.trim()) { try { parsed = JSON.parse(draft); } catch (error) { parseError = 'Not valid JSON yet: ' + text(error.message); } }
-      if (parsed && typeof parsed === 'object') {
-        const top = el('div', 'ag-bk-tree'), repeat = parsed.repeat || {};
-        const loopHead = el('div', 'ag-bk-block ag-bk-repeat'), head = el('div', 'ag-bk-head');
-        head.append(el('span', 'ag-bk-kind', 'Repeat'), el('span', 'ag-bk-what', 'up to ' + text(repeat.attempts ?? '?') + ' attempts until ' + ((repeat.until || (parsed.check ? 'check' : 'body')) === 'check' ? 'the check passes: ' + text(parsed.check?.command) : 'the body passes')));
-        loopHead.append(head);
-        const inner = el('div', 'ag-bk-mouth'); (Array.isArray(parsed.body) ? parsed.body : []).slice(0, 60).forEach(block => inner.append(bkBlock(block)));
-        if (!parsed.body?.length) inner.append(el('p', 'ag-bk-empty', 'Add blocks from the palette below.'));
-        loopHead.append(inner); top.append(loopHead); item.append(top);
-      } else if (!draft.trim()) item.append(el('p', 'ag-run-empty', 'No blocks yet. Start from the drawing, or add blocks from the palette.'));
-      const palette = el('div', 'ag-bk-palette');
-      Object.keys(BK_TEMPLATES).forEach(kind => palette.append(setupButton('+ ' + BK_WORDS[kind], { blocksAdd: kind }, () => {
-        let doc = null; try { doc = draft.trim() ? JSON.parse(draft) : null; } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'Fix the JSON before adding a block.' }); lcRedraw('', true); return; }
-        doc = doc && typeof doc === 'object' ? doc : { repeat: { attempts: 5, until: 'body' }, body: [] };
-        if (!Array.isArray(doc.body)) doc.body = [];
-        const block = BK_TEMPLATES[kind](); if ('agent' in block) block.agent = text(flow.path[0]);
-        doc.body.push(block); bkDrafts.set(flow.id, JSON.stringify(doc, null, 2)); lcRedraw('', true);
-      }, 'ag-text-button ag-bk-add')));
-      item.append(palette);
-      const box = el('textarea', 'ag-route-text ag-bk-json'); box.value = draft; box.rows = 14; box.spellcheck = false; box.dataset.loopField = 'blocks';
-      box.setAttribute('aria-label', 'Blocks as JSON');
-      box.addEventListener('input', () => bkDrafts.set(flow.id, box.value));
-      item.append(box);
-      if (parseError) item.append(el('p', 'ag-form-error', parseError));
+      const host = el('div', 'ag-bk-editor'), box = el('textarea', 'ag-route-text ag-bk-json'), jsonNote = el('p', 'ag-form-error ag-bk-json-note');
       const buttons = el('div', 'ag-route-actions');
-      buttons.append(setupButton('Save', { blocksControl: 'save' }, () => {
-        let doc; try { doc = JSON.parse(bkDraftOf(entry)); } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'The blocks are not valid JSON.' }); lcRedraw('', true); return; }
-        bkWrite(flow.id, { op: 'save', flow: flow.id, blocks: doc, rev: text(entry.rev) }, () => 'Saved.');
-      }, 'ag-form-submit'));
+      const baseOf = () => bkBase.has(flow.id) ? bkBase.get(flow.id) : text(entry.rev);
+      const save = setupButton('Save', { blocksControl: 'save' }, () => {
+        if (save.dataset.problems) return;
+        // What the box shows now, with the revision that text is based on (never one a background read brought in meanwhile).
+        let doc; try { doc = JSON.parse(box.value); } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'The blocks are not valid JSON.' }); lcRedraw('', true); return; }
+        bkWrite(flow.id, { op: 'save', flow: flow.id, blocks: doc, rev: baseOf() }, () => 'Saved.');
+      }, 'ag-form-submit');
+      let firstProblem = '';
+      const count = setupButton('', { loopControl: 'bk:problems' }, () => {
+        if (!firstProblem) return;
+        const set = bkFolds.get(flow.id); if (set) [...set].forEach(key => { if (firstProblem.startsWith(key + '.')) set.delete(key); });
+        bkRedraw('bk:' + firstProblem);
+        detailScroll.querySelector('[data-loop-control="bk:' + firstProblem + '"]')?.scrollIntoView?.({ block: 'nearest' });
+      }, 'ag-text-button ag-bk-problems');
+      const discard = setupButton('Discard edits', { blocksControl: 'discard' }, () => { bkDrafts.delete(flow.id); bkForget(flow.id); bkNotes.delete(flow.id); lcRedraw('', true); });
+      // Drawn at first and again on each keystroke in the JSON: the tree follows valid JSON and keeps its last good state otherwise.
+      const paint = () => {
+        const draft = bkDraftOf(entry);
+        let parsed = null, parseError = '';
+        if (draft.trim()) {
+          try { parsed = JSON.parse(draft); } catch (error) { parseError = 'Not valid JSON yet: ' + text(error.message); }
+          if (!parseError && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) { parsed = null; parseError = 'Not valid blocks yet: the JSON must be an object.'; }
+        }
+        if (parsed) bkGood.set(flow.id, draft);
+        let doc = parsed;
+        if (parseError && bkGood.has(flow.id)) { try { doc = JSON.parse(bkGood.get(flow.id)); } catch (_) { doc = null; } }
+        const live = !parseError, check = live && doc ? bkCheck(doc) : null;
+        const ctx = { flow, entry, live, check, folds: bkFolds.get(flow.id) || new Set() };
+        host.replaceChildren();
+        if (doc) {
+          const top = el('div', 'ag-bk-tree'), repeat = doc.repeat || {}, loopHead = el('div', 'ag-bk-top ag-bk-repeat'), head = el('div', 'ag-bk-head');
+          if (!live) top.dataset.stale = 'true';
+          head.append(el('span', 'ag-bk-kind', 'Repeat'), el('span', 'ag-bk-what', 'up to ' + text(repeat.attempts ?? '?') + ' attempts until ' + ((repeat.until || (doc.check ? 'check' : 'body')) === 'check' ? 'the check passes: ' + text(doc.check?.command) : 'the body passes')));
+          loopHead.append(head); top.append(loopHead);
+          const body = bkArm(ctx, doc.body, 'body', null);
+          if (!Array.isArray(doc.body) || !doc.body.length) body.prepend(el('p', 'ag-bk-empty', 'No blocks in the body yet.'));
+          top.append(body); host.append(top);
+        } else {
+          host.append(el('p', 'ag-run-empty', 'No blocks yet. Start from the drawing, or add a block.'));
+          if (live) host.append(...bkSlot(ctx, 'body', 'Add block', 'Add a block at the end of the body'));
+        }
+        jsonNote.hidden = !parseError; jsonNote.textContent = parseError ? parseError + (doc ? ' The blocks above are the last valid version.' : '') : '';
+        const problems = check?.count || 0;
+        firstProblem = check?.order[0] || '';
+        save.disabled = problems > 0; if (problems) save.dataset.problems = String(problems); else delete save.dataset.problems;
+        count.hidden = !problems; count.textContent = plural(problems, 'problem', 'problems'); count.setAttribute('aria-label', plural(problems, 'problem', 'problems') + ': go to the first');
+        discard.hidden = !bkDrafts.has(flow.id);
+      };
+      paint();
+      item.append(host);
+      if (!bkDrafts.has(flow.id) || !bkBase.has(flow.id)) bkBase.set(flow.id, text(entry.rev)); // drawn from this revision
+      box.value = bkDraftOf(entry); box.rows = 14; box.spellcheck = false; box.dataset.loopField = 'blocks';
+      box.setAttribute('aria-label', 'Blocks as JSON');
+      box.addEventListener('input', () => { bkTyped(flow.id, bkDrafts.has(flow.id) ? bkDrafts.get(flow.id) : null); bkDrafts.set(flow.id, box.value); paint(); });
+      item.append(box, jsonNote);
+      buttons.append(save, count);
       buttons.append(setupButton(entry.blocks ? 'Replace with the drawing' : 'Start from the drawing', { blocksControl: 'init' }, () =>
-        bkWrite(flow.id, { op: 'init', flow: flow.id, rev: text(entry.rev) }, () => 'Blocks drawn from ' + flow.path.join(' → ') + '. Add a check to repeat until it passes.')));
-      if (entry.blocks) buttons.append(setupButton('Remove', { blocksControl: 'remove' }, () => bkWrite(flow.id, { op: 'remove', flow: flow.id, rev: text(entry.rev) }, () => 'Removed.')));
-      if (bkDrafts.has(flow.id)) buttons.append(setupButton('Discard edits', { blocksControl: 'discard' }, () => { bkDrafts.delete(flow.id); lcRedraw('', true); }));
+        bkWrite(flow.id, { op: 'init', flow: flow.id, rev: baseOf() }, () => 'Blocks drawn from ' + flow.path.join(' → ') + '. Add a check to repeat until it passes.')));
+      if (entry.blocks) buttons.append(setupButton('Remove', { blocksControl: 'remove' }, () => bkWrite(flow.id, { op: 'remove', flow: flow.id, rev: baseOf() }, () => 'Removed.')));
+      buttons.append(discard);
       item.append(buttons);
       const note = bkNotes.get(flow.id);
-      if (note) { const line = el('p', note.kind === 'error' ? 'ag-form-error' : 'ag-form-reason', note.text); line.setAttribute('role', note.kind === 'error' ? 'alert' : 'status'); item.append(line); }
+      const noteLine = el('p'); noteLine.dataset.bkNote = ''; bkPaintNote(noteLine, note); item.append(noteLine);
       if (entry.blocks) {
         const runRow = el('div', 'ag-loop-runrow'), goal = el('input', 'ag-input ag-bk-goal'); goal.type = 'text'; goal.autocomplete = 'off'; goal.placeholder = entry.blocks.goal ? 'Goal (saved: ' + Array.from(text(entry.blocks.goal)).slice(0, 40).join('') + ')' : 'Goal';
         goal.value = bkGoals.get(flow.id) || ''; goal.dataset.loopField = 'blocks-goal'; goal.setAttribute('aria-label', 'Goal of the run');
@@ -8830,6 +9117,7 @@
     function undoFlow() {
       const last = flowHistory.pop();
       if (!last) return;
+      if (last.op === 'blocks') { bkUndo(last); return; }
       if (last.op === 'skill') { undoSkill(last); return; }
       if (last.op === 'move') { applyMoves(last.layout, last.before, false); return; }
       if (undoOther(last)) return;

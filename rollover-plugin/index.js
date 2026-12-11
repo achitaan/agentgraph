@@ -14,7 +14,7 @@
 // does not act on. Several OpenCode processes (desktop server, CLI runs) can work on one session: before every decision the
 // state file is compared with what this process last wrote or read, and reloaded when another process changed it; a pending ask and a pending
 // compaction request are written before they are sent. One OpenCode process loads the plugin once per open location (ctx.location) and gives every
-// instance the events of all sessions: an instance acts only on its own location's sessions, and a second setup for the same location replaces the first. No message text is ever logged. Nothing here throws into OpenCode. Settings: rollover.json beside this file.
+// instance the events of all sessions: an instance acts only on its own location's sessions, and a second setup for the same location replaces the first. No message text is ever logged. Nothing here throws into OpenCode. Settings: rollover.json beside this file; a key it does not give comes from the "rollover" section of agentgraph-plugins.json in OpenCode's config folder.
 // See docs/ROLLOVER.md.
 "use strict";
 const fs = require("node:fs");
@@ -26,10 +26,10 @@ const crypto = require("node:crypto");
 const DEFAULTS = {
   enabled: true,
   boundary_min: 35000,   // tokens of context: a lane whose fresh notes carry the subtask-boundary marker rolls over at the step end where they cover the context, from this much on (0 = off; below ask_at, so a tiny chat is never compacted for it)
-  ask_at: 115000,        // tokens of context: ask the lane to write its notes; the rollover starts at the first step end at or above this where the notes cover the context
-  hard_at: 160000,       // tokens of context: notes still do not cover it, so give up and log why (OpenCode's own compaction is the backstop)
+  ask_at: 150000,        // tokens of context: ask the lane to write its notes; the rollover starts at the first step end at or above this where the notes cover the context
+  hard_at: 600000,       // tokens of context: notes still do not cover it, so give up and log why (OpenCode's own compaction is the backstop)
   workers_only: true,    // act only on sessions that have a parent session
-  skip_agents: ["orchestrator", "build", "plan", "side-chat", "council"], // orchestrating agents: never touched (the team leads, hubs and council leads of the structure folder too)
+  skip_agents: ["orchestrator", "build", "plan", "side-chat", "council", "reviewer", "verifier", "researcher", "oracle", "oracle-lite"], // orchestrating agents: never touched (the team leads, hubs and council leads of the structure folder too)
   skip_leads: true,      // also leave alone the agents `agentgraph handoff leads` names (hubs, council leads, team leads of the structure folder; read once at start)
   only_agents: [],       // when not empty, act only on these agents (an unknown agent is then left alone)
   chat_agents: [],       // agents whose ROOT chat is covered too, with a chat-shaped ask and summary (default none: root chats stay untouched); e.g. ["orchestrator"]. Their child sessions follow the rules above
@@ -78,6 +78,52 @@ const MARKER_MAX = 4096;                  // a task-close marker is {"t": <ms>}:
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+// ---- shared settings file (this block is the same in all four plugins; a test compares the copies) ----
+// agentgraph-plugins.json in OpenCode's config folder ($OPENCODE_CONFIG_DIR when it is set and absolute, else <home>/.config/opencode) is an optional
+// place for the settings of the four behaviour plugins: {"rollover": {...}, "output_caps": {...}, "mode": {...}, "harvest": {...}}. Each plugin reads its own
+// section once at setup. Per key the order is: environment variable, the plugin's own file, this file's section, the default. It never throws:
+// a file that is missing is no change; one that is too big (over 256 KB), unreadable or not JSON is ignored with one warning, and so is
+// an unknown section or a section that is not an object (a plugin only reports on its own section's shape).
+const SHARED_FILE = "agentgraph-plugins.json";
+const SHARED_LIMIT = 256 * 1024;
+const SHARED_SECTIONS = ["rollover", "output_caps", "mode", "harvest"];
+// an absolute folder by the rule the agentgraph tools use: on Windows a drive letter with a separator or a UNC prefix, elsewhere a leading /
+// a key of the file as it may appear in a warning: short, printable
+const sharedKey = (k) => String(k).slice(0, 40).replace(/[^\x20-\x7e]/g, "?");
+const sharedAbs = (v, win) => typeof v === "string" && (win ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(v) : v.startsWith("/"));
+// where the file is, or null when there is no usable folder (no absolute home)
+function sharedFilePath(env = process.env, home = os.homedir(), win = path.sep === "\\") {
+  const pm = win ? path.win32 : path.posix;
+  const given = env && env.OPENCODE_CONFIG_DIR;
+  if (sharedAbs(given, win)) return pm.join(given, SHARED_FILE);
+  return sharedAbs(home, win) ? pm.join(home, ".config", "opencode", SHARED_FILE) : null;
+}
+// {values: the section as written (undefined when there is none), warnings: lines to report}
+function readSharedSettings(section, opts = {}) {
+  const out = { values: undefined, warnings: [] };
+  try {
+    const file = sharedFilePath(opts.env, opts.home, opts.win);
+    if (!file) return out;
+    let st;
+    try { st = fs.statSync(file); } catch (e) { if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) return out; throw e; }
+    if (!st.isFile()) { out.warnings.push(`${SHARED_FILE}: not a file; ignored`); return out; }
+    if (st.size > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    const buf = fs.readFileSync(file);
+    if (buf.length > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    let doc;
+    try { doc = JSON.parse(buf.toString("utf8").replace(/^\uFEFF/, "")); } catch { out.warnings.push(`${SHARED_FILE}: does not parse as JSON; ignored`); return out; }
+    if (!isObj(doc)) { out.warnings.push(`${SHARED_FILE}: not an object; ignored`); return out; }
+    for (const key of Object.keys(doc)) {
+      if (!SHARED_SECTIONS.includes(key)) out.warnings.push(`${SHARED_FILE}: unknown section "${sharedKey(key)}"; ignored`);
+    }
+    if (Object.prototype.hasOwnProperty.call(doc, section)) {
+      if (isObj(doc[section])) out.values = doc[section]; else out.warnings.push(`${SHARED_FILE} ${section}: not an object; ignored`);
+    }
+  } catch { out.values = undefined; out.warnings.push(`${SHARED_FILE}: cannot be read; ignored`); }
+  return out;
+}
+// ---- end of the shared settings file block ----
 const num = (v) => (isNum(v) ? v : 0);
 // whether AGENTGRAPH_ROLLOVER_HOME or XDG_DATA_HOME names an absolute folder, by the rule agentgraph uses too (handoff.absolute_home): on Windows
 // a drive letter with a separator or a UNC prefix (a path rooted without a drive is not; Node and Python 3.13 differ on it), elsewhere a leading /
@@ -110,14 +156,15 @@ function notesDirOk(v) {
   return parts.join("/");
 }
 
-// the valid keys of a settings object; every rejected key adds a line to `problems`
-function validated(raw, label, problems) {
+// the valid keys of a settings object; every rejected key adds a line to `problems`; with `strict` a key that is not a setting is reported too
+// (only the shared settings file's section is checked so: rollover.json has never reported one)
+function validated(raw, label, problems, strict = false) {
   const out = {};
   if (!isObj(raw)) { problems.push(`${label}: not an object`); return out; }
   for (const [k, v] of Object.entries(raw)) {
     if (k === "boundary_min" || k === "chat_task_min") {
       if (isNum(v) && (v === 0 || (v >= 20000 && v <= 5e6))) out[k] = v; else problems.push(`${label}.${k}: must be 0 (off) or a number from 20000 to 5000000`);
-    } else if (k in RANGES) {
+    } else if (Object.prototype.hasOwnProperty.call(RANGES, k)) {   // an own name only: `constructor` and `toString` are not settings
       const [lo, hi] = RANGES[k];
       if (isNum(v) && v >= lo && v <= hi) out[k] = v; else problems.push(`${label}.${k}: must be a number from ${lo} to ${hi}`);
     } else if (BOOLS.has(k)) {
@@ -133,27 +180,48 @@ function validated(raw, label, problems) {
       if (dir) out[k] = dir; else problems.push(`${label}.${k}: must be a relative folder under .opencode/ without ..`);
     } else if (k === "agentgraph_bin" || k === "state_dir" || k === "structure_dir") {
       if (v === null || (typeof v === "string" && path.isAbsolute(v))) out[k] = v; else problems.push(`${label}.${k}: must be an absolute path`);
+    } else if (strict && k !== "families") problems.push(`${label}.${sharedKey(k)}: unknown setting; ignored`);
+  }
+  return out;
+}
+
+// the rollover section of the shared settings file, checked once: {top: valid keys, families: {name: valid keys}, problems}
+function sharedSettings(values) {
+  const out = { top: {}, families: {}, problems: [] };
+  if (!isObj(values)) return out;
+  const label = `${SHARED_FILE} rollover`;
+  out.top = validated(values, label, out.problems, true);
+  if (Object.prototype.hasOwnProperty.call(values, "families") && values.families !== undefined) {
+    if (!isObj(values.families)) out.problems.push(`${label}.families: not an object`);
+    else {
+      for (const [name, ov] of Object.entries(values.families)) {
+        if (!FAMILIES.includes(name)) { out.problems.push(`${label}.families.${sharedKey(name)}: unknown family`); continue; }
+        out.families[name] = validated(ov, `${label}.families.${name}`, out.problems, true);
+      }
     }
   }
   return out;
 }
 
-// the settings in force: defaults plus valid keys; {cfg, problems, warnings}. A warning is a setting kept as written that cannot work as meant
-function resolveSettings(raw) {
+// the settings in force: defaults, then the shared settings file's valid keys (`shared`, from sharedSettings), then the valid keys of rollover.json
+// (so the own file wins per key); {cfg, problems, warnings}. A warning is a setting kept as written that cannot work as meant
+function resolveSettings(raw, shared = { top: {}, families: {} }) {
   const problems = [];
   const top = validated(raw, "rollover.json", problems);
-  const cfg = { ...DEFAULTS, ...top, families: {} };
+  const cfg = { ...DEFAULTS, ...shared.top, ...top, families: {} };
   if (!orderOk(cfg)) {
     problems.push("ask_at < hard_at does not hold: the two defaults are used");
     cfg.ask_at = DEFAULTS.ask_at; cfg.hard_at = DEFAULTS.hard_at;
   }
-  const fam = isObj(raw) && raw.families !== undefined ? raw.families : {};
+  const fam = isObj(raw) && Object.prototype.hasOwnProperty.call(raw, "families") && raw.families !== undefined ? raw.families : {};
   if (!isObj(fam)) problems.push("families: not an object");
-  else {
-    for (const [name, ov] of Object.entries(fam)) {
+  const ownFam = isObj(fam) ? fam : {};
+  {
+    const names = new Set([...Object.keys(shared.families), ...Object.keys(ownFam)]);
+    for (const name of names) {
       if (!FAMILIES.includes(name)) { problems.push(`families.${name}: unknown family`); continue; }
-      const own = validated(ov, `families.${name}`, problems);
-      const eff = { ...cfg, ...own };
+      const own = Object.prototype.hasOwnProperty.call(ownFam, name) ? validated(ownFam[name], `families.${name}`, problems) : {};
+      const eff = { ...cfg, ...(shared.families[name] || {}), ...own };
       if (!orderOk(eff)) { problems.push(`families.${name}: ask_at < hard_at does not hold; override ignored`); continue; }
       cfg.families[name] = eff;
     }
@@ -199,6 +267,8 @@ function chatAskText(notesFile, thin, taskClosed = false) {
 
 module.exports = {
   id: "agentgraph-rollover",
+  sharedFilePath,
+  readSharedSettings,
   async setup(ctx) {
     const here = __dirname;
     // OpenCode loads the plugin once per open location (folder, workspace) in one server process, and each instance gets the events of
@@ -207,17 +277,23 @@ module.exports = {
     const ctxDir = typeof loc.directory === "string" && loc.directory ? normDir(loc.directory) : "";
     const ctxWorkspace = typeof loc.workspaceID === "string" ? loc.workspaceID : "";
     const settingsFile = path.join(here, "rollover.json");
-    let cache = { mtime: -2, cfg: resolveSettings({}).cfg };
+    // the shared settings file (agentgraph-plugins.json, section "rollover"), read once; its problems are logged once, below
+    const sharedRead = readSharedSettings("rollover");
+    // whatever the file holds, checking it never throws into setup: an unexpected error is one warning and the section is ignored
+    let shared;
+    try { shared = sharedSettings(sharedRead.values); resolveSettings({}, shared); } catch { shared = { top: {}, families: {}, problems: [`${SHARED_FILE} rollover: could not be checked; ignored`] }; }
+    const sharedProblems = sharedRead.warnings.concat(shared.problems);
+    let cache = { mtime: -2, cfg: resolveSettings({}, shared).cfg };
     const settings = () => {
       try {
         let m = -1;
         try { m = fs.statSync(settingsFile).mtimeMs; } catch (e) { if (!e || e.code !== "ENOENT") throw e; }
         if (m !== cache.mtime) {
-          if (m < 0) cache = { mtime: m, cfg: resolveSettings({}).cfg };
+          if (m < 0) cache = { mtime: m, cfg: resolveSettings({}, shared).cfg };
           else {
             let raw, problems = [];
             try { raw = JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch (e) { raw = {}; problems.push("rollover.json does not parse: " + shortError(e)); }
-            const r = resolveSettings(raw);
+            const r = resolveSettings(raw, shared);
             cache = { mtime: m, cfg: r.cfg };
             problems = problems.concat(r.problems);
             const parts = [];
@@ -259,6 +335,7 @@ module.exports = {
           JSON.stringify({ t: Date.now(), session: s ? s.sid : null, event, context: s && s.lastCtx ? s.lastCtx : null, agent: s ? s.agent : null, ...extra }) + "\n");
       } catch { /* the log is best effort */ }
     };
+    if (sharedProblems.length) log(null, "settings_invalid", { reason: sharedProblems.join("; ").slice(0, 600) + "; ignored" });
     // what the state file looked like when this process last wrote or read it; another process that changes it changes this
     const stamp = (sid) => { try { const st = fs.statSync(stateFile(sid)); return `${st.ino}:${st.size}:${st.mtimeMs}`; } catch { return ""; } };
     const loadSaved = (s) => {

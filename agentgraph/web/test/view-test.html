@@ -11262,6 +11262,446 @@
     });
 
 
+    // ==== blocks editor (n_blocks): the tree edited in place: nested arms, move / duplicate / remove on each card, "+ Add to <arm>"
+    // per arm, the problems the page can see before Save, undo, the JSON in step both ways, and the narrow widths ====
+    const BKF = 'fix-loop';
+    // The blocks action as agentgraph.blocksapi answers it, fix-loop's saved body given; every save is kept (a copy) and answered
+    // with the row as saved, or refused with `fake.refuse` as the server's own words; `fake.hold` (a promise) holds a save's reply.
+    // A save naming a revision that is not the file's is refused (409, the current revision), as agentgraph.blocksapi does;
+    // `fake.change(fn)` changes the file as another writer would.
+    function bkFake(body) {
+      const rows = new Map(selfLoopFixture().structure.flows.map(flow => [flow.id, { flow: flow.id, name: '', path: flow.path, blocks: flow.id === BKF && body ? { version: 1, flow: BKF, repeat: { attempts: 3, until: 'body' }, body } : null, rev: 'rev-1', problem: '', outline: [] }]));
+      const fake = { saves: [], refuse: '', reads: 0, sent: [] };
+      fake.blocks = async request => {
+        if (request.op === 'read' && !request.run) fake.reads++;
+        if (request.op === 'read') return JSON.parse(JSON.stringify(request.run ? { run: { run: request.run }, definition: { flow: BKF } } : { project: '/work/project', flows: [...rows.values()], runs: [] }));
+        const row = rows.get(request.flow);
+        if (request.op !== 'save' || !row) throw Object.assign(new Error('not in this fake: ' + request.op), { status: 400 });
+        fake.sent.push(request.rev);
+        if (fake.hold) await fake.hold;
+        if (request.rev !== row.rev) throw Object.assign(new Error('the blocks were changed since the page read them: read them again'), { status: 409, rev: row.rev });
+        if (fake.refuse) throw Object.assign(new Error(fake.refuse), { status: 400 });
+        fake.saves.push(JSON.parse(JSON.stringify(request.blocks)));
+        row.blocks = { version: 1, flow: row.flow, ...request.blocks }; row.rev = 'rev-' + (fake.saves.length + 1);
+        return JSON.parse(JSON.stringify(row));
+      };
+      fake.change = change => { const row = rows.get(BKF); change(row.blocks); row.rev = 'rev-cli-' + (++fake.changes); };
+      fake.changes = 0;
+      return fake;
+    }
+    const bkAgent = (id, task = 'Do it.') => ({ kind: 'agent', agent: 'impl-openai', task, ...(id ? { id } : {}) });
+    // Every container kind, nested three deep in the first lane.
+    const bkNested = () => [
+      bkAgent('plan', 'Plan the work.'),
+      { kind: 'parallel', id: 'both', join: 'all', lanes: [
+        [{ kind: 'for_each', id: 'each', items: ['api', 'web'], as: 'part', body: [{ kind: 'branch', id: 'gate', if: { last: 'fail' }, then: [bkAgent('fix', 'Fix {part}.')], else: [] }] }],
+        [{ kind: 'check', id: 'lint', command: 'make lint' }]] },
+      { kind: 'escalate', id: 'ladder', ladder: [{ after: 0, body: [bkAgent('cheap')] }, { after: 2, body: [{ kind: 'agent', agent: 'impl-claude', task: 'Harder.', id: 'strong' }] }] },
+      { kind: 'branch', id: 'last', if: { block: 'plan', is: 'pass' }, then: [{ kind: 'call', flow: 'two-step' }], else: [] }];
+    // Mounted with the loops and blocks actions, fix-loop's details open on the Blocks section.
+    async function bkUsing(body, run, width = 1280, height = 900) {
+      const fake = bkFake(body);
+      await using(selfLoopFixture(), async root => {
+        await resizeTo(root, width, height);
+        openStep(root, BKF); await settled();
+        assert(await loopUntil(() => root.querySelector('.ag-detail [data-blocks-for="' + BKF + '"] .ag-bk-tree') || root.querySelector('.ag-detail [data-blocks-for="' + BKF + '"] .ag-bk-slot')), 'the Blocks section has no tree');
+        await run(root, fake);
+      }, { actions: { loops: loopFakes().loops, blocks: fake.blocks } });
+      return fake;
+    }
+    const bkSect = root => root.querySelector('.ag-detail [data-blocks-for="' + BKF + '"]');
+    const bkCard = (root, key) => bkSect(root)?.querySelector('[data-bk-key="' + key + '"] > .ag-bk-block');
+    const bkTool = (root, key, act) => bkCard(root, key)?.querySelector('[data-bk-act="' + act + '"]');
+    const bkSlot = (root, arm) => bkSect(root)?.querySelector('[data-bk-slot="' + arm + '"]');
+    const bkJson = root => JSON.parse(bkSect(root).querySelector('[data-loop-field="blocks"]').value);
+    const bkCanon = value => JSON.stringify(value, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.keys(item).sort().map(name => [name, item[name]])) : item);
+    const bkIds = list => list.map(block => block.id || block.kind);
+    const bkSave = root => [...bkSect(root).querySelectorAll('[data-blocks-control="save"]')][0];
+    const bkFocusKey = () => document.activeElement?.closest?.('[data-bk-key]')?.dataset.bkKey || '';
+    async function bkAdd(root, arm, kind) {
+      const slot = bkSlot(root, arm); assert(slot && !slot.disabled, 'no live slot for ' + arm);
+      slot.click(); await settle();
+      const choice = bkSect(root).querySelector('[data-bk-slot="' + arm + '"] + .ag-bk-palette [data-blocks-add="' + kind + '"]');
+      assert(choice, 'the palette of ' + arm + ' has no ' + kind);
+      choice.click(); await settle();
+    }
+    function bkType(root, value) {
+      const box = bkSect(root).querySelector('[data-loop-field="blocks"]');
+      box.focus(); box.value = typeof value === 'string' ? value : JSON.stringify(value, null, 2); box.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    await test('blocks editor 1: a nested body is a tree: each arm under its container, tabbed in with a guide line, labelled in plain text and ending in a + Add to <arm> button (compact once the arm has a block); a container folds to one counted line; nothing edited, Save sends the saved body back unchanged', async () => {
+      const body = bkNested();
+      const fake = await bkUsing(body, async root => {
+        const sect = bkSect(root);
+        const labels = [...sect.querySelectorAll('.ag-bk-label')].map(item => item.textContent);
+        assert(JSON.stringify(labels) === JSON.stringify(['lane 1', 'each', 'then', 'else', 'lane 2', 'rung 1 · from attempt 1', 'rung 2 · from attempt 3', 'then', 'else']), 'arm labels: ' + JSON.stringify(labels));
+        sect.querySelectorAll('.ag-bk-label').forEach(item => assert(item.tagName === 'P' && !item.closest('button') && getComputedStyle(item).cursor !== 'pointer', 'an arm label looks like it acts: ' + item.textContent));
+        const fix = bkCard(root, 'body.1.lanes.0.0.body.0.then.0'), plan = bkCard(root, 'body.0');
+        assert(fix && plan, 'the nested cards are missing');
+        const depth = fix.getBoundingClientRect().left - plan.getBoundingClientRect().left;
+        assert(depth > 30, 'three arms deep is tabbed in only ' + depth + ' px');
+        const arms = sect.querySelector('[data-bk-key="body.1"] > .ag-bk-arms'), line = getComputedStyle(arms);
+        assert(line.borderLeftStyle === 'solid' && line.borderLeftWidth === '1px', 'an arm has no thin guide line: ' + line.borderLeft);
+        const slots = [...sect.querySelectorAll('.ag-bk-arm > .ag-bk-slot')];
+        assert(slots.length === 10 && slots.every(slot => slot.tagName === 'BUTTON' && slot.type === 'button'), 'every arm and the body end in a slot button (' + slots.length + ')');
+        assert(bkSlot(root, 'body.1.lanes.1').getAttribute('aria-label') === 'Add to lane 2 of At once #both' && bkSlot(root, 'body.1.lanes.1').textContent === '+ Add to lane 2', 'the lane 2 slot is not named: ' + bkSlot(root, 'body.1.lanes.1').getAttribute('aria-label'));
+        // Each slot says its arm, as the label above the arm says it (less the rung's attempt); compact once the arm has a block.
+        sect.querySelectorAll('.ag-bk-arm').forEach(arm => {
+          const label = arm.querySelector(':scope > .ag-bk-label'), slot = arm.querySelector(':scope > .ag-bk-slot'), filled = !!arm.querySelector(':scope > .ag-bk-node');
+          if (label) assert(slot.textContent === '+ Add to ' + label.textContent.split(' · ')[0] && slot.getAttribute('aria-label').startsWith('Add to ' + label.textContent.split(' · ')[0] + ' of '), 'a slot does not name its arm: ' + slot.textContent + ' / ' + slot.getAttribute('aria-label'));
+          assert(slot.classList.contains('ag-bk-slot-compact') === filled, arm.dataset.bkArm + ': compact is ' + slot.classList.contains('ag-bk-slot-compact') + ' with blocks ' + filled);
+        });
+        assert(bkSlot(root, 'body.2.ladder.1.body').textContent === '+ Add to rung 2', 'the rung 2 slot: ' + bkSlot(root, 'body.2.ladder.1.body').textContent);
+        assert(sect.querySelector('[data-bk-grow="lane"]').getAttribute('aria-label') === 'Add lane to At once #both' && sect.querySelector('[data-bk-grow="lane"]').classList.contains('ag-bk-slot-compact'), '+ Add lane is not named or not compact');
+        assert(bkSlot(root, 'body').textContent === '+ Add block', 'the body does not end in + Add block');
+        assert(getComputedStyle(bkSlot(root, 'body.2.ladder.0.body')).borderTopStyle === 'dashed', 'a slot is not dashed');
+        assert(bkSlot(root, 'body.2.ladder.0.body').getBoundingClientRect().width >= bkCard(root, 'body.2.ladder.0.body.0').getBoundingClientRect().width - 1, 'a slot is not full width');
+        assert(sect.querySelector('[data-bk-grow="lane"]')?.textContent === '+ Add lane' && sect.querySelector('[data-bk-grow="rung"]')?.textContent === '+ Add rung', 'no + Add lane / + Add rung');
+        // Fold the parallel: one line counts what is inside; unfold: it is all back.
+        const fold = bkCard(root, 'body.1').querySelector('.ag-bk-fold');
+        assert(fold.getAttribute('aria-expanded') === 'true' && fold.getAttribute('aria-label') === 'Collapse', 'the fold control is not named');
+        fold.click(); await settle();
+        assert(!bkCard(root, 'body.1.lanes.0.0'), 'folded, the lanes still show');
+        assert(bkCard(root, 'body.1').querySelector('.ag-bk-count')?.textContent === '2 lanes · 4 blocks inside', 'folded count: ' + bkCard(root, 'body.1').querySelector('.ag-bk-count')?.textContent);
+        assert(document.activeElement === bkCard(root, 'body.1').querySelector('.ag-bk-fold') && document.activeElement.getAttribute('aria-expanded') === 'false', 'the focus left the fold control');
+        assert(bkCard(root, 'body.0').querySelector('.ag-bk-fold') === null, 'a plain block has a fold control');
+        document.activeElement.click(); await settle();
+        assert(bkCard(root, 'body.1.lanes.0.0.body.0.then.0'), 'unfolded, the blocks are not back');
+        // Nothing edited: no Discard edits, and Save sends back exactly what was saved (less version and flow, which the server adds).
+        assert(bkSect(root).querySelector('[data-blocks-control="discard"]').hidden && !bkSave(root).disabled, 'unedited, Discard edits shows or Save waits');
+        bkSave(root).click();
+        assert(await loopUntil(() => bkSect(root)?.textContent.includes('Saved.')), 'no Saved. line');
+      });
+      assert(fake.saves.length === 1 && bkCanon(fake.saves[0]) === bkCanon({ repeat: { attempts: 3, until: 'body' }, body }), 'the round trip changed the body: ' + JSON.stringify(fake.saves[0]).slice(0, 300));
+    });
+
+    await test('blocks editor 2: move up and down among siblings only (disabled at the ends), duplicate below with fresh ids and inner names following, remove leaves an empty arm with its slot', async () => {
+      await bkUsing(bkNested(), async root => {
+        const card = bkCard(root, 'body.0'), tools = [...card.querySelectorAll('.ag-bk-tools > button')];
+        assert(JSON.stringify(tools.map(button => button.getAttribute('aria-label'))) === '["Move up","Move down","Duplicate","Remove"]', 'card tools: ' + tools.map(button => button.getAttribute('aria-label')));
+        tools.forEach(button => { const box = button.getBoundingClientRect(); assert(button.type === 'button' && Math.round(box.width) === 24 && Math.round(box.height) === 24, button.getAttribute('aria-label') + ' is ' + box.width + 'x' + box.height); });
+        const head = card.querySelector('.ag-bk-head').getBoundingClientRect(), row = card.querySelector('.ag-bk-tools').getBoundingClientRect();
+        assert(head.right <= row.left + 1 && row.right <= card.getBoundingClientRect().right + 1, 'the tools are not at the right edge');
+        assert(bkTool(root, 'body.0', 'up').disabled && !bkTool(root, 'body.0', 'down').disabled && bkTool(root, 'body.3', 'down').disabled, 'the end moves are not disabled');
+        assert(bkTool(root, 'body.1.lanes.1.0', 'up').disabled && bkTool(root, 'body.1.lanes.1.0', 'down').disabled, 'a lone block in a lane can move');
+        // Hidden until hover or focus at a wide view; shown with keyboard focus in the card.
+        bkCard(root, 'body.3').focus();
+        assert(getComputedStyle(bkCard(root, 'body.3').querySelector('.ag-bk-tools')).opacity === '1', 'focus in the card does not show its tools');
+        assert(getComputedStyle(bkCard(root, 'body.0').querySelector('.ag-bk-tools')).opacity === '0', 'a card without hover or focus shows its tools at a wide view');
+        // Move down, down again; the focus stays on the button of the moved block, then on the card at the end.
+        bkTool(root, 'body.0', 'down').focus(); bkTool(root, 'body.0', 'down').click(); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["both","plan","ladder","last"]', 'move down: ' + bkIds(bkJson(root).body));
+        assert(document.activeElement === bkTool(root, 'body.1', 'down'), 'the focus did not follow the block');
+        bkTool(root, 'body.1', 'up').click(); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","both","ladder","last"]', 'move up: ' + bkIds(bkJson(root).body));
+        assert(document.activeElement === bkCard(root, 'body.0'), 'at the top the focus is not on the card');
+        // Duplicate the parallel: below it, every id fresh, the branch in the copy naming nothing outside (its last: fail kept).
+        bkTool(root, 'body.1', 'copy').click(); await settle();
+        const doc = bkJson(root), copy = doc.body[2];
+        assert(JSON.stringify(bkIds(doc.body)) === '["plan","both","both-2","ladder","last"]', 'duplicate: ' + bkIds(doc.body));
+        assert(copy.lanes[0][0].id === 'each-2' && copy.lanes[0][0].body[0].id === 'gate-2' && copy.lanes[0][0].body[0].then[0].id === 'fix-2' && copy.lanes[1][0].id === 'lint-2', 'copy ids: ' + JSON.stringify(copy).slice(0, 300));
+        assert(bkCanon({ ...copy, id: 'both', lanes: [[{ ...copy.lanes[0][0], id: 'each', body: [{ ...copy.lanes[0][0].body[0], id: 'gate', then: [{ ...copy.lanes[0][0].body[0].then[0], id: 'fix' }] }] }], [{ ...copy.lanes[1][0], id: 'lint' }]] }) === bkCanon(doc.body[1]), 'the copy differs from the original in more than its ids');
+        assert(document.activeElement === bkCard(root, 'body.2'), 'the focus is not on the copy');
+        assert(bkSave(root).disabled === false, 'a duplicate made a problem');
+        // A copy of a branch naming a block inside the copy follows it; a name outside the copy stays.
+        bkType(root, { repeat: { attempts: 3, until: 'body' }, body: [bkAgent('a-1'), { kind: 'escalate', id: 'up', ladder: [{ after: 0, body: [bkAgent('w'), { kind: 'branch', if: { block: 'w', is: 'fail' }, then: [bkAgent('x')], else: [] }, { kind: 'branch', id: 'outer', if: { block: 'a-1', is: 'pass' }, then: [], else: [bkAgent('y')] }] }] }] });
+        bkTool(root, 'body.0', 'copy').click(); await settle();
+        bkTool(root, 'body.2', 'copy').click(); await settle();
+        const again = bkJson(root), rung = again.body[3].ladder[0].body;
+        assert(JSON.stringify(bkIds(again.body)) === '["a-1","a-2","up","up-2"]', 'copy of a-1 is not a-2: ' + bkIds(again.body));
+        assert(rung[0].id === 'w-2' && rung[1].if.block === 'w-2' && rung[1].then[0].id === 'x-2' && rung[2].id === 'outer-2' && rung[2].if.block === 'a-1', 'names in the copy: ' + JSON.stringify(rung).slice(0, 400));
+        // Remove the only block of a lane: the lane stays, empty, with its slot, and says it needs a block.
+        bkType(root, { repeat: { attempts: 3, until: 'body' }, body: bkNested() });
+        bkTool(root, 'body.1.lanes.1.0', 'remove').click(); await settle();
+        assert(Array.isArray(bkJson(root).body[1].lanes[1]) && bkJson(root).body[1].lanes.length === 2 && !bkJson(root).body[1].lanes[1].length, 'removing the last block of a lane broke the shape: ' + JSON.stringify(bkJson(root).body[1].lanes));
+        assert(bkSlot(root, 'body.1.lanes.1') && document.activeElement === bkSlot(root, 'body.1.lanes.1'), 'the empty lane has no slot or the focus is lost');
+        assert(bkCard(root, 'body.1').querySelector('.ag-bk-problem')?.textContent === 'lane 2 needs a block' && bkSave(root).disabled, 'an empty lane is not a problem');
+      });
+    });
+
+    await test('blocks editor 3: "+ Add to <arm>" opens the palette for that arm and appends there; + Add lane and + Add rung grow the container; Escape closes the palette', async () => {
+      await bkUsing(bkNested(), async root => {
+        const slot = bkSlot(root, 'body.1.lanes.1');
+        slot.click(); await settle();
+        assert(bkSlot(root, 'body.1.lanes.1').getAttribute('aria-expanded') === 'true', 'the slot does not say it is open');
+        const palette = bkSect(root).querySelectorAll('.ag-bk-palette');
+        assert(palette.length === 1 && palette[0].previousElementSibling === bkSlot(root, 'body.1.lanes.1'), 'the palette is not under the slot');
+        assert(document.activeElement?.dataset.blocksAdd === 'agent', 'the focus is not in the palette');
+        press(document.activeElement, 'Escape'); await settle();
+        assert(!bkSect(root).querySelector('.ag-bk-palette') && document.activeElement === bkSlot(root, 'body.1.lanes.1'), 'Escape did not close the palette back to its slot');
+        await bkAdd(root, 'body.1.lanes.1', 'judge');
+        let doc = bkJson(root);
+        assert(doc.body[1].lanes[1].length === 2 && doc.body[1].lanes[1][1].verdict === true && doc.body[1].lanes[1][1].agent === 'impl-openai', 'the judge is not at the end of lane 2: ' + JSON.stringify(doc.body[1].lanes[1]));
+        assert(document.activeElement === bkCard(root, 'body.1.lanes.1.1'), 'the focus is not on the new block');
+        await bkAdd(root, 'body.3.else', 'agent');
+        assert(bkJson(root).body[3].else.length === 1, 'not added to else');
+        await bkAdd(root, 'body', 'check');
+        assert(bkJson(root).body.length === 5 && bkJson(root).body[4].kind === 'check', 'not appended to the body');
+        assert(bkCard(root, 'body.4').querySelector('.ag-bk-problem')?.textContent === 'Needs a command: write it in the JSON', 'a new check without a command is not flagged');
+        bkSect(root).querySelector('[data-loop-control="bk:grow:body.1"]').click(); await settle();
+        doc = bkJson(root);
+        assert(doc.body[1].lanes.length === 3 && !doc.body[1].lanes[2].length && document.activeElement === bkSlot(root, 'body.1.lanes.2'), '+ Add lane: ' + JSON.stringify(doc.body[1].lanes).slice(0, 200));
+        assert(bkSect(root).querySelector('[data-bk-arm="body.1.lanes.2"] > .ag-bk-label').textContent === 'lane 3', 'the new lane is not labelled');
+        bkSect(root).querySelector('[data-loop-control="bk:grow:body.2"]').click(); await settle();
+        doc = bkJson(root);
+        assert(doc.body[2].ladder.length === 3 && doc.body[2].ladder[2].after === 4 && !doc.body[2].ladder[2].body.length, '+ Add rung: ' + JSON.stringify(doc.body[2].ladder));
+        assert(bkCard(root, 'body.2').querySelector('.ag-bk-problem')?.textContent === 'rung 3 needs a block', 'the empty rung is not a problem');
+      });
+    });
+
+    await test('blocks editor 4: Alt+Up and Alt+Down move the focused card among its siblings and the focus follows; Ctrl/Cmd+Z undoes one action at a time, and JSON typed after a tree action is its own step (never undone with it)', async () => {
+      await bkUsing(bkNested(), async root => {
+        assert(bkCard(root, 'body.1').getAttribute('aria-keyshortcuts') === 'Alt+ArrowUp Alt+ArrowDown' && bkCard(root, 'body.1').tabIndex === 0, 'a card is not a keyboard stop with its shortcuts');
+        bkCard(root, 'body.1').focus();
+        press(document.activeElement, 'ArrowDown', { altKey: true }); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","ladder","both","last"]' && bkFocusKey() === 'body.2' && document.activeElement.classList.contains('ag-bk-block'), 'Alt+Down: ' + bkIds(bkJson(root).body) + ', focus on ' + bkFocusKey());
+        press(document.activeElement, 'ArrowDown', { altKey: true }); await settle();
+        press(document.activeElement, 'ArrowDown', { altKey: true }); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","ladder","last","both"]' && bkFocusKey() === 'body.3', 'Alt+Down past the end moved it: ' + bkIds(bkJson(root).body));
+        bkCard(root, 'body.3.lanes.0.0').focus();
+        press(document.activeElement, 'ArrowUp', { altKey: true }); await settle();
+        assert(bkJson(root).body[3].lanes[0][0].id === 'each' && bkFocusKey() === 'body.3.lanes.0.0', 'Alt+Up moved a block out of its lane');
+        // Undo, one step per action: three moves back to the start; then a duplicate and a remove undone.
+        const undo = () => press(document.activeElement || root, 'z', { ctrlKey: true });
+        undo(); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","ladder","both","last"]', 'undo 1: ' + bkIds(bkJson(root).body));
+        undo(); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","both","ladder","last"]', 'undo 2: ' + bkIds(bkJson(root).body));
+        assert(bkFocusKey() === 'body.1', 'after undo the focus is not on the moved block (' + bkFocusKey() + ')');
+        assert(bkSect(root).querySelector('[data-blocks-control="discard"]')?.hidden === true, 'back to the saved body, Discard edits still shows');
+        bkTool(root, 'body.0', 'copy').click(); await settle();
+        bkTool(root, 'body.2', 'remove').click(); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","plan-2","ladder","last"]', 'copy then remove: ' + bkIds(bkJson(root).body));
+        press(bkCard(root, 'body.0'), 'z', { metaKey: true }); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","plan-2","both","ladder","last"]', 'Cmd+Z did not undo the remove: ' + bkIds(bkJson(root).body));
+        press(bkCard(root, 'body.0'), 'z', { ctrlKey: true }); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","both","ladder","last"]', 'Ctrl+Z did not undo the duplicate: ' + bkIds(bkJson(root).body));
+        await bkAdd(root, 'body.1.lanes.1', 'agent');
+        press(bkCard(root, 'body.0'), 'z', { ctrlKey: true }); await settle();
+        assert(bkJson(root).body[1].lanes[1].length === 1, 'undo did not take back the added block');
+        // Typing in the JSON box is the box's own undo, not the tree's.
+        bkTool(root, 'body.0', 'down').click(); await settle();
+        press(bkSect(root).querySelector('[data-loop-field="blocks"]'), 'z', { ctrlKey: true }); await settle();
+        assert(bkJson(root).body[0].id === 'both', 'Ctrl+Z in the JSON box undid a tree action');
+        // JSON typed after a tree action is a step of its own: Ctrl+Z on a card first takes back the typing (the move stays),
+        // then the move; the two never go together.
+        const typed = bkJson(root); typed.body[1].task = 'Typed by hand.'; bkType(root, typed); await settle();
+        bkCard(root, 'body.0').focus(); press(document.activeElement, 'z', { ctrlKey: true }); await settle();
+        const once = bkJson(root);
+        assert(JSON.stringify(bkIds(once.body)) === '["both","plan","ladder","last"]', 'Ctrl+Z undid the move together with the typing: ' + bkIds(once.body) + ' / ' + once.body.find(block => block.id === 'plan').task);
+        assert(once.body[1].task === 'Plan the work.' && bkFocusKey() === 'body.0', 'the typing was not its own step: ' + once.body[1].task + ', focus on ' + bkFocusKey());
+        press(document.activeElement, 'z', { ctrlKey: true }); await settle();
+        assert(JSON.stringify(bkIds(bkJson(root).body)) === '["plan","both","ladder","last"]', 'the second Ctrl+Z did not undo the move: ' + bkIds(bkJson(root).body));
+      });
+    });
+
+    await test('blocks editor 5: the problems the page can see (a sibling lane, a missing or later block, an id used twice, an empty arm) show on the card naming the other block; Save waits; the count goes to the first; a server refusal still shows', async () => {
+      const body = bkNested();
+      body[1].lanes[1].push({ kind: 'branch', id: 'peek', if: { block: 'each', is: 'pass' }, then: [bkAgent('p')], else: [] });
+      body.push({ kind: 'branch', id: 'ghost', if: { block: 'nobody', is: 'fail' }, then: [], else: [bkAgent('lint')] });
+      body.splice(1, 0, { kind: 'branch', id: 'early', if: { block: 'cheap', is: 'pass' }, then: [bkAgent('e')], else: [] });
+      const fake = await bkUsing(body, async (root, fake) => {
+        const problems = [...bkSect(root).querySelectorAll('.ag-bk-problem')].map(item => item.closest('[data-bk-key]').dataset.bkKey + ': ' + item.textContent);
+        assert(JSON.stringify(problems) === JSON.stringify(['body.1: Names Agent #cheap, which comes after it', 'body.2.lanes.1.1: Names For each #each, in a sibling lane', 'body.5: Names #nobody, but no block has that id', 'body.5.else.0: #lint is also the id of the Check above']), 'problems: ' + JSON.stringify(problems));
+        const card = bkCard(root, 'body.2.lanes.1.1');
+        assert(card.dataset.bkProblem === '1' && card.getAttribute('aria-describedby') && document.getElementById(card.getAttribute('aria-describedby'))?.textContent.includes('sibling lane'), 'the problem is not tied to its card');
+        const count = bkSect(root).querySelector('[data-loop-control="bk:problems"]');
+        assert(bkSave(root).disabled && count && !count.hidden && count.textContent === '4 problems' && count.tagName === 'BUTTON', 'Save / count: ' + bkSave(root).disabled + ' ' + count?.textContent);
+        // Folded, the problems inside are counted and the count unfolds to reach the first.
+        bkCard(root, 'body.2').querySelector('.ag-bk-fold').click(); await settle();
+        assert(bkCard(root, 'body.2').querySelector('.ag-bk-count').textContent === '2 lanes · 6 blocks inside · 1 problem inside', 'folded: ' + bkCard(root, 'body.2').querySelector('.ag-bk-count').textContent);
+        bkSect(root).querySelector('[data-blocks-control="save"]').click(); await settle();
+        assert(!fake.saves.length, 'a body with problems was sent');
+        bkSect(root).querySelector('[data-loop-control="bk:problems"]').click(); await settle();
+        assert(bkFocusKey() === 'body.1' && document.activeElement.classList.contains('ag-bk-block'), 'the count did not go to the first problem (' + bkFocusKey() + ')');
+        // Moved below the ladder, the early branch can see #cheap (a block after a container sees the blocks inside it).
+        press(document.activeElement, 'ArrowDown', { altKey: true }); await settle();
+        press(document.activeElement, 'ArrowDown', { altKey: true }); await settle();
+        assert(bkFocusKey() === 'body.3' && !bkCard(root, 'body.3').querySelector('.ag-bk-problem') && bkSect(root).querySelector('[data-loop-control="bk:problems"]').textContent === '3 problems', 'moved after the ladder, the branch still has a problem');
+        assert(bkCard(root, 'body.1').querySelector('.ag-bk-count'), 'the folded parallel did not stay folded when the block above it moved');
+        bkCard(root, 'body.1').querySelector('.ag-bk-fold').click(); await settle();
+        bkTool(root, 'body.1.lanes.1.1', 'remove').click(); await settle();
+        bkTool(root, 'body.5', 'remove').click(); await settle();
+        assert(!bkSave(root).disabled && bkSect(root).querySelector('[data-loop-control="bk:problems"]').hidden, 'no problems left, Save still waits');
+        fake.refuse = 'blocks.json: body[0].task: too long';
+        bkSave(root).click();
+        assert(await loopUntil(() => bkSect(root)?.textContent.includes('body[0].task: too long')), 'the server refusal is not shown');
+      });
+      assert(!fake.saves.length, 'a refused save was kept');
+      // Another writer changes the file and a read brings it in while the JSON box has the focus (the box is not redrawn): Save
+      // names the revision the box is based on, so it is refused as changed elsewhere, said at once, and the typing stays.
+      const other = await bkUsing(bkNested(), async (root, fake) => {
+        fake.change(blocks => { blocks.body[0].task = 'Changed elsewhere.'; });
+        const reads = fake.reads;
+        bkSect(root).querySelector('[data-blocks-control="run"]').click(); // a write that ends in a read (the run is not in this fake)
+        const mine = bkJson(root); mine.body[0].task = 'Typed by me.'; bkType(root, mine); // typed before the read lands, so it is held
+        const box = bkSect(root).querySelector('[data-loop-field="blocks"]');
+        assert(await loopUntil(() => fake.reads > reads), 'the read after the run did not happen');
+        await settled(); await sleep(100);
+        assert(bkSect(root).querySelector('[data-bk-note]')?.textContent.includes('not in this fake'), 'the note is not updated while the box has the focus');
+        assert(document.activeElement === box && JSON.parse(box.value).body[0].task === 'Typed by me.', 'the box was redrawn under the focus');
+        bkSave(root).click();
+        assert(await loopUntil(() => bkSect(root)?.textContent.includes('changed since the page read them')), 'the stale save was not refused: ' + JSON.stringify(fake.saves.map(save => save.body[0].task)));
+        await settled(); await sleep(100);
+        assert(!fake.saves.length && bkJson(root).body[0].task === 'Typed by me.' && !bkSect(root).querySelector('[data-blocks-control="discard"]').hidden, 'after the refusal, the typing is not kept as an edit');
+        // Told, Save again replaces the other version with this one.
+        bkSave(root).click();
+        assert(await loopUntil(() => fake.saves.length === 1), 'Save again after the refusal was not sent');
+      });
+      assert(other.saves.length === 1 && other.saves[0].body[0].task === 'Typed by me.', 'the second save: ' + JSON.stringify(other.saves[0]?.body[0]));
+      // Undo after such a refusal brings back an older draft with the revision it was made on, so its Save is refused too,
+      // never sent on the newer one. Discard edits then clears the note.
+      const undone = await bkUsing(bkNested(), async (root, fake) => {
+        const mine = bkJson(root); mine.body[0].task = 'Typed before the move.'; bkType(root, mine); await settle();
+        bkTool(root, 'body.0', 'down').click(); await settle();
+        fake.change(blocks => { blocks.body[2].ladder[0].body[0].task = 'Changed elsewhere.'; });
+        bkSave(root).click();
+        assert(await loopUntil(() => bkSect(root)?.querySelector('[data-bk-note]')?.textContent.includes('Your edit is kept')), 'the refusal did not keep the edit');
+        await settled();
+        press(bkCard(root, 'body.0'), 'z', { ctrlKey: true }); await settle(); await settled();
+        const back = bkJson(root);
+        assert(JSON.stringify(bkIds(back.body)) === '["plan","both","ladder","last"]' && back.body[0].task === 'Typed before the move.', 'Ctrl+Z did not bring back the draft from before the move: ' + bkIds(back.body));
+        bkSave(root).click();
+        assert(await loopUntil(() => fake.sent.length === 2), 'the save after the undo was not sent');
+        await settled(); await sleep(100);
+        assert(!fake.saves.length, 'the draft brought back by undo was saved on the newer revision, over the other change: sent ' + fake.sent.join(', '));
+        assert(bkJson(root).body[0].task === 'Typed before the move.' && !bkSect(root).querySelector('[data-blocks-control="discard"]').hidden, 'after the second refusal, the edit is not kept');
+        bkSect(root).querySelector('[data-blocks-control="discard"]').click(); await settled();
+        assert(bkSect(root).querySelector('[data-bk-note]')?.hidden && bkJson(root).body[2].ladder[0].body[0].task === 'Changed elsewhere.', 'after Discard edits, the note stays or the other version is not shown: ' + bkSect(root).querySelector('[data-bk-note]')?.textContent);
+      });
+      assert(!undone.saves.length, 'a stale draft was saved');
+    });
+
+    await test('blocks editor 6: the JSON and the tree stay in step: typing valid JSON redraws the tree, invalid JSON keeps the last good tree and says so; JSON typed while a Save is on its way stays a draft and the next Save keeps both', async () => {
+      const held = await bkUsing(bkNested(), async (root, fake) => {
+        // Typed while the Save is on its way: still there as a draft after its reply and a trip to another flow, and saved next.
+        bkTool(root, 'body.0', 'down').click(); await settle();
+        let release; fake.hold = new Promise(resolve => { release = resolve; });
+        bkSave(root).click(); await settle();
+        const during = bkJson(root); during.body[1].task = 'Typed during the save.'; bkType(root, during); await settle();
+        release(); fake.hold = null;
+        assert(await loopUntil(() => fake.saves.length === 1), 'the first save did not reach the server');
+        await settled(); await sleep(100);
+        assert(await loopUntil(() => bkSect(root).querySelector('[data-bk-note]')?.textContent.includes('What you typed meanwhile is kept')) && document.activeElement === bkSect(root).querySelector('[data-loop-field="blocks"]'),
+          'while the box has the focus, the note did not say the save is done and the typing kept: ' + bkSect(root).querySelector('[data-bk-note]')?.textContent);
+        openStep(root, 'fresh-loop'); await settled();
+        openStep(root, BKF); await settled();
+        assert(await loopUntil(() => bkSect(root)?.querySelector('.ag-bk-tree')), 'back on fix-loop, no tree');
+        const back = bkJson(root);
+        assert(JSON.stringify(bkIds(back.body)) === '["both","plan","ladder","last"]' && back.body[1].task === 'Typed during the save.', 'the text typed during the save is gone: ' + bkIds(back.body) + ' / ' + back.body[1].task);
+        assert(!bkSect(root).querySelector('[data-blocks-control="discard"]').hidden, 'the kept typing is not shown as an edit');
+        bkSave(root).click();
+        assert(await loopUntil(() => fake.saves.length === 2), 'the second save did not reach the server');
+      });
+      assert(held.saves[0].body[0].id === 'both' && held.saves[0].body[1].task === 'Plan the work.', 'the first save: ' + JSON.stringify(held.saves[0].body.slice(0, 2)));
+      assert(held.saves[1].body[0].id === 'both' && held.saves[1].body[1].task === 'Typed during the save.', 'the second save lost the first change or the typing: ' + JSON.stringify(held.saves[1].body.slice(0, 2)));
+      await bkUsing(bkNested(), async root => {
+        bkTool(root, 'body.0', 'down').click(); await settle();
+        const box = bkSect(root).querySelector('[data-loop-field="blocks"]');
+        assert(JSON.parse(box.value).body[1].id === 'plan', 'the JSON did not follow the tree');
+        bkType(root, { repeat: { attempts: 3, until: 'body' }, body: [bkAgent('only')] });
+        assert(bkCard(root, 'body.0')?.textContent.includes('#only') && !bkCard(root, 'body.1'), 'the tree did not follow the JSON');
+        assert(document.activeElement === bkSect(root).querySelector('[data-loop-field="blocks"]'), 'typing lost the focus');
+        bkType(root, '{ "repeat": { "attempts": 3 }, "body": [');
+        const tree = bkSect(root).querySelector('.ag-bk-tree'), note = bkSect(root).querySelector('.ag-bk-json-note');
+        assert(tree?.dataset.stale === 'true' && bkCard(root, 'body.0')?.textContent.includes('#only'), 'invalid JSON lost the last good tree');
+        assert(!note.hidden && note.textContent.startsWith('Not valid JSON yet') && note.textContent.endsWith('The blocks above are the last valid version.'), 'invalid JSON is not said: ' + note.textContent);
+        assert([...bkSect(root).querySelectorAll('.ag-bk-tool, .ag-bk-slot')].every(button => button.disabled), 'the stale tree can still be edited');
+        bkType(root, { repeat: { attempts: 3, until: 'body' }, body: [bkAgent('only'), bkAgent('two')] });
+        assert(!bkSect(root).querySelector('.ag-bk-tree').dataset.stale && bkSect(root).querySelector('.ag-bk-json-note').hidden && bkCard(root, 'body.1'), 'valid again, the tree did not come back');
+        assert(box.isConnected && box === bkSect(root).querySelector('[data-loop-field="blocks"]'), 'typing rebuilt the JSON box');
+      });
+    });
+
+    await test('blocks editor 7: every container kind built with the tree actions alone (and items typed in the JSON) saves the expected body', async () => {
+      const fake = await bkUsing([bkAgent('', 'Work toward the goal: {goal}')], async (root, fake) => {
+        await bkAdd(root, 'body', 'branch');
+        await bkAdd(root, 'body.1.then', 'agent');
+        await bkAdd(root, 'body', 'parallel');
+        await bkAdd(root, 'body.2.lanes.0', 'for_each');
+        await bkAdd(root, 'body.2.lanes.0.0.body', 'agent');
+        await bkAdd(root, 'body.2.lanes.1', 'judge');
+        bkSect(root).querySelector('[data-loop-control="bk:grow:body.2"]').click(); await settle();
+        await bkAdd(root, 'body.2.lanes.2', 'agent');
+        await bkAdd(root, 'body', 'escalate');
+        await bkAdd(root, 'body.3.ladder.0.body', 'agent');
+        await bkAdd(root, 'body.3.ladder.1.body', 'judge');
+        bkSect(root).querySelector('[data-loop-control="bk:grow:body.3"]').click(); await settle();
+        await bkAdd(root, 'body.3.ladder.2.body', 'agent');
+        bkTool(root, 'body.3', 'up').click(); await settle();
+        bkTool(root, 'body.1.then.0', 'copy').click(); await settle();
+        const count = bkSect(root).querySelector('[data-loop-control="bk:problems"]');
+        assert(count.textContent === '1 problem' && bkCard(root, 'body.3.lanes.0.0').querySelector('.ag-bk-problem')?.textContent === 'Needs items: list them in the JSON', 'the empty for-each is not the one problem: ' + count.textContent);
+        const doc = bkJson(root); doc.body[3].lanes[0][0].items = ['api', 'web'];
+        bkType(root, doc);
+        assert(!bkSave(root).disabled, 'Save waits on a valid body');
+        bkSave(root).click();
+        assert(await loopUntil(() => fake.saves.length === 1), 'not saved');
+        // Saved: the edits before it are no longer steps to undo (Ctrl+Z changes nothing and leaves no draft).
+        assert(await loopUntil(() => bkSect(root)?.textContent.includes('Saved.')), 'no Saved. line');
+        const saved = bkCanon(bkJson(root));
+        press(bkCard(root, 'body.0'), 'z', { ctrlKey: true }); await settle();
+        assert(bkCanon(bkJson(root)) === saved && bkSect(root).querySelector('[data-blocks-control="discard"]').hidden, 'Ctrl+Z after Save went back to a draft');
+      });
+      const agent = { kind: 'agent', agent: 'impl-openai', task: 'Work toward the goal: {goal}' }, judge = { kind: 'agent', agent: 'impl-openai', task: 'Judge the work against the goal from the files themselves.', verdict: true, session: 'fresh' };
+      const expected = { repeat: { attempts: 3, until: 'body' }, body: [agent,
+        { kind: 'branch', if: { last: 'fail' }, then: [agent, agent], else: [] },
+        { kind: 'escalate', ladder: [{ after: 0, body: [agent] }, { after: 2, body: [judge] }, { after: 4, body: [agent] }] },
+        { kind: 'parallel', join: 'all', lanes: [[{ kind: 'for_each', items: ['api', 'web'], as: 'item', body: [agent] }], [judge], [agent]] }] };
+      assert(bkCanon(fake.saves[0]) === bkCanon(expected), 'saved: ' + JSON.stringify(fake.saves[0]));
+    });
+
+    await test('blocks editor 8: at 300, 360 and 440 px three levels fit with no sideways scroll, the tools always show at 24 CSS px (a step smaller under the narrow-sheet zoom) and labels never run into them; a slot in an arm with blocks (and + Add lane / rung) is 24 CSS px, the slot of an empty arm as tall as a one-line card, and slots never wrap', async () => {
+      const problems = [];
+      for (const width of [300, 360, 440]) {
+        await bkUsing(bkNested(), async root => {
+          await resizeTo(root, width, 900); await settled();
+          const scroll = root.querySelector('.ag-detail-scroll'), frame = scroll.getBoundingClientRect();
+          bkSect(root).scrollIntoView();
+          if (scroll.scrollWidth > scroll.clientWidth + 1) problems.push(width + ': the details scroll sideways (' + scroll.scrollWidth + ' > ' + scroll.clientWidth + ')');
+          const deep = bkCard(root, 'body.1.lanes.0.0.body.0.then.0');
+          if (deep.getBoundingClientRect().width < 150) problems.push(width + ': four levels deep the card is ' + Math.round(deep.getBoundingClientRect().width) + ' px');
+          bkSect(root).querySelectorAll('.ag-bk-block').forEach(card => {
+            const key = card.closest('[data-bk-key]').dataset.bkKey, tools = card.querySelector('.ag-bk-tools'), head = card.querySelector('.ag-bk-head').getBoundingClientRect(), row = tools.getBoundingClientRect(), box = card.getBoundingClientRect();
+            if (getComputedStyle(tools).opacity !== '1') problems.push(width + ': ' + key + ' hides its tools');
+            if (head.right > row.left + 1) problems.push(width + ': ' + key + ' text runs into its tools');
+            if (box.right > frame.right + .5 || row.right > box.right + .5) problems.push(width + ': ' + key + ' is cut off at the right');
+            // 24 CSS px each (the details sheet zooms out a step below 360 px, so they show at about 22 px there, as all in it does).
+            tools.querySelectorAll('button').forEach(button => { const style = getComputedStyle(button); if (Math.round(parseFloat(style.width)) !== 24 || Math.round(parseFloat(style.height)) !== 24) problems.push(width + ': ' + key + ' tool is ' + style.width + 'x' + style.height); });
+          });
+          // The slots: compact ones 24 px like the tools (in CSS px; the sheet zooms below 360 px), an empty arm's as tall as a card.
+          const compact = [...bkSect(root).querySelectorAll('.ag-bk-slot-compact')], card = parseFloat(getComputedStyle(bkCard(root, 'body.1')).height);
+          if (compact.length < 7) problems.push(width + ': only ' + compact.length + ' compact slots');
+          compact.forEach(slot => { const height = parseFloat(getComputedStyle(slot).height); if (Math.round(height) !== 24) problems.push(width + ': ' + slot.textContent + ' is ' + height + ' px tall'); });
+          ['body.1.lanes.0.0.body.0.else', 'body.3.else'].forEach(arm => { const slot = bkSlot(root, arm), height = parseFloat(getComputedStyle(slot).height); if (slot.classList.contains('ag-bk-slot-compact') || Math.abs(height - card) > 1 || height < 28) problems.push(width + ': the empty ' + arm + ' slot is ' + height + ' px, a card ' + card); });
+          bkSect(root).querySelectorAll('.ag-bk-slot, .ag-bk-label').forEach(item => { const b = item.getBoundingClientRect(); if (b.width && b.right > frame.right + .5) problems.push(width + ': ' + item.textContent + ' is cut off'); });
+          bkSect(root).querySelectorAll('.ag-bk-label, .ag-bk-slot').forEach(item => { const range = document.createRange(); range.selectNodeContents(item); if (new Set([...range.getClientRects()].map(r => Math.round(r.top))).size > 1) problems.push(width + ': ' + item.textContent + ' wraps'); });
+        }, width, 900);
+      }
+      assert(!problems.length, problems.slice(0, 6).join('; '));
+    });
+
+    // Screenshots (not a check): `?shot=blocks&width=N&only=__shot__` mounts fix-loop with the nested body (the details sheet
+    // pulled up at a narrow width), leaves it standing (window.shotReady) and runs nothing else after it.
+    if (shardOf.get('shot') === 'blocks') {
+      const width = Number(shardOf.get('width')) || 1280, fake = bkFake(bkNested()), data = selfLoopFixture();
+      clearPositions();
+      const root = host(); root.style.width = width + 'px'; root.style.height = (Number(shardOf.get('height')) || 900) + 'px';
+      const app = AgentGraph.mount(root, { fetchSnapshot: async () => stampRevs(data), intervalMs: 60000, motion: 'none', actions: { loops: loopFakes().loops, blocks: fake.blocks } });
+      await app.refresh(); await resizeTo(root, width, Number(shardOf.get('height')) || 900); openStep(root, BKF); await settled();
+      await loopUntil(() => bkSect(root)?.querySelector('.ag-bk-tree'));
+      const handle = root.querySelector('.ag-sheet-handle'); // narrow: the details sheet pulled up all the way (End on its handle)
+      if (root.classList.contains('ag-compact') && handle) { press(handle, 'End'); await settled(); }
+      bkCard(root, 'body.0')?.focus();
+      await sleep(200);
+      const scroll = root.querySelector('.ag-detail-scroll'), tree = bkSect(root).querySelector('.ag-bk-tree');
+      scroll.scrollTop += tree.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 40; window.scrollTo(0, 0);
+      window.shotReady = true;
+      await new Promise(() => {});
+    }
+    // ==== blocks editor: end ====
+
     // ==== v7: loops between agents (release 2), a person and recovery (2, 3), inspection (4), trial and versions (3, 4) ====
     const TF = 'review-loop', canon = value => JSON.stringify(value, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.keys(item).sort().map(name => [name, item[name]])) : item);
     const tsec = root => loopSection(root, TF), tfield = (root, name) => loopField(root, name, TF);

@@ -9,7 +9,7 @@
 // every keepaliveMs even when no event ever comes; every run ends by exit, error or timeout, so the single-flight lock is always released,
 // and failures are only counted (state().consecutiveFailures), never a reason to stop.
 // On native Windows (or with options.python) it runs `python -P -m agentgraph.cli harvest ...` instead of the sh script bin/agentgraph.
-// Off switch: AGENTGRAPH_HARVEST=off (or 0, false), or options.enabled = false. See README.md.
+// Off switch: AGENTGRAPH_HARVEST=off (or 0, false), or options.enabled = false, or {"harvest": {"enabled": false}} in agentgraph-plugins.json (the variable wins). See README.md.
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
@@ -21,6 +21,52 @@ const SETTLED = new Set(["idle", "settled", "completed", "done", "finished"]);
 const EXECUTION_DONE = new Set(["session.execution.succeeded", "session.execution.interrupted", "session.execution.failed"]);
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+// ---- shared settings file (this block is the same in all four plugins; a test compares the copies) ----
+// agentgraph-plugins.json in OpenCode's config folder ($OPENCODE_CONFIG_DIR when it is set and absolute, else <home>/.config/opencode) is an optional
+// place for the settings of the four behaviour plugins: {"rollover": {...}, "output_caps": {...}, "mode": {...}, "harvest": {...}}. Each plugin reads its own
+// section once at setup. Per key the order is: environment variable, the plugin's own file, this file's section, the default. It never throws:
+// a file that is missing is no change; one that is too big (over 256 KB), unreadable or not JSON is ignored with one warning, and so is
+// an unknown section or a section that is not an object (a plugin only reports on its own section's shape).
+const SHARED_FILE = "agentgraph-plugins.json";
+const SHARED_LIMIT = 256 * 1024;
+const SHARED_SECTIONS = ["rollover", "output_caps", "mode", "harvest"];
+// an absolute folder by the rule the agentgraph tools use: on Windows a drive letter with a separator or a UNC prefix, elsewhere a leading /
+// a key of the file as it may appear in a warning: short, printable
+const sharedKey = (k) => String(k).slice(0, 40).replace(/[^\x20-\x7e]/g, "?");
+const sharedAbs = (v, win) => typeof v === "string" && (win ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(v) : v.startsWith("/"));
+// where the file is, or null when there is no usable folder (no absolute home)
+function sharedFilePath(env = process.env, home = os.homedir(), win = path.sep === "\\") {
+  const pm = win ? path.win32 : path.posix;
+  const given = env && env.OPENCODE_CONFIG_DIR;
+  if (sharedAbs(given, win)) return pm.join(given, SHARED_FILE);
+  return sharedAbs(home, win) ? pm.join(home, ".config", "opencode", SHARED_FILE) : null;
+}
+// {values: the section as written (undefined when there is none), warnings: lines to report}
+function readSharedSettings(section, opts = {}) {
+  const out = { values: undefined, warnings: [] };
+  try {
+    const file = sharedFilePath(opts.env, opts.home, opts.win);
+    if (!file) return out;
+    let st;
+    try { st = fs.statSync(file); } catch (e) { if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) return out; throw e; }
+    if (!st.isFile()) { out.warnings.push(`${SHARED_FILE}: not a file; ignored`); return out; }
+    if (st.size > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    const buf = fs.readFileSync(file);
+    if (buf.length > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    let doc;
+    try { doc = JSON.parse(buf.toString("utf8").replace(/^\uFEFF/, "")); } catch { out.warnings.push(`${SHARED_FILE}: does not parse as JSON; ignored`); return out; }
+    if (!isObj(doc)) { out.warnings.push(`${SHARED_FILE}: not an object; ignored`); return out; }
+    for (const key of Object.keys(doc)) {
+      if (!SHARED_SECTIONS.includes(key)) out.warnings.push(`${SHARED_FILE}: unknown section "${sharedKey(key)}"; ignored`);
+    }
+    if (Object.prototype.hasOwnProperty.call(doc, section)) {
+      if (isObj(doc[section])) out.values = doc[section]; else out.warnings.push(`${SHARED_FILE} ${section}: not an object; ignored`);
+    }
+  } catch { out.values = undefined; out.warnings.push(`${SHARED_FILE}: cannot be read; ignored`); }
+  return out;
+}
+// ---- end of the shared settings file block ----
 const ms = (v, d) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : d);
 const lower = (v) => (typeof v === "string" ? v.toLowerCase() : "");
 
@@ -85,8 +131,30 @@ function probePython(execFileSync) {
   return null;
 }
 
-function noop(reason) {
+// the harvest section of the shared settings file: one key, `enabled`, with the meaning of AGENTGRAPH_HARVEST (true or "on"/"1"/"true", false or "off"/"0"/"false");
+// returns {enabled} (undefined when not set) and adds a line to `warnings` for every key that is not understood
+function harvestShared(values, warnings) {
+  const out = {};
+  for (const [k, v] of Object.entries(values)) {
+    if (k !== "enabled") { warnings.push(`${SHARED_FILE} harvest.${sharedKey(k)}: unknown setting; ignored`); continue; }
+    const w = typeof v === "string" ? v.toLowerCase() : v;
+    if (w === true || w === "on" || w === "1" || w === "true") out.enabled = true;
+    else if (w === false || w === "off" || w === "0" || w === "false") out.enabled = false;
+    else warnings.push(`${SHARED_FILE} harvest.enabled: must be true or false (or on, off); ignored`);
+  }
+  return out;
+}
+
+// a warning goes to options.warn when that is a function (and is in dispose.warnings); it is never printed, so a terminal client stays clean; it never throws
+function report(options, warnings) {
+  for (const line of warnings) {
+    try { if (options && typeof options.warn === "function") options.warn(line); } catch { /* a warning is best effort */ }
+  }
+}
+
+function noop(reason, warnings = []) {
   const dispose = () => {};
+  dispose.warnings = warnings;
   dispose.trigger = () => {};
   dispose.state = () => ({ enabled: false, reason, running: false, pending: false, spawns: 0, consecutiveFailures: 0, reconnects: 0, disposed: true });
   return dispose;
@@ -95,11 +163,21 @@ function noop(reason) {
 module.exports = {
   id: "agentgraph-harvest",
   isSettled,
+  sharedFilePath,
+  readSharedSettings,
   async setup(ctx) {
     try {
       const options = isObj(ctx) && isObj(ctx.options) ? ctx.options : {};
       if (options.enabled === false) return noop("options");
-      if (falsy(process.env.AGENTGRAPH_HARVEST)) return noop("env");
+      // the shared settings file (agentgraph-plugins.json, section "harvest"): AGENTGRAPH_HARVEST, when it is set, wins over it
+      const shared = readSharedSettings("harvest");
+      const warnings = shared.warnings.slice();
+      let fromFile = {};
+      try { if (shared.values) fromFile = harvestShared(shared.values, warnings); } catch { fromFile = {}; warnings.push(`${SHARED_FILE} harvest: could not be checked; ignored`); }
+      report(options, warnings);
+      const envValue = process.env.AGENTGRAPH_HARVEST;
+      const envSet = typeof envValue === "string" && envValue !== "";
+      if (envSet ? falsy(envValue) : fromFile.enabled === false) return noop(envSet ? "env" : "settings", warnings);
 
       const debounceMs = ms(options.debounceMs, DEFAULTS.debounceMs);
       const minIntervalMs = ms(options.minIntervalMs, DEFAULTS.minIntervalMs);
@@ -240,6 +318,7 @@ module.exports = {
           killChild();
         } catch { /* never throws */ }
       };
+      dispose.warnings = warnings;
       dispose.trigger = request;   // as if a session had settled, so a test can drive it
       dispose.state = () => ({ enabled: true, running, pending, spawns, consecutiveFailures: failures, reconnects, disposed, waiting: !!timer, args: args.slice() });
       return dispose;
