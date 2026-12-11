@@ -638,7 +638,7 @@ module.exports = {
     const MARKER_OPEN = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
     const staleTime = (t) => Math.abs(Date.now() - t) > TASK_CLOSE_FRESH_MS;
     const markerTime = (text) => { try { const t = JSON.parse(text).t; return isNum(t) && t > 0 ? t : 0; } catch { return 0; } };   // null: a throw, 0
-    const removeMarker = (file, dir) => { try { if (dir) fs.rmdirSync(file); else fs.rmSync(file); return true; } catch { return false; } };   // false: left (or gone already)
+    const removeMarker = (file, dir) => { try { if (dir) fs.rmdirSync(file); else fs.rmSync(file); return true; } catch (e) { return e.code === "ENOENT"; } };   // gone already counts as removed; false: left
     // an I/O error (EMFILE, EIO, EACCES, ...: not about the content; every throw that reaches here is from fs and has a code) arms nothing, writes no marker row and leaves the file to be tried again at the
     // next step end; one error row per plugin instance. A marker whose modification time is past the freshness bound is removed as stale then, so
     // one that can never be read does not stay.

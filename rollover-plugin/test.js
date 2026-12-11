@@ -1485,17 +1485,22 @@ const cases = {
     await sleep(3); h.close(c.sid); await h.step(111000, "stop", c.sid);
     assert.ok(h.has("task_closed")); assert.equal(h.calls.synthetic.length, asks + 1, "a close after the rollover asks"); h.stop();
   },
-  async "task close: a marker that cannot be removed is acted on once"() {
+  async "task close: a marker that cannot be removed is acted on once: one removal attempt, a good one is not renewed, a bad one writes no row"() {
     const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync };
-    const keep = (fn) => function (p, ...rest) { if (String(p).includes(path.sep + "closed" + path.sep)) throw Object.assign(new Error("busy"), { code: "EBUSY" }); return fn.call(this, p, ...rest); };
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync }; let removals = 0;
+    const keep = (fn) => function (p, ...rest) {
+      if (String(p).includes(path.sep + "closed" + path.sep)) { removals += 1; throw Object.assign(new Error("busy"), { code: "EBUSY" }); }
+      return fn.call(this, p, ...rest);
+    };
     Object.assign(fs, { rmSync: keep(real.rm), unlinkSync: keep(real.unlink), rmdirSync: keep(real.rmdir) });
     try {
       await h.step(100000, "tool-calls", c.sid); h.close(c.sid); await h.step(101000, "stop", c.sid);
       assert.ok(fs.existsSync(h.markerPath(c.sid)), "it stays"); assert.equal(h.calls.synthetic.length, 1);
       for (const ctx of [102000, 103000]) await h.step(ctx, "stop", c.sid);
       assert.equal(h.logRows().filter((r) => r.event === "task_closed" || r.event === "task_close_renewed").length, 1, "read once, not renewed at every step end");
-      h.close(c.sid, 0, "not json"); await h.step(104000, "stop", c.sid); await h.step(105000, "stop", c.sid);
+      assert.equal(removals, 1, "a good marker that stays: one removal attempt over three step ends");
+      removals = 0; h.close(c.sid, 0, "not json"); await h.step(104000, "stop", c.sid); await h.step(105000, "stop", c.sid);
+      assert.equal(removals, 1, "a bad marker that stays: one removal attempt over two step ends");
       assert.deepEqual(h.logRows().filter((r) => r.event === "task_close_dropped" && /^marker_/.test(r.reason)).map((r) => r.reason), [], "a bad one that stays is not removed: no marker drop row");
     } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); h.stop(); }
   },
@@ -1612,6 +1617,30 @@ const cases = {
         assert.ok(!h.has("task_closed"));
       } finally { fs.openSync = real; h.stop(); }
     }
+  },
+  async "task close: a marker already gone when the plugin removes it counts as removed (one drop row); any other failure to remove writes none"() {
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync };
+    const inClosed = (p) => String(p).includes(path.sep + "closed" + path.sep);
+    const problems = [];
+    for (const [how, rows] of [["gone already (ENOENT)", ["marker_unreadable"]], ["refused (EACCES)", []]]) {
+      const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }); let removals = 0;
+      // the first removes the file itself just before the plugin's own call, so that call really fails with ENOENT
+      const stub = (fn) => function (p, ...rest) {
+        if (!inClosed(p)) return fn.call(this, p, ...rest);
+        removals += 1;
+        if (how.startsWith("gone")) { real.rm(p, { recursive: true }); return fn.call(this, p, ...rest); }
+        throw Object.assign(new Error("EACCES: test"), { code: "EACCES" });
+      };
+      try {
+        await h.step(100000, "tool-calls", c.sid); h.close(c.sid, 0, "not json");
+        Object.assign(fs, { rmSync: stub(real.rm), unlinkSync: stub(real.unlink), rmdirSync: stub(real.rmdir) });
+        await h.step(101000, "stop", c.sid); await h.step(102000, "stop", c.sid);
+        const got = h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => r.reason);
+        if (JSON.stringify(got) !== JSON.stringify(rows)) problems.push(`${how}: rows ${JSON.stringify(got)}, wanted ${JSON.stringify(rows)}`);
+        if (removals !== 1) problems.push(`${how}: ${removals} removal attempts, wanted 1`);
+      } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); h.stop(); }
+    }
+    assert.deepEqual(problems, [], problems.join(" / "));
   },
   async "task close: a marker that cannot be removed writes no drop row, at any of several step ends (unreadable, stale time, stale after an I/O error, before the last rollover)"() {
     const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync, open: fs.openSync };

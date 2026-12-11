@@ -320,8 +320,9 @@ its session. Below `chat_task_min` the close is dropped at that step end (`task_
   opening, checking or reading it (`EMFILE`, `EIO`, `EACCES` and anything else that is not about its content) is not `marker_unreadable`: the
   file is left, nothing is armed, and it is tried again at the next step end; the first such error writes one `error` row per plugin instance,
   later ones none. So that a marker that can never be read does not stay, one whose modification time is more than 10 minutes from now is then
-  removed as `marker_stale`. A drop row is written only once the marker is gone: a marker that cannot be removed writes none
-  and is acted on once per process. Expected failures are handled where they happen;
+  removed as `marker_stale`. A drop row is written only once the marker is gone (one already gone when it is removed counts): a
+  marker that cannot be removed writes none. On the content paths such a marker is acted on once per process; on the I/O path its removal is
+  tried again, silently, at each step end. Expected failures are handled where they happen;
   an unexpected throw anywhere in the marker check (for example the home folder cannot be found) writes one `error` row, and the step end goes
   on as if there were no marker.
 - **What the host needs.** The shell that runs `agentgraph record` must carry `OPENCODE_SESSION_ID`, and it must have the same
