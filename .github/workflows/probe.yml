@@ -1,0 +1,29 @@
+name: probe
+on:
+  push:
+    branches: [v1-ci]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        sf: ["103", "104.5", "106", "107.5"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: checks
+        run: |
+          sed -i "s/Arial', 106\]/Arial', ${{ matrix.sf }}]/" agentgraph/web/test/view-test.html
+          grep -c "Arial', ${{ matrix.sf }}\]" agentgraph/web/test/view-test.html
+          export AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_TIMEOUT=900 AGENTGRAPH_VIEW_CI=1
+          for only in 'n89 item 5' 'n103 item 1:' 'rule A: a full loop' 'view gaps' 'blocks editor 2'; do
+            for rep in 1 2; do
+              AGENTGRAPH_VIEW_ONLY="$only" sh agentgraph/web/test/run.sh 2>&1 | grep -E "^(PASS|FAIL)" | cut -c1-40 | sed "s/^/PROBE sf=${{ matrix.sf }} /"
+            done
+          done
