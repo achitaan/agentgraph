@@ -1,4 +1,82 @@
-# Orchestration slash commands
+# Commands
+
+`agentgraph` (on native Windows `bin\agentgraph.cmd`) is one command with twelve verbs; the slash commands further down call it. `agentgraph help` lists the verbs in one screen, `agentgraph help VERB` lists a verb's words with a line each, and `agentgraph VERB WORD --help` shows a word's own options.
+
+## The twelve verbs
+
+| Verb | What it covers | Words |
+|---|---|---|
+| `graph` | task graphs: check, change one node, resume, run a node | `check`, `record`, `status`, `node`, `review-copy`, `handoff`, and its own `set`, `event` |
+| `run` | loops, control blocks and the failures kept to replay | `loop`, `blocks`, `cases`, `mark` |
+| `structure` | the drawn flows and the teams | its own `flows`, `teams`, `flow`, and `team` |
+| `learn` | the ledger, improvements, recipes and harvested sessions | `improve`, `improved`, `signals`, `feedback`, `recipe`, `harvest` |
+| `cost` | where a chat's money went, the spend limit, fixed text per turn | no word (the cost report, flags as before), `cost`, `spend`, `bloat` |
+| `view` | the live view, the web page and the read-only views | no word (the viewer and its flags), `serve`, `snapshot`, `chat`, `sidechat`, `files`, `output` |
+| `config` | presets, models, agents, skills, mode, routing, paths, policy | `preset`, `setup`, `model`, `council`, `agent`, `skill`, `skills`, `mode`, `route`, `paths`, `policy` |
+| `install` | install the toolkit into the OpenCode config | none; `--with-plugins`, `--dry-run`, `--list-backups`, `--restore NAME` as `install.sh` takes them |
+| `doctor` | after installing: can this setup work | none; `--json`, `--ping` (`python3 -m agentgraph.doctor`) |
+| `mcp` | the commands as MCP tools on stdio | none; `--read-only`, `--root DIR` (see [MCP server](#mcp-server)) |
+| `claude` | the roster and rules as Claude Code agents and a skill | `export` |
+| `bench` | a fixed-task bench on a scratch copy of the config | `scratch-config`, `run`, `probe`, `report`, `suite`, `card` ... |
+
+`agentgraph VERB WORD ...` runs exactly what the one-word form runs, with the same arguments, output and exit code: `agentgraph learn signals --json` is `agentgraph signals --json`, `agentgraph config paths show` is `python3 -m agentgraph.paths show`, `agentgraph config policy check` is `python3 -m agentgraph.policygen check`. With no word, `graph` and `structure` behave as before (their own usage, exit 2), `cost` prints the cost report, `view` is the live view (`agentgraph view --task X` is `agentgraph --task X`), and `install`, `doctor`, `mcp`, `claude` and `bench` run as they are; `run`, `learn` and `config` list their words on stderr and exit 2 (`agentgraph run --help` lists them on stdout, exit 0). A first argument that starts with `-` is the viewer's: `agentgraph --help` is the viewer's own help, as before.
+
+An unknown command prints `agentgraph: unknown command 'NAME'`, with `; did you mean 'X'?` when a known name is close, and then `run 'agentgraph help' for the list`, all on stderr, and exits 2; an unknown word under a verb says the same with `agentgraph VERB: unknown word 'NAME'`. `bin/agentgraph` and `bin/agentgraph.cmd` route the verbs through one table, `agentgraph/cli.py`.
+
+## Old names
+
+Every one-word form keeps working, with the same output and exit code. The names the prompts, skills and plugins run never print anything extra. Each other one-word form that now sits under a verb prints one line on stderr, `agentgraph: 'preset' is now 'agentgraph config preset'`, and only when stderr is a terminal: never in a pipe, a test or a plugin, and never on stdout.
+
+| Old form | New form | Pointer |
+|---|---|---|
+| `check`, `record`, `node`, `review-copy`, `handoff` | `graph check`, `graph record`, `graph node`, `graph review-copy`, `graph handoff` | no |
+| `status` | `graph status` | yes |
+| `graph set`, `graph event` | unchanged (`graph` is the verb) | no |
+| `loop` | `run loop` | no |
+| `blocks`, `cases`, `mark` | `run blocks`, `run cases`, `run mark` | yes |
+| `structure flows`, `structure teams`, `flow` | unchanged, or `structure flow` | no |
+| `team` | `structure team` | yes |
+| `improve`, `improved`, `signals`, `feedback`, `harvest` | `learn improve`, `learn improved`, `learn signals`, `learn feedback`, `learn harvest` | no |
+| `recipe` | `learn recipe` | yes |
+| `cost`, `bloat` | unchanged, or `cost cost`, `cost bloat` | no |
+| `spend` | `cost spend` | yes |
+| `snapshot`, `chat`, `sidechat` | `view snapshot`, `view chat`, `view sidechat` | no |
+| `serve`, `files`, `output` | `view serve`, `view files`, `view output` | yes |
+| `model`, `skills`, `route` | `config model`, `config skills`, `config route` | no |
+| `preset`, `setup`, `council`, `agent`, `skill`, `mode` | `config preset`, `config setup`, `config council`, `config agent`, `config skill`, `config mode` | yes |
+| `python3 -m agentgraph.paths`, `python3 -m agentgraph.policygen` | `config paths`, `config policy` (the module forms still work) | no |
+| `sh install.sh`, `install.cmd` | `install` (both still work) | no |
+| `python3 -m agentgraph.doctor` | `doctor` | no |
+| `mcp`, `claude`, `bench`, `help`, `--home DIR COMMAND` | unchanged | no |
+
+## Exit codes and streams
+
+The convention: exit 0 when the command did what was asked, 1 when the check or the result failed, 2 for bad usage or something not found; the result goes to stdout, notes and errors to stderr. The commands below differ. They are kept for compatibility: the Desktop panel and the plugins read some of these.
+
+| Command | Differs how |
+|---|---|
+| `check` | every message, errors included, goes to stdout; with no `.opencode/graph` folder and no `--task` it exits 0 |
+| `graph set`, `graph event` | a refused change (exit 1) and an output or file error (exit 2) are printed on stdout |
+| `review-copy` | errors are printed on stdout |
+| `record` | with no graph folder it says so on stdout and exits 0 |
+| `claude export --check` | `out of date: FILE` goes to stdout (exit 1) |
+| `improve --line` | errors go to stdout |
+| `--json` of `skill`, `preset`, `setup`, `model`, `council`, `mode`, `files`, `spend`, `route`, `skills` | an error is a JSON document on stdout, exit 1 |
+| `cost --check` | exits 0 whatever the verdict (the verdict is in its text or JSON only), and 1 when no database can be read; `cost` exits 1 when no chat is found |
+| `output` | success messages go to stderr |
+| `bench` | a sandbox note goes to stderr; exit 3 when stopped by the budget, 4 when a run was not recorded |
+| `route` | warnings go to stderr; usage and not-found errors exit 1 |
+| `spend`, `skill` | usage errors exit 1 |
+| `blocks`, `skills`, `agent`, `setup` | not found exits 1 |
+| `serve`, `preset`/`setup`/`model`/`council`, `skills`, `agent`, `mode`, `files`, `spend`, `team`, `improve`, `output`, `sidechat`, `handoff`, `install` | a file or I/O error exits 1 (2 in `bloat`, `record`, `recipe`, `cases`, `graph`) |
+| `handoff` | exit 3 stale, 4 no task, 5 database unreadable |
+| `doctor` | exit 130 when interrupted |
+| `signals --messages` | a second JSON document follows the text |
+| `chat` | text by default; `--json` asks for JSON |
+| `install` | its usage line names `install.cmd`, the front door it shares with Windows |
+| `agentgraph` (the viewer) | exit 141 on a broken pipe |
+
+## Orchestration slash commands
 
 Global command files live in `~/.config/opencode/commands/`; the toolkit's copies are in `orchestration/commands/`. `install.sh` (on Windows `install.cmd`) and `sync.sh` copy only the eight commands on the shared toolkit allowlist. `sync.sh` is the maintainer's copy tool: optional and Unix-only. On native Windows each command calls `bin\\agentgraph.cmd` in place of `bin/agentgraph` (the command files say how for PowerShell, cmd and Git Bash). Neither deletes commands or copies personal commands. Both back up replaced command files and refuse symlink paths. `sh sync.sh --commands-and-learning` limits sync to the toolkit commands and the two improvement skills. `/learn` does not run full sync: it mirrors only the exact approved changes.
 
@@ -14,7 +92,7 @@ Global command files live in `~/.config/opencode/commands/`; the toolkit's copie
 | *(no command file)* | Make a scratch HOME of plain OpenCode: provider entries and the pinned model only, no agents, prompts, plugins, skills, instructions, MCP servers or commands. | `agentgraph bench plain-config --to DIR [--pin-model M]` |
 | *(no command file)* | Run a suite of fixed tasks on two or more setups, interleaved, with one total budget; rows go to the bench results. | `agentgraph bench suite NAME --setup LABEL=DIR --setup LABEL=DIR [--reps N] [--budget DOLLARS] [--interrupt-after S]` |
 | *(no command file)* | Compare two sets of bench rows: per-measure verdicts (better, worse, same or too few runs to say), and an optional HTML card. | `agentgraph bench card LABEL_A LABEL_B [--suite NAME] [--html FILE]` |
-| *(no command file)* | Print a grouped, 80-column guide to every command (Live Views, Task Graphs, Self-Learning & Telemetry, Config & Tools); a topic prints one group with examples and an unknown topic exits 2. Reads no database or config. | `agentgraph help [views\|graphs\|learning\|config]` |
+| *(no command file)* | Print the twelve verbs in one 80-column screen, each with what it covers and its words; a verb prints its words with a line each; a topic (Live Views, Task Graphs, Self-Learning & Telemetry, Config & Tools) prints one group with examples, and an unknown topic exits 2. Reads no database or config. | `agentgraph help [VERB\|views\|graphs\|learning\|config]` |
 | `/graph-check [task]` | Validate this project's graphs and report unfinished work. | `agentgraph check [--task NAME]` |
 | `/quiz [target]` | Quiz you, one question at a time, on how this repo's architecture works: no target covers recent changes or the core, `diff` for the current diff, a path for that code, or a topic for that concern. Eight to ten grounded questions in four tiers, then a scorecard and reading list. Read-only. | none (loads the `architecture-quiz` skill; works without it) |
 
@@ -174,4 +252,4 @@ Static and ledger tests do not verify live discovery, built-in or project-name c
 
 ## MCP server
 
-`agentgraph mcp` serves the commands as MCP tools over stdio (full mode, for the trusted Claude Code plugin). For a new or untrusted MCP client, such as Codex or a shared setup, use `agentgraph mcp --read-only --root DIR`: only `graph_check` (without history writes), `task_status`, `run_status` and `route` are offered and enforced, and every `project` must stay inside DIR (also settable as `AGENTGRAPH_MCP_ROOT`). See `docs/CLAUDE_CODE.md`.
+`agentgraph mcp` serves the commands as MCP tools over stdio (full mode, for the trusted Claude Code plugin). For a new or untrusted MCP client, such as Codex or a shared setup, use `agentgraph mcp --read-only --root DIR`: only `graph_check` (without history writes), `task_status`, `run_status` and `route` are offered and enforced, and every `project` must stay inside DIR (also settable as `AGENTGRAPH_MCP_ROOT`). The root is the project folder the server is pinned to: `--root DIR`, else `$AGENTGRAPH_MCP_ROOT`, with `~` expanded and links resolved; it must be an existing folder (otherwise the server exits 2), a call with no `project` works in it, and a `project` or `workdir` must resolve inside it. See `docs/CLAUDE_CODE.md`.

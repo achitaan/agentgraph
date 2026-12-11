@@ -1,5 +1,12 @@
 #!/bin/sh
 # agentgraph launcher. Run it from a project directory.
+# Twelve verbs group the commands below (agentgraph help lists them; agentgraph/cli.py holds the table):
+#   graph (check record status node review-copy handoff, and graph set|event)   run (loop blocks cases mark)
+#   structure (flows teams flow team)   learn (improve improved signals feedback recipe harvest)
+#   cost (cost spend bloat)   view (no word: the viewer; serve snapshot chat sidechat files output)
+#   config (preset setup model council agent skill skills mode route paths policy)
+#   install [--with-plugins] [--dry-run] | --list-backups | --restore NAME   doctor [--json] [--ping]   mcp   claude   bench
+# `agentgraph VERB WORD ...` runs what `agentgraph WORD ...` runs; every one-word form below still works.
 #   agentgraph                      live view of the agent graph and the current task graph
 #   agentgraph check                validate the task-graph files
 #   agentgraph record               save finished graphs to the run ledger
@@ -50,7 +57,7 @@
 #                                   (--home DIR, --db PATH, --json, --quiet, --backfill-days N, --plugin-tick)
 #   agentgraph mcp                  the commands as MCP tools on stdio, for any host that speaks MCP (agentgraph/mcpserver.py)
 #   agentgraph claude export        the roster and rules as Claude Code agents and a skill (--to DIR, --check; agentgraph/claudeexport.py)
-#   agentgraph help [views|graphs|learning|config]   a grouped guide to the commands (agentgraph/helpcli.py)
+#   agentgraph help [VERB|views|graphs|learning|config]   the twelve verbs, or one verb's words (agentgraph/helpcli.py)
 #   agentgraph bench scratch-config --to DIR   a fixed-task bench on a scratch copy of the config (bench run|probe|report|scenarios|plain-config|suite|card)
 # -P: do not put the current directory on the import path, so a project that
 # has its own "agentgraph" package cannot shadow this tool.
@@ -68,6 +75,27 @@ run_python() {
 if [ "$1" = "--home" ] && [ $# -ge 3 ]; then
   run_python -P -m agentgraph.ledger "$@"
 fi
+# A one-word command that now sits under a verb says so in one line, only when stderr is a terminal (cli.py MOVED).
+moved() {
+  if [ -t 2 ]; then echo "agentgraph: '$1' is now 'agentgraph $2 $1'" >&2; fi
+}
+# The verbs' two-word forms and a verb that needs a word go to agentgraph/cli.py, the table bin/agentgraph.cmd uses.
+case "$1" in
+  run|learn|view|config)
+    run_python -P -m agentgraph.cli "$@" ;;
+  graph|structure|cost)
+    case "$2" in
+      check|record|status|node|review-copy|handoff|team|cost|spend|bloat)
+        run_python -P -m agentgraph.cli "$@" ;;
+    esac ;;
+  blocks|cases|mark) moved "$1" run ;;
+  status) moved "$1" graph ;;
+  team) moved "$1" structure ;;
+  recipe) moved "$1" learn ;;
+  spend) moved "$1" cost ;;
+  serve|files|output) moved "$1" view ;;
+  preset|setup|council|agent|skill|mode) moved "$1" config ;;
+esac
 case "$1" in
   check)
     shift
@@ -157,9 +185,19 @@ case "$1" in
   claude)
     shift
     run_python -P -m agentgraph.claudeexport "$@" ;;
+  install)
+    shift
+    run_python -P -m agentgraph.installcli "$@" ;;
+  doctor)
+    shift
+    run_python -P -m agentgraph.doctor "$@" ;;
   help)
     shift
     run_python -P -m agentgraph.helpcli "$@" ;;
-  *)
+  ""|-*|node|review-copy|handoff)
+    # the viewer, and the words its entry point routes itself
     run_python -P -m agentgraph "$@" ;;
+  *)
+    # an unknown command: agentgraph/cli.py says so on stderr and exits 2
+    run_python -P -m agentgraph.cli "$@" ;;
 esac
