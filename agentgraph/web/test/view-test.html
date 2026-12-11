@@ -11266,7 +11266,7 @@
     // per arm, the problems the page can see before Save, undo, the JSON in step both ways, and the narrow widths ====
     const BKF = 'fix-loop';
     // The blocks action as agentgraph.blocksapi answers it, fix-loop's saved body given; every save is kept (a copy) and answered
-    // with the row as saved, or refused with `fake.refuse` as the server's own words.
+    // with the row as saved, or refused with `fake.refuse` as the server's own words; `fake.hold` (a promise) holds a save's reply.
     function bkFake(body) {
       const rows = new Map(selfLoopFixture().structure.flows.map(flow => [flow.id, { flow: flow.id, name: '', path: flow.path, blocks: flow.id === BKF && body ? { version: 1, flow: BKF, repeat: { attempts: 3, until: 'body' }, body } : null, rev: 'rev-1', problem: '', outline: [] }]));
       const fake = { saves: [], refuse: '' };
@@ -11274,6 +11274,7 @@
         if (request.op === 'read') return JSON.parse(JSON.stringify(request.run ? { run: { run: request.run }, definition: { flow: BKF } } : { project: '/work/project', flows: [...rows.values()], runs: [] }));
         const row = rows.get(request.flow);
         if (request.op !== 'save' || !row) throw Object.assign(new Error('not in this fake: ' + request.op), { status: 400 });
+        if (fake.hold) await fake.hold;
         if (fake.refuse) throw Object.assign(new Error(fake.refuse), { status: 400 });
         fake.saves.push(JSON.parse(JSON.stringify(request.blocks)));
         row.blocks = { version: 1, flow: row.flow, ...request.blocks }; row.rev = 'rev-' + (fake.saves.length + 1);
@@ -11523,7 +11524,27 @@
       assert(!fake.saves.length, 'a refused save was kept');
     });
 
-    await test('blocks editor 6: the JSON and the tree stay in step: typing valid JSON redraws the tree, invalid JSON keeps the last good tree and says so', async () => {
+    await test('blocks editor 6: the JSON and the tree stay in step: typing valid JSON redraws the tree, invalid JSON keeps the last good tree and says so; JSON typed while a Save is on its way stays a draft and the next Save keeps both', async () => {
+      const held = await bkUsing(bkNested(), async (root, fake) => {
+        // Typed while the Save is on its way: still there as a draft after its reply and a trip to another flow, and saved next.
+        bkTool(root, 'body.0', 'down').click(); await settle();
+        let release; fake.hold = new Promise(resolve => { release = resolve; });
+        bkSave(root).click(); await settle();
+        const during = bkJson(root); during.body[1].task = 'Typed during the save.'; bkType(root, during); await settle();
+        release(); fake.hold = null;
+        assert(await loopUntil(() => fake.saves.length === 1), 'the first save did not reach the server');
+        await settled(); await sleep(100);
+        openStep(root, 'fresh-loop'); await settled();
+        openStep(root, BKF); await settled();
+        assert(await loopUntil(() => bkSect(root)?.querySelector('.ag-bk-tree')), 'back on fix-loop, no tree');
+        const back = bkJson(root);
+        assert(JSON.stringify(bkIds(back.body)) === '["both","plan","ladder","last"]' && back.body[1].task === 'Typed during the save.', 'the text typed during the save is gone: ' + bkIds(back.body) + ' / ' + back.body[1].task);
+        assert(!bkSect(root).querySelector('[data-blocks-control="discard"]').hidden, 'the kept typing is not shown as an edit');
+        bkSave(root).click();
+        assert(await loopUntil(() => fake.saves.length === 2), 'the second save did not reach the server');
+      });
+      assert(held.saves[0].body[0].id === 'both' && held.saves[0].body[1].task === 'Plan the work.', 'the first save: ' + JSON.stringify(held.saves[0].body.slice(0, 2)));
+      assert(held.saves[1].body[0].id === 'both' && held.saves[1].body[1].task === 'Typed during the save.', 'the second save lost the first change or the typing: ' + JSON.stringify(held.saves[1].body.slice(0, 2)));
       await bkUsing(bkNested(), async root => {
         bkTool(root, 'body.0', 'down').click(); await settle();
         const box = bkSect(root).querySelector('[data-loop-field="blocks"]');

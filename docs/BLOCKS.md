@@ -83,6 +83,7 @@ Run, and the flow's block runs step by step.
   problems goes to the first one. The server still checks everything on Save and its refusal is shown.
 - **The JSON** follows every edit, and the tree follows the JSON as you type. While the JSON is not valid, the tree keeps the last
   valid version (and says so) and cannot be edited. Fields such as a task, a command or a for-each's items are edited there.
+  Save sends what the box shows; anything typed while a Save is on its way stays an edit on top of the saved version.
 
 Saved blocks live in `<structure>/.blocks/<flow>.json`; a run in `<project>/.opencode/blocks/<run id>/` (`definition.json` pins
 the compiled tree with every called flow inlined, `run.json`, `events.jsonl`, `turns/`, `checks/`). Not yet: resuming an

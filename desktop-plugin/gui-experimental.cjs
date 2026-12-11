@@ -6586,11 +6586,14 @@ var AGENTGRAPH_ASSETS = (function () {
       ask(bkAction, { op: 'read', run }).then(reply => { bkRuns.set(run, reply); }, error => { bkRuns.set(run, { error: sentence(text(error?.message)) }); }).then(() => lcRedraw('', false));
     }
     function bkWrite(flow, request, said) {
+      const sent = bkDrafts.has(flow) ? bkDrafts.get(flow) : null; // the draft as it was when the request left
       bkNotes.set(flow, { kind: 'info', text: 'Working…' }); lcRedraw('', true);
       ask(bkAction, request).then(reply => {
-        bkNotes.set(flow, { kind: 'info', text: said(reply) });
-        // Saved (or replaced, or removed): the draft is gone, and so are the steps that led to it, so undo never brings one back.
-        if (request.op !== 'start') { bkDrafts.delete(flow); bkForget(flow); }
+        // Saved (or replaced, or removed): the draft goes, and so do the steps that led to it, so undo never brings one back.
+        // JSON typed while the request was on its way stays a draft on top of the new version, to be saved next.
+        const typed = request.op !== 'start' && (bkDrafts.has(flow) ? bkDrafts.get(flow) : null) !== sent;
+        bkNotes.set(flow, { kind: 'info', text: said(reply) + (typed ? ' What you typed meanwhile is kept as an edit: Save again to keep it.' : '') });
+        if (request.op !== 'start') { if (!typed) bkDrafts.delete(flow); bkForget(flow); }
         if (request.op === 'start' && reply.run) bkOpen = reply.run;
       }, error => {
         bkNotes.set(flow, { kind: 'error', text: sentence(text(error?.message) || 'The change was refused') + (error?.status === 409 ? ' ' + STALE_SAID : '') });
@@ -6872,8 +6875,9 @@ var AGENTGRAPH_ASSETS = (function () {
       const buttons = el('div', 'ag-route-actions');
       const save = setupButton('Save', { blocksControl: 'save' }, () => {
         if (save.dataset.problems) return;
-        let doc; try { doc = JSON.parse(bkDraftOf(entry)); } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'The blocks are not valid JSON.' }); lcRedraw('', true); return; }
-        bkWrite(flow.id, { op: 'save', flow: flow.id, blocks: doc, rev: text(entry.rev) }, () => 'Saved.');
+        // What the box shows now, and the revision last read (a reply may have come in while the box held the page still).
+        let doc; try { doc = JSON.parse(box.value); } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'The blocks are not valid JSON.' }); lcRedraw('', true); return; }
+        bkWrite(flow.id, { op: 'save', flow: flow.id, blocks: doc, rev: text((bkEntry(flow.id) || entry).rev) }, () => 'Saved.');
       }, 'ag-form-submit');
       let firstProblem = '';
       const count = setupButton('', { loopControl: 'bk:problems' }, () => {
