@@ -1,4 +1,5 @@
-"""The installer's front door for native Windows: `install.cmd [--dry-run] | --list-backups | --restore NAME [--dry-run]`.
+"""The installer's front door for native Windows:
+`install.cmd [--with-plugins] [--dry-run] | --list-backups | --restore NAME [--dry-run]`.
 
 The same options and the same work as `install.sh`, which wraps `installer.py` for macOS and Linux. The config folder
 is `$OPENCODE_CONFIG_DIR`, else `.config/opencode` under the user's home folder (on Windows
@@ -15,7 +16,7 @@ try:
 except ImportError:  # run as a script
     import installer
 
-USAGE = "usage: install.cmd [--dry-run] | --list-backups | --restore NAME [--dry-run]"
+USAGE = "usage: install.cmd [--with-plugins] [--dry-run] | --list-backups | --restore NAME [--dry-run]"
 
 
 def target_folder(env=None, home=None) -> Path:
@@ -26,11 +27,13 @@ def target_folder(env=None, home=None) -> Path:
 
 def main(argv=None, env=None, home=None, source=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    mode, dry, backup = "install", False, None
+    mode, dry, backup, plugins = "install", False, None, False
     while args:
         item = args.pop(0)
         if item == "--dry-run":
             dry = True
+        elif item == "--with-plugins":
+            plugins = True
         elif item == "--list-backups":
             mode = "list-backups"
         elif item == "--restore" and args:
@@ -38,6 +41,9 @@ def main(argv=None, env=None, home=None, source=None) -> int:
         else:
             print(USAGE, file=sys.stderr)
             return 2
+    if plugins and mode != "install":
+        print(USAGE, file=sys.stderr)
+        return 2
     source = Path(source) if source is not None else Path(__file__).resolve().parent.parent  # tests pass a scratch kit
     call = [mode, "--target", str(target_folder(env, home)), "--source", str(source),
             "--commands", ",".join(installer.TOOLKIT_COMMANDS)]
@@ -45,6 +51,8 @@ def main(argv=None, env=None, home=None, source=None) -> int:
         call.append("--dry-run")
     if backup:
         call += ["--backup", backup]
+    if plugins:
+        call.append("--with-plugins")
     return installer.main(call)
 
 
