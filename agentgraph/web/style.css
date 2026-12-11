@@ -1246,12 +1246,40 @@
 
 /* Blocks: a loop body built from control blocks. Each kind is a strip of one of the zone colours, so the colours follow the theme. */
 .agentgraph .ag-bk-tree { margin: 4px 0 8px; }
-.agentgraph .ag-bk-block { border-left: 4px solid var(--ag-bk, var(--ag-edge)); background: var(--ag-paper); border-radius: 4px; margin: 4px 0; padding: 4px 6px; min-width: 0; }
-.agentgraph .ag-bk-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; min-width: 0; }
+.agentgraph .ag-bk-tree[data-stale="true"] { opacity: .6; }
+/* A card: the coloured strip, what the block does, and its tools at the right edge (shown on hover and on keyboard focus in the
+   card; always on touch and in a view 440 px wide or less). A container's arms sit under its card, tabbed in, a guide line each. */
+.agentgraph .ag-bk-block, .agentgraph .ag-bk-top { border-left: 4px solid var(--ag-bk, var(--ag-edge)); background: var(--ag-paper); border-radius: 4px; margin: 4px 0; padding: 3px 2px 3px 6px; min-width: 0; }
+.agentgraph .ag-bk-top { padding-right: 6px; }
+.agentgraph .ag-bk-block:focus-visible { outline: 2px solid var(--ag-work); outline-offset: -1px; }
+.agentgraph .ag-bk-row { display: flex; align-items: flex-start; gap: 4px; min-width: 0; }
+.agentgraph .ag-bk-head { display: flex; flex-wrap: wrap; gap: 0 6px; align-items: baseline; min-width: 0; flex: 1 1 auto; padding: 2px 0; }
+.agentgraph .ag-bk-tools { display: flex; flex: none; gap: 0; opacity: 0; transition: opacity .15s ease; }
+.agentgraph .ag-bk-block:hover > .ag-bk-row > .ag-bk-tools, .agentgraph .ag-bk-block:focus-within > .ag-bk-row > .ag-bk-tools { opacity: 1; }
+@media (hover: none) { .agentgraph .ag-bk-tools { opacity: 1; } }
+@container (max-width: 440px) { .agentgraph .ag-bk-tools { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .agentgraph .ag-bk-tools { transition: none; } }
+.agentgraph[data-ag-motion="none"] .ag-bk-tools { transition: none; }
+.agentgraph .ag-bk-tool, .agentgraph .ag-bk-fold { border: 0; background: none; border-radius: 6px; width: 24px; height: 24px; padding: 0; flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--ag-muted); line-height: 1; }
+.agentgraph .ag-bk-fold { width: 18px; margin-left: -4px; font-size: 11px; }
+.agentgraph .ag-bk-tool:hover:not(:disabled), .agentgraph .ag-bk-fold:hover { background: var(--ag-control-hover); color: var(--ag-ink); }
+.agentgraph .ag-bk-tool:disabled { opacity: .35; cursor: default; }
+.agentgraph .ag-bk-problem { margin: 1px 0 2px; color: var(--ag-danger); font-size: 11px; white-space: normal; overflow-wrap: anywhere; }
+.agentgraph .ag-bk-count { margin: 0 0 2px; color: var(--ag-muted); font-size: 0.9em; }
+.agentgraph .ag-bk-arms { margin: 0 0 6px 7px; padding-left: 10px; border-left: 1px solid var(--ag-tree-line, var(--ag-line)); min-width: 0; }
+.agentgraph .ag-bk-arm { min-width: 0; }
+.agentgraph .ag-bk-arm + .ag-bk-arm, .agentgraph .ag-bk-arm + .ag-bk-grow { margin-top: 6px; }
+.agentgraph .ag-bk-arm > .ag-bk-label { margin: 4px 0 0; }
+@container (max-width: 440px) { .agentgraph .ag-bk-arms { margin-left: 4px; padding-left: 7px; } }
+/* "+ Add inside", "+ Add block", "+ Add lane", "+ Add rung": dashed, full width, a button. */
+.agentgraph .ag-bk-slot { display: block; width: 100%; box-sizing: border-box; margin: 4px 0 0; padding: 3px 8px; border: 1px dashed var(--ag-control-border); border-radius: 4px; background: none; color: var(--ag-muted); font: inherit; font-size: 0.92em; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agentgraph .ag-bk-slot:hover:not(:disabled) { border-color: var(--ag-work); color: var(--ag-ink); background: var(--ag-control-hover); }
+.agentgraph .ag-bk-slot:disabled { opacity: .5; cursor: default; }
+.agentgraph .ag-bk-slot[aria-expanded="true"] { border-style: solid; border-color: var(--ag-work); color: var(--ag-ink); }
+.agentgraph .ag-bk-problems { color: var(--ag-danger); }
 .agentgraph .ag-bk-kind { font-weight: 600; color: var(--ag-bk, var(--ag-ink)); }
 .agentgraph .ag-bk-what { color: var(--ag-ink); overflow-wrap: anywhere; min-width: 0; }
 .agentgraph .ag-bk-id, .agentgraph .ag-bk-label, .agentgraph .ag-bk-empty { color: var(--ag-muted); font-size: 0.9em; margin: 2px 0 0; }
-.agentgraph .ag-bk-mouth { margin: 4px 0 2px 6px; padding-left: 6px; border-left: 1px dashed var(--ag-line); }
 .agentgraph .ag-bk-repeat { --ag-bk: var(--ag-loop); }
 .agentgraph .ag-bk-agent { --ag-bk: var(--ag-work); }
 .agentgraph .ag-bk-judge { --ag-bk: var(--ag-zone-messaging); }
