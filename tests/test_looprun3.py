@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import signal
 import sqlite3
 import subprocess
@@ -1782,6 +1783,61 @@ class CancelWhilePausingTests(Base):
         self.assertEqual(len(executor.calls), calls)  # no step was sent
         self.assertIsNone(self.record(run)["attempts"][-1].get("check"))  # nor was the check run
         self.assertIn("cancel", self.record(run)["reason"])
+
+
+class CancelTimeLimitTests(Base):
+    """A cancel is asked for by callers that kill the entry point at a time limit of their own and then show no reply at all (the cancel file already
+    written). Whatever the wait for a `paused` run's lock is, the reply (a normal one) must come inside the smallest limit with room for starting Python."""
+
+    SMALLEST_CALLER_TIMEOUT = 10.0  # the Desktop loops process (`FLOW_TIMEOUT_MS`) and the terminal plugin's loops runner (`LOOPS_TIMEOUT_MS`), seconds
+    START_HEADROOM = 3.0  # seconds kept for starting Python and reading the run before `cancel` begins
+
+    def test_v11_the_constants_keep_the_worst_cancel_inside_the_smallest_caller_timeout_with_room_to_start_python(self):
+        budget = self.SMALLEST_CALLER_TIMEOUT - self.START_HEADROOM
+        self.assertLess(looprun.CANCEL_WAIT_PAUSED, budget)
+        self.assertLessEqual(looprun.CANCEL_DEADLINE, budget)
+        # the worst case: a hung answer-lock holder uses its whole wait, then the lock wait gets what is left of the deadline (never less than CANCEL_WAIT)
+        worst = looprun.ANSWER_END_WAIT + max(looprun.CANCEL_WAIT, min(looprun.CANCEL_WAIT_PAUSED, looprun.CANCEL_DEADLINE - looprun.ANSWER_END_WAIT))
+        self.assertLessEqual(worst, budget)
+
+    def test_v11_the_recorded_caller_timeout_is_not_above_the_real_ones(self):
+        found = []
+        for path, name in ((REPO / "desktop-plugin" / "src" / "plugin.cjs", "FLOW_TIMEOUT_MS"), (REPO / "tui-plugin" / "src" / "runner.js", "LOOPS_TIMEOUT_MS")):
+            if path.is_file():
+                match = re.search(rf"\b{name}\s*=\s*(\d+)", path.read_text(encoding="utf-8"))
+                self.assertTrue(match, f"{name} not found in {path.name}")
+                found.append(int(match.group(1)) / 1000)
+        self.assertGreaterEqual(min(found or [self.SMALLEST_CALLER_TIMEOUT]), self.SMALLEST_CALLER_TIMEOUT)  # a shorter limit makes the recorded one wrong
+
+    def paused_with_controller_lock(self, seconds=60):
+        self.save()
+        run = queue(self)
+        folder = self.folder(run)
+        state = looprun.read_run(folder)
+        state["status"] = "paused"
+        (folder / "run.json").write_text(json.dumps(state), encoding="utf-8")
+        return run, folder, LockHolder(folder / "lock", seconds)
+
+    def test_v11_a_paused_run_whose_controller_never_lets_go_still_gets_a_normal_reply_inside_the_deadline_even_with_a_hung_answer_lock(self):
+        run, folder, holder = self.paused_with_controller_lock()
+        with holder, LockHolder(folder / "answer.lock"), mock.patch.object(looprun, "ANSWER_END_WAIT", 0.5), mock.patch.object(looprun, "CANCEL_WAIT", 0.1), \
+                mock.patch.object(looprun, "CANCEL_WAIT_PAUSED", 3.0), mock.patch.object(looprun, "CANCEL_DEADLINE", 0.9):
+            started = time.monotonic()
+            self.assertEqual(looprun.cancel(folder), "requested")  # a normal reply, not a hang
+            took = time.monotonic() - started
+        self.assertGreaterEqual(took, 0.85)  # the answer lock took 0.5, the lock wait the 0.4 that were left of the deadline
+        self.assertLess(took, 1.6)
+        self.assertEqual(self.record(run)["status"], "paused")
+        self.assertTrue((folder / "cancel").exists())  # recorded: the next resume ends the run cancelled
+
+    def test_v11_a_paused_run_gets_the_whole_paused_wait_when_nothing_else_has_used_the_deadline(self):
+        run, folder, holder = self.paused_with_controller_lock()
+        with holder, mock.patch.object(looprun, "CANCEL_WAIT", 0.1), mock.patch.object(looprun, "CANCEL_WAIT_PAUSED", 0.6), mock.patch.object(looprun, "CANCEL_DEADLINE", 5.0):
+            started = time.monotonic()
+            self.assertEqual(looprun.cancel(folder), "requested")
+            took = time.monotonic() - started
+        self.assertGreaterEqual(took, 0.55)
+        self.assertLess(took, 2.0)
 
 
 class AnswerLockLimitTests(Base):

@@ -457,8 +457,14 @@ class EntryPointTests(Base):
         self.assertEqual(done.returncode, 0 if "error" not in doc else 1, (done.returncode, doc))
         return doc
 
-    def error(self, doc, status, words=""):
+    def error(self, doc, status, words="", live=None):
+        """An error reply: `error` and `status` (and `rev` for a stale write). `live` (bool) is carried only by a refused `resume`: pass the expected value there, and it is
+        required then; on every other reply it must be absent."""
         self.assertEqual(set(doc) - {"rev", "live"}, {"error", "status"})
+        if live is None:
+            self.assertNotIn("live", doc)
+        else:
+            self.assertEqual(doc.get("live"), live)
         self.assertEqual(doc["status"], status)
         self.assertTrue(isinstance(doc["error"], str) and doc["error"] and "\n" not in doc["error"])
         self.assertIn(words, doc["error"])
@@ -525,7 +531,7 @@ class EntryPointTests(Base):
         run = self.finished()
         self.error(self.call({"op": "cancel", "run": run}), 409)
         self.error(self.call({"op": "pause", "run": run}), 409)
-        self.error(self.call({"op": "resume", "run": run}), 409)
+        self.error(self.call({"op": "resume", "run": run}), 409, live=False)
         self.error(self.call({"op": "answer", "run": run, "answer": "approve"}), 409)
         self.error(self.call({"op": "cancel", "run": "20260101-000000-abcd"}), 404)
         self.error(self.call({"op": "cancel", "run": run}, project=False), 400, "project")

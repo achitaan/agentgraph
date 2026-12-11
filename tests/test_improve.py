@@ -907,6 +907,18 @@ class ConfirmationTests(Base):
         self.assertEqual(self.cli("revert", record["id"], "--line")[0], 1)
         self.assertEqual(self.file.read_bytes(), self.newtext.encode())
 
+    def test_v11_who_is_recorded_depends_on_how_the_command_was_run_not_on_confirm(self):
+        def last_revert_by(*flags):
+            record = self.propose()
+            pid = record["id"]
+            self.assertEqual(self.cli("approve", pid, "--by-user", "go", *flags[:1] and ("--confirm", f"approve:{pid}"))[0], 0)
+            self.assertEqual(self.cli("revert", pid, *flags[:1] and ("--confirm", f"revert:{pid}"), *flags[1:])[0], 0)
+            rows = [json.loads(line) for line in (self.home / "improvements.jsonl").read_text(encoding="utf-8").splitlines()]
+            return [r["by"] for r in rows if r.get("kind") == "revert"][-1]
+        self.assertEqual(last_revert_by(), "command")  # a terminal, no --confirm
+        self.assertEqual(last_revert_by("confirm"), "command")  # a terminal with --confirm: still the command
+        self.assertEqual(last_revert_by("confirm", "--line"), "user")  # the page's path: the user
+
     def test_the_command_line_without_line_or_confirm_is_as_it_was(self):
         record = self.propose()
         self.assertEqual(self.cli("approve", record["id"], "--by-user", "go")[0], 0)

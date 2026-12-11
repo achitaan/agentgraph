@@ -352,7 +352,7 @@ def start(structure_dir, project, flow, goal=None, workdir=None, *, scratch=None
 def cancel(project, run_id) -> dict:
     """Stop a run: a live controller is asked (before the next attempt, or now if an agent turn is running; the reply is `{"run"}`, as in release 1); with no
     controller (interrupted, paused, waiting, or queued whose controller never started) the run is marked cancelled here (`{"run", "result": "cancelled"}`); so is a run that
-    a controller leaves `paused` while the request is being written (`looprun.cancel` waits up to `CANCEL_WAIT` seconds for it, except for a plainly running run). 409 for a run that is over."""
+    a controller leaves `paused` while the request is being written (`looprun.cancel` waits up to `CANCEL_WAIT` seconds for it, or up to `CANCEL_WAIT_PAUSED` when the record already reads `paused`, except for a plainly running run). 409 for a run that is over."""
     folder = _run_folder(project, run_id)
     _state(folder)
     try:

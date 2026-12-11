@@ -1303,9 +1303,11 @@ def main(argv: list[str] | None = None) -> int:
                 if not items:
                     print("no proposals")
         elif args.command == "approve":
-            if line or args.confirm is not None:  # a page path (or a command that offers a confirmation): held to the same rule as the HTTP endpoint
+            if line:  # a page path (the Desktop panel): held to the same rule as the HTTP endpoint, and the user's own click
                 record = page_change(home, root, "approve", args.id, confirm=args.confirm, note=args.by_user, force=args.force)
-            else:
+            else:  # a terminal: who is recorded does not depend on `--confirm`, which only holds the command to the same rule when it is offered
+                if args.confirm is not None:
+                    require_confirmation(args.confirm, "approve", args.id)
                 record = approve(home, root, args.id, who="user", note=args.by_user, force=args.force)
             if line:
                 print(_one_line(show(home, root, args.id)))
@@ -1320,9 +1322,11 @@ def main(argv: list[str] | None = None) -> int:
             record = reopen(home, args.id, who="user" if line else "command", note=args.note)
             print(_one_line(show(home, root, args.id)) if line else f"reopened {args.id}; it is {record['state']} again")
         else:
-            if line or args.confirm is not None:
+            if line:
                 page_change(home, root, "revert", args.id, confirm=args.confirm, note=args.note, force=args.force)
             else:
+                if args.confirm is not None:
+                    require_confirmation(args.confirm, "revert", args.id)
                 revert(home, root, args.id, who="command", note=args.note, force=args.force)
             print(_one_line(show(home, root, args.id)) if line else f"reverted {args.id}; the files are as they were before it was applied")
         return 0
