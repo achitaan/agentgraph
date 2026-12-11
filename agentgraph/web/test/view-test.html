@@ -6357,6 +6357,7 @@
             for (const loop of N103_LOOPS) {
               data.structure.flows.push({ ...loop, text: loop.id, source: 'drawn' }); await app.refresh(); await settle();
               ringNames(loop.path).forEach(name => onLoops.add(name));
+              /*DBG*/ { const A = at(root, 'orchestrator'), B = at(root, 'oracle'), a = centre(root, 'orchestrator'), b = centre(root, 'oracle'); problems.push('DBG ' + label + ' after ' + loop.id + ' scale ' + (Math.hypot(a.x - b.x, a.y - b.y) / Math.hypot(A[0] - B[0], A[1] - B[1])).toFixed(4) + ' orch at ' + a.x.toFixed(0) + ',' + a.y.toFixed(0) + ' names ' + [...root.querySelectorAll('.ag-drawing .ag-agent-name')].filter(n => n.dataset.shown === '1').length); }
               Object.keys(stage0).filter(name => !onLoops.has(name)).forEach(name => {
                 if (!near(at(root, name), stage0[name])) problems.push(label + ' after ' + loop.id + ': ' + name + ' (on no loop) moved on the stage');
                 const now = centre(root, name);
