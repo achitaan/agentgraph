@@ -463,7 +463,7 @@ class SnapshotCache(Base):
                  lambda: (self.agents / "extra.md").rename(self.agents / "other.md"),
                  lambda: (self.agents / "other.md").unlink(),
                  lambda: shutil.copyfile(group / "impl-openai.md", group / "no-such-agent.md"),
-                 lambda: (group / "no-such-agent.md").rename(group / "checker.md"),
+                 lambda: (group / "no-such-agent.md").replace(group / "checker.md"),  # over a file: rename fails on Windows
                  lambda: (group / "checker.md").unlink())
         for number, step in enumerate(steps):
             with self.subTest(step=number):
@@ -528,8 +528,8 @@ class SnapshotCache(Base):
         big.write_bytes(b"x" * (agentfiles.FILE_LIMIT + 36 * 1024))  # 100 KB: over this tool's limit, under the roster's
         old = os.stat(big).st_mtime_ns - 100_000_000_000
         os.utime(big, ns=(old, old))
-        fd = os.open(self.agents, os.O_RDONLY)
-        self.addCleanup(os.close, fd)
+        fd = roster.osfs.open(self.agents, os.O_RDONLY | roster.osfs.O_DIRECTORY)  # a folder handle, as the readers take it
+        self.addCleanup(roster.osfs.close, fd)
         folder = str(self.agents)  # the key the two callers give: the same folder, the same name
         with read_cache.use_cache(self.cache):
             for _ in range(3):

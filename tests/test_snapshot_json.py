@@ -1149,7 +1149,8 @@ class ReadsThroughTheCache(unittest.TestCase):
         (self.structure / "flows").mkdir(exist_ok=True)
         for name in ("alpha", "beta", "gamma"):
             self.skill(name, f"Does {name} work.")
-        (self.structure / "flows" / "build-it.md").write_text(self.FLOW, encoding="utf-8")
+        # newline="\n": a flow file is read with its blank line as "\n\n" (a file saved with CRLF shows no text; see flow_fields)
+        (self.structure / "flows" / "build-it.md").write_text(self.FLOW, encoding="utf-8", newline="\n")
         for path in [*self.skills.rglob("*.md"), *self.structure.rglob("*.md")]:
             aged(path)
         self.cache = StampCache()
@@ -1211,7 +1212,7 @@ class ReadsThroughTheCache(unittest.TestCase):
         agent.write_text(agent.read_text(encoding="utf-8") + "\nAnd it now also dances.\n", encoding="utf-8")
         aged(agent, 50)
         flow = self.structure / "flows" / "build-it.md"
-        flow.write_text(self.FLOW.replace("Build it", "Make it"), encoding="utf-8")
+        flow.write_text(self.FLOW.replace("Build it", "Make it"), encoding="utf-8", newline="\n")
         aged(flow, 50)
         self.opened.clear()
         _, shape = self.read_all(self.cache)
