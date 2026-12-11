@@ -1,0 +1,7 @@
+{
+  "agent": "orchestrator",
+  "prompt": "`events/emitter.py` is a small event emitter with ordering bugs: a `once` listener makes `emit` skip the listener after it, `off` cannot remove a `once` listener by its original function, and one listener that raises stops all the others. Make it follow these rules:\n\n- `emit(name, *args)` calls the listeners that were registered when the emit began, in registration order. Listeners added during an emit are not called by that emit. A listener removed during an emit before its turn is not called.\n- `emit` returns `True` when there were listeners at the start, else `False`.\n- `once(name, fn)` calls `fn` at most once, even when `fn` itself emits the same event again; it is removed before it is called.\n- `off(name, fn)` removes the earliest registration of `fn` on that event, whether it was added by `on` or `once`; it does nothing when there is none. The same function registered twice is called twice.\n- `on` and `once` return an unsubscribe function that removes exactly that registration; calling it again does nothing.\n- If listeners raise, the others still run; after all have run, the first exception is re-raised.\n- `listener_count(name)` counts the current registrations.\n\nRun `python3 -m unittest discover -s tests -t . -q` when you are done.",
+  "check": "python3 -m unittest discover -s tests -t . -q",
+  "timeout": 900,
+  "check_timeout": 60
+}

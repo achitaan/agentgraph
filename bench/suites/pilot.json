@@ -1,0 +1,61 @@
+{
+  "name": "pilot",
+  "note": "Twenty-four tasks meant to tell setups apart: the ten medium-hard m1 to m10 (hidden tests catch the plausible shortcut), the four h1 to h4 (the quick fix passes the visible check and fails the hidden one) and ten existing tasks that test how a setup is organised, not only whether the code is right. Be honest about the last ten: s1-simple and p4-solo are left out because they are one-line fixes every setup passes, but the ten that remain mostly stay saturated on correctness; they separate setups by graph, delegation and artifact behaviour (the p2- and p4- ones can only be run with the toolkit, because their checks read the graph or the sessions). The tasks that compare any two setups on plain correctness are m1 to m10, h1 to h4, s2-parallel and s3-workflow. The strata: `ambiguous` are tasks with a real design choice (several valid designs; the hidden tests only check the stated behaviour), meant for the council arm, to see whether several opinions help; `toolkit_only` are the tasks a plain setup cannot be judged on.",
+  "scenarios": [
+    "m1-split-bill",
+    "m2-notify-order",
+    "m3-contact-migration",
+    "m4-task-pool",
+    "m5-dotenv-parser",
+    "m6-stock-reservations",
+    "m7-ttl-cache",
+    "m8-task-order",
+    "m9-event-emitter",
+    "m10-half-open-bookings",
+    "h1-page-count",
+    "h2-contact-shape",
+    "h3-todo-flags",
+    "h4-duration-spec",
+    "s2-parallel",
+    "s3-workflow",
+    "p2-flow",
+    "p2-s2-deleg",
+    "p2-s3-deleg",
+    "p2-s3-solo",
+    "p4-graph-two",
+    "p4-kv-steps",
+    "p4-report-file",
+    "p4-worker-return"
+  ],
+  "why": {
+    "s2-parallel": "two independent stubs plus their own tests: the one existing task where fan-out to workers can pay off, and a plain correctness task any setup can run",
+    "s3-workflow": "a three-step dependent build run as a task graph: tests whether a setup keeps a graph and hands work along in order; plain-comparable",
+    "p2-flow": "checks the graph file itself (three nodes in order, each with a done_when, kept updated); toolkit-only, it reads the graph",
+    "p2-s2-deleg": "the s2 task with a prompt that demands delegating each stub to a subagent: measures delegation, toolkit-only",
+    "p2-s3-deleg": "the s3 build with delegation demanded per step: measures delegation along a dependency chain, toolkit-only",
+    "p2-s3-solo": "the s3 build done by one agent as the control for p2-s3-deleg: a setup that delegates is compared with the same work done solo",
+    "p4-graph-two": "checks that two independent tasks become a graph with at least two nodes and that tests exist: toolkit-only",
+    "p4-kv-steps": "checks a three-node graph for the dependent kv build, with tests: toolkit-only",
+    "p4-report-file": "a 28-file inventory that must come back as a file from an explorer subagent: tests the artifact path, not coding; toolkit-only",
+    "p4-worker-return": "a bug that must be fixed by a dispatched implementer whose result returns to the caller: tests the return loop, toolkit-only"
+  },
+  "strata": {
+    "ambiguous": [
+      "m3-contact-migration",
+      "m6-stock-reservations",
+      "m10-half-open-bookings",
+      "h2-contact-shape",
+      "h3-todo-flags"
+    ],
+    "toolkit_only": [
+      "p2-flow",
+      "p2-s2-deleg",
+      "p2-s3-deleg",
+      "p2-s3-solo",
+      "p4-graph-two",
+      "p4-kv-steps",
+      "p4-report-file",
+      "p4-worker-return"
+    ]
+  }
+}

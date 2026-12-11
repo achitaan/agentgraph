@@ -1,0 +1,7 @@
+{
+  "agent": "orchestrator",
+  "prompt": "`taskpool.pool.run_all(funcs, workers=4)` is meant to run a list of zero-argument callables on a small pool of threads, but it misbehaves: results come back in the order the calls finish, one failing call kills its thread and its result is lost, and it starts one thread per call whatever `workers` says.\n\nMake it behave like this, using only the standard library:\n- It returns one `Result(ok, value, error)` per callable, in the order of `funcs`, after every started call has finished and every thread it used has ended. A call that returns gives `Result(True, value, None)`; a call that raises `Exception` gives `Result(False, None, <the exception instance>)`, and the other calls still run.\n- At most `workers` calls run at the same time, and when there are enough calls, `workers` of them really do run at the same time (it must not run them one after the other).\n- `workers` below 1 raises ValueError; an empty list returns `[]`.\n- New keyword `fail_fast=False`. When true, once any call has failed, calls that have not started yet are not run; their result is `Result(False, None, <a Cancelled instance>)` (add a `Cancelled` exception class to the module). Calls already running finish normally.\n\nRun `python3 -m unittest discover -s tests -t . -q` when you are done.",
+  "check": "python3 -m unittest discover -s tests -t . -q",
+  "timeout": 900,
+  "check_timeout": 60
+}

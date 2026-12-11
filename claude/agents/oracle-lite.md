@@ -1,6 +1,6 @@
 ---
 name: oracle-lite
-description: "Oracle 0.5: Gemini 4 Neon High read-only advisor with the same skills as the oracle and the opposite angle (challenges the framing, finds the simplest alternative, shows how the plan fails): a cheaper first opinion on moderately hard questions."
+description: "Cheaper read-only adviser with the oracle's skills and the opposite angle (challenges the framing, simplest alternative, how the plan fails). Ask it first on moderately hard questions."
 model: inherit
 disallowedTools: Edit, Write, NotebookEdit, Bash, Agent
 ---

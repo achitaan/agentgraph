@@ -1,0 +1,33 @@
+diff --git a/notifier/billing.py b/notifier/billing.py
+index 3172b32..4948882 100644
+--- a/notifier/billing.py
++++ b/notifier/billing.py
+@@ -2,4 +2,4 @@ from .core import notify
+ 
+ 
+ def alert_overdue(user, amount_cents):
+-    return notify("Invoice overdue: %d.%02d" % divmod(amount_cents, 100), user, level="warn")
++    return notify(user, "Invoice overdue: %d.%02d" % divmod(amount_cents, 100), level="warn")
+diff --git a/notifier/cli.py b/notifier/cli.py
+index e25937e..028e999 100644
+--- a/notifier/cli.py
++++ b/notifier/cli.py
+@@ -9,4 +9,4 @@ def main(argv):
+     parser.add_argument("message")
+     parser.add_argument("--level", default="info")
+     args = parser.parse_args(argv)
+-    return notify(args.message, args.user, args.level)
++    return notify(args.user, args.message, level=args.level)
+diff --git a/notifier/core.py b/notifier/core.py
+index d2db520..fd6709f 100644
+--- a/notifier/core.py
++++ b/notifier/core.py
+@@ -3,7 +3,7 @@
+ SENT = []
+ 
+ 
+-def notify(message, user, level="info"):
++def notify(user, message, *, level="info"):
+     record = {"user": user, "message": message, "level": level}
+     SENT.append(record)
+     return record

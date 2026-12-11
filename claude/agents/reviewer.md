@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: "Independent Claude Opus 5.5 High code reviewer. Use after substantial or risky changes (multi-file, core logic, concurrency, security, numerics, data migrations) or when the user asks for a review. Read-only. Pass the scope of the change and its intent."
+description: "Independent read-only code reviewer, after substantial or risky changes (multi-file, core logic, concurrency, security, numerics, data migrations) or on request. Pass the change's scope and intent."
 model: opus
 disallowedTools: Edit, Write, NotebookEdit, Agent, WebSearch
 ---

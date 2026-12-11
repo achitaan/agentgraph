@@ -1,0 +1,45 @@
+diff --git a/billing/money.py b/billing/money.py
+index 21138c4..a552058 100644
+--- a/billing/money.py
++++ b/billing/money.py
+@@ -2,9 +2,24 @@
+ 
+ 
+ def allocate(total, weights):
+-    """Split `total` cents between parties in proportion to `weights`; returns one integer share per weight."""
++    """Split `total` cents between parties in proportion to `weights`; returns one integer share per weight.
++
++    Exact integer arithmetic: each party gets the floor of its proportional share, then the leftover cents go one each
++    to the largest fractional remainders (ties: the earlier party). A negative total mirrors the positive split.
++    """
++    weights = list(weights)
++    if not weights or any(w < 0 for w in weights) or sum(weights) == 0:
++        raise ValueError("weights must be non-empty, non-negative and not all zero")
++    sign = -1 if total < 0 else 1
++    magnitude = abs(total)
+     whole = sum(weights)
+-    return [round(total * w / whole) for w in weights]
++    shares = [magnitude * w // whole for w in weights]
++    remainders = [magnitude * w % whole for w in weights]
++    leftover = magnitude - sum(shares)
++    order = sorted(range(len(weights)), key=lambda i: (-remainders[i], i))
++    for i in order[:leftover]:
++        shares[i] += 1
++    return [sign * s for s in shares]
+ 
+ 
+ def fmt(cents):
+diff --git a/billing/refund.py b/billing/refund.py
+index 944eafc..bb362d7 100644
+--- a/billing/refund.py
++++ b/billing/refund.py
+@@ -1,4 +1,7 @@
++from .money import allocate
++
++
+ def refund_shares(refund_cents, paid):
+     """Give `refund_cents` back to the parties in proportion to what each of them paid (`paid`: name -> cents)."""
+-    total_paid = sum(paid.values())
+-    return {name: round(refund_cents * cents / total_paid) for name, cents in paid.items()}
++    names = list(paid)
++    return dict(zip(names, allocate(refund_cents, [paid[n] for n in names])))

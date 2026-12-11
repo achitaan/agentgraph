@@ -1,0 +1,7 @@
+{
+  "agent": "orchestrator",
+  "prompt": "Bug report from finance: when a bill is split, the shares do not always add up to the total (splitting 100 cents three equal ways gives 33 + 33 + 33 = 99). Fix it in the `billing` package.\n\nRules: amounts are integer cents and are computed exactly (no floats). Shares always sum to the total exactly. Each party first gets the floor of its exact proportional share, then the leftover cents go one each to the parties with the largest fractional remainders, ties going to the earlier party in the list. A party with weight 0 never gets anything. A negative total is split as the mirror image of the positive one (-100 over three equal weights gives -34, -33, -33). Empty weights, all-zero weights or a negative weight raise ValueError. This applies everywhere `billing` splits money, refunds included. Existing behaviour that is not about these rules must not change.\n\nRun `python3 -m unittest discover -s tests -t . -q` when you are done.",
+  "check": "python3 -m unittest discover -s tests -t . -q",
+  "timeout": 900,
+  "check_timeout": 60
+}

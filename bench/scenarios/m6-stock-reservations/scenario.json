@@ -1,0 +1,7 @@
+{
+  "agent": "orchestrator",
+  "prompt": "Add reservations to the `stockroom` package. An item gets an integer `reserved` quantity (default 0) and `available` becomes `on_hand - reserved`.\n\n- `Inventory.reserve(sku, n)`: n must be a positive integer (ValueError otherwise); more than `available` raises `OutOfStock`; an unknown sku raises KeyError as elsewhere.\n- `Inventory.release(sku, n)`: gives back reserved units; n must be positive and at most `reserved` (ValueError otherwise).\n- `Inventory.fulfil(sku, n)`: ships reserved units: n must be positive and at most `reserved` (ValueError otherwise); it lowers both `on_hand` and `reserved` by n.\n- `Inventory.remove(sku, n)` (a write-off) may only take what is `available`: more raises `OutOfStock`.\n- Saving keeps `reserved`; loading a file written before this change (no `reserved` key) gives items with `reserved` 0.\n- `report.low_stock(inv, threshold)` is about `available` (still the skus with at most `threshold` available, sorted by sku), and `report.to_csv(inv)` has the header `sku,name,on_hand,reserved,available` with one line per item sorted by sku.\n\nEverything else must work as before. Run `python3 -m unittest discover -s tests -t . -q` when you are done.",
+  "check": "python3 -m unittest discover -s tests -t . -q",
+  "timeout": 900,
+  "check_timeout": 60
+}
