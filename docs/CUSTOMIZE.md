@@ -18,10 +18,14 @@ rollover plugins); restart OpenCode afterwards. On Windows run `install.cmd --wi
 writes nothing. Without `--with-plugins` the install leaves the plugins and OpenCode's own config files alone;
 [config/PLUGINS.md](../config/PLUGINS.md) says what each plugin does, exactly what `--with-plugins` adds, and how to do
 it by hand. A config file with comments is never rewritten: the run prints what to add by hand and exits with code 3.
-A file you made read-only is never changed, whichever it is (a config file, `oh-my-opencode-slim.json`, a command,
-skill or prompt file, a plugin's copy): the run reports it, puts the toolkit's version of a toolkit file beside it as
-`<name>.toolkit-new`, and exits with code 3. A file it does replace keeps its mode. A read-only config folder stops
-only a run that would write into it (a `--dry-run` says so and exits 1). If a run stops part way, it prints the undo
+A file you made read-only is never replaced or edited where the install would otherwise replace or edit it (a config
+file, `oh-my-opencode-slim.json`, a command, skill or prompt file you never changed, a plugin's copy): the run reports
+it, puts the toolkit's version of a toolkit file beside it as `<name>.toolkit-new`, and exits with code 3. A toolkit
+file you changed follows the usual rule below whether it is read-only or not. A file it does replace keeps its mode.
+Before a real run writes anything it checks, by the same run without writing, every folder it would write into or
+remove from; if one of them is read-only it changes nothing, names the folder and exits with code 1, and a
+`--dry-run` says the same and exits 1 too (a folder that becomes read-only between that check and the write is not
+foreseen). If a run stops part way, it prints the undo
 command when it had replaced files; on a first install nothing was replaced, so it says so and that running the install
 again continues from there.
 
@@ -77,7 +81,7 @@ sh install.sh --restore <name>                  # put them back
 ```
 
 A restore first copies what it replaces to a `<time>-pre-restore.*` backup, so a restore can be undone the same
-way. Each backup also keeps the manifest as it was when the backup was made, and a restore puts the restored files'
+way; it puts back each file's content and mode, even over a file made read-only since. Each backup also keeps the manifest as it was when the backup was made, and a restore puts the restored files'
 entries (and, for `oh-my-opencode-slim.json`, the merge base) back from it: a file you never changed is again the
 toolkit's, so the next install updates it as it did then, and a file you had changed is again yours. A backup made by
 an older install has no such copy; its restored files count as yours, so the next install keeps them and writes the

@@ -41,17 +41,25 @@ All paths here are in OpenCode's config folder: `~/.config/opencode` (on Windows
   comes last, as in the MCP launcher, and only matters when neither of the others is a 3.11.
 - The entry is **inserted as text**: everything else in the file (your keys, their order, your other plugins, the
   spacing, the line endings) stays byte for byte. The file is copied to `backups/<time>-pre-toolkit.*` first, so
-  `sh install.sh --restore <name>` puts it back.
+  `sh install.sh --restore <name>` puts it back (its content and mode, even over a file made read-only since; the
+  copy it replaces is kept in a `-pre-restore` backup).
 - **A plugin you already have** is left alone and reported, never added twice or replaced. An entry under `plugins` is
   taken for the plugin by identity, never by a name in its address:
   - a path (absolute, `~`, `./` or `../` from the config folder, a drive letter, or a `file:` URL, also
     percent-encoded or with a `?query`) that leads to this checkout's plugin folder or a file inside it. Both are
     resolved and compared as the file system does, so another letter case on a case-insensitive disk, a trailing
-    separator, `..` and a link to the folder are the same place; nothing under a `node_modules` folder counts;
+    separator, `..` and a link to the folder are the same place; a path under this plugin folder's own
+    `node_modules` is not this checkout's plugin;
   - a path elsewhere whose nearest folder that names itself names itself as the plugin, such as a second checkout of
-    this toolkit: for `desktop-plugin` and `tui-plugin` the `name` in `package.json` (`agentgraph-desktop`,
-    `agentgraph-tui`), for the four server plugins the `id:` in `index.js` (`agentgraph-harvest`, `agentgraph-mode`,
-    `agentgraph-output-caps`, `agentgraph-rollover`);
+    this toolkit, a fork, or an npm-installed copy (recognised by its own `package.json`): for `desktop-plugin` and
+    `tui-plugin` the `name` in `package.json` (`agentgraph-desktop`, `agentgraph-tui`), for the four server plugins
+    that `name` or a line of `index.js` that is only the property itself, `id: "agentgraph-<name>"` with an optional
+    trailing comma (`agentgraph-harvest`, `agentgraph-mode`, `agentgraph-output-caps`, `agentgraph-rollover`); the
+    same text in a comment, in a string or on a line with more on it does not count. The search goes up from the
+    path and stops at the first folder with such a file or at a `node_modules` folder, and only the first 1 MiB of a
+    `package.json` or `index.js` is read. So a fork that names itself as the plugin, or a `package.json` higher up
+    the tree that does, counts as the plugin and this checkout's copy of it is not installed; to have this
+    checkout's instead, remove that entry and run the install again;
   - a package name (not a path) equal to the plugin's own, with or without a version or tag (`agentgraph-tui@1.2.3`).
 
   Anything else is someone else's plugin, even when its address holds `tui-plugin` (another tool's `tui-plugin`
@@ -67,16 +75,22 @@ All paths here are in OpenCode's config folder: `~/.config/opencode` (on Windows
   read, a **read-only** file, a link, or an `opencode.jsonc` or `cli.jsonc` without the `.json` file beside it. The run
   says why, prints what to add by hand and exits with code **3** (the rest of the install is done). For a read-only
   file it says: make it writable and run the install again, or add what is printed by hand.
-- **A file you made read-only is never changed**, whichever it is: a config file (above), a server plugin's copy, a
-  command, skill or prompt file (kept, with the toolkit's version beside it as `<name>.toolkit-new`) or
-  `oh-my-opencode-slim.json` (left unmerged; the merge arrives on the first run after you make it writable). Each is
-  reported and the run exits with code **3**. Read-only means no write bit for the owner (the read-only attribute on
-  Windows) or no write access for you, even when another rule would allow the write. A file the install does replace
-  keeps the mode it had; only a new file takes the toolkit's.
-- **A read-only config folder** stops only a run that would write into it: such a run changes nothing and exits with
-  code 1. A run with nothing to change finishes as usual (exit code 0), and a `--dry-run` lists what would be written,
-  says that the real run would stop, and exits with 1 like it. On Windows a folder's read-only attribute does not stop
-  writes into it, so it is not treated as read-only there.
+- **A file you made read-only is never replaced or edited** where the install would otherwise replace or edit it: a
+  config file (above), a server plugin's copy, a command, skill or prompt file you never changed (kept, with the
+  toolkit's version beside it as `<name>.toolkit-new`) or `oh-my-opencode-slim.json` (left unmerged; the merge
+  arrives on the first run after you make it writable). Each is reported and the run exits with code **3**. A toolkit
+  file you changed, or one the manifest does not know, follows the usual rule whether it is read-only or not: it is
+  kept, the toolkit's version goes beside it when it moved on, and the exit code is the usual one (0). Read-only means
+  no write bit for the owner (the read-only attribute on Windows) or no write access for you, even when another rule
+  would allow the write. A file the install does replace keeps the mode it had; only a new file takes the toolkit's.
+- **A read-only folder** stops a run before its first write. Before a real run writes anything, it makes the same
+  run without writing and lists every file it would create, replace, write beside another, remove (a `.toolkit-new`
+  that is no longer needed) or back up, and the manifest; if the folder of any of them (the nearest one that exists)
+  does not let you write into it, the run names that folder, changes nothing and exits with code 1. A run with
+  nothing to write finishes as usual, and a `--dry-run` lists what would change, says that the real run would stop
+  and exits with 1 like it. A folder that becomes read-only between that check and the write is not foreseen: that
+  is a failure part way (below). On Windows a folder's read-only attribute does not stop writes into it, so it is not
+  treated as read-only there.
 - **A failure part way** (a disk error, a permission the run did not foresee) ends with a plain message and exit code
   1. When it had replaced files, it names their backup and the `--restore` line that puts them back. When nothing had
   been replaced (a first install), there is nothing to undo: it says how many files it wrote before it stopped, and

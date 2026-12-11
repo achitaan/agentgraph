@@ -558,6 +558,19 @@ def tree_hash(folder):
     return digest.hexdigest()
 
 
+def tree_state(folder):
+    """Every file below `folder` with its bytes, or its size, time and mode where it cannot be read."""
+    found = []
+    for path in sorted(Path(folder).rglob("*")) if Path(folder).exists() else []:
+        if path.is_file():
+            try:
+                found.append((path.relative_to(folder).as_posix(), path.read_bytes()))
+            except PermissionError:
+                info = path.stat()
+                found.append((path.relative_to(folder).as_posix(), (info.st_size, info.st_mtime_ns, info.st_mode)))
+    return found
+
+
 def only_inserted(old, new):
     """Whether `new` is `old` with text inserted and nothing of `old` changed, moved or removed."""
     import difflib
@@ -965,15 +978,19 @@ class RefusalRules(PluginCase):
         self.assertNotIn("--restore", text + out.getvalue())
         self.assertNotIn("Undo with", text + out.getvalue())
 
-    @posix_only
     def test_compaction_is_set_only_once_the_rollover_plugin_is_in_place(self):
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("root writes into a read-only folder")
         self.fixtures()
-        (self.t / "plugins").mkdir()
-        os.chmod(self.t / "plugins", stat.S_IREAD | stat.S_IEXEC)
-        proc = self.plugin_run(check=False)
-        self.assertEqual(proc.returncode, MANUAL, proc.stdout + proc.stderr)
+        real = installer.Installer.plugin_file
+
+        def plugin_file(inst, rel, src, settings):
+            if rel.startswith("plugins/agentgraph-rollover/") and not inst.dry:  # an error no dry run foresees
+                raise PermissionError(13, "Permission denied")
+            return real(inst, rel, src, settings)
+        with mock.patch.object(installer.Installer, "plugin_file", plugin_file), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = installer.main(["install", "--target", str(self.t), "--source", str(self.kit), "--commands",
+                                   "flow", "--with-plugins"])
+        self.assertEqual(code, MANUAL)
         self.assertNotIn("compaction", read_json(self.oc))
         self.assertEqual(len([e for e in entries(self.oc) if package_of(e).endswith("desktop-plugin")]), 1)
 
@@ -1000,6 +1017,156 @@ class RefusalRules(PluginCase):
         self.assertNotIn("Traceback", real.stderr)
         self.assertEqual(tree_hash(self.t), before)
 
+    def test_a_changed_read_only_toolkit_file_follows_the_rule_for_a_changed_file(self):
+        self.sh()
+        for name in ("flow", "note"):
+            append(self.t / "commands" / f"{name}.md", f"\nmy {name} text\n")
+            self.edit_kit(f"commands/{name}.md", f"\nnew {name} text\n")
+        note = self.t / "commands" / "note.md"
+        read_only(note)
+        before = note.read_bytes()
+        proc = self.sh(check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)  # as for a changed writable file
+        self.assertEqual(note.read_bytes(), before)
+        self.assertIn("new note text", (self.t / "commands" / "note.md.toolkit-new").read_text(encoding="utf-8"))
+        flow = [line.replace("flow", "note") for line in proc.stdout.splitlines() if "flow.md" in line]
+        self.assertTrue(flow, proc.stdout)
+        self.assertEqual([line for line in proc.stdout.splitlines() if "note.md" in line], flow)
+        self.assertNotIn("read-only", proc.stdout)
+
+    @posix_only
+    def test_a_stale_toolkit_copy_in_a_read_only_folder_is_foreseen(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root writes into a read-only folder")
+        self.sh()
+        shutil.copy2(self.kit / "commands" / "note.md", self.t / "commands" / "note.md.toolkit-new")
+        os.chmod(self.t / "commands", stat.S_IREAD | stat.S_IEXEC)
+        before = tree_hash(self.t)
+        dry = self.sh("--dry-run", check=False)
+        self.assertEqual(dry.returncode, 1, dry.stdout + dry.stderr)
+        self.assertTrue(self.lines(dry.stdout, "would stop", "commands", "read-only"), dry.stdout)
+        real = self.sh(check=False)
+        self.assertEqual(real.returncode, 1, real.stdout + real.stderr)
+        self.assertNotIn("Traceback", real.stderr)
+        self.assertTrue(self.lines(real.stderr, "commands", "read-only", "nothing was changed"), real.stderr)
+        self.assertEqual(tree_hash(self.t), before)
+
+    @posix_only
+    def test_a_change_in_a_read_only_folder_stops_the_run_before_its_first_write(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root writes into a read-only folder")
+        self.sh()
+        self.edit_kit("commands/flow.md", "\nnew flow text\n")  # written first, were the run not stopped
+        self.edit_kit("skills/grilling/SKILL.md", "\nnew skill text\n")
+        os.chmod(self.t / "skills" / "grilling", stat.S_IREAD | stat.S_IEXEC)
+        before = tree_hash(self.t)
+        dry = self.sh("--dry-run", check=False)
+        self.assertEqual(dry.returncode, 1, dry.stdout + dry.stderr)
+        self.assertTrue(self.lines(dry.stdout, "would stop", "grilling", "read-only"), dry.stdout)
+        real = self.sh(check=False)
+        self.assertEqual(real.returncode, 1, real.stdout + real.stderr)
+        self.assertNotIn("Undo with", real.stderr)
+        self.assertNotIn("new flow text", (self.t / "commands" / "flow.md").read_text(encoding="utf-8"))
+        self.assertEqual(tree_hash(self.t), before)
+
+    def refusal_fixtures(self):
+        """The cases of this class, each as a function that prepares a config folder (after a first install)."""
+        locked = os.name != "nt" and not (hasattr(os, "geteuid") and os.geteuid() == 0)  # folders can be read-only
+
+        def chmod_ro(path):
+            os.chmod(path, stat.S_IREAD | (stat.S_IEXEC if path.is_dir() else 0))
+
+        def preset():
+            self.kit_json(lambda data: data.__setitem__("p_marker", len(str(self.t))))
+            chmod_ro(self.t / PRESET)
+
+        def unchanged_file():
+            self.edit_kit("commands/flow.md", f"\nflow {self.t.name}\n")
+            chmod_ro(self.t / "commands" / "flow.md")
+
+        def changed_file():
+            append(self.t / "commands" / "note.md", "\nmine\n")
+            self.edit_kit("commands/note.md", f"\nnote {self.t.name}\n")
+            chmod_ro(self.t / "commands" / "note.md")
+
+        def config_file():
+            chmod_ro(self.oc)
+
+        def comments():
+            self.oc.write_text('{\n  // mine\n  "model": "x/y",\n}\n', encoding="utf-8")
+
+        def plugin_file():
+            folder = self.t / "plugins" / "agentgraph-rollover"
+            folder.mkdir(parents=True)
+            (folder / "index.js").write_text("// an older copy\n", encoding="utf-8")
+            chmod_ro(folder / "index.js")
+
+        cases = {"read-only preset": preset, "read-only toolkit file": unchanged_file,
+                 "changed read-only toolkit file": changed_file, "read-only config file": config_file,
+                 "config file with comments": comments, "read-only plugin file": plugin_file}
+        if locked:
+            def stale_copy():
+                shutil.copy2(self.kit / "commands" / "note.md", self.t / "commands" / "note.md.toolkit-new")
+                chmod_ro(self.t / "commands")
+
+            def skill_folder():
+                self.edit_kit("commands/flow.md", f"\nflow {self.t.name}\n")
+                self.edit_kit("skills/grilling/SKILL.md", f"\nskill {self.t.name}\n")
+                chmod_ro(self.t / "skills" / "grilling")
+
+            def plugins_folder():
+                (self.t / "plugins").mkdir()
+                chmod_ro(self.t / "plugins")
+
+            def plugin_folder():
+                folder = self.t / "plugins" / "agentgraph-mode"
+                folder.mkdir(parents=True)
+                (folder / "index.js").write_text("// an older copy\n", encoding="utf-8")
+                chmod_ro(folder)
+
+            def config_folder_change():
+                self.edit_kit("commands/flow.md", f"\nflow {self.t.name}\n")
+                chmod_ro(self.t)
+
+            def config_folder_quiet():
+                self.plugin_run()
+                chmod_ro(self.t)
+
+            def unreadable_config():
+                os.chmod(self.oc, 0)
+
+            cases.update({"stale copy in a read-only folder": stale_copy, "change in a read-only skill folder":
+                          skill_folder, "read-only plugins folder": plugins_folder, "read-only plugin folder":
+                          plugin_folder, "read-only config folder, a change": config_folder_change,
+                          "read-only config folder, nothing to change": config_folder_quiet,
+                          "unreadable config file": unreadable_config})
+        return cases
+
+    def test_the_dry_run_foretells_the_real_run(self):
+        listed = re.compile(r"^(add|update|new|merge|manual|already|note) ")
+        for number, (label, prepare) in enumerate(self.refusal_fixtures().items()):
+            with self.subTest(label):
+                self.t = self.base / f"case-{number}" / "opencode"
+                self.oc, self.cj = self.t / "opencode.json", self.t / "cli.json"
+                self.fixtures()
+                self.sh()
+                prepare()
+                try:
+                    before = tree_state(self.t)
+                    dry = self.plugin_run("--dry-run", check=False)
+                    self.assertEqual(tree_state(self.t), before)
+                    real = self.plugin_run(check=False)
+                    self.assertNotIn("Traceback", dry.stderr + real.stderr)
+                    self.assertEqual(dry.returncode, real.returncode, dry.stdout + real.stdout + real.stderr)
+                    if real.returncode == 1:
+                        self.assertIn("would stop", dry.stdout)
+                        self.assertEqual(tree_state(self.t), before)
+                    else:
+                        self.assertEqual([x for x in dry.stdout.splitlines() if listed.match(x)],
+                                         [x for x in real.stdout.splitlines() if listed.match(x)])
+                finally:
+                    self.writable_again()
+
     def test_a_read_only_plugin_file_is_left_and_reported(self):
         folder = self.t / "plugins" / "agentgraph-rollover"
         folder.mkdir(parents=True)
@@ -1019,12 +1186,13 @@ class RefusalRules(PluginCase):
         folder.mkdir(parents=True)
         (folder / "index.js").write_text("// an older copy\n", encoding="utf-8")
         os.chmod(folder, stat.S_IREAD | stat.S_IEXEC)
+        before = tree_hash(self.t)
         proc = self.plugin_run(check=False)
-        self.assertEqual(proc.returncode, MANUAL, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)  # foreseen: it stops before any write
         self.assertNotIn("Traceback", proc.stderr)
         self.assertEqual((folder / "index.js").read_text(encoding="utf-8"), "// an older copy\n")
-        self.assertTrue(self.lines(proc.stdout, "agentgraph-mode", "not set up"), proc.stdout)
-        self.assertTrue((self.t / "plugins" / "agentgraph-rollover" / "index.js").is_file())
+        self.assertTrue(self.lines(proc.stderr, "agentgraph-mode", "read-only"), proc.stderr)
+        self.assertEqual(tree_hash(self.t), before)
 
     @posix_only
     def test_a_read_only_config_folder_changes_nothing_and_says_so(self):
@@ -1185,6 +1353,56 @@ class PluginIdentity(PluginCase):
         self.assertTrue([line for line in out.splitlines() if "cli.json" in line and "missing" in line], out)
         self.assertNotIn(str(self.base / "gone"), out)
         self.assertNotIn("other-tool", out)
+
+    def test_an_id_in_a_comment_or_a_string_is_not_the_plugins_declaration(self):
+        mentions = {"a comment": '// was id: "agentgraph-harvest", before the rename\n',
+                    "a string": "const old = 'id: \"agentgraph-harvest\"';\n",
+                    "a line with more on it": 'export default { id: "agentgraph-harvest" };\n'}
+        for number, (label, code) in enumerate(mentions.items()):
+            with self.subTest(label):
+                folder = self.base / f"mention-{number}"
+                folder.mkdir()
+                (folder / "index.js").write_text(code, encoding="utf-8")
+                self.assertEqual(self.owner(str(folder), "harvest-plugin"), "other")
+        second = self.second_checkout()
+        for plugin in FOLDERS:  # each plugin's own index.js still names it
+            self.assertEqual(self.owner(str(second / plugin), plugin), "ours", plugin)
+        self.fixtures()
+        mine = self.t / "plugins" / "my-harvest"
+        mine.mkdir(parents=True)
+        (mine / "index.js").write_text(mentions["a comment"], encoding="utf-8")
+        status = {s["plugin"]: s for s in installer.plugin_status(self.t)}
+        self.assertEqual(status["harvest-plugin"]["registered"], False)
+        out = self.plugin_run().stdout
+        self.assertNotIn("my-harvest", out)
+        self.assertTrue((self.t / "plugins" / "agentgraph-harvest" / "index.js").is_file())
+
+    def test_each_folder_is_read_once_per_run(self):
+        second = self.second_checkout()
+        tui = second / "tui-plugin"
+        (tui / "src" / "a.js").write_text("//\n", encoding="utf-8")
+        oc = cfg(*[str(second / "desktop-plugin" / name) for name in ("package.json", "README.md", ".")],
+                 *[str(second / plugin) for plugin in FOLDERS], "/".join([str(second), "harvest-plugin", "x", ".."]))
+        cj = cfg(*[str(tui / rel) for rel in ("src/tui.js", "src/a.js", "src", "package.json", "README.md")])
+        self.fixtures(oc, cj)
+        reads = []
+        real = installer._read_marker
+
+        def counting(path):
+            reads.append(str(path))
+            return real(path)
+
+        def most():
+            return max(reads.count(path) for path in reads) if reads else 0
+        with mock.patch.object(installer, "_read_marker", counting):
+            installer.plugin_status(self.t)
+            self.assertEqual(most(), 1, sorted(reads))
+            reads.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = installer.main(["install", "--target", str(self.t), "--source", str(self.kit), "--commands",
+                                       "flow", "--with-plugins"])
+            self.assertEqual(code, 0)
+            self.assertEqual(most(), 1, sorted(reads))
 
     def test_a_second_checkout_gets_no_second_entry(self):
         second = self.second_checkout()

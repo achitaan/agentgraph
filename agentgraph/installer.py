@@ -334,7 +334,9 @@ def lenient_json(text: str):
 IDENTITY = {"desktop-plugin": "agentgraph-desktop", "tui-plugin": "agentgraph-tui", **FOLDER_PLUGINS}
 CHECKOUT = Path(__file__).resolve().parent.parent
 _DRIVE = re.compile(r"^[A-Za-z]:")
-_MARKER_LIMIT = 1 << 20  # a package.json or index.js larger than this is not read
+_MARKER_LIMIT = 1 << 20  # only this much of a package.json or index.js is read
+# A server plugin's id, as the plugins write it: a line that is only `id: "agentgraph-<name>"` (and a comma).
+_ID_LINE = re.compile(r"""^[ \t]*id[ \t]*:[ \t]*(["'])(agentgraph-[A-Za-z0-9_.-]+)\1[ \t]*,?[ \t]*\r?$""", re.M)
 
 
 def _address(entry) -> str | None:
@@ -379,36 +381,61 @@ def _read_marker(path: Path) -> str | None:
         return handle.read(_MARKER_LIMIT).decode("utf-8", errors="replace")
 
 
-def _says_it_is(folder: Path, plugin: str) -> bool | None:
+def _marker(path: Path, seen: dict | None):
+    """What a package.json says its name is, or the ids an index.js declares (a frozenset); _MISSING when the file is
+    not there. Worked out once per file within a run when `seen` (that run's dictionary) is given. Raises OSError
+    when the file cannot be read."""
+    key = str(path)
+    if seen is not None and key in seen:
+        fact = seen[key]
+    else:
+        try:
+            text = _read_marker(path)
+            if text is None:
+                fact = _MISSING
+            elif path.name == "index.js":
+                fact = frozenset(match.group(2) for match in _ID_LINE.finditer(text))
+            else:
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    data = None
+                fact = data.get("name") if isinstance(data, dict) else None
+        except OSError as exc:
+            fact = exc
+        if seen is not None:
+            seen[key] = fact
+    if isinstance(fact, OSError):
+        raise fact
+    return fact
+
+
+def _says_it_is(folder: Path, plugin: str, seen: dict | None = None) -> bool | None:
     """Whether `folder` identifies itself as `plugin` (True), as something else (False), or not at all (None)."""
     wanted = IDENTITY[plugin]
-    package = _read_marker(folder / "package.json")
-    code = _read_marker(folder / "index.js") if plugin in FOLDER_PLUGINS else None
-    if package is None and code is None:
+    name = _marker(folder / "package.json", seen)
+    ids = _marker(folder / "index.js", seen) if plugin in FOLDER_PLUGINS else _MISSING
+    if name is _MISSING and ids is _MISSING:
         return None
-    if package is not None:
-        try:
-            data = json.loads(package)
-        except ValueError:
-            data = None
-        if isinstance(data, dict) and data.get("name") == wanted:
-            return True
-    return code is not None and re.search(r"\bid\s*:\s*[\"']" + re.escape(wanted) + r"[\"']", code) is not None
+    return name == wanted or (ids is not _MISSING and wanted in ids)
 
 
-def entry_owner(entry, plugin: str, base, source=None) -> str:
+def entry_owner(entry, plugin: str, base, source=None, seen: dict | None = None) -> str:
     """Whose plugin a config file entry is, for `plugin` (a folder name in PLUGINS): "ours", "missing" or "other".
 
     - A path (absolute, `~`, `./`, `../`, a drive letter, or a `file:` URL, percent-encoded or with a query) is ours
       when its real location is this checkout's plugin folder or a file inside it, compared as the file system does
       (letter case on a case-insensitive system, `..`, a trailing separator and links all count as the same place;
-      nothing under a `node_modules` folder counts). Relative paths are taken from `base`, the config folder.
-      Elsewhere it is ours only when the nearest folder at or above it that names itself (by package.json or, for a
-      server plugin, index.js) names itself as this plugin: a second checkout of the toolkit. A path that is not
-      there, or cannot be read, is "missing".
+      a path under the plugin folder's `node_modules` does not count). Relative paths are taken from `base`, the
+      config folder. Elsewhere it is ours only when the nearest folder at or above it that names itself (by the
+      `name` in its package.json or, for a server plugin, a line of its index.js that is only `id: "<id>"`; the
+      first 1 MiB of each is read; the walk stops at a `node_modules` folder) names itself as this plugin: a second
+      checkout of the toolkit, a fork, an npm-installed copy. A path that is not there, or cannot be read, is
+      "missing".
     - A package specifier is ours only when its package name, without a version or tag, is the plugin's own name.
     - Anything else is "other": someone else's plugin.
-    `source` is the checkout (by default the one this file is in)."""
+    `source` is the checkout (by default the one this file is in); `seen` a dictionary for one run, so that each
+    package.json and index.js is read once."""
     address = _address(entry)
     if address is None:
         return "other"
@@ -433,7 +460,7 @@ def entry_owner(entry, plugin: str, base, source=None) -> str:
         for place in chain if real.is_dir() else chain[1:]:
             if place.name == "node_modules":
                 break
-            said = _says_it_is(place, plugin)
+            said = _says_it_is(place, plugin, seen)
             if said is not None:
                 return "ours" if said else "other"
         return "other"
@@ -450,24 +477,24 @@ READ_ONLY = "it is read-only"
 MISSING_PROBLEM = "listed at a missing place"
 
 
-def listed_under(data, plugin: str, base=None, source=None) -> str | None:
+def listed_under(data, plugin: str, base=None, source=None, seen=None) -> str | None:
     """Where a parsed config file lists `plugin`: "plugins" (the key OpenCode 2 reads), "plugin" (the V1 key, which
     OpenCode 2 no longer reads; see desktop-plugin/README.md) or None. Which entries are the plugin's: entry_owner."""
     if not isinstance(data, dict):
         return None
     for key in ("plugins", "plugin"):
         items = data.get(key)
-        if isinstance(items, list) and any(entry_owner(item, plugin, base, source) == "ours" for item in items):
+        if isinstance(items, list) and any(entry_owner(item, plugin, base, source, seen) == "ours" for item in items):
             return key
     return None
 
 
-def lists_plugin(data, plugin: str, base=None, source=None) -> bool:
+def lists_plugin(data, plugin: str, base=None, source=None, seen=None) -> bool:
     """Whether a parsed config file registers `plugin` under "plugins" (see listed_under)."""
-    return listed_under(data, plugin, base, source) == "plugins"
+    return listed_under(data, plugin, base, source, seen) == "plugins"
 
 
-def lists_missing(data, plugin: str, base=None, source=None) -> bool:
+def lists_missing(data, plugin: str, base=None, source=None, seen=None) -> bool:
     """Whether a parsed config file has, under "plugins", an entry that points at a missing or unreadable place and
     whose address carries the plugin's folder name or id (so it was likely meant for it). Such an entry is not ours."""
     items = data.get("plugins") if isinstance(data, dict) else None
@@ -477,7 +504,7 @@ def lists_missing(data, plugin: str, base=None, source=None) -> bool:
     for item in items:
         address = _address(item)
         path = _local_path(address) if address else None
-        if path is not None and _segments(path) & names and entry_owner(item, plugin, base, source) == "missing":
+        if path is not None and _segments(path) & names and entry_owner(item, plugin, base, source, seen) == "missing":
             return True
     return False
 
@@ -513,7 +540,7 @@ def _config_path(config_dir: Path, name: str) -> Path:
     return jsonc if not path.exists() and jsonc.exists() else path
 
 
-def _folder_plugin_where(config_dir: Path, plugin: str, source=None) -> str | None:
+def _folder_plugin_where(config_dir: Path, plugin: str, source=None, seen=None) -> str | None:
     """Where a server plugin is set up, as a name relative to the config folder: `plugins/agentgraph-<name>` (the
     folder the installer copies it to), another folder under `plugins/` whose index.js declares the plugin's id, or
     the config file that lists it (see entry_owner). None when it is not set up."""
@@ -527,13 +554,13 @@ def _folder_plugin_where(config_dir: Path, plugin: str, source=None) -> str | No
         others = []
     for other in others:
         try:
-            if other.is_dir() and _says_it_is(other, plugin):
+            if other.is_dir() and _says_it_is(other, plugin, seen):
                 return f"plugins/{other.name}"
         except OSError:
             continue
     path = _config_path(config_dir, SERVER_CONFIG)
     data, _ = _read_config(path)
-    if lists_plugin(data, plugin, config_dir, source):
+    if lists_plugin(data, plugin, config_dir, source, seen):
         return path.name
     return None
 
@@ -594,35 +621,36 @@ def plugin_status(config_dir) -> list:
     except Exception:  # noqa: BLE001 - the doctor must always get an answer
         config_dir = None
     found = []
+    seen: dict = {}  # each package.json and index.js is read once for this call
     for plugin in PLUGINS:
         default = ENTRY_PLUGINS.get(plugin) or f"plugins/{FOLDER_PLUGINS[plugin]}"
         try:
             if config_dir is None:
                 raise ValueError("no usable folder")
-            found.append(_status_one(config_dir, plugin))
+            found.append(_status_one(config_dir, plugin, seen))
         except Exception:  # noqa: BLE001 - the doctor must always get an answer
             found.append({"plugin": plugin, "file": default, "registered": False, "problem": "check failed"})
     return found
 
 
-def _status_one(config_dir: Path, plugin: str) -> dict:
+def _status_one(config_dir: Path, plugin: str, seen: dict) -> dict:
     if plugin in ENTRY_PLUGINS:
         path = _config_path(config_dir, ENTRY_PLUGINS[plugin])
         data, problem = _read_config(path)
-        key = listed_under(data, plugin, config_dir)
+        key = listed_under(data, plugin, config_dir, seen=seen)
         status = {"plugin": plugin, "file": path.name, "registered": key == "plugins"}
         if problem or key == "plugin":
             status["problem"] = problem or OLD_KEY_PROBLEM
-        elif key is None and lists_missing(data, plugin, config_dir):
+        elif key is None and lists_missing(data, plugin, config_dir, seen=seen):
             status["problem"] = MISSING_PROBLEM
         return status
-    where = _folder_plugin_where(config_dir, plugin)
+    where = _folder_plugin_where(config_dir, plugin, seen=seen)
     status = {"plugin": plugin, "file": where or f"plugins/{FOLDER_PLUGINS[plugin]}", "registered": where is not None}
     if where is None:
         server = _read_config(_config_path(config_dir, SERVER_CONFIG))[0]
-        if listed_under(server, plugin, config_dir) == "plugin":
+        if listed_under(server, plugin, config_dir, seen=seen) == "plugin":
             status["problem"] = OLD_KEY_PROBLEM
-        elif lists_missing(server, plugin, config_dir):
+        elif lists_missing(server, plugin, config_dir, seen=seen):
             status["problem"] = MISSING_PROBLEM
     if plugin == "rollover-plugin" and where is not None:
         data, problem = _read_config(_config_path(config_dir, SERVER_CONFIG))
@@ -762,8 +790,8 @@ class Installer:
         self.with_plugins = with_plugins
         self.env = os.environ if env is None else env
         self.manual = 0  # files left for you: a hand edit, or a read-only file not changed
-        self.locked = False  # the config folder is read-only
-        self.writes = False  # this run writes (or, dry, would write) something
+        self.ops: list[Path] = []  # every file this run writes, replaces or removes (a dry run lists them too)
+        self.seen: dict = {}  # what each plugin folder says it is, worked out once in this run (see entry_owner)
         self.written = 0  # files written into the config folder so far (a failure message counts them)
         self.fresh = not (target / MANIFEST).exists()  # a first install: no record of an earlier one
         self.config_dir = config_dir
@@ -806,6 +834,7 @@ class Installer:
 
     # -- writing
     def _backup(self, rel: str, dst: Path) -> None:
+        self.ops.append((self.backup or self.backup_root / "new") / rel)
         if self.dry:
             return
         if self.backup is None:
@@ -833,6 +862,7 @@ class Installer:
         return data
 
     def _copy(self, src: Path, dst: Path, data: bytes | None = None) -> None:
+        self.ops.append(dst)
         if self.dry:
             return
         no_links(dst, self.target)
@@ -841,6 +871,7 @@ class Installer:
         self.written += 1
 
     def _write(self, path: Path, data: bytes) -> None:
+        self.ops.append(path)
         if self.dry:
             return
         atomic_write(path, data)
@@ -872,8 +903,10 @@ class Installer:
     def _drop_stale(self, dst: Path, sh: str) -> None:
         """The toolkit's copy beside a file that now matches it is no longer needed."""
         new = dst.with_name(dst.name + NEW_SUFFIX)
-        if new.is_file() and not is_link(new) and digest(new) == sh and not self.dry:
-            new.unlink()
+        if new.is_file() and not is_link(new) and digest(new) == sh:
+            self.ops.append(new)
+            if not self.dry:
+                new.unlink()
 
     # -- one file
     def file(self, rel: str, src: Path) -> None:
@@ -963,16 +996,16 @@ class Installer:
         rollover = False
         server = _config_path(self.target, SERVER_CONFIG)
         for plugin, folder in FOLDER_PLUGINS.items():
-            where = _folder_plugin_where(self.target, plugin, self.source)
+            where = _folder_plugin_where(self.target, plugin, self.source, self.seen)
             if where is not None and where != f"plugins/{folder}":
                 self.out(f"already {self.target / where}: {plugin} is already set up there; left alone, not copied")
                 continue
             if where is None:
                 data = _read_config(server)[0]
-                if listed_under(data, plugin, self.target, self.source) == "plugin":
+                if listed_under(data, plugin, self.target, self.source, self.seen) == "plugin":
                     self.out(f'note    {server}: {plugin} is listed under "plugin", a key OpenCode 2 no longer reads; '
                              f"that entry is left alone and the plugin is copied to plugins/{folder}")
-                elif lists_missing(data, plugin, self.target, self.source):
+                elif lists_missing(data, plugin, self.target, self.source, self.seen):
                     self.out(f"note    {server}: an entry for {plugin} points at a place that is missing or cannot be "
                              f"read; it is left alone and the plugin is copied to plugins/{folder}")
             files = sorted(p for p in (self.source / plugin).iterdir()
@@ -1007,14 +1040,14 @@ class Installer:
         path = self.target / name
         jsonc = self.target / (name + "c")
         known = [data for data, _ in (_read_config(path), _read_config(jsonc)) if data is not None]
-        keys = {listed_under(data, plugin, self.target, self.source) for data in known}
+        keys = {listed_under(data, plugin, self.target, self.source, self.seen) for data in known}
         if "plugins" in keys:
             self.out(f"already {path}: {plugin} is already registered; left alone")
             entry = None
         elif "plugin" in keys:
             self.out(f'note    {path}: {plugin} is listed under "plugin", a key OpenCode 2 no longer reads; that '
                      f'entry is left alone and the plugin is added under "plugins"')
-        elif any(lists_missing(data, plugin, self.target, self.source) for data in known):
+        elif any(lists_missing(data, plugin, self.target, self.source, self.seen) for data in known):
             self.out(f"note    {path}: an entry for {plugin} points at a place that is missing or cannot be read; "
                      f"it is left alone and this checkout's is added")
         compaction = False
@@ -1086,6 +1119,7 @@ class Installer:
             self.out(f"note    {folder} already exists; your personal folder was left as it is")
             return
         self._say("add", f"{folder}  (your personal folder, as `python3 -m agentgraph.paths init` makes it)")
+        self.ops.append(folder / "structure")  # made inside a new folder
         if self.dry:
             return
         if self.target in folder.parents:
@@ -1135,25 +1169,37 @@ class Installer:
         self.files[PRESET_FILE] = sh
         return theirs
 
-    def _would_write(self) -> bool:
-        """Whether a run would write anything: a dry run of its own, silent."""
-        probe = Installer(self.source, self.target, self.commands, dry=True, out=lambda *_: None,
-                          with_plugins=self.with_plugins, env=self.env)
-        probe.run()
-        return probe.writes
+    def _blocked(self) -> list[Path]:
+        """The folders this run would write into or remove from that do not allow it: for each file in self.ops,
+        the nearest folder at or above it that exists."""
+        found: list[Path] = []
+        for path in self.ops:
+            place = path.parent
+            while not place.exists() and place.parent != place:
+                place = place.parent
+            if not os.access(place, os.W_OK | os.X_OK) and place not in found:
+                found.append(place)
+        return found
 
     def run(self) -> int:
+        if not self.dry:  # a silent dry run first: stop before the first write if a folder would refuse one
+            probe = Installer(self.source, self.target, self.commands, dry=True, out=lambda *_: None,
+                              with_plugins=self.with_plugins, env=self.env)
+            probe.seen = self.seen
+            probe._run()
+            blocked = probe._blocked()
+            if blocked:
+                raise InstallError(f"{', '.join(map(str, blocked))} {'is' if len(blocked) == 1 else 'are'} "
+                                   "read-only, so nothing was changed. Make it writable and run the install again.")
         code = self._run()
-        if self.locked and self.dry and self.writes:
-            self.out(f"The real run would stop: {self.target} is read-only. Make it writable first.")
+        blocked = self._blocked() if self.dry else []
+        if blocked:
+            self.out(f"The real run would stop before its first write: {', '.join(map(str, blocked))} "
+                     f"{'is' if len(blocked) == 1 else 'are'} read-only. Make it writable first.")
             return 1
         return code
 
     def _run(self) -> int:
-        self.locked = self.target.is_dir() and not os.access(self.target, os.W_OK)  # a read-only config folder
-        if self.locked and not self.dry and self._would_write():
-            raise InstallError(f"{self.target} is read-only, so nothing was changed. Make it writable and run "
-                               "the install again.")
         items = toolkit_files(self.source, self.commands)
         if not (self.source / "config" / PRESET_FILE).is_file():
             raise InstallError(f"missing toolkit file: config/{PRESET_FILE}")
@@ -1166,7 +1212,6 @@ class Installer:
         if self.with_plugins:
             self.plugins()
         wired = self.changed > before_plugins
-        self.writes = self.changed > 0 or self._manifest_data(base) != self.manifest  # whether anything is written
         if self.fresh:
             self.personal_folder()
         if self.changed == 0:
@@ -1182,7 +1227,8 @@ class Installer:
                 self.out(f"  {path}")
         if not self.dry:
             self.target.mkdir(parents=True, exist_ok=True)
-            self._write_manifest(base)
+        self._write_manifest(base)  # a dry run only lists it
+        if not self.dry:
             if self.backup is not None:
                 self.out(f"Replaced files are in {self.backup}. Undo with: {_front_door()} --restore {self.backup.name}")
             if self.changed and not self.with_plugins:
