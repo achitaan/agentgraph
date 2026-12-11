@@ -93,7 +93,15 @@ GOAL_LIMIT = 20000
 HEARTBEAT = 5.0
 LOCK_WAIT = 1.0  # seconds a controller (or a cancel) waits for the run lock: a probe holds it for an instant
 ANSWER_WAIT = 5.0  # seconds a person's answer (or the controller taking it) waits for the other
+ANSWER_END_WAIT = 5.0  # seconds what ends or pauses a run, or writes a cancel request, waits for the answer lock; then it goes on without it (a run must always be able to end)
 CANCEL_WAIT = 2.0  # seconds a cancel that was answered "requested" waits for the controller's lock, to see a run that ended `paused` in that window
+CANCEL_WAIT_PAUSED = 5.0  # ... and when the record already reads `paused` (the controller is past its last look at the request and only exits): it waits up to this long
+CANCEL_DEADLINE = 7.0  # seconds after a cancel began (answer-lock wait included) by which a wait for a `paused` run's lock must be over, but never less than `CANCEL_WAIT`
+# The callers of a cancel have time limits of their own and the reply must come inside the smallest: the Desktop loops process and the terminal
+# plugin's loops runner each kill the entry point after 10 s (`FLOW_TIMEOUT_MS` in desktop-plugin/src/plugin.cjs, `LOOPS_TIMEOUT_MS` in tui-plugin/src/runner.js),
+# and the page gives up on a write after 15 s; the HTTP handler and the command line have none, the MCP server 300 s. 10 s less 3 s for starting Python
+# leaves 7 s: `ANSWER_END_WAIT` + `max(CANCEL_WAIT, ...)` stays inside it (a hung answer-lock holder uses the 5 s, the lock wait then gets what is left, at
+# least `CANCEL_WAIT`), and `CANCEL_WAIT_PAUSED` < `CANCEL_DEADLINE` <= 7. A wait that runs out is a normal reply ("requested"; the request stays and the next `resume` ends the run `cancelled`).
 QUEUED_GRACE = 30.0  # seconds after which a queued run that no controller took shows `interrupted`
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
 FLOW_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -1280,7 +1288,7 @@ def _end_run(folder: Path, state: dict, status: str, reason: str, step_id: str, 
     if attempts and attempts[-1].get("ended") is None:
         attempts[-1]["ended"] = now
     state.update(status=status, reason=reason, ended=now, waiting=None)
-    with _answer_lock(folder, 5.0, strict=False):  # an answer being given right now is decided before the run ends; one that lost is removed
+    with _answer_lock(folder, ANSWER_END_WAIT, strict=False):  # an answer being given right now is decided before the run ends; one that lost is removed
         write()
         for name in ("answer.json", "pause", "cancel"):
             (folder / name).unlink(missing_ok=True)
@@ -1298,11 +1306,18 @@ def shown_status(folder, state: dict) -> str:
     return state.get("status", "unknown")
 
 
-def answer_pending(folder, state: dict) -> bool:
-    """Whether a waiting run holds a person's answer that no controller took yet (`answer.json` is there): the next `resume` takes it. False for a
-    run that is not waiting, whatever files it holds."""
+def answer_saved(folder) -> bool:
+    """Whether the run folder holds an `answer.json` (a plain file in a folder that is not a link): a person's answer that no controller took yet. A reader that
+    wants the answer and the record as one moment looks here BEFORE it reads `run.json`: a controller records an answer as taken before it moves the file, so
+    a record that says `waiting` read after this look cannot have an answer taken in between."""
     folder = Path(folder)
-    return state.get("status") == "waiting" and bool(state.get("waiting")) and not folder.is_symlink() and (folder / "answer.json").is_file() and not (folder / "answer.json").is_symlink()
+    return not folder.is_symlink() and (folder / "answer.json").is_file() and not (folder / "answer.json").is_symlink()
+
+
+def answer_pending(folder, state: dict, saved: bool | None = None) -> bool:
+    """Whether a waiting run holds a person's answer that no controller took yet (`answer.json` is there): the next `resume` takes it. False for a
+    run that is not waiting, whatever files it holds. `saved` is `answer_saved`'s answer when the caller looked before it read the record."""
+    return state.get("status") == "waiting" and bool(state.get("waiting")) and (answer_saved(folder) if saved is None else saved)
 
 
 def hint(folder, state: dict) -> str:
@@ -1554,7 +1569,7 @@ class Controller:
     def _pause(self, reason: str) -> str:
         """The only writer of `paused`. A request to cancel is looked for and `paused` is written under the answer lock `cancel` writes its request
         under: a request is either seen here (the run ends `cancelled`) or made after `paused` is on disk (and the cancel then sees `paused`)."""
-        with _answer_lock(self.folder, 5.0, strict=False):
+        with _answer_lock(self.folder, ANSWER_END_WAIT, strict=False):
             cancel = (self.folder / "cancel").exists()
             if not cancel:
                 (self.folder / "pause").unlink(missing_ok=True)
@@ -2378,7 +2393,7 @@ def pause(folder) -> None:
 def cancel(folder) -> str:
     """Stop a run. A controller that holds the run's lock is asked through the `cancel` file and stops itself (returns "requested"); a
     controller that was pausing at that moment may have passed its cancel check, so a request for a run that is not plainly running (paused,
-    waiting, or with a pause asked) waits up to `CANCEL_WAIT` seconds for the lock and, if the run then reads `paused`, marks it `cancelled`
+    waiting, or with a pause asked) waits up to `CANCEL_WAIT` seconds for the lock (`CANCEL_WAIT_PAUSED` when the record already reads `paused`, within `CANCEL_DEADLINE`: see there) and, if the run then reads `paused`, marks it `cancelled`
     here and returns "cancelled" (no stale request is left). With no controller (queued and never taken, interrupted, paused or waiting) the
     run is marked `cancelled` here, under its lock (returns "cancelled"); a controller that starts late then finds a run that is over.
     The request file is written under the answer lock and only for a run that is not over, and a run's end removes it: no final run holds
@@ -2405,7 +2420,7 @@ def cancel(folder) -> str:
 def _ask_cancel(folder: Path) -> str:
     """Write the cancel request and return the status the record had when it was written (under the answer lock a controller writes `paused`
     and ends the run under). Busy for a run that is over: nothing is written."""
-    with _answer_lock(folder, 5.0, strict=False):
+    with _answer_lock(folder, ANSWER_END_WAIT, strict=False):
         status = read_run(folder).get("status")
         if status in FINAL:
             raise Busy(f"run {folder.name} is already {status}")
@@ -2416,19 +2431,25 @@ def _ask_cancel(folder: Path) -> str:
 def _requested(folder: Path) -> str:
     """A controller owns the run: ask it. A run that is `paused`, waiting or being paused may have a controller on its way out that no longer
     looks at the request: wait for its lock and, if the run ended `paused`, end it here (the lock is held while it is decided)."""
+    began = time.monotonic()
     status = _ask_cancel(folder)
     if status == "running" and not (folder / "pause").exists():
         return "requested"
+    wait = CANCEL_WAIT
+    if status == "paused":  # `paused` on disk: only the exit of the controller is awaited, as long as the callers' time limits allow (see `CANCEL_DEADLINE`)
+        wait = max(CANCEL_WAIT, min(CANCEL_WAIT_PAUSED, CANCEL_DEADLINE - (time.monotonic() - began)))
     lock = open(folder / "lock", "a+")
     try:
-        if not _flock(lock, CANCEL_WAIT):
+        if not _flock(lock, wait):
             return "requested"
         state = read_run(folder)
         if state.get("status") == "paused":
             return _end_cancelled(folder, state)
-        if state.get("status") in FINAL and state["status"] != "cancelled":  # the controller ended the run meanwhile (and removed the request with it)
+        if state.get("status") == "cancelled":  # the controller honoured the request itself: the run is over, and is said to be
+            return "cancelled"
+        if state.get("status") in FINAL:  # the controller ended the run meanwhile (and removed the request with it)
             raise Busy(f"run {folder.name} is already {state['status']}")
-        return "requested"  # still running, or the controller honoured the request itself
+        return "requested"  # still running
     finally:
         lock.close()
 

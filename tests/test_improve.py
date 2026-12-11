@@ -827,14 +827,14 @@ class CommandTests(Base):
         self.assertEqual((code, rejected["state"], rejected["history"][-1]["who"]), (0, "rejected", "user"))
         code, reopened, _ = line("reopen", proposal_id)
         self.assertEqual((code, reopened["state"]), (0, "drafted"))
-        code, applied, _ = line("approve", proposal_id, "--by-user", "approved in the panel")
+        code, applied, _ = line("approve", proposal_id, "--by-user", "approved in the panel", "--confirm", f"approve:{proposal_id}")
         self.assertEqual((code, applied["state"], applied["history"][-1]["who"]), (0, "applied", "user"))
         self.assertEqual(self.file.read_bytes(), self.newtext.encode())
-        code, refused, err = line("approve", proposal_id, "--by-user", "again")
+        code, refused, err = line("approve", proposal_id, "--by-user", "again", "--confirm", f"approve:{proposal_id}")
         self.assertEqual(code, 1)
         self.assertIn("applied", refused["error"])
         self.assertEqual(err, "")
-        code, reverted, _ = line("revert", proposal_id)
+        code, reverted, _ = line("revert", proposal_id, "--confirm", f"revert:{proposal_id}")
         self.assertEqual((code, reverted["state"]), (0, "reverted"))
         self.assertEqual(self.file.read_bytes(), self.original)
 
@@ -842,6 +842,87 @@ class CommandTests(Base):
         for bad in ("../x", "a/b", ".hidden"):
             with self.subTest(bad=bad), self.assertRaises(improve.ImproveError):
                 improve.show(self.home, self.root, bad)
+
+
+class ConfirmationTests(Base):
+    """A page request that approves or reverts names what it confirms (`approve:ID`, `revert:ID`); `improve.page_change` (the HTTP endpoint and the
+    Desktop panel's `--line` commands both reach it) refuses anything else before it reads or writes a thing."""
+
+    def untouched(self, record, state="drafted"):
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertEqual(improve.show(self.home, self.root, record["id"])["state"], state)
+        self.assertFalse((self.root / "backups").exists())
+        self.assertFalse((self.home / "improvements.jsonl").exists())
+
+    def test_the_helper_names_the_action_and_the_target_and_refuses_anything_else(self):
+        self.assertEqual(improve.confirmation("approve", "p-1"), "approve:p-1")
+        improve.require_confirmation("revert:p-1", "revert", "p-1")
+        for given in (None, "", "approve", "approve:", "approve:p-2", "revert:p-1", "APPROVE:p-1", " approve:p-1", "approve:p-1 ", 7, ["approve:p-1"]):
+            with self.subTest(given=given), self.assertRaises(improve.ImproveError) as caught:
+                improve.require_confirmation(given, "approve", "p-1")
+            self.assertIn("approve:p-1", str(caught.exception))  # the refusal says what to send
+
+    def test_an_approve_without_or_with_the_wrong_confirmation_changes_nothing(self):
+        record = self.propose()
+        for given in (None, "", "approve", f"revert:{record['id']}", "approve:other", f"approve:{record['id']} "):
+            with self.subTest(given=given), self.assertRaises(improve.ImproveError) as caught:
+                improve.page_change(self.home, self.root, "approve", record["id"], confirm=given, note="yes")
+            self.assertIn("confirm", str(caught.exception))
+            self.untouched(record)
+
+    def test_a_revert_without_or_with_the_wrong_confirmation_changes_nothing_and_a_right_one_goes_through(self):
+        record = self.propose()
+        improve.page_change(self.home, self.root, "approve", record["id"], confirm=f"approve:{record['id']}", note="yes")
+        self.assertEqual(self.file.read_bytes(), self.newtext.encode())
+        rows = (self.home / "improvements.jsonl").read_text()
+        for given in (None, f"approve:{record['id']}", "revert:other"):
+            with self.subTest(given=given), self.assertRaises(improve.ImproveError):
+                improve.page_change(self.home, self.root, "revert", record["id"], confirm=given, note="undo")
+            self.assertEqual(self.file.read_bytes(), self.newtext.encode())
+            self.assertEqual(improve.show(self.home, self.root, record["id"])["state"], "applied")
+            self.assertEqual((self.home / "improvements.jsonl").read_text(), rows)
+        done = improve.page_change(self.home, self.root, "revert", record["id"], confirm=f"revert:{record['id']}", note="undo")
+        self.assertEqual(done["state"], "reverted")
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_reject_and_reopen_need_no_confirmation(self):
+        record = self.propose()
+        self.assertEqual(improve.page_change(self.home, self.root, "reject", record["id"], note="not now")["state"], "rejected")
+        self.assertEqual(improve.page_change(self.home, self.root, "reopen", record["id"], note="")["state"], "drafted")
+        with self.assertRaises(improve.ImproveError):
+            improve.page_change(self.home, self.root, "delete", record["id"], confirm="delete:x")
+
+    def test_the_line_commands_of_the_desktop_panel_are_refused_without_the_confirmation_and_the_files_stay(self):
+        record = self.propose()
+        for argv in (("approve", record["id"], "--by-user", "go", "--line"),
+                     ("approve", record["id"], "--by-user", "go", "--line", "--confirm", "revert:" + record["id"]),
+                     ("approve", record["id"], "--by-user", "go", "--confirm", "approve:other")):  # a command line that offers one is held to it too
+            with self.subTest(argv=argv):
+                code, out, err = self.cli(*argv)
+                self.assertEqual(code, 1)
+                self.assertIn("approve:" + record["id"], out + err)
+                self.untouched(record)
+        code, out, _ = self.cli("approve", record["id"], "--by-user", "go", "--line", "--confirm", "approve:" + record["id"])
+        self.assertEqual((code, json.loads(out)["state"]), (0, "applied"))
+        self.assertEqual(self.cli("revert", record["id"], "--line")[0], 1)
+        self.assertEqual(self.file.read_bytes(), self.newtext.encode())
+
+    def test_v11_who_is_recorded_depends_on_how_the_command_was_run_not_on_confirm(self):
+        def last_revert_by(*flags):
+            record = self.propose()
+            pid = record["id"]
+            self.assertEqual(self.cli("approve", pid, "--by-user", "go", *flags[:1] and ("--confirm", f"approve:{pid}"))[0], 0)
+            self.assertEqual(self.cli("revert", pid, *flags[:1] and ("--confirm", f"revert:{pid}"), *flags[1:])[0], 0)
+            rows = [json.loads(line) for line in (self.home / "improvements.jsonl").read_text(encoding="utf-8").splitlines()]
+            return [r["by"] for r in rows if r.get("kind") == "revert"][-1]
+        self.assertEqual(last_revert_by(), "command")  # a terminal, no --confirm
+        self.assertEqual(last_revert_by("confirm"), "command")  # a terminal with --confirm: still the command
+        self.assertEqual(last_revert_by("confirm", "--line"), "user")  # the page's path: the user
+
+    def test_the_command_line_without_line_or_confirm_is_as_it_was(self):
+        record = self.propose()
+        self.assertEqual(self.cli("approve", record["id"], "--by-user", "go")[0], 0)
+        self.assertEqual(self.cli("revert", record["id"])[0], 0)
 
 
 class LedgerRowTests(Base):
@@ -883,6 +964,30 @@ class LedgerRowTests(Base):
         self.assertEqual(row["files_sha256"], {self.rel: sha(self.original)})
         self.assertTrue(row["keep_watermark"])
         self.assertEqual([item["kind"] for item in improve.changes(self.home)], ["proposal", "revert"])
+
+    def test_v11_revert_row_carries_the_users_words_as_approve_does_and_a_command_revert_carries_none(self):
+        record = self.propose()
+        self.approve(record, now=100.0)
+        improve.revert(self.home, self.root, record["id"], who="user", note="it made the designer worse", now=200.0)
+        row = self.rows()[-1]
+        self.assertEqual((row["by"], row["by_words"]), ("user", "it made the designer worse"))
+        self.approve(record, now=300.0)
+        improve.revert(self.home, self.root, record["id"], who="command", note="", now=400.0)
+        row = self.rows()[-1]
+        self.assertEqual((row["by"], row["by_words"], row["why"]), ("command", None, "reverted"))
+        self.assertEqual([item["kind"] for item in improve.changes(self.home)], ["proposal", "revert", "proposal", "revert"])  # the audit history is complete
+
+    def test_v11_a_revert_whose_ledger_row_failed_says_so_in_the_proposals_history(self):
+        record = self.propose()
+        self.approve(record, now=100.0)
+        with unittest.mock.patch.object(improve.ledger, "changed", side_effect=OSError("disk full")):
+            with self.assertRaises(improve.ImproveError) as caught:
+                improve.revert(self.home, self.root, record["id"], who="user", note="undo", now=200.0)
+        self.assertIn("ledger row failed", str(caught.exception))
+        shown = improve.show(self.home, self.root, record["id"])
+        self.assertEqual(shown["state"], "reverted")
+        self.assertIn("ledger row failed", shown["history"][-1]["note"])  # the gap in the audit history is itself on record
+        self.assertEqual([item["kind"] for item in improve.changes(self.home)], ["proposal"])
 
     def test_note_records_hashes_never_contents_and_changes_only_the_ledger(self):
         before = self.file.read_bytes()
