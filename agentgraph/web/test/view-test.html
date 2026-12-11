@@ -12994,6 +12994,7 @@
           }));
           const loops = gapIloops(m.agents);
           if (loops.length !== 6) problems.push(label + loops.length + ' implementer planets, six wanted');
+          /*DBG*/ if (width === 360 && height === 900) problems.push('DBG ' + m.agents.map(g => g.who + ':' + (g.name ? g.name.dataset.shown + g.name.dataset.place + ' w' + g.name.getBBox().width.toFixed(1) + ' fs' + getComputedStyle(g.name).fontSize + ' ff' + getComputedStyle(g.name).fontFamily.slice(0, 12) + ' t' + g.name.textContent : '-')).join(' | ') + ' view ' + JSON.stringify(m.view));
           loops.forEach(a => {
             if (!a.label) { problems.push(label + a.who + ' has no name'); return; }
             if (!gapUnder(a)) problems.push(label + 'the name of ' + a.who + ' is not under its planet');

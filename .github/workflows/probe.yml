@@ -16,6 +16,6 @@ jobs:
       - name: five checks with the font stand-ins
         run: |
           export AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_TIMEOUT=600 AGENTGRAPH_VIEW_CI=1
-          for only in 'n89 item 5' 'n103 item 1:' 'rule A: a full loop' 'view gaps 6' 'view gaps 8'; do
+          for only in 'view gaps 6'; do
             AGENTGRAPH_VIEW_ONLY="$only" sh agentgraph/web/test/run.sh 2>&1 | grep -E "^(PASS|FAIL|RESULT)" | cut -c1-700 | sed "s/^/PROBE /"
           done
