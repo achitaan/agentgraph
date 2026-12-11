@@ -193,9 +193,9 @@ def is_loop_run(module, call):
     return (module, ast.unparse(call)) == NOT_SQL
 
 
-def query_sites():
-    """{(file, first line, last line): function} of every `.execute(` / `.executemany(` call in the toolkit's modules."""
-    found = {}
+def execute_calls():
+    """[(module file name, call node, function it is in)] for every `.execute(` / `.executemany(` call in the toolkit's modules."""
+    found = []
     for path in sorted((ROOT / "agentgraph").glob("*.py")):
         if path.name == "doctor.py":
             continue
@@ -205,11 +205,14 @@ def query_sites():
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for inner in ast.walk(node):
                     owner[inner] = node.name
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany")
-                    and not is_loop_run(path.name, node)):
-                found[(path.name, node.lineno, node.end_lineno)] = f"{path.stem}.{owner.get(node, '<module>')}"
+        found += [(path.name, node, f"{path.stem}.{owner.get(node, '<module>')}") for node in ast.walk(tree)
+                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany")]
     return found
+
+
+def query_sites():
+    """{(file, first line, last line): function} of every database call: the `execute` calls minus the one that is not SQL."""
+    return {(name, node.lineno, node.end_lineno): owner for name, node, owner in execute_calls() if not is_loop_run(name, node)}
 
 
 def drive(db, home):
@@ -337,13 +340,20 @@ class SchemaDrift(unittest.TestCase):
         """Each .execute(...) call of every module was reached by the run, so none escapes the check by being out of the way."""
         sites = query_sites()
         self.assertGreater(len(sites), 60)
-        calls = sum(is_loop_run("noderun.py", node) for node in ast.walk(ast.parse((ROOT / "agentgraph" / "noderun.py").read_text(encoding="utf-8")))
-                    if isinstance(node, ast.Call))
-        self.assertEqual(calls, 1, "the one call that is not SQL; if it moved or a second appeared, look at it")
-        self.assertFalse([site for site in sites if site[0] == "noderun.py"], "no SQL call is left out under that name")
+        left_out = [(name, ast.unparse(node)) for name, node, _ in execute_calls() if is_loop_run(name, node)]
+        self.assertEqual(left_out, [NOT_SQL], "exactly one call is left out, and it is that one; if it moved or a second appeared, look at it")
         missed = sorted(f"{name}:{first} in {owner}" for (name, first, last), owner in sites.items()
                         if not any(file == name and first <= line <= last for file, line in self.reached))
         self.assertEqual(missed, [], "give the run in drive() the data or the call that reaches it")
+
+    def test_the_exemption_names_the_module_and_the_call_and_nothing_wider(self):
+        call = ast.parse(NOT_SQL[1], mode="eval").body
+        other = ast.parse("conn.execute('SELECT 1')", mode="eval").body
+        self.assertTrue(is_loop_run("noderun.py", call))
+        for path in (ROOT / "agentgraph").glob("*.py"):
+            if path.name != "noderun.py":
+                self.assertFalse(is_loop_run(path.name, call), f"the same call in {path.name} is a database call as far as this test knows")
+        self.assertFalse(is_loop_run("noderun.py", other), "another call in the same module")
 
     def test_a_query_that_names_a_column_the_list_lacks_is_caught_with_its_function(self):
         bad = sources._WEAR_QUERY.replace("seq FROM session_message", "seqq FROM session_message")
@@ -711,10 +721,10 @@ class Ping(Scratch):
         exe.write_text("x", encoding="utf-8")
         seen = {}
 
-        def fake_run(cmd, message, cwd, timeout, on_proc=None):
+        def fake_run(self, cmd, cwd, message, timeout):
             seen.update(cmd=cmd, message=message, cwd=cwd, timeout=timeout)
-            return 0, {"text": ["ok"], "error": None}, ""
-        with mock.patch("agentgraph.sidechat._run", fake_run):
+            return 0, '{"type": "text", "part": {"type": "text", "text": "ok"}}\n', ""
+        with mock.patch.object(doctor.Context, "run_model", fake_run):
             start = doctor.default_starter(self.ctx(executable=str(exe)))
             result = start("openai/gpt-6.2-sol", 12)
         self.assertEqual(result, {"code": 0, "answered": True, "error": None, "stderr": ""})
@@ -1016,6 +1026,35 @@ class ReadOnly(Scratch):
         self.assertEqual(status, doctor.FAIL, detail)
         self.assertIn("session_v2.cost", detail)
 
+    def test_a_writer_that_commits_and_closes_during_the_read_is_not_missed(self):
+        """The writer starts after the first table was read, renames a column and closes: its checkpoint removes the side
+        files, so nothing is beside the store afterwards, but the store file changed under the reader. The doctor sees the
+        file's size and time moved and reads once more."""
+        path = self.wal_store("closed-race")
+        real, ran = doctor._columns_of, []
+
+        def columns_of(conn, table):
+            found = real(conn, table)
+            if not ran:  # the connection has its copy of the schema by now
+                ran.append(table)
+                writer = sqlite3.connect(str(path))
+                writer.execute("ALTER TABLE session_v2 RENAME COLUMN cost TO cost_was")
+                writer.commit()
+                writer.close()
+                self.assertFalse(Path(str(path) + "-wal").exists(), "the writer closed cleanly")
+            return found
+        with mock.patch.object(doctor, "_columns_of", columns_of):
+            status, detail, _ = doctor.check_data(self.ctx(db=path))
+        self.assertEqual(len(ran), 1, "the hook ran once")
+        self.assertEqual(status, doctor.FAIL, detail)
+        self.assertIn("session_v2.cost", detail)
+
+    def test_a_store_nobody_touches_is_read_once(self):
+        path = self.wal_store("quiet")
+        with mock.patch.object(doctor, "store_uri", wraps=doctor.store_uri) as seen:
+            self.assertEqual(doctor.check_data(self.ctx(db=path))[0], doctor.OK)
+        self.assertEqual(seen.call_count, 1)
+
     def test_the_uri_works_for_a_path_with_spaces_and_odd_characters(self):
         folder = self.tmp / "my store #1 %20 (copy)"
         folder.mkdir()
@@ -1046,39 +1085,37 @@ class ReadOnly(Scratch):
         self.assertIn("3.38", fix)
 
 
-# ---- Ctrl-C, a timeout and the total cap leave no process behind -------------------------------------------------------
+# ---- the ping's own runner: every way out kills the whole group, and nothing lists processes ---------------------------
+#
+# The fake model is a child that ignores SIGTERM and has a grandchild that ignores it too, each ending by itself after
+# 20 s so a failing test leaves nothing for long. `sidechat.command` is replaced to give its argv; the doctor's own
+# `run_model` starts it. Heartbeat files show whether either is still running.
 
-CHILD = r"""
-import subprocess, sys, time
+STUBBORN = r"""
+import signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
 beat, other, born = sys.argv[1], sys.argv[2], time.time()
-code = "import sys, time; t = time.time()\nwhile time.time() - t < 15:\n    open(sys.argv[1], 'w').write(str(time.time())); time.sleep(0.1)"
-open(sys.argv[3], "w").write(str(subprocess.Popen([sys.executable, "-c", code, other]).pid))
-while time.time() - born < 15:
+code = "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); t = time.time()\nwhile time.time() - t < 20:\n    open(sys.argv[1], 'w').write(str(time.time())); time.sleep(0.1)"
+subprocess.Popen([sys.executable, "-c", code, other])
+while time.time() - born < 20:
     open(beat, "w").write(str(time.time()))
     time.sleep(0.1)
 """
 
 
 class FakeModel(Scratch):
-    """A fake model child that would outlive the doctor (a loop of its own and one in a grandchild, each ending by
-    itself after 15 s so a failing test leaves nothing for long); `sidechat.command` is replaced to start it, and
-    the real `sidechat._run` runs it, so the real way a model is started is what gets stopped."""
-
     def setUp(self):
         super().setUp()
         (self.config / installer.PRESET_FILE).write_text(json.dumps(PRESET), encoding="utf-8")
         (self.config / "agents").mkdir()
         (self.config / "agents" / "side-chat.md").write_text("x", encoding="utf-8")
         self.beats = [self.tmp / "beat-child", self.tmp / "beat-grandchild"]
-        self.pidfile = self.tmp / "grandchild.pid"
-        patch = mock.patch("agentgraph.sidechat.command", lambda **kw: [sys.executable, "-c", CHILD, *map(str, self.beats), str(self.pidfile)])
+        patch = mock.patch("agentgraph.sidechat.command", lambda **kw: self.command())
         patch.start()
         self.addCleanup(patch.stop)
-        # the family list `osproc` takes from `ps` is given here from the child's own note, so these tests need no `ps`;
-        # the one test of the doctor's way when no list can be had replaces this with a failing one
-        listing = mock.patch("agentgraph.sidechat._children", lambda pid: [int(self.pidfile.read_text())] if self.pidfile.is_file() else [])
-        listing.start()
-        self.addCleanup(listing.stop)
+
+    def command(self):
+        return [sys.executable, "-c", STUBBORN, *map(str, self.beats)]
 
     def beating(self):
         return all(path.is_file() for path in self.beats)
@@ -1110,6 +1147,14 @@ class FakeModel(Scratch):
             raise KeyboardInterrupt
         return mock.patch.object(doctor, "guarded", guarded)
 
+    def kill_after(self, procs):
+        """Test cleanup for a run that was made to fail to stop: kill what it left, by the doctor's real way."""
+        def clean():
+            for proc in procs:
+                doctor.Context._signal(proc)
+                proc.wait(10)
+        self.addCleanup(clean)
+
 
 class Interrupt(FakeModel):
     def test_ctrl_c_stops_the_model_and_its_children_exits_130_and_prints_nothing_on_stdout(self):
@@ -1132,6 +1177,7 @@ class Interrupt(FakeModel):
         self.assertLess(time.monotonic() - started, 25)
         self.assertEqual(status, doctor.FAIL)
         self.assertIn("gave no answer in 1 s", detail)
+        self.assertEqual(ctx._live, [])
         self.assert_gone()
 
     def test_the_total_cap_leaves_no_child(self):
@@ -1140,95 +1186,184 @@ class Interrupt(FakeModel):
         self.assertEqual(found.status, doctor.FAIL)
         self.assertIn("gave no answer", found.detail)
         self.assertIn("1 not asked (total limit 2 s)", found.detail)
+        self.assertEqual(ctx._live, [])
         self.assert_gone()
 
     def test_the_guard_giving_up_on_the_models_check_stops_the_child(self):
         ctx = self.ctx(ping=True, ping_timeout=30, ping_total=30, executable=sys.executable)
         found = doctor.guarded("models", doctor.check_models, ctx, limit=1.5)
         self.assertEqual((found.status, found.detail), (doctor.FAIL, doctor.HUNG))
+        self.assertEqual(ctx._live, [])
         self.assert_gone()
 
-    def test_a_child_started_after_the_stop_is_stopped_at_once(self):
+    def test_the_line_says_what_is_really_left_when_a_stop_fails(self):
+        """One stop that does nothing (the signal is not sent): the line names how many processes and which, and no more."""
+        seen = []
+        real = doctor.Context._signal
+
+        def failing(proc):
+            if proc not in seen:
+                seen.append(proc)
+        with mock.patch.object(doctor.Context, "_signal", staticmethod(failing)), mock.patch.object(doctor, "KILL_WAIT", 0.5):
+            self.kill_after(seen)
+            with self.interrupting():
+                code, out, err = self.run_main("--ping", executable=sys.executable)
+        self.assertEqual((code, out), (130, ""))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(err.strip().splitlines()[-1],
+                         f"doctor: interrupted; 1 model process(es) could not be stopped (process ids: {seen[0].pid})")
+        self.assertNotIn("nothing was left running", err)
+        self.assertIsNone(seen[0].poll())  # and it really is still there
+        real(seen[0])
+        seen[0].wait(10)
+        self.assert_gone()
+
+
+class RunModel(FakeModel):
+    """`Context.run_model`, the doctor's own runner, on its own."""
+
+    def test_an_answer_comes_back_with_the_exit_code_and_the_process_is_gone_from_the_list(self):
         ctx = self.ctx()
-        self.assertEqual(ctx.stop_children(), 0)
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], **doctor_group_kwargs())
-        self.addCleanup(proc.kill)
-        ctx.track(proc)
-        self.assertIsNotNone(proc.wait(timeout=10))
+        code, out, err = ctx.run_model([sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read().upper()); sys.stderr.write('e')"],
+                                       self.tmp, "hello", 20)
+        self.assertEqual((code, out, err), (0, "HELLO", "e"))
+        self.assertEqual(ctx._live, [])
 
-
-    def test_without_ps_the_child_and_its_grandchild_are_still_stopped(self):
-        """`osproc` lists the family through `ps`; where that cannot run, the doctor stops the child's whole group itself."""
-        ctx = self.ctx(ping=True, ping_timeout=1, ping_total=30, executable=sys.executable)
-        with mock.patch("agentgraph.sidechat._children", side_effect=FileNotFoundError("ps")):
-            doctor.check_models(ctx)  # whatever it says of the models, the processes must not be left
-            self.assertEqual(ctx.stop_children(), 0)
+    def test_a_timeout_gives_no_code_and_kills_the_child_and_the_grandchild(self):
+        ctx = self.ctx()
+        code, out, err = ctx.run_model(self.command(), self.tmp, "x", 1)
+        self.assertIsNone(code)
+        self.assertEqual(ctx._live, [])
         self.assert_gone()
 
+    def test_output_is_kept_only_up_to_the_cap(self):
+        ctx = self.ctx()
+        with mock.patch.object(doctor, "OUTPUT_CAP", 100):
+            code, out, err = ctx.run_model([sys.executable, "-c", "import sys; sys.stdout.write('a' * 100000); sys.stderr.write('b' * 5000)"], self.tmp, "", 20)
+        self.assertEqual((code, len(out), len(err)), (0, 100, 100))
 
-STUBBORN = r"""
-import signal, subprocess, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-beat, other, born = sys.argv[1], sys.argv[2], time.time()
-code = "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); t = time.time()\nwhile time.time() - t < 20:\n    open(sys.argv[1], 'w').write(str(time.time())); time.sleep(0.1)"
-subprocess.Popen([sys.executable, "-c", code, other])
-while time.time() - born < 20:
-    open(beat, "w").write(str(time.time()))
-    time.sleep(0.1)
-"""
+    def test_nothing_is_started_once_the_stop_ran(self):
+        ctx = self.ctx()
+        self.assertEqual(ctx.stop_children(), [])
+        with self.assertRaises(RuntimeError):
+            ctx.run_model([sys.executable, "-c", "pass"], self.tmp, "", 5)
+        self.assertEqual(ctx._live, [])
+
+    def test_an_exception_on_the_way_still_kills_the_group(self):
+        ctx = self.ctx()
+        test = self
+
+        class Message:
+            def encode(self, *args):  # called after the start: waits for the child to run, then fails
+                test.wait_started()
+                raise ZeroDivisionError
+
+        with self.assertRaises(ZeroDivisionError):
+            ctx.run_model(self.command(), self.tmp, Message(), 20)
+        self.assertEqual(ctx._live, [])
+        self.assert_gone()
+
+    def test_a_process_stays_listed_until_it_is_known_to_have_ended(self):
+        ctx = self.ctx()
+        proc = subprocess.Popen(self.command(), **({"start_new_session": True} if os.name != "nt" else {}))
+        self.kill_after([proc])
+        ctx._live.append(proc)
+        with mock.patch.object(doctor.Context, "_signal", staticmethod(lambda proc: None)), mock.patch.object(doctor, "KILL_WAIT", 0.3):
+            self.assertEqual(ctx.stop_children(), [proc.pid])
+        self.assertEqual(ctx._live, [proc])  # the stop did not work: still listed, so a second call finishes the job
+        self.assertEqual(ctx.stop_children(), [])
+        self.assertEqual(ctx._live, [])
+        self.assert_gone()
+
 
 RUNNER = r"""
-import sys
+import sys, time
 from agentgraph import doctor, sidechat
-config, db, child, beat, other = sys.argv[1:6]
+config, db, child, beat, other, mode = sys.argv[1:7]
 sidechat.command = lambda **kw: [sys.executable, "-c", open(child).read(), beat, other]
-sys.exit(doctor.main(["--ping", "--config-dir", config, "--db", db], executable=sys.executable, env={}, home=None))
+if mode == "slow-guard":  # the guard gives up on the check after 1 s, and its stop takes 2 s to get going
+    real = doctor.Context._signal
+    def slow(proc):
+        time.sleep(2)
+        real(proc)
+    doctor.Context._signal = staticmethod(slow)
+    doctor.run_checks = lambda ctx, checks=None: [doctor.guarded("models", doctor.check_models, ctx, limit=1.0)]
+sys.exit(doctor.main(["--ping", "--config-dir", config, "--db", db, *sys.argv[7:]], executable=sys.executable, env={}, home=None))
 """
 
+FAKE_PS = "#!{python}\nimport time\nopen({marker!r}, 'w').write('called')\ntime.sleep(1000)\n"
 
-@unittest.skipUnless(os.name == "posix", "sends POSIX signals; on Windows the same path is stop_family's taskkill /T /F, see the note in doctor.main")
+
+@unittest.skipUnless(os.name == "posix", "sends POSIX signals; on Windows the stop is `taskkill /T /F` with its own timeout, then `kill()` on the handle (read in Context._signal)")
 class RealSignals(FakeModel):
-    """The doctor in a process of its own, a model child that ignores the polite stop and has a grandchild that does too,
-    and real SIGINTs sent to the doctor."""
+    """The doctor in a process of its own, the stubborn child and grandchild, real SIGINTs, and a `ps` that never returns
+    first on the PATH: the doctor must never call it, so every path ends in its bound with nothing left running."""
 
-    def start_doctor(self):
-        child, runner = self.tmp / "child.py", self.tmp / "runner.py"
+    BOUND = 60  # seconds: the real bounds are about 10 (a stop is at most KILL_WAIT = 5 s after the last timeout), the machine may be slow
+
+    def start_doctor(self, mode="", *extra):
+        child, runner, fake = self.tmp / "child.py", self.tmp / "runner.py", self.tmp / "bin" / "ps"
         child.write_text(STUBBORN, encoding="utf-8")
         runner.write_text(RUNNER, encoding="utf-8")
-        env = bare_env(PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1")
-        proc = subprocess.Popen([sys.executable, str(runner), str(self.config), str(self.db), str(child), *map(str, self.beats)],
+        fake.parent.mkdir()
+        self.marker = self.tmp / "ps-was-called"
+        fake.write_text(FAKE_PS.format(python=sys.executable, marker=str(self.marker)), encoding="utf-8")
+        fake.chmod(0o755)
+        env = bare_env(PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1", PATH=f"{fake.parent}{os.pathsep}/usr/bin{os.pathsep}/bin")
+        self.began = time.monotonic()
+        proc = subprocess.Popen([sys.executable, str(runner), str(self.config), str(self.db), str(child), *map(str, self.beats), mode, *extra],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=str(self.tmp))
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         self.wait_started()
         return proc
 
-    def finish(self, proc):
-        out, err = proc.communicate(timeout=60)
-        self.assertEqual(proc.returncode, 130, err)
-        self.assertEqual(out, "")
+    def finish(self, proc, code, last=None):
+        out, err = proc.communicate(timeout=self.BOUND)
+        self.assertEqual(proc.returncode, code, err)
         self.assertNotIn("Traceback", err)
-        self.assertEqual([line for line in err.strip().splitlines() if "interrupted" in line], ["doctor: interrupted; nothing was left running"])
-        self.assertEqual(err.strip().splitlines()[-1], "doctor: interrupted; nothing was left running")
+        if last is not None:
+            self.assertEqual(err.strip().splitlines()[-1], last)
+            self.assertEqual(out, "")
+        self.assertFalse(self.marker.exists(), "the doctor ran `ps`")
         self.assert_gone()
+        return out, err
 
-    def test_one_sigint_stops_a_child_that_ignores_the_polite_signal(self):
+    INTERRUPTED = "doctor: interrupted; nothing was left running"
+
+    def test_the_per_model_timeout(self):
+        proc = self.start_doctor("", "--ping-timeout", "1", "--ping-total", "30")
+        out, err = self.finish(proc, 1)
+        self.assertIn("gave no answer in 1 s", out)
+
+    def test_the_total_cap(self):
+        proc = self.start_doctor("", "--ping-timeout", "30", "--ping-total", "2")
+        out, err = self.finish(proc, 1)
+        self.assertIn("not asked (total limit 2 s)", out)
+
+    def test_one_sigint(self):
         proc = self.start_doctor()
         proc.send_signal(signal.SIGINT)
-        self.finish(proc)
+        self.finish(proc, 130, self.INTERRUPTED)
 
     def test_a_second_and_third_sigint_while_stopping_change_nothing(self):
         proc = self.start_doctor()
         proc.send_signal(signal.SIGINT)
         time.sleep(0.4)
-        proc.send_signal(signal.SIGINT)  # the doctor is waiting for the child that ignores SIGTERM
+        proc.send_signal(signal.SIGINT)
         time.sleep(0.4)
         proc.send_signal(signal.SIGINT)
-        self.finish(proc)
+        self.finish(proc, 130, self.INTERRUPTED)
 
+    def test_the_guard_giving_up_stops_the_child(self):
+        proc = self.start_doctor("slow-guard")
+        out, err = self.finish(proc, 1)
+        self.assertIn(doctor.HUNG, out)
 
-def doctor_group_kwargs():
-    from agentgraph import osproc
-    return osproc.group_kwargs()
+    def test_an_interrupt_while_the_guards_stop_is_running(self):
+        proc = self.start_doctor("slow-guard")
+        time.sleep(1.5)  # the guard gave up at about 1 s; its stop sleeps 2 s before the kill
+        proc.send_signal(signal.SIGINT)
+        self.finish(proc, 130, self.INTERRUPTED)
 
 
 if __name__ == "__main__":

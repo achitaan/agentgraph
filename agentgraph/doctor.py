@@ -23,7 +23,9 @@ Statuses: `ok`, `warn` (works, but look at it), `fail` (will not work), `skipped
 personal-folder, models. Notes and progress go to stderr.
 
 Exit code: 0 when no check failed, 1 when any failed, 2 for bad usage, 130 when interrupted (Ctrl-C: every model
-process it started is stopped first, nothing is printed on stdout, one line on stderr says so).
+process it started is killed first, nothing is printed on stdout, one line on stderr says so, and names any process
+that could not be stopped). An interrupt is handled only when the doctor runs on the main thread (as `python3 -m
+agentgraph.doctor` does); called from another thread, Python delivers Ctrl-C to the main thread and the doctor is not told.
 
 Read-only and private. It writes no file. It never prints what a file holds (`opencode.json`, a settings file, a
 session): only facts it derived (a plugin is registered or not, a table exists or not, a model answered or not). The
@@ -34,9 +36,16 @@ not well formed" and is neither shown nor asked. Each check runs in a guard: an 
 becomes that check's `fail` with a fixed phrase and the others still run.
 
 `--ping` is the only check that makes a request: one tiny turn per distinct model of the active preset (the one
-`noderun` and `setups` read), started the way the side chat starts one (`sidechat.command` with the `side-chat`
+`noderun` and `setups` read), asked with the side chat's command line (`sidechat.command` with the `side-chat`
 agent, which has every tool denied, on the standalone route), each with its own timeout and all within a total cap.
 OpenCode keeps an archived session for each turn. Without `--ping` the check is `skipped` and nothing is asked.
+
+The doctor starts and stops that process itself (`Context.run_model`) and never lists processes: the process leads a
+group of its own, the message goes in on stdin, the output is captured up to a size bound, and every way out (answer,
+timeout, total cap, interrupt, the guard giving up, an exception) ends the same way, with one step: the whole group
+killed at once, then the process waited for. A killed ping loses nothing. The stop takes at most KILL_WAIT seconds
+(5) on POSIX, and on Windows (`taskkill /T /F`, then `kill()` on the handle) at most TASKKILL_WAIT more; the run
+ends within the total cap plus that.
 
 Standard library plus the toolkit's own modules, each imported inside the check that needs it. The syntax stays old
 enough that a Python older than 3.11 still gets as far as saying so.
@@ -44,12 +53,14 @@ enough that a Python older than 3.11 still gets as far as saying so.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import signal
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -71,6 +82,9 @@ CHECK_LIMIT = 30.0         # seconds one check may take (the ping gets its own t
 PING_TIMEOUT = 45.0        # seconds one model has to answer
 PING_TOTAL = 180.0         # seconds for all models together
 PING_MESSAGE = "Reply with the single word: ok"
+KILL_WAIT = 5.0            # seconds a killed model process is waited for (the longest any stop takes on POSIX)
+TASKKILL_WAIT = 5.0        # Windows: seconds `taskkill` itself may take, before `kill()` on the handle
+OUTPUT_CAP = 262144        # bytes of a model's output kept (the rest is read and dropped)
 JSON_PROBE = "SELECT json_extract('{\"a\": 1}', '$.a')"
 MODEL_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}/[A-Za-z0-9][A-Za-z0-9._:-]{0,95}")  # provider/model, one slash
 AGENT_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
@@ -160,8 +174,8 @@ class Context:
         self.starter, self.plugin_status, self.executable = starter, plugin_status, executable
         self.err = err if err is not None else sys.stderr
         self._lock = threading.Lock()
-        self._live = []        # model processes this run started and that have not ended
-        self._closing = False  # set by stop_children: a process that starts after that is stopped at once
+        self._live = []        # model processes started and not yet stopped: one leaves this list only once its stop completed
+        self._closing = False  # set by stop_children: no process is started after that
 
     def note(self, text: str) -> None:
         try:
@@ -169,59 +183,111 @@ class Context:
         except (OSError, ValueError):
             pass
 
-    def track(self, proc) -> None:
-        """Told by `sidechat._run` (its `on_proc`) of each model process it starts, and with None when it ended."""
-        with self._lock:
-            if proc is None:
-                self._live = [p for p in self._live if p.poll() is None]
-                return
-            self._live.append(proc)
-            stop_now = self._closing
-        if stop_now:
-            self._stop(proc)
-
     @property
     def closing(self) -> bool:
         """True once `stop_children` ran: nothing more is to be started."""
         with self._lock:
             return self._closing
 
-    def stop_children(self) -> int:
-        """Stop every model process this run started, with its own children (`osproc`'s way, which also works on
-        Windows). Returns how many could not be stopped. Afterwards a process that starts is stopped at once."""
-        with self._lock:
-            self._closing = True
-            live, self._live = self._live, []
-        return sum(1 for proc in live if not self._stop(proc))
-
-    @staticmethod
-    def _stop(proc) -> bool:
-        """True when `proc` is gone. Never signals a process that already ended (its pid may be someone else's)."""
+    def run_model(self, cmd, cwd, message, timeout):
+        """Run one model request and return (exit code, or None when it did not finish in `timeout` seconds; stdout; stderr),
+        each text cut at OUTPUT_CAP bytes. The doctor's own runner, so that nothing about stopping depends on a process list:
+        the process leads a group of its own (a new session; on Windows a new process group), the message goes in on stdin,
+        and on EVERY way out (answer, timeout, an exception, an interrupt in this thread) it ends with `_stop`: the whole
+        group killed at once, then the process waited for, at most KILL_WAIT seconds. Raises RuntimeError once closing."""
+        cwd = os.path.abspath(cwd)
+        flags = {"start_new_session": True} if os.name != "nt" else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+        with self._lock:  # started and listed under one lock, so `stop_children` cannot miss it
+            if self._closing:
+                raise RuntimeError("closing")
+            proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    env={**os.environ, "PWD": cwd}, **flags)  # the host reads $PWD, not the process's cwd
+            self._live.append(proc)
+        kept = ([], [])
+        readers = [threading.Thread(target=_drain, args=(stream, store), daemon=True) for stream, store in zip((proc.stdout, proc.stderr), kept)]
         try:
-            if proc.poll() is None:
-                from . import sidechat
-                try:
-                    sidechat._stop(proc)
-                except Exception:  # noqa: BLE001 - e.g. `ps` cannot run, so the family cannot be listed
-                    Context._force(proc)
-            return proc.poll() is not None
-        except Exception:  # noqa: BLE001 - stopping must never raise; the caller counts what is left
-            return False
-
-    @staticmethod
-    def _force(proc) -> None:
-        """The stop that needs no process list: the whole group the child leads (POSIX: SIGKILL to its group; Windows:
-        `taskkill /T /F`, both through `osproc.kill_group`), then the child itself."""
-        from . import osproc
-        for step in (lambda: osproc.kill_group(proc.pid, True), proc.kill):
+            for reader in readers:
+                reader.start()
             try:
-                step()
-            except Exception:  # noqa: BLE001 - the process may have just ended; the caller looks at `poll()`
+                proc.stdin.write(message.encode("utf-8"))  # a few bytes: far below what a pipe holds, so this cannot block
+                proc.stdin.close()
+            except (OSError, ValueError):
                 pass
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                code = None
+        finally:
+            self._stop(proc)
+            with contextlib.suppress(OSError, ValueError):
+                proc.stdin.close()
+            for reader, stream in zip(readers, (proc.stdout, proc.stderr)):
+                reader.join(2)
+                if not reader.is_alive():
+                    stream.close()
+        return code, *(b"".join(part).decode("utf-8", "replace") for part in kept)
+
+    @staticmethod
+    def _signal(proc) -> None:
+        """The one stop step: POSIX, SIGKILL to the whole group the process leads (also when the leader already ended, so a
+        server it left behind goes too); Windows, `taskkill /T /F` on a process still running, with its own timeout. Then
+        `kill()` on the handle, whatever the first did. No polite signal, no process list."""
         try:
-            proc.wait(timeout=2)
+            if os.name == "nt":
+                if proc.poll() is None:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=TASKKILL_WAIT, check=False)
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:  # noqa: BLE001 - nothing left to signal, or taskkill missing or slow: `kill()` is next
+            pass
+        try:
+            proc.kill()
         except Exception:  # noqa: BLE001
             pass
+
+    def _reaped(self, proc, deadline: float) -> bool:
+        """Wait for `proc` until `deadline`; when it ended, take it off the list (only now). True when it ended."""
+        try:
+            proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except Exception:  # noqa: BLE001 - still running after the wait (or not waitable): it stays listed
+            return False
+        with self._lock:
+            if proc in self._live:
+                self._live.remove(proc)
+        return True
+
+    def _stop(self, proc) -> bool:
+        self._signal(proc)
+        return self._reaped(proc, time.monotonic() + KILL_WAIT)
+
+    def stop_children(self) -> list:
+        """Stop every model process still listed, all signalled first and then waited for against one deadline of KILL_WAIT
+        seconds, so this returns within about that time (Windows: plus up to TASKKILL_WAIT for each `taskkill`). Returns the
+        ids of those that are still running (an empty list: nothing is). A process stays listed until it is known to have
+        ended, so a second call after an interrupted one finishes the job. Afterwards no process is started."""
+        with self._lock:
+            self._closing = True
+            live = list(self._live)
+        for proc in live:
+            self._signal(proc)
+        deadline = time.monotonic() + KILL_WAIT
+        return [proc.pid for proc in live if not self._reaped(proc, deadline)]
+
+
+def _drain(stream, kept) -> None:
+    """Read a pipe to its end, keeping the first OUTPUT_CAP bytes."""
+    size = 0
+    try:
+        while True:
+            data = stream.read1(65536)
+            if not data:
+                return
+            if size < OUTPUT_CAP:
+                kept.append(data[:OUTPUT_CAP - size])
+            size += len(data)
+    except (OSError, ValueError):
+        return
 
 
 # ---- the checks: each returns (status, detail, fix) ----------------------------------------------------------------
@@ -262,6 +328,15 @@ def store_uri(path, immutable=None) -> str:
     return uri + ("?immutable=1" if immutable else "?mode=ro")
 
 
+def _fingerprint(path):
+    """What would show that someone wrote to the store: its size and modification time, and which side files exist."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_size, info.st_mtime_ns, tuple(os.path.exists(str(path) + side) for side in ("-wal", "-shm", "-journal")))
+
+
 def _columns_of(conn, table: str) -> set:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}  # `table` is from SCHEMA, never input
 
@@ -272,7 +347,8 @@ def check_data(ctx):
     if not path.is_file():
         return WARN, f"no OpenCode data store at {shown}", "run OpenCode once so it creates its store, or point at it with --db FILE"
     real, immutable = path.resolve(), None  # None: store_uri decides by looking for the side files
-    for _ in range(2):
+    for attempt in range(2):
+        before = _fingerprint(real)
         uri = store_uri(real, immutable)
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=SQL_TIMEOUT)  # never a write lock, no side file
@@ -293,8 +369,8 @@ def check_data(ctx):
                 return FAIL, f"{shown} is not a readable SQLite database", "check --db, or move the damaged file aside and run OpenCode once"
         finally:
             conn.close()
-        if "immutable=1" in uri and _in_use(real):
-            immutable = False  # a writer came after the side files were looked at: what was read may be stale, read again as it is now
+        if attempt == 0 and _fingerprint(real) != before:
+            immutable = False  # something wrote while this read: what was read may be stale, read once more as the store is now
             continue
         break
     if not json_ok:
@@ -465,10 +541,10 @@ def preset_models(config_dir) -> list:
 
 
 def default_starter(ctx):
-    """A starter `start(model, timeout) -> {"code", "answered", "error", "stderr"}` that asks one model one tiny question
-    the way the side chat does: `sidechat.command` (standalone route, the tool-less `side-chat` agent, an archived
-    session) run by `sidechat._run`. Raises LookupError(reason) when it cannot be done safely."""
-    from . import sidechat
+    """A starter `start(model, timeout) -> {"code", "answered", "error", "stderr"}` that asks one model one tiny question.
+    The command line is the side chat's (`sidechat.command`: standalone route, the tool-less `side-chat` agent, an archived
+    session); the process is started and stopped by `Context.run_model`. Raises LookupError(reason) when it cannot be done."""
+    from . import chatfeed, sidechat
     exe = ctx.executable or sidechat.binary()
     if not os.path.isfile(exe):
         raise LookupError("the OpenCode command line was not found")
@@ -478,8 +554,10 @@ def default_starter(ctx):
 
     def start(model, timeout):
         cmd = sidechat.command(model=model, side=None, title="agentgraph doctor", tree=set(), executable=exe, route="standalone")
-        code, events, first = sidechat._run(cmd, PING_MESSAGE, cwd, timeout, on_proc=ctx.track)  # so Ctrl-C can stop it
-        return {"code": code, "answered": bool("".join(events["text"]).strip()), "error": events["error"], "stderr": first}
+        code, out, err = ctx.run_model(cmd, cwd, PING_MESSAGE, timeout)
+        events = sidechat._events(out)
+        first = next((line.strip() for line in chatfeed.clean(err).split("\n") if line.strip()), "")
+        return {"code": code, "answered": bool("".join(events["text"]).strip()), "error": events["error"], "stderr": first[:160]}
     return start
 
 
@@ -624,7 +702,9 @@ def _seconds(text: str) -> float:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python3 -m agentgraph.doctor", description="Check that the setup can work; read-only.")
+    parser = argparse.ArgumentParser(
+        prog="python3 -m agentgraph.doctor", description="Check that the setup can work; read-only.",
+        epilog="Ctrl-C stops every model process this run started and exits 130; it is handled only when the doctor runs on the main thread.")
     parser.add_argument("--json", action="store_true", help="print one JSON document instead of the table")
     parser.add_argument("--ping", action="store_true",
                         help="ask each distinct model of the active preset one tiny question (a real request, a few tokens)")
@@ -638,9 +718,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 class _FirstInterrupt:
-    """While this is installed (main thread only), the first Ctrl-C raises KeyboardInterrupt and every later one is ignored,
-    so stopping the model processes (a polite stop, a wait, then the forceful one) is never cut short by a second Ctrl-C.
-    Windows: the same handler takes Ctrl-C and Ctrl-Break (`SIGBREAK`); the stop there is `taskkill /T` then `/T /F`."""
+    """While this is installed, the first Ctrl-C raises KeyboardInterrupt and every later one is ignored, so stopping the
+    model processes is never cut short by a second Ctrl-C. Installed only when the doctor runs on the main thread (Python
+    delivers signals nowhere else): called from another thread, an interrupt is not handled here and model processes
+    are not stopped by it. Windows: the same handler takes Ctrl-C and Ctrl-Break (`SIGBREAK`)."""
 
     def __init__(self):
         self.count, self.saved = 0, []
@@ -672,6 +753,24 @@ class _FirstInterrupt:
                 pass
 
 
+def _stop_all(ctx, guard) -> list:
+    """Stop every model process; ids of those still running. Ignores further interrupts, and goes on when one that
+    came before `guard.finish()` takes effect (a signal can land between two statements)."""
+    while True:
+        try:
+            guard.finish()
+            return ctx.stop_children()
+        except KeyboardInterrupt:
+            continue
+
+
+def _say(line: str) -> None:
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def main(argv=None, *, env=None, home=None, starter=None, plugin_status=None, executable=None) -> int:
     """Run the checks, print the table (or the JSON document). 0: nothing failed, 1: a check failed, 2: bad usage.
     The keyword arguments replace the environment, the home folder, the model starter, `installer.plugin_status` and
@@ -689,20 +788,21 @@ def main(argv=None, *, env=None, home=None, starter=None, plugin_status=None, ex
     ctx = Context(config_dir, db=args.db, env=environment, home=home, ping=args.ping, ping_timeout=args.ping_timeout,
                   ping_total=args.ping_total, starter=starter, plugin_status=plugin_status, executable=executable)
     guard = _FirstInterrupt()
+    interrupted = False
     try:
         try:
             found = run_checks(ctx, CHECKS)
         except KeyboardInterrupt:  # Ctrl-C: stop what was started, print nothing on stdout, say so once on stderr
-            guard.finish()  # no further Ctrl-C can cut the stop short
-            left = ctx.stop_children()
-            print("doctor: interrupted; " + ("nothing was left running" if not left else f"{left} model process(es) could not be stopped"),
-                  file=sys.stderr)
-            return 130
-        finally:
-            guard.finish()
-            ctx.stop_children()
+            interrupted = True
     finally:
+        left = _stop_all(ctx, guard)
         guard.restore()
+    if left or interrupted:
+        _say("doctor: " + ("interrupted; " if interrupted else "") + (
+            "nothing was left running" if not left else
+            f"{len(left)} model process(es) could not be stopped (process ids: {', '.join(str(pid) for pid in left)})"))
+    if interrupted:
+        return 130
     text = json.dumps(document(found), indent=2) if args.json else table(found)
     print(text)
     return 1 if counts(found)[FAIL] else 0
