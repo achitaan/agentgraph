@@ -34,6 +34,7 @@ jobs:
           out = subprocess.run([sys.executable, "-m", "agentgraph", "--demo", "--once", "--no-color", "--width", "600", "--height", "300", "--at", "1795000000"], capture_output=True)
           print("PROBE frame bytes", len(out.stdout), "rc", out.returncode)
           PY
+          PYTHONUNBUFFERED=1 python3 -m agentgraph --demo --once --no-color --width 600 --height 300 --at 1795000000 | head -c 100 >/dev/null; echo "PROBE unbuffered pipestatus ${PIPESTATUS[*]}"
           python3 -m agentgraph --demo --once --no-color --width 600 --height 300 --at 1795000000 | head -c 100 >/dev/null; echo "PROBE pipestatus ${PIPESTATUS[*]}"
       - name: rollover clock
         run: |
@@ -47,6 +48,6 @@ jobs:
           cp -R rollover-plugin "$RUNNER_TEMP/rp-base"; cp -R rollover-plugin "$RUNNER_TEMP/rp-pad"
           sed -i 's/(IS_WIN ? 25 : 1)/25/g' "$RUNNER_TEMP/rp-pad/test.js"
           grep -c '+ 25)' "$RUNNER_TEMP/rp-pad/test.js" | sed 's/^/PROBE padded sites /'
-          node "$RUNNER_TEMP/rp-base/test.js" > "$RUNNER_TEMP/base.log" 2>&1; echo "PROBE base fails: $(grep -c '^FAIL' "$RUNNER_TEMP/base.log")"
-          node "$RUNNER_TEMP/rp-pad/test.js" > "$RUNNER_TEMP/pad.log" 2>&1; echo "PROBE padded fails: $(grep -c '^FAIL' "$RUNNER_TEMP/pad.log")"
+          node "$RUNNER_TEMP/rp-base/test.js" > "$RUNNER_TEMP/base.log" 2>&1 || true; echo "PROBE base fails: $(grep -c '^FAIL' "$RUNNER_TEMP/base.log")"
+          node "$RUNNER_TEMP/rp-pad/test.js" > "$RUNNER_TEMP/pad.log" 2>&1 || true; echo "PROBE padded fails: $(grep -c '^FAIL' "$RUNNER_TEMP/pad.log")"
           grep '^FAIL' "$RUNNER_TEMP/pad.log" | cut -c1-230 | sed 's/^/PROBE /'
