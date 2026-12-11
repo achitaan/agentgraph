@@ -1542,9 +1542,18 @@ class SnapshotPollTests(unittest.TestCase):
         self.assertEqual(self.get(headers={"If-None-Match": plain["ETag"]}, query="?demo=1")[0], 200)
         self.assertEqual(self.get(headers={"If-None-Match": demo["ETag"]}, query="?demo=1")[0], 304)
         self.assertEqual(self.get(headers={"If-None-Match": demo["ETag"]})[0], 200)
-        _, task, _ = self.get(query="?task=task1")
-        self.assertNotEqual(task["ETag"], plain["ETag"])
-        self.assertEqual(self.get(headers={"If-None-Match": task["ETag"]}, query="?task=task1")[0], 304)
+        # The two fixture graphs carry the same `updated`, and their files can carry equal mtimes (a coarse clock), so which one the
+        # plain request shows is the server's pick, not the test's: read it from the body, then compare.
+        tags = {name: self.get(query=f"?task={name}") for name in ("task0", "task1")}
+        self.assertNotEqual(tags["task0"][1]["ETag"], tags["task1"][1]["ETag"])  # the query is in the tag: each task has its own
+        picked = json.loads(plain_body)["graph"]["task"]
+        self.assertIn(picked, tags)
+        self.assertEqual(plain["ETag"], tags[picked][1]["ETag"])  # the default request is the pick's request
+        other = "task1" if picked == "task0" else "task0"
+        self.assertNotEqual(plain["ETag"], tags[other][1]["ETag"])
+        for name, (_, head, _) in tags.items():
+            self.assertEqual(self.get(headers={"If-None-Match": head["ETag"]}, query=f"?task={name}")[0], 304)
+        self.assertEqual(self.get(headers={"If-None-Match": tags[other][1]["ETag"]})[0], 200)
 
     def test_a_change_of_any_input_changes_the_tag(self):
         self.need_cache()

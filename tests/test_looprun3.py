@@ -747,6 +747,23 @@ class LockHolder:
 lock_holder = LockHolder
 
 
+class JumpClock:
+    """Stands in for the `time` module inside `looprun`: the same clock, with a monotonic reading that a test can push forward at one moment,
+    so a time limit is crossed by the logic under test and not by how fast the machine happens to be (a coarse or slow Windows runner)."""
+
+    def __init__(self):
+        self.offset = 0.0
+
+    def jump(self, seconds):
+        self.offset += seconds
+
+    def monotonic(self):
+        return time.monotonic() + self.offset
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class QueuedRunTests(Base):
     def test_f02_cancel_of_a_queued_run_with_no_controller_marks_it_cancelled(self):
         self.save()
@@ -1562,12 +1579,16 @@ class ClockTests(Base):
         self.save(check=CHECK_SECOND)
         run = self.crash(self.executor(hook=kill_at(2), answer="not_sent"))
         before = self.record(run)["totals"]["seconds"]
-        time.sleep(1.2)
+        gap = 1.5
+        time.sleep(gap)
         executor = self.executor(answer="not_sent")
+        began = time.monotonic()
         self.assertEqual(self.resume(run, executor), "passed")
+        worked = time.monotonic() - began  # what the resumed run took, however slow the machine: the gap must not be in the total on top of it
         after = self.record(run)["totals"]["seconds"]
         self.assertGreaterEqual(after, before)
-        self.assertLess(after, before + 1.2)
+        self.assertLess(after, before + worked + 0.25)
+        self.assertLess(worked + 0.25, worked + gap)
 
 
 class CancelWhilePausingTests(Base):
