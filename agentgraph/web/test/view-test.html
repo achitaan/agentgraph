@@ -372,7 +372,7 @@
     });
     await test('index forwards JSON errors from non-OK responses', async () => {
       let options;
-      const fakeWindow = { AgentGraph: { mount: (_, value) => { options = value; } } };
+      const fakeWindow = { AgentGraph: { snapshotFetcher: AgentGraph.snapshotFetcher, mount: (_, value) => { options = value; } } };
       new Function('window', 'document', 'location', 'fetch', indexBootstrap)(fakeWindow, { getElementById: () => ({ dataset: {} }) }, { search: '' }, async () => ({ ok: false, status: 500, text: async () => JSON.stringify({ error: 'python3 was not found' }) }));
       let message = ''; try { await options.fetchSnapshot(); } catch (error) { message = error.message; }
       assert(message === 'python3 was not found', 'HTTP error body discarded: ' + message);
@@ -761,7 +761,7 @@
     });
     await test('non-JSON HTTP failures preserve the response status', async () => {
       let options;
-      const fakeWindow = { AgentGraph: { mount: (_, value) => { options = value; } } };
+      const fakeWindow = { AgentGraph: { snapshotFetcher: AgentGraph.snapshotFetcher, mount: (_, value) => { options = value; } } };
       new Function('window', 'document', 'location', 'fetch', indexBootstrap)(fakeWindow, { getElementById: () => ({ dataset: {} }) }, { search: '' }, async () => ({ ok: false, status: 403, text: async () => '<html>Forbidden</html>', json: async () => { throw new SyntaxError('Unexpected token <'); } }));
       let message = ''; try { await options.fetchSnapshot(); } catch (error) { message = error.message; }
       assert(message.includes('403') && !message.includes('Unexpected token'), 'HTTP status was lost: ' + message);
@@ -2472,7 +2472,7 @@
     });
     await test('index passes actions.skills that posts to /api/skills', async () => {
       let options; const posted = [];
-      const fakeWindow = { AgentGraph: { mount: (_, value) => { options = value; } } };
+      const fakeWindow = { AgentGraph: { snapshotFetcher: AgentGraph.snapshotFetcher, mount: (_, value) => { options = value; } } };
       new Function('window', 'document', 'location', 'fetch', indexBootstrap)(fakeWindow, { getElementById: () => ({ dataset: {} }) }, { search: '' }, async (url, init) => { posted.push([url, init?.method, init?.body]); return { ok: true, status: 200, json: async () => ({ agent: 'a', skills: ['x'], warnings: [] }) }; });
       const reply = await options.actions.skills({ agent: 'a', skill: 'x', on: true });
       assert(posted.length === 1 && posted[0][0] === '/api/skills' && posted[0][1] === 'POST' && posted[0][2] === JSON.stringify({ agent: 'a', skill: 'x', on: true }) && reply.skills[0] === 'x', 'index does not post skills: ' + JSON.stringify(posted));
@@ -5626,7 +5626,7 @@
     await test('index passes actions.flow, roster, skillfile and team, each posting its body to its own URL, and a refusal (409 included) carries the status', async () => {
       let options; const posted = [], problems = [];
       let answer = { ok: true, status: 200, json: async () => ({ done: true }) };
-      const fakeWindow = { AgentGraph: { mount: (_, value) => { options = value; } } };
+      const fakeWindow = { AgentGraph: { snapshotFetcher: AgentGraph.snapshotFetcher, mount: (_, value) => { options = value; } } };
       new Function('window', 'document', 'location', 'fetch', indexBootstrap)(fakeWindow, { getElementById: () => ({ dataset: {} }) }, { search: '' }, async (url, init) => { posted.push({ url, method: init?.method, body: init?.body, type: init?.headers?.['Content-Type'] }); return answer; });
       const wired = { flow: ['/api/structure/flow', { op: 'text', id: 'f1', text: 'Look.', expect: 'abcd1234' }], roster: ['/api/roster', { op: 'rename', name: 'scout', to: 'finder', expect: 'abcd1234' }], skillfile: ['/api/skillfile', { op: 'write', id: 'gamma', text: 'Gamma.', expect: 'abcd1234' }], team: ['/api/structure/team', { op: 'members', id: 't1', members: ['oracle'], expect: 'abcd1234' }] };
       for (const [name, [url, request]] of Object.entries(wired)) {
@@ -6287,7 +6287,7 @@
     });
     await test('output lane: index passes actions.output, posting each op\'s body to /api/output, and a 409 is refused with its status and rev', async () => {
       let options; const posted = []; let answer = { ok: true, status: 200, json: async () => ({ done: true }) };
-      const fakeWindow = { AgentGraph: { mount: (_, value) => { options = value; } } };
+      const fakeWindow = { AgentGraph: { snapshotFetcher: AgentGraph.snapshotFetcher, mount: (_, value) => { options = value; } } };
       new Function('window', 'document', 'location', 'fetch', indexBootstrap)(fakeWindow, { getElementById: () => ({ dataset: {} }) }, { search: '' }, async (url, init) => { posted.push({ url, method: init?.method, body: init?.body }); return answer; });
       assert(typeof options.actions?.output === 'function', 'actions.output is not passed');
       for (const request of [{ op: 'read', task: 't', node: 'n1', artifact: 'report' }, { op: 'write', task: 't', node: 'n1', artifact: 'report', text: 'x', expect: '0123456789abcdef' }, { op: 'restore', record: '/r.json' }]) {
@@ -6492,7 +6492,7 @@
       // leaves focus where it is.
       await test('n103 item 5: on the plain page the graph takes keyboard focus on load (N works without a click); mounted without autofocus (the Desktop panel) it takes none', async () => {
         let options;
-        const fakeWindow = { AgentGraph: { mount: (_, value) => { options = value; } } };
+        const fakeWindow = { AgentGraph: { snapshotFetcher: AgentGraph.snapshotFetcher, mount: (_, value) => { options = value; } } };
         new Function('window', 'document', 'location', 'fetch', indexBootstrap)(fakeWindow, { getElementById: () => ({ dataset: {} }) }, { search: '' }, async () => ({ ok: true, status: 200, text: async () => '{}' }));
         assert(options && options.autofocus === true, 'the plain page does not ask for focus on load');
         document.activeElement?.blur?.();
@@ -10391,7 +10391,7 @@
     await test('controls wiring: index.html passes actions.mode (/api/mode) and actions.files (/api/files), each posting its body to its own URL, a refusal carrying its message and status; the demo passes none', async () => {
       let options; const posted = [], problems = [];
       let answer = { ok: true, status: 200, json: async () => ({ ok: true }) };
-      const fakeWindow = { AgentGraph: { mount: (_, value) => { options = value; } } };
+      const fakeWindow = { AgentGraph: { snapshotFetcher: AgentGraph.snapshotFetcher, mount: (_, value) => { options = value; } } };
       new Function('window', 'document', 'location', 'fetch', indexBootstrap)(fakeWindow, { getElementById: () => ({ dataset: {} }) }, { search: '' }, async (url, init) => { posted.push({ url, method: init?.method, body: init?.body, type: init?.headers?.['Content-Type'] }); return answer; });
       const wired = { mode: ['/api/mode', { op: 'set', mode: 'auto' }], files: ['/api/files', { op: 'list', root: 'toolkit', path: '' }], setup: ['/api/setup', { op: 'model-set', agent: 'scout', model: 'acme/x#max' }] };
       for (const [name, [url, request]] of Object.entries(wired)) {
@@ -10404,7 +10404,7 @@
         if (!(refused && refused.status === 400 && refused.message === 'refused: ' + name)) problems.push(name + ': a refusal is not carried: ' + (refused && refused.message));
       }
       assert(!problems.length, problems.join('; '));
-      let demo; const demoWindow = { AgentGraph: { mount: (_, value) => { demo = value; } } };
+      let demo; const demoWindow = { AgentGraph: { snapshotFetcher: AgentGraph.snapshotFetcher, mount: (_, value) => { demo = value; } } };
       new Function('window', 'document', 'location', 'fetch', indexBootstrap)(demoWindow, { getElementById: () => ({ dataset: {} }) }, { search: '?demo=1' }, async () => ({ ok: true, status: 200, json: async () => ({}) }));
       assert(demo && demo.actions === undefined, 'the demo passes actions');
     });
@@ -14299,7 +14299,7 @@
         const data = teleFixture(teleDays()); data.generated = now;
         data.root = { agent: 'orchestrator', context: 142000, wear: { context: 142000, window: 200000, ask_at: 150000, hard_at: 180000, summaries: 0, turns: 10, history: [142000] } };
         data.cache = { busy: false, last_turn_end: now - 60, cache_seconds: 300, context: 142000, cold_cost: 0.43, ...cache };
-        data.rollover = { threshold: 150000, source: 'default' }; data.store_found = true;
+        data.rollover = { threshold: 150000, source: 'default', covered: true }; data.store_found = true;
         data.cost_check = { verdict: 'worse', worse: 2, checked: now - 20, outliers: [{ label: 'code', verdict: 'worse', line: 'code: $0.41 a task, was $0.30' }, { label: 'docs', verdict: 'better', line: 'docs: $0.10 a task, was $0.20' }, { label: 'tests', verdict: 'worse', line: 'tests: $0.50 a task, was $0.40' }] };
         return Object.assign(data, extra);
       };
@@ -14338,6 +14338,11 @@
       await using(make({ last_turn_end: now - 400, cold_cost: null }), async root => { assert(cacheSaid(root) === 'cache cold', 'cold without a price: ' + cacheSaid(root)); });
       await using(make({ last_turn_end: now - 400, context: 90000 }), async root => { assert(cacheSaid(root) === '', 'cold under 100k: ' + cacheSaid(root)); });
       await using(make({ busy: true, last_turn_end: null }), async root => { assert(cacheSaid(root) === '', 'busy: ' + cacheSaid(root)); });
+      // The rollover does not cover the main chat (its agent is not in chat_agents): no tick and no hover claim.
+      await using(make({}, { rollover: { threshold: 150000, source: 'default', covered: false } }), async root => {
+        const tick = root.querySelector('.ag-hub .ag-ctx-tick'), hit = root.querySelector('.ag-hub .ag-ctx-hit');
+        assert(getComputedStyle(tick).display === 'none' && getComputedStyle(hit).display === 'none' && !hit.querySelector('title').textContent && !root.querySelector('.ag-hub').dataset.rollover && root.querySelector('.ag-hub').dataset.contextShare, 'a tick or a hover claim for a chat the rollover does not cover');
+      });
       await using(make({}, { cost_check: undefined }), async root => { await n10Open(root); assert(!n10Q(root, '[data-cost-check]') && n10Q(root, '[data-spend-split-bar]'), 'a check that did not run still has a line'); });
       // No OpenCode store: one quiet line low in the canvas (clear of the controls), or the empty canvas says it.
       for (const width of [300, 440]) await using(make({}, { store_found: false }), async root => {
@@ -14366,6 +14371,16 @@
         mode = 304; await app.refresh();
         assert(sent[2][1] === '"t1"' && sent[3][1] === '"t2"', 'a 200 did not replace the tag: ' + JSON.stringify(sent));
       }, { fetchSnapshot: AgentGraph.snapshotFetcher('/api/snapshot', fakeFetch) });
+      // The real page: index.html's own mount polls with the same query and sends the tag on the second poll; its 304 keeps the document.
+      let pageOptions; sent.length = 0; mode = 200; tag = '"p1"';
+      const pageWindow = { AgentGraph: { snapshotFetcher: AgentGraph.snapshotFetcher, mount: (_, value) => { pageOptions = value; } } };
+      new Function('window', 'document', 'location', 'fetch', indexBootstrap)(pageWindow, { getElementById: () => ({ dataset: {} }) }, { search: '?demo=1&task=t1&view=2d' }, fakeFetch);
+      await using(null, async (root, app) => {
+        const hubNode = root.querySelector('.ag-hub'), before = cacheSaid(root);
+        mode = 304; clock = { generated: doc.generated + 60 }; await app.refresh(); await settled();
+        assert(sent.length === 2 && sent.every(([url]) => url === '/api/snapshot?task=t1&demo=1') && sent[0][1] === '' && sent[1][1] === '"p1"', 'the page did not poll with its query and the tag: ' + JSON.stringify(sent));
+        assert(root.querySelector('.ag-hub') === hubNode && /^cache warm/.test(before) && cacheSaid(root) !== before && root.dataset.state !== 'error', 'the page lost its document on a 304: ' + before + ' -> ' + cacheSaid(root) + ' ' + root.dataset.state);
+      }, { fetchSnapshot: pageOptions.fetchSnapshot });
     });
     // ==== 3D planet craft: paint order, terminator, rim, atmosphere, sun, rings, glyph plates ====
     const tcUntil = async (condition, ms = 4000) => { const end = performance.now() + ms; while (!condition() && performance.now() < end) await sleep(15); return condition(); };

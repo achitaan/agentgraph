@@ -326,7 +326,8 @@ def rollover_settings(family: str | None = None, folder: Path | None = None) -> 
     then the defaults; `ask_at < hard_at` must hold (else both defaults); a model family's overrides (`families.<name>`)
     apply when they keep that order. Answers {ask_at, hard_at, chat_ask_at, cache_seconds, threshold, source}: `threshold`
     is where the main chat is asked to roll over (`chat_ask_at` when it is below `hard_at`, else `ask_at`) and `source`
-    the layer it came from ("rollover.json", "shared" or "default"). Never raises."""
+    the layer it came from ("rollover.json", "shared" or "default"). Also `chat_agents` (the agents whose root chat is
+    covered: a list of names, from the same layers, never per family; default none) and `enabled`. Never raises."""
     folder = config_folder() if folder is None else Path(folder)
     own = _json_object(folder / "plugins" / ROLLOVER_FOLDER / "rollover.json") if folder is not None else None
     shared_doc = _json_object(folder / SHARED_FILE) if folder is not None else None
@@ -349,7 +350,23 @@ def rollover_settings(family: str | None = None, folder: Path | None = None) -> 
             cfg, where = effective, sources
     chat = cfg["chat_ask_at"]
     key = "chat_ask_at" if isinstance(chat, (int, float)) and chat < cfg["hard_at"] else "ask_at"
-    return {**cfg, "threshold": int(cfg[key]), "source": where[key]}
+    listed, enabled = [], True
+    for layer in (shared, own):  # the plugin's own file wins, as for every other key
+        value = layer.get("chat_agents")
+        if isinstance(value, list) and all(isinstance(name, str) for name in value):
+            listed = list(value)
+        if isinstance(layer.get("enabled"), bool):
+            enabled = layer["enabled"]
+    return {**cfg, "threshold": int(cfg[key]), "source": where[key], "chat_agents": listed, "enabled": enabled}
+
+
+def chat_covered(root, settings: dict) -> bool:
+    """Whether the rollover covers the main chat: the plugin is on and the root chat's agent is in `chat_agents` (by
+    name, case-insensitively, as the plugin matches it). Off by default: root chats are left alone."""
+    agent = getattr(root, "agent", None) if root is not None else None
+    if not isinstance(agent, str) or not agent or settings.get("enabled") is False:
+        return False
+    return any(isinstance(name, str) and name.lower() == agent.lower() for name in settings.get("chat_agents") or ())
 
 
 def _family(root) -> str:
@@ -455,7 +472,8 @@ def signals(document: dict, *, root=None, db_path=None, now: float | None = None
     """Add `cache`, `rollover`, `store_found` and (once a check has finished) `cost_check` to a document."""
     settings = rollover_settings(_family(root) if root is not None else None)
     document["cache"] = cache_signal(root, settings)
-    document["rollover"] = {"threshold": settings["threshold"], "source": settings["source"]}
+    document["rollover"] = {"threshold": settings["threshold"], "source": settings["source"],
+                            "covered": chat_covered(root, settings)}
     document["store_found"] = bool(db_path is not None and Path(db_path).is_file())
     found = cost_check(db_path, now=now) if check and document["store_found"] else None
     if found is not None:

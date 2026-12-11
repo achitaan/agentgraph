@@ -77,6 +77,24 @@ class RolloverSettingsTests(unittest.TestCase):
         self.assertEqual(self.resolved("sonnet"), (150_000, "default"))
         self.assertEqual(self.resolved(), (150_000, "default"))
 
+    def test_chat_agents_resolve_like_the_threshold_and_cover_the_main_chat_by_name(self):
+        def covered(agent="orchestrator"):
+            return spend.chat_covered(session(agent=agent), spend.rollover_settings(folder=self.folder))
+        self.assertEqual(spend.rollover_settings(folder=self.folder)["chat_agents"], [])
+        self.assertFalse(covered())  # off by default: root chats are left alone
+        self.write(self.shared, {"rollover": {"chat_agents": ["Orchestrator"]}})
+        self.assertTrue(covered())  # the shared section, matched case-insensitively as the plugin does
+        self.assertFalse(covered("build"))
+        self.write(self.own, {"chat_agents": ["build"]})  # the own file wins over the shared section
+        self.assertEqual((covered(), covered("build")), (False, True))
+        self.write(self.own, {"chat_agents": "build"})  # not a list of names: ignored, the shared list counts
+        self.assertEqual((covered(), covered("build")), (True, False))
+        self.write(self.own, {"chat_agents": ["orchestrator"], "enabled": False})  # the plugin is off: nothing is covered
+        self.assertFalse(covered())
+        self.write(self.own, {"chat_agents": ["orchestrator"], "families": {"opus": {"chat_agents": []}}})
+        self.assertTrue(spend.chat_covered(session(), spend.rollover_settings("opus", folder=self.folder)))  # never per family
+        self.assertFalse(spend.chat_covered(None, spend.rollover_settings(folder=self.folder)))
+
     def test_the_config_folder_follows_the_environment(self):
         self.write(self.shared, {"rollover": {"ask_at": 95_000}})
         with patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": str(self.folder)}):
@@ -198,10 +216,16 @@ class AnnotateTests(unittest.TestCase):
             document = spend.annotate({}, project=self.tmp.name, db_path=self.db, root=session(), sessions=[session(id="w", cost=2.0)],
                                       now=3001.0)
         self.assertEqual(document["cache"]["last_turn_end"], 1990.0)
-        self.assertEqual(document["rollover"], {"threshold": 140_000, "source": "rollover.json"})
+        self.assertEqual(document["rollover"], {"threshold": 140_000, "source": "rollover.json", "covered": False})
         self.assertIs(document["store_found"], True)
         self.assertEqual(document["cost_check"]["verdict"], "worse")
         self.assertEqual(set(document["spend"]), {"limit", "warn", "rate", "chat", "workers"})  # spend keeps its keys
+
+    def test_covered_only_when_the_main_chat_agent_is_listed(self):
+        (self.config / "plugins" / spend.ROLLOVER_FOLDER / "rollover.json").write_text('{"chat_ask_at": 140000, "chat_agents": ["orchestrator"]}')
+        listed = spend.annotate({}, db_path=Path(self.tmp.name) / "missing.db", root=session(), sessions=[])
+        other = spend.annotate({}, db_path=Path(self.tmp.name) / "missing.db", root=session(agent="build"), sessions=[])
+        self.assertEqual((listed["rollover"]["covered"], other["rollover"]["covered"]), (True, False))
 
     def test_no_store_and_a_failing_check_leave_the_line_out(self):
         document = spend.annotate({}, db_path=Path(self.tmp.name) / "missing.db", root=None, sessions=[])

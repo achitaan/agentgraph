@@ -46,7 +46,7 @@ class SnapshotDocumentTests(unittest.TestCase):
                     self.assertTrue(all(group["agents"] == [] for group in doc["groups"]))
                     continue
                 self.assertKeys(doc["root"], session_keys + " agent directory wear")
-                self.assertIsNone(doc["root"]["wear"])
+                self.assertEqual(doc["root"]["wear"]["context"], doc["root"]["context"])  # the demo's main chat is long (cost signals)
                 self.assertEqual(len(doc["agents"]), 21)  # 15 of the roster and one planet for each demo implementer session
                 self.assertEqual(len([a for a in doc["agents"] if a.get("role")]), 6)
                 for agent in doc["agents"]:
@@ -1372,7 +1372,7 @@ class CostSignalsInTheDocumentTests(unittest.TestCase):
         for key in ("cache", "rollover", "store_found", "cost_check"):
             self.assertIn(key, first)
             self.assertNotIn((key,), snapshot_json.CLOCK_FIELDS)
-        self.assertEqual(first["rollover"], {"threshold": 150_000, "source": "default"})
+        self.assertEqual(first["rollover"], {"threshold": 150_000, "source": "default", "covered": False})
         self.assertIs(first["store_found"], True)
         self.assertEqual(server._document_tag(first), server._document_tag(second))
 

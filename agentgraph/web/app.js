@@ -460,14 +460,16 @@
 
   // ---- n_cost: the cost signals (snapshot.cache, snapshot.rollover, snapshot.cost_check, snapshot.store_found) ----
   const COLD_FROM = 100000, NO_STORE = 'No live OpenCode session found: showing task graphs only.';
-  // Where the main chat is asked to roll over (snapshot.rollover.threshold, tokens), or 0 when the snapshot does not say.
-  function rolloverAt(data) { const at = Number(data?.rollover?.threshold); return data?.rollover && Number.isFinite(at) && at > 0 ? at : 0; }
+  // Where the main chat is asked to roll over (snapshot.rollover.threshold, tokens), or 0 when the snapshot does not say or
+  // the rollover does not cover the main chat (rollover.covered: its agent is not in chat_agents, or the plugin is off).
+  function rolloverAt(data) { const at = Number(data?.rollover?.threshold); return data?.rollover?.covered === true && Number.isFinite(at) && at > 0 ? at : 0; }
   function kTokens(count) { return Math.round(Math.max(0, Number(count) || 0) / 1000) + 'k'; }
   // The main chat's prompt cache at `nowSeconds` (the server's clock): {state: 'warm' | 'amber' | 'cold', text}, or null for
   // nothing (busy, no figures, or cold under COLD_FROM tokens). The server sends absolute times only; the countdown is made here.
   function cacheLineOf(data, nowSeconds) {
     const found = data && typeof data.cache === 'object' && data.cache && !Array.isArray(data.cache) ? data.cache : null;
-    if (!found || found.busy === true || data.root?.busy === true || found.last_turn_end == null) return null;
+    // (busy: the server's word, cache.busy; for a live source it is the root session's busy at the same build.)
+    if (!found || found.busy === true || found.last_turn_end == null) return null;
     const last = Number(found.last_turn_end), span = Number(found.cache_seconds);
     if (!Number.isFinite(last) || !Number.isFinite(span) || span <= 0 || !Number.isFinite(nowSeconds)) return null;
     const left = Math.ceil(last + span - nowSeconds);
@@ -512,8 +514,8 @@
       if (response.status === 304) {
         if (!last) throw failed('Snapshot request failed', 304);
         let clock = null;
-        try { clock = JSON.parse(response.headers.get('X-Agentgraph-Clock') || 'null'); } catch (_) { clock = null; }
-        tag = response.headers.get('ETag') || tag;
+        try { clock = JSON.parse(response.headers?.get?.('X-Agentgraph-Clock') || 'null'); } catch (_) { clock = null; }
+        tag = response.headers?.get?.('ETag') || tag;
         NOT_MODIFIED.add(last);
         return applyClock(last, clock);
       }
@@ -521,7 +523,7 @@
       let data;
       try { data = JSON.parse(body); } catch (_) { throw failed(response.ok ? 'Snapshot response was not valid JSON' : 'Snapshot request failed', response.status); }
       if (!response.ok) throw Object.assign(new Error(data?.error || 'Snapshot request failed (' + response.status + ')'), { responseError: true });
-      tag = response.headers.get('ETag') || ''; last = data && typeof data === 'object' ? data : null;
+      tag = response.headers?.get?.('ETag') || ''; last = data && typeof data === 'object' ? data : null;
       return data;
     };
   }
