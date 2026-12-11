@@ -67,6 +67,42 @@ agentgraph bench card toolkit plain --suite compare --html card.html
   bootstrap interval that resamples whole tasks (2000 resamples, fixed seed), and the interval for B minus A. The JSON card
   keeps all earlier fields and adds `paired` and `cost_per_solved`.
 
+## Cache state: every run starts cold
+
+Cost depends on what the first request finds in the provider's prompt cache. Plain OpenCode sends the same system prompt in
+every session, so a plain run reads about 5,000 tokens of it from the cache a toolkit run has to pay to write: the toolkit
+puts a new header in every session, so it never finds its prefix. Left alone, a "toolkit against plain" cost comparison is biased
+against the toolkit by that first write, and by whatever else earlier runs left in the cache.
+
+**Design: cold for every arm, by a per-run nonce.** `bench run` and `bench suite` give every run, of every setup, its own random
+value (16 hex digits, in the environment as `AGENTGRAPH_BENCH_NONCE`) and write one small plugin into that run's scratch config
+(`plugins/agentgraph-bench-cache/index.js`, the same file for a toolkit copy and a plain copy). It hooks the `context` event
+and puts `bench run <nonce>` in front of the first system block. A provider's cache matches on a prefix, so a change at the very start means no
+earlier run, of either setup, can match the system prompt or the messages after it: the first request pays the full write, as a
+new user's first chat does. The plugin adds no tool, no setting and no prompt text of its own beyond that line, and does nothing when the variable is
+not set. The prompt hash does not change.
+
+Why cold and not a warm-up turn for every arm: a warm-up can only warm a prefix that repeats, and the toolkit's does not
+(the header differs in every session), so "both warm" cannot be reached; "both cold" can, and it is what a first chat costs. The
+tool definitions come before the system prompt in the request and the nonce cannot move them, so a stable tool list can still be read from the cache
+(a plain copy has fewer tools); that part is measured, not hidden, see below.
+
+- `--cache-start cold` (the default) or `--cache-start none` (nothing is injected; the rows say `uncontrolled`). Probes always
+  use `none`: they count the prompt as it is, and a nonce would add a few tokens.
+- Each row has `cache_start` (`cold` or `uncontrolled`) and `first_turn_cache_read`: the cache read of the first
+  request of the root session, the state the run really started from. Compare it with the nonce's promise: with the nonce at work it should be small for both arms.
+- `cache_start` says what the harness asked for (it is set from the nonce it put in the environment), not what it saw: nothing
+  in a row proves the plugin ran. The evidence is `first_turn_cache_read` in each row, and the check is the card's warning for a gap of
+  more than 1,000 tokens between the setups' median reads. A plugin that did not run shows up there, not in `cache_start`.
+- The plugin never throws into OpenCode: with no nonce, no session API, a missing or frozen system list or a first block that
+  is not text, it changes nothing; run twice on one request it adds its line once. `tests/test_bench.py` runs it in `node` (skipped when `node` is absent).
+- The hook name (`context`, with the system blocks in `event.system`) was read from the OpenCode 2.5.1 app, and no model was run to try
+  it. If a later version stops passing the system blocks, the plugin does nothing and the rows show it in `first_turn_cache_read`.
+- `bench card` flags, and does not refuse, a comparison in which the setups started from different states (or one side's rows
+  differ among themselves, or one side has no state because its rows are older: two sides without it are left alone), a pair of
+  `uncontrolled` setups, and a gap of more than 1,000 tokens between the setups' median first-turn cache reads. The JSON card adds
+  a `cache` section (the states per side, `mixed`, the median reads) and the warnings carry the text.
+
 ## Hard tasks (`bench/suites/hard.json`)
 
 Four small projects where the quick fix passes the visible check and fails the hidden one:

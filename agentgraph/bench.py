@@ -3,10 +3,10 @@ measured in tokens, cache reads and writes, cost, time, agent calls, correctness
 
     agentgraph bench scratch-config --to DIR [--pin-model M] [--json]
     agentgraph bench plain-config --to DIR [--pin-model M] [--json]
-    agentgraph bench run SCENARIO... --label L --config DIR [--reps N] [--interrupt-after SECONDS] [--budget USD] [--keep-work] [--no-sandbox] [--json]
+    agentgraph bench run SCENARIO... --label L --config DIR [--reps N] [--interrupt-after SECONDS] [--budget USD] [--cache-start cold|none] [--keep-work] [--no-sandbox] [--json]
     agentgraph bench probe AGENT... --label L --config DIR [--keep-work] [--no-sandbox] [--json]
     agentgraph bench report LABEL [LABEL2] [--results DIR]
-    agentgraph bench suite NAME --setup LABEL=DIR --setup LABEL=DIR [--reps N] [--budget USD] [--interrupt-after SECONDS] [--append] [--keep-work] [--no-sandbox] [--json]
+    agentgraph bench suite NAME --setup LABEL=DIR --setup LABEL=DIR [--reps N] [--budget USD] [--interrupt-after SECONDS] [--append] [--cache-start cold|none] [--keep-work] [--no-sandbox] [--json]
     agentgraph bench card LABEL_A LABEL_B [--html FILE] [--suite NAME] [--results DIR]
     agentgraph bench scenarios
     agentgraph bench fingerprint
@@ -58,6 +58,13 @@ same number of runs. Two runs in a row with no session in the database stop the 
 A suite whose result files already hold rows for the same label and suite refuses to start unless `--append` is given, then rep
 numbers continue after the highest one present.
 
+**Cache state.** Every run of `run` and `suite` starts cold, whatever the setup: `one_rep` makes a random nonce, sets it as
+`AGENTGRAPH_BENCH_NONCE` for that run only and writes a one-file plugin (`plugins/agentgraph-bench-cache`) into the scratch config
+that puts it at the very start of the system prompt (hook `context`, `event.system[0]`), the same for a toolkit copy and a plain
+copy, so neither finds a cache another run left (plain runs share a header and would otherwise read it; toolkit runs never do).
+`--cache-start none` leaves the cache alone; probes always do. Rows carry `cache_start` ("cold" or "uncontrolled") and
+`first_turn_cache_read` (the root's first turn); `bench card` flags setups that started differently. See `bench/README.md`.
+
 **Sessions** go to the real OpenCode database as archived sessions titled `agentgraph-bench: <scenario> <label> rN`
 (the host has no per-run data folder switch short of moving the credentials too), so the orchestrator's spend limit
 counts them; every row reports the cost, read from the database (read-only), for the root session and each descendant.
@@ -82,7 +89,7 @@ takes the name of any agent the host knows, including plugin sub-agents, so the 
 
 Row fields (`bench/results/<label>.jsonl`): scenario, label, rep, agent, time, config_hash, model, check_rev (a hash of the
 scenario's `scenario.json` and `hidden/` files: the check that judged the run, `check_rev`), wall_seconds, root_session,
-sessions, agent_calls, turns, tokens {input, output, reasoning, cache_read, cache_write}, first_turn_tokens {agent: n},
+sessions, agent_calls, turns, tokens {input, output, reasoning, cache_read, cache_write}, first_turn_tokens {agent: n}, first_turn_cache_read, cache_start,
 max_context, cost, cost_sessions, models_used (provider/model ids on the sessions' turns, when the database has them),
 check {passed, detail}, recovery, exit_code, error, sandbox, work (only with --keep-work). `error` and `check.detail` pass
 through `mask` before a row is written. The check runs with a minimal environment (PATH, HOME of the scratch copy,
@@ -95,6 +102,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -519,8 +527,64 @@ def _drop_paths(live: Path | None) -> list[str]:
     return sorted({str(p) for base in (HERE, live) for p in (base, base.resolve())})
 
 
-def run_env(scratch: dict, work: Path, environ=None, live: Path | None = None) -> dict:
+# ---- the cache state ----
+
+CACHE_NONCE_ENV = "AGENTGRAPH_BENCH_NONCE"
+CACHE_PLUGIN = "agentgraph-bench-cache"
+CACHE_STARTS = ("cold", "none")   # `cold`: a nonce per run; `none`: the cache is left alone (recorded as "uncontrolled")
+CACHE_PLUGIN_JS = f"""// agentgraph bench: puts a per-run nonce at the very start of the system prompt, so no run finds another run's cache.
+// It adds no tool, prompt text or setting; with no nonce in the environment it does nothing, and it never throws into OpenCode:
+// a missing session API, a missing, frozen or odd system array and a first block that is not text leave everything as it was.
+// Running the hook twice on one event adds the line once.
+"use strict";
+module.exports = {{
+  id: "{CACHE_PLUGIN}",
+  async setup(ctx) {{
+    try {{
+      const nonce = process.env.{CACHE_NONCE_ENV};
+      if (!nonce || !ctx || !ctx.session || typeof ctx.session.hook !== "function") return;
+      const line = `bench run ${{nonce}}`;
+      await ctx.session.hook("context", async (event) => {{
+        try {{
+          const first = event && Array.isArray(event.system) ? event.system[0] : null;
+          if (!first || typeof first.text !== "string" || first.text.startsWith(line + "\\n")) return;
+          event.system[0] = {{ ...first, text: `${{line}}\\n\\n${{first.text}}` }};
+        }} catch {{ /* the prompt is left as it was */ }}
+      }});
+    }} catch {{ /* no hook, no nonce */ }}
+  }},
+}};
+"""
+
+
+def new_nonce() -> str:
+    return secrets.token_hex(8)
+
+
+def check_cache_start(value) -> str:
+    if value not in CACHE_STARTS:
+        raise BenchError(f"--cache-start must be one of {', '.join(CACHE_STARTS)}, not {value!r}")
+    return value
+
+
+def install_cache_plugin(scratch: dict) -> Path:
+    """Write the nonce plugin into the scratch config (`plugins/<name>/index.js`, where OpenCode loads plugins from); the same file
+    for a toolkit copy and a plain copy. It is not a prompt file, so the prompt hash does not change."""
+    folder = Path(scratch["config"]) / "plugins" / CACHE_PLUGIN
+    target = folder / "index.js"
+    if target.is_symlink() or folder.is_symlink():
+        raise BenchError(f"{target} is a link; the scratch config is not touched through links")
+    folder.mkdir(parents=True, exist_ok=True)
+    if not target.is_file() or target.read_text(encoding="utf-8") != CACHE_PLUGIN_JS:
+        target.write_text(CACHE_PLUGIN_JS, encoding="utf-8")
+    return target
+
+
+def run_env(scratch: dict, work: Path, environ=None, live: Path | None = None, nonce: str | None = None) -> dict:
     env = dict(os.environ if environ is None else environ)
+    env.pop(CACHE_NONCE_ENV, None)  # only this run's nonce, never an inherited one
+    if nonce:
+        env[CACHE_NONCE_ENV] = nonce
     for name in ("OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_TUI_CONFIG"):
         env.pop(name, None)  # an extra folder or file would be merged into the scratch config
     folders = _drop_paths(live)
@@ -837,10 +901,11 @@ def _num(value) -> float:
 
 def read_tree(db_path: Path, root: str) -> dict:
     """Totals for the root session and every descendant, read-only: sessions, agent_calls, turns, tokens, first-turn prompt
-    tokens per agent, max context, cost, and models_used (the sorted provider/model ids the assistant turns carry)."""
+    tokens per agent, the root's first-turn cache read, max context, cost, and models_used (the sorted provider/model ids the assistant turns carry)."""
     models: set[str] = set()
     out = {"sessions": 0, "agent_calls": {}, "turns": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0,
-           "cache_write": 0}, "first_turn_tokens": {}, "max_context": 0, "cost": 0.0, "cost_sessions": 0.0, "root_agent": None}
+           "cache_write": 0}, "first_turn_tokens": {}, "first_turn_cache_read": None, "max_context": 0, "cost": 0.0,
+           "cost_sessions": 0.0, "root_agent": None}
     with closing(costmod._connect(db_path)) as db:
         ids, queue = [], [root]
         while queue:
@@ -880,6 +945,8 @@ def read_tree(db_path: Path, root: str) -> dict:
                 out["max_context"] = max(out["max_context"], context)
                 if first:
                     out["first_turn_tokens"].setdefault(agent, context)
+                    if sid == root:  # what the run's first request found in the cache: the realised cache state
+                        out["first_turn_cache_read"] = int(cr)
                     first = False
     if models:  # left out when the turns carry no model id
         out["models_used"] = sorted(models)
@@ -956,19 +1023,25 @@ def _first_line(text: str) -> str:
 
 def one_rep(*, scenario: dict | None, agent: str, prompt: str, label: str, rep: int, scratch: dict, exe: str, db_path: Path,
             model: str | None, name: str, interrupt_after: float | None = None, timeout: float = 900, auto: bool = True,
-            sandbox: bool = True, live: Path | None = None) -> dict:
-    """One run in a work folder of its own. The row holds `_work` (the model's folder, no `hidden/`): `save_row` writes the
+            sandbox: bool = True, live: Path | None = None, cache_start: str = "cold") -> dict:
+    """One run in a work folder of its own. `cache_start` "cold" gives the run its own nonce at the start of the system prompt
+    (a plugin written into the scratch config), "none" leaves the cache alone. The row holds `_work` (the model's folder, no `hidden/`): `save_row` writes the
     row, then deletes the folder or keeps it."""
+    check_cache_start(cache_start)
     scenario_id = scenario["id"] if scenario else name
     title = f"agentgraph-bench: {scenario_id} {label} r{rep}"
     work = new_work_dir()
     try:
         prepare_work(scenario["dir"] if scenario else None, work)
-        env = run_env(scratch, work, live=live)
+        nonce = new_nonce() if cache_start == "cold" else None
+        if nonce:
+            install_cache_plugin(scratch)
+        env = run_env(scratch, work, live=live, nonce=nonce)
         use_sandbox = bool(sandbox and sandbox_available())
         row = {"scenario": scenario_id, "label": label, "rep": rep, "agent": agent, "time": int(time.time()),
                "config_hash": scratch["hash"], "model": model or scratch.get("pin_model"), "_work": str(work),
-               "setup": scratch.get("kind", "toolkit"), "sandbox": use_sandbox, "check_rev": check_rev(scenario)}
+               "setup": scratch.get("kind", "toolkit"), "sandbox": use_sandbox, "check_rev": check_rev(scenario),
+               "cache_start": "cold" if nonce else "uncontrolled"}
         cmd = sandboxed(build_command(exe, agent=agent, model=model, title=title, auto=auto), use_sandbox, live)
         first = _spawn(cmd, prompt, work, env, timeout, stop_after=interrupt_after)
         events = sidechat._events(first["stdout"])
@@ -996,7 +1069,7 @@ def one_rep(*, scenario: dict | None, agent: str, prompt: str, label: str, rep: 
         row.update({"wall_seconds": round(wall, 1), "root_session": root, "exit_code": last["code"], "error": error,
                     "check": check, "recovery": recovery})
         if tree is None:
-            row.update({"sessions": 0, "agent_calls": {}, "turns": 0, "tokens": {}, "first_turn_tokens": {}, "max_context": 0,
+            row.update({"sessions": 0, "agent_calls": {}, "turns": 0, "tokens": {}, "first_turn_tokens": {}, "first_turn_cache_read": None, "max_context": 0,
                         "cost": 0.0, "cost_sessions": 0.0})
             row["error"] = row["error"] or "the session was not found in the database"
         else:
@@ -1047,8 +1120,10 @@ def refuse_old_layout(scratch: dict) -> None:
 
 
 def run_scenarios(names, *, label, config, reps=1, interrupt_after=None, budget=None, executable=None, db_path=None,
-                  results=None, scenarios_root=None, live=None, out=None, sandbox=True, keep_work=False) -> list[dict]:
+                  results=None, scenarios_root=None, live=None, out=None, sandbox=True, keep_work=False,
+                  cache_start="cold") -> list[dict]:
     label = _label(label)
+    check_cache_start(cache_start)
     if not names:
         raise BenchError("name at least one scenario")
     scratch = open_scratch(config, live=live)
@@ -1066,7 +1141,7 @@ def run_scenarios(names, *, label, config, reps=1, interrupt_after=None, budget=
             if budget is not None and spent >= budget:
                 raise BenchError(f"stopped before {scenario['id']} r{rep}: spent ${spent:.2f} of the ${budget:.2f} budget")
             row = _run_one(scenario, rep, label=label, scratch=scratch, exe=exe, db_path=db_path, interrupt_after=interrupt_after,
-                           results=results, sandbox=sandbox, keep_work=keep_work, live=live)
+                           results=results, sandbox=sandbox, keep_work=keep_work, live=live, cache_start=cache_start)
             rows.append(row)
             spent += row.get("cost") or 0.0
             if out:
@@ -1075,12 +1150,14 @@ def run_scenarios(names, *, label, config, reps=1, interrupt_after=None, budget=
 
 
 def _run_one(scenario: dict, rep: int, *, label: str, scratch: dict, exe: str, db_path: Path, interrupt_after, results,
-             extra: dict | None = None, sandbox: bool = True, keep_work: bool = False, live: Path | None = None) -> dict:
+             extra: dict | None = None, sandbox: bool = True, keep_work: bool = False, live: Path | None = None,
+             cache_start: str = "cold") -> dict:
     """One rep of one scenario on one scratch copy, its row saved. A copy that names an agent (the plain one) runs that
     agent in place of the scenario's."""
     row = one_rep(scenario=scenario, agent=scratch.get("agent") or scenario["agent"], prompt=scenario["prompt"], label=label, rep=rep,
                   scratch=scratch, exe=exe, db_path=db_path, model=scenario.get("model") or scratch["pin_model"],
-                  name=scenario["id"], interrupt_after=interrupt_after, timeout=float(scenario["timeout"]), sandbox=sandbox, live=live)
+                  name=scenario["id"], interrupt_after=interrupt_after, timeout=float(scenario["timeout"]), sandbox=sandbox, live=live,
+                  cache_start=cache_start)
     row.update(extra or {})
     save_row(row, results, keep_work)
     return row
@@ -1123,12 +1200,14 @@ def _highest_rep(results: Path | None, label: str, suite: str) -> int:
 
 
 def run_suite(name, *, setups, reps=1, interrupt_after=None, budget=None, executable=None, db_path=None, results=None,
-              scenarios_root=None, suites_root=None, live=None, out=None, sandbox=True, keep_work=False, append=False) -> dict:
+              scenarios_root=None, suites_root=None, live=None, out=None, sandbox=True, keep_work=False, append=False,
+              cache_start="cold") -> dict:
     """Every scenario of the suite on every setup, interleaved: one rep of one scenario on each setup in turn, the setup that
     goes first rotating from one rep to the next. Nothing is run if a scenario, a label or a folder is wrong. The budget is
     checked between complete rounds (one scenario and rep on every setup). Returns {rows, spent, stopped, reason}; `stopped`
     says why the suite ended early (the rows so far are kept) and `reason` is "budget" or "unrecorded" (two runs in a row left
     no session in the database, so their cost cannot be tracked)."""
+    check_cache_start(cache_start)
     suite = load_suite(name, suites_root)
     setups = [(_label(label), folder) for label, folder in setups]
     if len(setups) < 2 or len({label for label, _ in setups}) != len(setups):
@@ -1167,7 +1246,8 @@ def run_suite(name, *, setups, reps=1, interrupt_after=None, budget=None, execut
             cell += 1
             for label, scratch in scratches[shift:] + scratches[:shift]:
                 row = _run_one(scenario, rep, label=label, scratch=scratch, exe=exe, db_path=db_path, interrupt_after=interrupt_after,
-                               results=results, extra={"suite": suite["name"]}, sandbox=sandbox, keep_work=keep_work, live=live)
+                               results=results, extra={"suite": suite["name"]}, sandbox=sandbox, keep_work=keep_work, live=live,
+                               cache_start=cache_start)
                 rows.append(row)
                 spent += row.get("cost") or 0.0
                 if out:
@@ -1191,7 +1271,8 @@ def run_probes(agents, *, label, config, executable=None, db_path=None, results=
     rows = []
     for agent in agents:
         row = one_rep(scenario=None, agent=agent, prompt=PROBE_PROMPT, label=label, rep=1, scratch=scratch, exe=exe,
-                      db_path=db_path, model=scratch["pin_model"], name=f"probe-{agent}", timeout=300, auto=False, sandbox=sandbox, live=live)
+                      db_path=db_path, model=scratch["pin_model"], name=f"probe-{agent}", timeout=300, auto=False, sandbox=sandbox, live=live,
+                      cache_start="none")  # a probe counts prompt tokens as they are; a nonce would add some
         row["scenario"], row["probe_agent"] = "probe", agent
         row["check"] = {"passed": None, "detail": "probe"}
         save_row(row, results, keep_work)
@@ -1341,6 +1422,12 @@ def report(label: str, other: str | None = None, results: Path | None = None) ->
 
 # ---- command line ----
 
+def _cache_flag(parser) -> None:
+    parser.add_argument("--cache-start", choices=CACHE_STARTS, default="cold",
+                        help="cold (default): every run starts with an empty prompt cache, through a nonce at the start of its system prompt; "
+                             "none: leave the cache alone (rows say uncontrolled)")
+
+
 def _run_flags(parser) -> None:
     parser.add_argument("--keep-work", action="store_true",
                         help="keep each run's work folder (the model's, no hidden checks); delete them before another run")
@@ -1366,6 +1453,7 @@ def main(argv=None) -> int:
     p.add_argument("--interrupt-after", type=float)
     p.add_argument("--budget", type=float, help="stop starting new reps once this many dollars were spent")
     p.add_argument("--results", type=Path)
+    _cache_flag(p)
     _run_flags(p)
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("probe", help="first-turn prompt tokens of each agent")
@@ -1386,6 +1474,7 @@ def main(argv=None) -> int:
     p.add_argument("--budget", type=float, help="one total in dollars over all setups; no run starts once it is reached")
     p.add_argument("--results", type=Path)
     p.add_argument("--append", action="store_true", help="add to result files that already hold rows of this suite and label")
+    _cache_flag(p)
     _run_flags(p)
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("card", help="a scorecard of two labels (text; --html for a page)")
@@ -1414,7 +1503,8 @@ def main(argv=None) -> int:
         elif args.command == "suite":
             result = run_suite(args.name, setups=parse_setups(args.setup), reps=args.reps, interrupt_after=args.interrupt_after,
                                budget=args.budget, results=args.results, out=None if args.json else sys.stdout,
-                               sandbox=not args.no_sandbox, keep_work=args.keep_work, append=args.append)
+                               sandbox=not args.no_sandbox, keep_work=args.keep_work, append=args.append,
+                               cache_start=args.cache_start)
             if args.json:
                 print(json.dumps(result))
             elif not result["stopped"]:
@@ -1428,7 +1518,8 @@ def main(argv=None) -> int:
         elif args.command == "run":
             rows = run_scenarios(args.scenarios, label=args.label, config=args.config, reps=args.reps,
                                  interrupt_after=args.interrupt_after, budget=args.budget, results=args.results,
-                                 out=None if args.json else sys.stdout, sandbox=not args.no_sandbox, keep_work=args.keep_work)
+                                 out=None if args.json else sys.stdout, sandbox=not args.no_sandbox, keep_work=args.keep_work,
+                                 cache_start=args.cache_start)
             if args.json:
                 print(json.dumps(rows))
         elif args.command == "probe":

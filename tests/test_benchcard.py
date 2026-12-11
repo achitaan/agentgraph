@@ -697,5 +697,82 @@ class TextAndPageTests(CardBase):
             self.assertEqual(bench.main(["card", "../x", "B", "--results", str(self.dir)]), 2)
 
 
+
+class CacheStateTests(CardBase):
+    """Two labels compared on cost start from the same cache state, or the card says they do not."""
+
+    def sides(self, a, b, n=3, **kw):
+        for label, state in (("A", a), ("B", b)):
+            extra = {} if state is None else {"cache_start": state}
+            if kw.get(label) is not None:
+                extra["first_turn_cache_read"] = kw[label]
+            self.write(label, [row(label, f"t{i}", True, **extra) for i in range(n)])
+
+    def flags(self):
+        return [w for w in self.card()["warnings"] if "cache" in w]
+
+    def test_rows_of_the_same_state_give_no_flag(self):
+        self.sides("cold", "cold")
+        card = self.card()
+        self.assertEqual(self.flags(), [])
+        self.assertEqual(card["cache"], {"a": ["cold"], "b": ["cold"], "mixed": False, "first_read_a": None, "first_read_b": None})
+
+    def test_older_rows_without_the_field_on_both_sides_are_left_alone(self):
+        self.sides(None, None)
+        self.assertEqual(self.flags(), [])
+        self.assertFalse(self.card()["cache"]["mixed"])
+
+    def test_two_arms_in_different_states_are_flagged(self):
+        self.sides("cold", "uncontrolled")
+        card = self.card()
+        self.assertTrue(card["cache"]["mixed"])
+        self.assertEqual((card["cache"]["a"], card["cache"]["b"]), (["cold"], ["uncontrolled"]))
+        self.assertTrue(any("different cache states" in w and "A cold" in w and "B uncontrolled" in w for w in card["warnings"]))
+        self.assertIn("not comparable", " ".join(self.flags()))
+
+    def test_one_side_with_the_field_and_one_without_is_flagged_as_unknown(self):
+        self.sides("cold", None)
+        card = self.card()
+        self.assertTrue(card["cache"]["mixed"])
+        self.assertEqual(card["cache"]["b"], ["unknown"])
+        self.assertTrue(any("different cache states" in w for w in card["warnings"]))
+
+    def test_a_label_whose_own_rows_differ_is_flagged(self):
+        self.write("A", [row("A", "t0", True, cache_start="cold"), row("A", "t1", True, cache_start="uncontrolled")])
+        self.write("B", [row("B", "t0", True, cache_start="cold"), row("B", "t1", True, cache_start="cold")])
+        card = self.card()
+        self.assertTrue(card["cache"]["mixed"])
+        self.assertEqual(card["cache"]["a"], ["cold", "uncontrolled"])
+        self.assertTrue(any("A's rows" in w for w in card["warnings"]))
+
+    def test_an_uncontrolled_pair_is_said_to_be_uncontrolled(self):
+        self.sides("uncontrolled", "uncontrolled")
+        self.assertTrue(any("not controlled" in w for w in self.flags()))
+        self.assertFalse(self.card()["cache"]["mixed"])
+
+    def test_first_turn_cache_reads_that_differ_widely_are_flagged_even_when_both_say_cold(self):
+        self.sides("cold", "cold", A=0, B=5_400)
+        card = self.card()
+        self.assertEqual((card["cache"]["first_read_a"], card["cache"]["first_read_b"]), (0, 5_400))
+        self.assertTrue(any("first-turn cache read" in w for w in card["warnings"]))
+        self.sides("cold", "cold", A=5_000, B=5_400)
+        self.assertEqual([w for w in self.card()["warnings"] if "first-turn cache read" in w], [])
+
+    def test_the_flag_reaches_the_text_and_the_page_and_the_old_fields_stay(self):
+        self.sides("cold", "uncontrolled")
+        card = self.card()
+        text = benchcard.render_text(card)
+        self.assertIn("warning: ", text)
+        self.assertIn("different cache states", text)
+        self.assertIn("different cache states", benchcard.render_html(card))
+        for key in ("a", "b", "paired", "cost_per_solved", "compared", "verdicts", "table", "warnings", "suite", "models"):
+            self.assertIn(key, card)
+        self.assertIn("cache", " ".join(benchcard.RULE))
+
+    def test_the_runs_carry_the_state(self):
+        self.sides("cold", "cold", A=100, B=200)
+        self.assertEqual([(r["cache_start"], r["first_read"]) for r in benchcard.load_runs("A", self.dir)["runs"]], [("cold", 100)] * 3)
+
+
 if __name__ == "__main__":
     unittest.main()
