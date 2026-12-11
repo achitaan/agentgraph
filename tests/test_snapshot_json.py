@@ -1,4 +1,5 @@
 import io
+import itertools
 import json
 import os
 import shutil
@@ -1130,8 +1131,13 @@ class StuckStreamingTests(unittest.TestCase):
         self.assertEqual([(item.id, item.busy, hasattr(item, sources.STUCK_ATTR)) for item in sessions], [("s", True, False)])
 
 
+_AGED = itertools.count()
+
+
 def aged(path, seconds=100):
-    stamp = time.time_ns() - seconds * 1_000_000_000
+    # Each call gets its own time: on Windows the clock moves in steps of about 15 ms, so two calls right after one
+    # another would give a same-size rewrite the very time of the file it replaced (a stamp the cache cannot tell apart).
+    stamp = time.time_ns() - seconds * 1_000_000_000 + next(_AGED) * 1000
     os.utime(path, ns=(stamp, stamp))
 
 
