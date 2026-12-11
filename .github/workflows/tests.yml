@@ -78,8 +78,11 @@ jobs:
       - name: Web view browser checks
         if: ${{ always() && runner.os != 'Windows' && matrix.python-version == '3.12' }}
         shell: bash
-        # The runner's own limit for the whole run is 300 s; a runner of three or four slow cores needs longer.
+        # Some checks measure time (a frame under 16.7 ms, a transition under 300 ms, a turn per second), so load
+        # decides them: on these runners four pages at once (the default) failed 6 to 10 checks, two pages 2 to 4.
+        # The runner's own limit for the whole run is 300 s; 556 checks on two pages took about 8 minutes here.
         env:
+          AGENTGRAPH_VIEW_SHARDS: "2"
           AGENTGRAPH_VIEW_TIMEOUT: "1200"
         run: |
           mkdir -p ci-logs
