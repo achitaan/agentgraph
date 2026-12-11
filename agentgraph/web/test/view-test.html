@@ -334,6 +334,8 @@
     // written for (a Linux runner has neither Georgia nor the Apple/Segoe system font, only narrower look-alikes), so the missing
     // families are stood in for by free fonts the machine has, scaled to the width of the real ones (CSS size-adjust). Nothing of
     // the product changes and no check is loosened: the same numbers are asked of text that is as wide as it is on a real machine.
+    // (DejaVu Sans at 94% is as wide as Apple's system font at 12 px, Liberation Serif at 114% as wide as Georgia; both come with the
+    // runner's Ubuntu. Nearby sizes made one or two of the six-names checks fail: those lay names out to within a few pixels.)
     // A family that is installed is never replaced (on a Mac or Windows run the page is untouched).
     const CI = shardOf.get('ci') === '1';
     if (CI) {
