@@ -323,11 +323,11 @@ class LSuiteTests(CardBase):
 
 
 def reference_newcombe(a, b, c, d, z=1.959963984540054):
-    """Newcombe (1998, Statistics in Medicine 17:2635-2650) method 10, written independently of `benchcard` from the paper's
-    formulas, for the paired table a (both), b (only the first, here B), c (only the second, here A), d (neither): Wilson limits
-    from the count form of the score interval, and phi = C / sqrt((a+b)(c+d)(a+c)(b+d)) with the Yates continuity correction
-    on |ad - bc| (n/2 off its size, floored at 0, sign kept). No published table is available offline, so the reference values
-    are computed here, not copied from the paper."""
+    """Newcombe (1998, Statistics in Medicine 17:2635-2650) method 10, written separately from `benchcard` after the R code in
+    StatsDirect's help for paired proportions (https://www.statsdirect.com/help/proportions/paired.htm). The table is a (both),
+    b (only the first, here B), c (only the second, here A), d (neither). The Wilson limits use the count form of the score
+    interval; phi = num / sqrt((a+b)(c+d)(a+c)(b+d)) with num = ad - bc, corrected only when it is positive (num - n/2, floored at
+    0), and phi = 0 when a margin is 0."""
     import math
     n = a + b + c + d
 
@@ -339,9 +339,10 @@ def reference_newcombe(a, b, c, d, z=1.959963984540054):
     l1, u1 = limits(a + b)
     l2, u2 = limits(a + c)
     size = (a + b) * (c + d) * (a + c) * (b + d)
-    raw = a * d - b * c
-    shrunk = max(0.0, abs(raw) - n / 2) * (1 if raw >= 0 else -1)
-    phi = shrunk / math.sqrt(size) if size else 0.0
+    num = a * d - b * c
+    if num > 0:
+        num = max(num - n / 2, 0)
+    phi = num / math.sqrt(size) if size else 0.0
     delta = p1 - p2
     low = delta - math.sqrt((p1 - l1) ** 2 - 2 * phi * (p1 - l1) * (u2 - p2) + (u2 - p2) ** 2)
     high = delta + math.sqrt((u1 - p1) ** 2 - 2 * phi * (u1 - p1) * (p2 - l2) + (p2 - l2) ** 2)
@@ -349,44 +350,72 @@ def reference_newcombe(a, b, c, d, z=1.959963984540054):
 
 
 class WilsonAndNewcombeTests(unittest.TestCase):
-    def test_newcombe_matches_an_independent_implementation_of_the_paper(self):
-        tables = [(30, 7, 1, 10),            # ad - bc well above n/2
-                  (5, 12, 4, 3),             # ad - bc = -33, below -n/2: the correction applies to a negative value too
-                  (3, 5, 5, 3),              # ad - bc = -16 < -n/2 = -8
+    def test_the_statsdirect_worked_example(self):
+        # Armitage and Berry (1994, p. 138), as worked in StatsDirect's help: 50 sputum specimens on two media,
+        # both 20, first only 12, second only 2, neither 16. Published: difference 0.2, 95% interval 0.056156 to 0.329207.
+        diff, low, high = benchcard.newcombe_paired(20, 12, 2, 16)
+        self.assertAlmostEqual(diff, 0.2)
+        self.assertAlmostEqual(low, 0.056156, places=6)
+        self.assertAlmostEqual(high, 0.329207, places=6)
+
+    def test_newcombe_matches_the_published_form_on_many_tables(self):
+        tables = [(30, 7, 1, 10),            # ad - bc well above n/2: corrected
+                  (5, 12, 4, 3),             # ad - bc = -33 (negative): used as it is
+                  (3, 5, 5, 3),              # ad - bc = -16 (negative)
                   (794, 150, 86, 570),       # a classic paired table (two surveys of the same 1600 people)
                   (10, 1, 1, 10),            # ad - bc = 99 > n/2
-                  (6, 3, 2, 1),              # |ad - bc| = 0: no correlation
+                  (6, 3, 2, 1),              # ad - bc = 0
                   (4, 1, 1, 2),              # ad - bc = 7 > n/2 = 4: corrected
-                  (2, 3, 1, 2),              # ad - bc = 1, inside the +-n/2 band: phi = 0
+                  (2, 3, 1, 2),              # ad - bc = 1, inside (0, n/2]: corrected to 0
                   (20, 0, 9, 3),             # a zero cell
-                  (8, 0, 0, 4)]
+                  (8, 0, 0, 4),              # no discordant pairs
+                  (10, 0, 0, 0),             # a zero margin: phi = 0
+                  (20, 12, 2, 16)]
         for table in tables:
             with self.subTest(table=table):
                 for got, want in zip(benchcard.newcombe_paired(*table), reference_newcombe(*table)):
                     self.assertAlmostEqual(got, want, places=9)
 
-    def test_a_negative_discordance_is_corrected_like_a_positive_one(self):
-        diff, low, high = benchcard.newcombe_paired(5, 12, 4, 3)         # ad - bc = -33, n/2 = 12: C = -21
+    def test_negative_discordance_values_are_pinned(self):
+        diff, low, high = benchcard.newcombe_paired(5, 12, 4, 3)         # ad - bc = -33: no correction, phi = -33 / sqrt(margins)
         self.assertAlmostEqual(diff, 8 / 24)
-        self.assertAlmostEqual(low, 0.0295, places=4)
-        self.assertAlmostEqual(high, 0.5673, places=4)
-        diff, low, high = benchcard.newcombe_paired(3, 5, 5, 3)          # ad - bc = -16: C = -8
+        self.assertAlmostEqual(low, 0.017454, places=5)
+        self.assertAlmostEqual(high, 0.576522, places=5)
+        diff, low, high = benchcard.newcombe_paired(3, 5, 5, 3)          # ad - bc = -16
         self.assertEqual(diff, 0.0)
-        self.assertAlmostEqual(high, 0.3300, places=4)
-        self.assertAlmostEqual(low, -0.3300, places=4)
+        self.assertAlmostEqual(high, 0.347857, places=5)
+        self.assertAlmostEqual(low, -0.347857, places=5)
 
-    def test_the_correction_band_is_symmetric_about_zero(self):
-        # |ad - bc| <= n/2 on both sides (+2 and -2 here, n/2 = 4.5): phi is 0, the plain hybrid of the two Wilson intervals
+    def test_only_a_positive_numerator_is_corrected(self):
+        # (2, 2, 2, 3): ad - bc = 2, inside (0, n/2 = 4.5]: corrected to 0, the plain hybrid of the Wilson intervals
         from math import sqrt
-        for table, diff in (((2, 2, 2, 3), 0.0), ((2, 3, 2, 2), 1 / 9)):
-            both, b_only, a_only, neither = table
-            n = sum(table)
-            l1, u1 = benchcard.wilson(both + b_only, n)
-            l2, u2 = benchcard.wilson(both + a_only, n)
-            p1, p2 = (both + b_only) / n, (both + a_only) / n
-            _, low, high = benchcard.newcombe_paired(*table)
-            self.assertAlmostEqual(low, p1 - p2 - sqrt((p1 - l1) ** 2 + (u2 - p2) ** 2), places=9)
-            self.assertAlmostEqual(high, p1 - p2 + sqrt((u1 - p1) ** 2 + (p2 - l2) ** 2), places=9)
+        both, b_only, a_only, neither = 2, 2, 2, 3
+        n = 9
+        l1, u1 = benchcard.wilson(both + b_only, n)
+        l2, u2 = benchcard.wilson(both + a_only, n)
+        p1, p2 = (both + b_only) / n, (both + a_only) / n
+        _, low, high = benchcard.newcombe_paired(both, b_only, a_only, neither)
+        self.assertAlmostEqual(low, p1 - p2 - sqrt((p1 - l1) ** 2 + (u2 - p2) ** 2), places=9)
+        self.assertAlmostEqual(high, p1 - p2 + sqrt((u1 - p1) ** 2 + (p2 - l2) ** 2), places=9)
+        # (2, 3, 2, 2): ad - bc = -2 is not touched, so the interval differs from the plain hybrid
+        _, low, _ = benchcard.newcombe_paired(2, 3, 2, 2)
+        l1, u1 = benchcard.wilson(5, 9)
+        l2, u2 = benchcard.wilson(4, 9)
+        plain = 5 / 9 - 4 / 9 - sqrt((5 / 9 - l1) ** 2 + (u2 - 4 / 9) ** 2)
+        self.assertNotAlmostEqual(low, plain, places=3)
+
+    def test_newcombe_agrees_with_statsmodels_when_it_is_installed(self):
+        try:
+            from statsmodels.stats.proportion import confint_proportions_paired
+        except ImportError:
+            self.skipTest("statsmodels with confint_proportions_paired is not installed")
+        for table in ((20, 12, 2, 16), (5, 12, 4, 3), (3, 5, 5, 3), (30, 7, 1, 10), (794, 150, 86, 570), (2, 3, 1, 2), (8, 0, 0, 4), (10, 0, 0, 0)):
+            with self.subTest(table=table):
+                both, b_only, a_only, neither = table
+                low, high = confint_proportions_paired([[both, b_only], [a_only, neither]], method="newcomb")
+                _, mine_low, mine_high = benchcard.newcombe_paired(*table)
+                self.assertAlmostEqual(mine_low, low, places=7)
+                self.assertAlmostEqual(mine_high, high, places=7)
 
     def test_newcombe_sits_near_the_wald_interval_for_a_big_sample(self):
         # Agresti, Categorical Data Analysis: 794, 150, 86, 570 gives a Wald interval of about (0.021, 0.059) for 0.04

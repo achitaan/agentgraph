@@ -59,7 +59,7 @@ agentgraph bench card toolkit plain --suite compare --html card.html
   pairs are enough, 5 are not).
 - The card also pairs the two setups by task and rep (by position when the reps are not unique numbers). The paired pass
   rate, B minus A, comes with a 95% interval (Newcombe's paired Wilson-score interval, method 10, 1998: Wilson intervals for both
-  rates joined with the correlation of the pairs, continuity-corrected symmetrically), the discordant counts (only B passed, only A passed) and an exact sign test
+  rates joined with the correlation of the pairs, with Newcombe's continuity correction of the correlation when it is positive), the discordant counts (only B passed, only A passed) and an exact sign test
   on them. `better` or `worse` needs at least 10 pairs and an interval that excludes zero; `same` needs the interval inside
   plus or minus 10 points; anything else, including fewer than 10 pairs, is `inconclusive`. Reps of one task are not
   independent, so the interval is optimistic when the reps agree. The same card shows the cost per solved task for each
