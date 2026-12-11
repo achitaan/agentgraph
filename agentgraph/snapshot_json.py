@@ -600,6 +600,75 @@ def loop_health(graph_doc: dict | None, implementer_loops: list[dict], sessions:
             "summary": " · ".join(parts)}
 
 
+# The fields whose value changes with the build clock alone while nothing else changed: each is a pure function of the
+# clock and a timestamp that is itself in the document (`generated` is the clock; the ages are `now` minus
+# `loop_health.last_activity` and `learning.harvest.last_harvest`; `summary` words the first). The server's validator
+# (`ETag`) is the hash of the document with these left out, and a `304` carries their current values, so a client that
+# keeps its document overwrites them. A field that depends on the clock alone and is not listed here makes every poll's
+# tag differ: tests.test_server.SnapshotClockTests polls an unchanged fixture twice with the clock moving to catch that.
+# Fields that change at a threshold (a loop stuck after STALL_SECONDS, a session stuck, the hub's tool call held for
+# HOLD seconds, the harvest `alive` after a day, the spend rate when a message leaves its window) are NOT listed: when
+# they change, the document did.
+CLOCK_FIELDS = (
+    ("generated",),
+    ("loop_health", "age_seconds"),
+    ("loop_health", "summary"),
+    ("learning", "harvest", "age_seconds"),
+)
+
+
+def _clock_tree() -> dict:
+    tree: dict = {}
+    for path in CLOCK_FIELDS:
+        node = tree
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+        node[path[-1]] = True
+    return tree
+
+
+def without_clock(document: dict) -> dict:
+    """`document` with each clock field's value replaced by None (the field keeps its place and its presence); the input
+    is not changed. What the snapshot's validator is computed over."""
+    def mask(node, tree):
+        if not isinstance(node, dict):
+            return node
+        out = dict(node)
+        for key, sub in tree.items():
+            if key in out:
+                out[key] = None if sub is True else mask(out[key], sub)
+        return out
+    return mask(document, _clock_tree())
+
+
+def clock_of(document: dict) -> dict:
+    """The clock fields `document` has, in the document's own nesting: `{"generated": 1.7e9, "loop_health":
+    {"age_seconds": 3, "summary": "..."}}`. A field the document lacks is not there."""
+    def pick(node, tree):
+        found: dict = {}
+        if isinstance(node, dict):
+            for key, sub in tree.items():
+                if key in node:
+                    if sub is True:
+                        found[key] = node[key]
+                    else:
+                        inner = pick(node[key], sub)
+                        if inner:
+                            found[key] = inner
+        return found
+    return pick(document, _clock_tree())
+
+
+def apply_clock(document: dict, clock: dict) -> dict:
+    """Overwrite, in `document` (changed in place and returned), every field `clock` carries, wherever it sits."""
+    for key, value in clock.items():
+        if isinstance(value, dict) and isinstance(document.get(key), dict):
+            apply_clock(document[key], value)
+        else:
+            document[key] = value
+    return document
+
+
 def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, *,
                       session: str | None = None, structure: dict | None = None,
                       activity: dict[str, dict] | None = None, loop_reads: dict[str, dict] | None = None) -> dict:

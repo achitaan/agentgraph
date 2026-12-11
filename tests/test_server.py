@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import agentgraph
-from agentgraph import demo as demo_module, mode as modefile, server, sources
+from agentgraph import demo as demo_module, mode as modefile, server, snapshot_json, sources
 from agentgraph.demo import demo_snapshot
 from tests.shellskip import CHECK_SECOND, TRUE
 from tests.winskip import CAN_SYMLINK
@@ -904,6 +904,7 @@ class SnapshotPollTests(unittest.TestCase):
     SKILLS = 12
 
     def setUp(self):
+        self.clock = FROZEN_NOW
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         home = self.root / "home"
         self.config = home / "config"
@@ -937,7 +938,7 @@ class SnapshotPollTests(unittest.TestCase):
         for path in self.root.rglob("*"):
             if path.is_file():
                 settle(path)
-        real_build = server.build_snapshot
+        real_build = self.real_build = server.build_snapshot
         self.enterContext(patch.object(server, "build_snapshot",
                                        side_effect=lambda **kwargs: real_build(**kwargs, now=FROZEN_NOW)))
         self.httpd = server.make_server(
@@ -970,14 +971,15 @@ class SnapshotPollTests(unittest.TestCase):
         path.write_text(f"---\n# agentgraph: added (test)\nmodel: {model}\n---\nAn agent.\n", encoding="utf-8")
         settle(path, 3000)
 
-    def graph(self, task, *, goal, old=True):
+    def graph(self, task, *, goal, old=True, session=None):
         nodes = [{"id": f"n{k}", "agent": "impl-openai", "goal": "g", "status": "passed" if k < 2 else "running",
                   "depends_on": [f"n{k - 1}"] if k else [], "scope": ["a.py"], "done_when": "tests pass",
-                  "evidence": "ok" if k < 2 else ""} for k in range(3)]
-        events = [{"time": FROZEN_NOW - 500 + e, "node": "n0", "kind": "note", "text": f"e{e}"} for e in range(20)]
+                  "evidence": "ok" if k < 2 else "",
+                  **({"session": session} if session and k == 2 else {})} for k in range(3)]
+        events = [{"time": self.clock - 500 + e, "node": "n0", "kind": "note", "text": f"e{e}"} for e in range(20)]
         path = self.graphs / f"{task}.json"
-        path.write_text(json.dumps({"task": task, "goal": goal, "status": "running", "created": FROZEN_NOW - 5000,
-                                    "updated": FROZEN_NOW - 5, "session": "root", "revision": 1, "nodes": nodes,
+        path.write_text(json.dumps({"task": task, "goal": goal, "status": "running", "created": self.clock - 5000,
+                                    "updated": self.clock - 5, "session": "root", "revision": 1, "nodes": nodes,
                                     "events": events}), encoding="utf-8")
         if old:
             settle(path, 3000)
@@ -986,8 +988,8 @@ class SnapshotPollTests(unittest.TestCase):
         model = json.dumps({"id": "gpt-6.1", "providerID": "openai"})
         conn = sqlite3.connect(self.db)
         conn.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,1.0,1,1,?,?,?,?,0,0)",
-                     (ident, parent, agent, model, f"title {ident}", str(self.project), int(FROZEN_NOW * 1000) - 9000,
-                      int(FROZEN_NOW * 1000) - 10, int(FROZEN_NOW * 1000), None))
+                     (ident, parent, agent, model, f"title {ident}", str(self.project), int(self.clock * 1000) - 9000,
+                      int(self.clock * 1000) - 10, int(self.clock * 1000), None))
         conn.commit()
         conn.close()
 
@@ -1415,33 +1417,39 @@ class SnapshotPollTests(unittest.TestCase):
 
     # -- the validator
 
-    def test_every_snapshot_carries_a_strong_tag_of_its_exact_bytes(self):
+    def test_every_snapshot_carries_a_weak_tag_of_the_document_without_its_clock(self):
         status, headers, body = self.get()
         tag = headers["ETag"]
         self.assertEqual(status, 200)
-        self.assertRegex(tag, r'^"[0-9a-f]{64}"$')
+        self.assertRegex(tag, r'^W/"[0-9a-f]{64}"$')
         import hashlib
-        self.assertEqual(tag, '"' + hashlib.sha256(body).hexdigest() + '"')
-        self.assertEqual(self.get()[1]["ETag"], tag)  # the clock is held still: the same inputs, the same tag
+        document = json.loads(body)
+        self.assertEqual(tag, 'W/"' + hashlib.sha256(json.dumps(snapshot_json.without_clock(document)).encode()).hexdigest() + '"')
+        self.assertNotEqual(tag, 'W/"' + hashlib.sha256(body).hexdigest() + '"')  # not the hash of the bytes sent
+        self.assertEqual(self.get()[1]["ETag"], tag)
         _, plain_headers, _ = self.get(headers={"If-None-Match": '"0000"'})
         self.assertEqual(plain_headers["ETag"], tag)
+        self.assertIsNone(plain_headers["X-Agentgraph-Clock"])  # only a 304 carries it
 
-    def test_a_matching_validator_gets_304_and_no_body(self):
+    def test_a_matching_validator_gets_304_with_the_clock_and_no_body(self):
         _, headers, body = self.get()
         tag = headers["ETag"]
-        for value in (tag, f"W/{tag}", f'"nope", {tag}', f'"nope",W/{tag} , "x"', "*"):
+        opaque = tag.removeprefix("W/")
+        clock = json.dumps(snapshot_json.clock_of(json.loads(body)), separators=(",", ":"))
+        for value in (tag, opaque, f'"nope", {tag}', f'"nope",{opaque} , "x"', "*"):
             with self.subTest(if_none_match=value):
                 status, answer, empty = self.get(headers={"If-None-Match": value})
                 self.assertEqual((status, empty), (304, b""))
                 self.assertEqual(answer["ETag"], tag)
                 self.assertEqual(answer["Cache-Control"], "no-store")
+                self.assertEqual(answer["X-Agentgraph-Clock"], clock)
                 self.assertIsNone(answer["Content-Type"])
-        for value in ('"0000"', tag[:-2] + '0"', tag.strip('"'), "", "W/"):
+        for value in ('"0000"', opaque[:-2] + '0"', opaque.strip('"'), "", "W/"):
             with self.subTest(if_none_match=value):
                 status, _, full = self.get(headers={"If-None-Match": value})
                 self.assertEqual((status, full), (200, body))
         status, answer, empty = self.get(method="HEAD", headers={"If-None-Match": tag})
-        self.assertEqual((status, empty, answer["ETag"]), (304, b"", tag))
+        self.assertEqual((status, empty, answer["ETag"], answer["X-Agentgraph-Clock"]), (304, b"", tag, clock))
         status, answer, empty = self.get(method="HEAD")
         self.assertEqual((status, empty, answer["ETag"]), (200, b"", tag))
 
@@ -1471,13 +1479,189 @@ class SnapshotPollTests(unittest.TestCase):
                 tag = headers["ETag"]
                 self.assertEqual(self.get(headers={"If-None-Match": tag})[0], 304)
 
-    def test_the_tag_of_a_live_snapshot_follows_the_clock(self):
-        # The document carries `generated`, the build's own clock: with the real one, two polls differ in that one field.
+    def test_the_clock_alone_does_not_change_the_tag(self):
+        # Two builds one second apart on the same inputs: `generated` differs, the tag does not, and the 304 says what the clock is.
         self.enterContext(patch.object(server, "build_snapshot", side_effect=[
             sources.build_snapshot(graph_dir=self.graphs, cwd=self.project, root_id="root", db_path=self.db, now=1.0),
+            sources.build_snapshot(graph_dir=self.graphs, cwd=self.project, root_id="root", db_path=self.db, now=2.0),
             sources.build_snapshot(graph_dir=self.graphs, cwd=self.project, root_id="root", db_path=self.db, now=2.0)]))
-        first, second = self.get()[1]["ETag"], self.get()[1]["ETag"]
-        self.assertNotEqual(first, second)
+        _, first, first_body = self.get()
+        _, second, second_body = self.get()
+        self.assertEqual(first["ETag"], second["ETag"])
+        self.assertNotEqual(first_body, second_body)
+        self.assertEqual(json.loads(first_body)["generated"], 1.0)
+        status, answer, _ = self.get(headers={"If-None-Match": first["ETag"]})
+        self.assertEqual((status, json.loads(answer["X-Agentgraph-Clock"])["generated"]), (304, 2.0))
+
+    # -- the validator with a clock that moves
+
+    def go_live(self, *, node_session=None):
+        """The fixture as a live one: the build reads `time.time()` (held still and moved by `self.advance`), and every time
+        in the fixture (the sessions' busy stamps, the graphs, a harvest heartbeat, a message that cost something) is
+        relative to it, so that the loop's age, its summary and the harvest's age are real numbers that move."""
+        self.t = time.time()
+        self.enterContext(patch.object(server, "build_snapshot", new=self.real_build))
+        self.enterContext(patch("time.time", side_effect=lambda: self.t))
+        self.clock = self.t
+        conn = sqlite3.connect(self.db)
+        conn.execute("DELETE FROM session_v2")
+        conn.commit()
+        conn.close()
+        self.session("root", None, "orchestrator")
+        for number in range(4):
+            self.session(f"s{number}", "root", ("impl-openai", "verifier")[number % 2])
+        for number in range(2):
+            self.graph(f"task{number}", goal="go", session=node_session)
+        self.memory = self.config.parent / "ledger" / "memory-p"
+        self.heartbeat(30)
+        self.message("m1", 0.25, 60)
+
+    def advance(self, seconds):
+        self.t += seconds
+
+    def heartbeat(self, ago):
+        path = self.memory / "harvest-heartbeat.json"
+        path.write_text(json.dumps({"last_harvest": self.t - ago, "db_ok": True, "last_error": None,
+                                    "last_plugin_tick": self.t - ago}), encoding="utf-8")
+        settle(path, 3000)
+
+    def message(self, ident, cost, ago):
+        conn = sqlite3.connect(self.db)
+        conn.execute("INSERT OR REPLACE INTO session_message VALUES (?,?,?,?,?,?,?)",
+                     (ident, "s0", "assistant", 1, int((self.t - ago) * 1000), int((self.t - ago) * 1000),
+                      json.dumps({"cost": cost})))
+        conn.commit()
+        conn.close()
+
+    def poll(self, **kwargs):
+        status, headers, body = self.get(**kwargs)
+        self.assertEqual(status, 200, body[:200])
+        return headers["ETag"], body
+
+    def applied(self, body, clock_header):
+        document = json.loads(body)
+        snapshot_json.apply_clock(document, json.loads(clock_header))
+        return json.dumps(document, allow_nan=False).encode("utf-8")
+
+    def check_the_clock_property(self, steps):
+        """For two polls A then B of the same server: when the tags are equal, A with the clock of B applied is B."""
+        equal = 0
+        before_tag, before = self.poll()
+        for seconds in steps:
+            self.advance(seconds)
+            status, answer, empty = self.get(headers={"If-None-Match": before_tag})  # B as a 304 would give it
+            tag, after = self.poll()  # B as a 200 (the same instant: the clock is held)
+            if tag == before_tag:
+                equal += 1
+                self.assertEqual((status, empty), (304, b""))
+                self.assertEqual(self.applied(before, answer["X-Agentgraph-Clock"]), after)
+            else:
+                self.assertEqual(status, 200)
+            before_tag, before = tag, after
+        return equal
+
+    def test_the_clock_property_with_the_clock_moving_over_a_stalled_and_a_live_loop(self):
+        for name, node_session in (("a node with no session", None), ("a node on a busy session", "s0")):
+            with self.subTest(name):
+                self.go_live(node_session=node_session)
+                first = json.loads(self.body())
+                self.assertIsNotNone(first["loop_health"]["age_seconds"])
+                self.assertIsNotNone(first["learning"]["harvest"]["age_seconds"])
+                self.assertGreater(first["spend"]["rate"], 0)
+                self.assertEqual(self.check_the_clock_property((0, 1, 2, 3, 5, 9, 14)), 7)
+                self.advance(4)
+                later = json.loads(self.body())
+                for path in snapshot_json.CLOCK_FIELDS:  # every listed field moved: the property is not trivial
+                    old, new = first, later
+                    for key in path:
+                        old, new = old[key], new[key]
+                    self.assertNotEqual(old, new, path)
+                self.assertEqual(snapshot_json.without_clock(first), snapshot_json.without_clock(later))
+
+    def test_an_unchanged_fixture_has_one_tag_while_the_clock_moves(self):
+        # The guard for the list of clock fields: a field that follows the clock alone and is not listed makes every
+        # poll's tag new. Polls seconds apart on an unchanged fixture (a running graph, busy sessions, a harvest
+        # heartbeat, a recent message that cost something) must carry one tag.
+        self.go_live(node_session="s0")
+        tag, first = self.poll()
+        for seconds in (1, 2, 4, 7, 11):
+            self.advance(seconds)
+            again, body = self.poll()
+            self.assertEqual(again, tag, f"the tag moved after {seconds}s: " + ", ".join(self.differing(first, body)))
+            self.assertNotEqual(body, first)  # the clock fields did move
+            first = body
+
+    def differing(self, one, other):
+        found = []
+
+        def walk(x, y, path):
+            if isinstance(x, dict) and isinstance(y, dict):
+                for key in sorted(set(x) | set(y)):
+                    walk(x.get(key), y.get(key), path + "/" + key)
+            elif isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
+                for number, (u, v) in enumerate(zip(x, y)):
+                    walk(u, v, f"{path}[{number}]")
+            elif x != y:
+                found.append(path)
+
+        walk(json.loads(one), json.loads(other), "")
+        return found
+
+    def test_the_guard_notices_a_clock_field_that_is_not_in_the_list(self):
+        self.go_live(node_session="s0")
+        tag, _ = self.poll()
+        self.advance(5)
+        self.assertEqual(self.poll()[0], tag)
+        short = tuple(path for path in snapshot_json.CLOCK_FIELDS if path != ("loop_health", "age_seconds"))
+        for dropped in short, tuple(path for path in snapshot_json.CLOCK_FIELDS if path[0] != "learning"):
+            with self.subTest(left_out=set(snapshot_json.CLOCK_FIELDS) - set(dropped)):
+                with patch.object(snapshot_json, "CLOCK_FIELDS", dropped):
+                    self.advance(1)
+                    first = self.poll()[0]
+                    self.advance(3)
+                    self.assertNotEqual(self.poll()[0], first)
+
+    def test_a_change_of_any_input_changes_the_tag_with_the_clock_moving(self):
+        self.need_cache()
+        self.go_live(node_session="s0")
+        tag = self.poll()[0]
+        changes = dict(self.mutations())
+        changes["heartbeat"] = lambda: self.heartbeat(10)
+        changes["spend"] = lambda: self.message("m1", 0.5, 70)
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                change()
+                self.advance(2)
+                status, headers, _ = self.get(headers={"If-None-Match": tag})
+                self.assertEqual(status, 200, "the old tag still matches after the change")
+                self.assertNotEqual(headers["ETag"], tag)
+                tag = headers["ETag"]
+                self.advance(2)
+                status, headers, _ = self.get(headers={"If-None-Match": tag})
+                self.assertEqual((status, headers["ETag"]), (304, tag))
+
+    def test_a_threshold_that_is_crossed_is_a_change_of_the_document(self):
+        # The fields that follow the clock at a threshold stay in the tag: when one moves, the document changed and the
+        # client gets a 200 (and the new tag then matches again).
+        self.go_live(node_session="s0")
+        conn = sqlite3.connect(self.db)  # every session goes idle a moment ago: the loops wait between steps
+        conn.execute("UPDATE session_v2 SET time_busy = NULL, time_idle = ?", (int(self.t * 1000),))
+        conn.commit()
+        conn.close()
+        tag = self.poll()[0]
+        steps = (("a loop between steps this long is stuck", snapshot_json.implloops.STALL_SECONDS + 30),
+                 ("the message left the half hour of the spend rate", 1110),
+                 ("the loop is no longer listed", 100),
+                 ("the heartbeat is more than a day old", 86400))
+        self.advance(5)
+        self.assertEqual(self.poll()[0], tag)  # nothing crossed yet
+        for why, seconds in steps:
+            with self.subTest(why):
+                self.advance(seconds)
+                again = self.poll()[0]
+                self.assertNotEqual(again, tag)
+                self.assertEqual(self.get(headers={"If-None-Match": again})[0], 304)
+                tag = again
 
     def test_an_error_has_no_tag(self):
         with patch.object(server, "build_snapshot", side_effect=OSError("boom")):

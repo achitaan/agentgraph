@@ -21,8 +21,8 @@ from urllib.parse import parse_qs, unquote
 from . import (agentfiles, blocksapi, chatfeed, filesview, flowcommands, flowrun, improve, loopapi, mcpview, mode as modefile, osfs, outputs, roster, setups, sidechat,
                skillfiles, skillset, spend, structure, teams)
 from .demo import demo_activity, demo_flows, demo_loop_reads, demo_loops, demo_files, demo_mode, demo_run, demo_setup, demo_sidechat, demo_snapshot, demo_spend
-from .snapshot_json import (ledger_home, learning_document, live_activity, live_loop_reads, load_structure,
-                            skills_document, snapshot_document)
+from .snapshot_json import (clock_of, ledger_home, learning_document, live_activity, live_loop_reads, load_structure,
+                            skills_document, snapshot_document, without_clock)
 from .sources import DB_PATH, ORCHESTRATION_GRAPH_DIR, StampCache, build_snapshot, find_graph_dir, use_cache
 from .view import compact_graph
 
@@ -81,17 +81,27 @@ _TYPES = {
 }
 
 
+CLOCK_HEADER = "X-Agentgraph-Clock"
 _ENTITY_TAG = re.compile(r'(?:W/)?"[^"]*"|\*')
 
 
-def _document_tag(body: bytes) -> str:
-    """The strong validator of a snapshot body: a hash of its exact bytes, so equal tags are equal documents."""
-    return '"' + hashlib.sha256(body).hexdigest() + '"'
+def _document_tag(document: dict) -> str:
+    """The validator of a snapshot: the hash of the document with its clock fields left out (snapshot_json.CLOCK_FIELDS),
+    a weak one (`W/"<hex>"`: the same document, not the same bytes: the clock fields differ). Equal tags mean documents
+    equal apart from those fields; a `304` sends their current values."""
+    data = json.dumps(without_clock(document), allow_nan=False).encode("utf-8")
+    return 'W/"' + hashlib.sha256(data).hexdigest() + '"'
+
+
+def _clock_header(document: dict) -> str:
+    """The current clock fields as compact JSON, ASCII only (anything else escaped), for `X-Agentgraph-Clock`."""
+    return json.dumps(clock_of(document), allow_nan=False, ensure_ascii=True, separators=(",", ":"))
 
 
 def _tag_matches(header_values: list[str], tag: str) -> bool:
-    """Whether an `If-None-Match` (every header line; entity tags, weak ones compared as their strong form, or `*`)
+    """Whether an `If-None-Match` (every header line; entity tags, compared weakly: with or without `W/`, or `*`)
     names `tag`, the tag of the document that would be sent."""
+    tag = tag.removeprefix("W/")
     return any(found == "*" or found.removeprefix("W/") == tag
                for value in header_values for found in _ENTITY_TAG.findall(value))
 
@@ -870,13 +880,15 @@ def make_server(
             return build_snapshot(graph_dir=graph_dir, root_id=session, cwd=cwd,
                                   session_graph_dir=None if graph_dir else ORCHESTRATION_GRAPH_DIR, **where)
 
-        def _reply_document(self, body: bytes):
-            """The snapshot's 200: with an `ETag`, a hash of the exact bytes; a request whose `If-None-Match` names that
-            tag gets `304 Not Modified` and no body instead."""
-            tag = _document_tag(body)
+        def _reply_document(self, body: bytes, document: dict):
+            """The snapshot's 200: with an `ETag` (a weak hash of the document without its clock fields); a request whose
+            `If-None-Match` names that tag gets `304 Not Modified`, no body, the `ETag` and `X-Agentgraph-Clock` (the
+            clock fields' current values, which the client overwrites in the document it keeps)."""
+            tag = _document_tag(document)
             if _tag_matches(self.headers.get_all("If-None-Match", []), tag):
                 self.send_response(304)
                 self.send_header("ETag", tag)
+                self.send_header(CLOCK_HEADER, _clock_header(document))
                 self.end_headers()
             else:
                 self._reply(200, "application/json", body, tag)
@@ -930,7 +942,7 @@ def make_server(
                 body = json.dumps({"version": 1, "error": str(exc)}).encode("utf-8")
                 self._reply(500, "application/json", body)
             else:
-                self._reply_document(body)
+                self._reply_document(body, document)
 
         def _ascii(self, query: str):
             """GET /api/ascii[?width=N][&demo=1][&task=NAME][&ascii=1]: the compact live graph (view.compact_graph) as

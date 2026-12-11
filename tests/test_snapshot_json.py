@@ -1239,3 +1239,72 @@ class ReadsThroughTheCache(unittest.TestCase):
             self.skill("alpha", f"Does {letter} work.", old=False)
             self.assertEqual(self.read_all(self.cache)[0][0]["description"], f"Does {letter} work.")
 
+
+
+class ClockFieldsTests(unittest.TestCase):
+    """The fields that follow the build clock alone, as data (`CLOCK_FIELDS`), and the three functions over them."""
+
+    def document(self, now, **more):
+        document = {"version": 1, "generated": now, "loop_health": {"state": "stalled", "age_seconds": int(now) - 90,
+                                                                      "summary": f"Stalled · {int(now) - 90}s quiet"},
+                    "learning": {"total": 1, "harvest": {"alive": True, "age_seconds": 30, "last_harvest": 70.0}}, **more}
+        return document
+
+    def test_the_list_is_paths_into_the_document(self):
+        self.assertEqual(set(snapshot_json.CLOCK_FIELDS), {("generated",), ("loop_health", "age_seconds"),
+                                                           ("loop_health", "summary"), ("learning", "harvest", "age_seconds")})
+
+    def test_the_documents_own_clock_fields_are_where_the_list_says(self):
+        document = snapshot_json.snapshot_document(demo_snapshot(1000), "demo")
+        self.assertEqual(snapshot_json.clock_of(document)["generated"], 1000)
+        self.assertEqual(set(snapshot_json.clock_of(document)["loop_health"]), {"age_seconds", "summary"})
+        with tempfile.TemporaryDirectory() as root:
+            memory = Path(root) / "memory"
+            memory.mkdir()
+            (memory / "harvest-heartbeat.json").write_text(json.dumps({"last_harvest": 1.0, "db_ok": True}), encoding="utf-8")
+            learning = snapshot_json.learning_document(Path(root), Path(root), None)
+        self.assertIsNotNone(learning)
+        self.assertIsInstance(learning["harvest"]["age_seconds"], int)
+        self.assertEqual(snapshot_json.clock_of({"learning": learning}), {"learning": {"harvest": {"age_seconds": learning["harvest"]["age_seconds"]}}})
+
+    def test_without_clock_keeps_every_field_in_place_and_leaves_the_input_alone(self):
+        original = self.document(1000.5)
+        before = json.dumps(original)
+        masked = snapshot_json.without_clock(original)
+        self.assertEqual(json.dumps(original), before)
+        self.assertEqual(masked["generated"], None)
+        self.assertEqual(masked["loop_health"], {"state": "stalled", "age_seconds": None, "summary": None})
+        self.assertEqual(masked["learning"]["harvest"]["age_seconds"], None)
+        self.assertEqual(masked["learning"]["harvest"]["last_harvest"], 70.0)  # the timestamp is data, not clock
+        self.assertEqual(list(masked), list(original))
+        self.assertEqual(snapshot_json.without_clock(self.document(2000.25)), masked)  # only the clock differs
+        self.assertNotEqual(snapshot_json.without_clock(self.document(1000.5, extra=1)), masked)
+
+    def test_a_missing_field_stays_missing_and_a_null_stays_a_null(self):
+        bare = {"version": 1}
+        self.assertEqual(snapshot_json.without_clock(bare), bare)
+        self.assertEqual(snapshot_json.clock_of(bare), {})
+        nulls = {"generated": 1.0, "loop_health": None, "learning": {"harvest": None}}
+        self.assertEqual(snapshot_json.without_clock(nulls), {"generated": None, "loop_health": None, "learning": {"harvest": None}})
+        self.assertEqual(snapshot_json.clock_of(nulls), {"generated": 1.0})
+        self.assertNotEqual(snapshot_json.without_clock({"loop_health": {"age_seconds": None, "summary": None}}),
+                            snapshot_json.without_clock({"loop_health": {"summary": None}}))  # presence is part of the tag
+
+    def test_clock_of_gives_the_nesting_of_the_document_and_apply_puts_it_back(self):
+        one, two = self.document(1000.5), self.document(1007.75)
+        clock = snapshot_json.clock_of(two)
+        self.assertEqual(clock, {"generated": 1007.75, "loop_health": {"age_seconds": 917, "summary": "Stalled · 917s quiet"},
+                                 "learning": {"harvest": {"age_seconds": 30}}})
+        applied = snapshot_json.apply_clock(json.loads(json.dumps(one)), clock)
+        self.assertEqual(json.dumps(applied), json.dumps(two))  # the same bytes, the same order
+        self.assertEqual(json.dumps(snapshot_json.apply_clock(json.loads(json.dumps(one)), {})), json.dumps(one))
+
+    def test_a_clock_header_value_is_small_and_ascii(self):
+        from agentgraph import server
+        document = self.document(1000.5)
+        document["loop_health"]["summary"] = "Stalled · é\n quiet"
+        header = server._clock_header(document)
+        header.encode("ascii")
+        self.assertNotIn("\n", header)
+        self.assertEqual(json.loads(header)["loop_health"]["summary"], "Stalled · é\n quiet")
+        self.assertLess(len(server._clock_header(self.document(1.0))), 200)
