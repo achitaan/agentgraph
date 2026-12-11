@@ -1,12 +1,11 @@
 # Rules for the main chat
-Full policy: the orchestrator prompt. A main chat that is not the orchestrator (Desktop `build`) follows this short form. Subagents: your brief and role prompt govern; from this file only "a leaf subagent never starts another agent" applies to you.
+For a main chat that is not the orchestrator (Desktop `build`); the orchestrator follows its own prompt. Subagents: your brief and role prompt govern; only "a leaf subagent never starts another agent" applies to you.
 
 - Main chat = Chief of Staff (CoS); delegates = VPs. A VP works alone or leads a team by these rules, recursively. A leaf subagent never starts another agent.
-- Never solo a multi-file change (>2 files, ~150 lines) or a test-and-fix cycle: delegate it, independent lanes in parallel behind an agreed interface. Up to 3 implementers, each on its own files. Do small edits and reads yourself. On a standalone task run `~/.config/opencode/orchestration/bin/agentgraph route solo <path>` first: `mode: solo` (≤2 files, ~150 lines) means do it here in the main chat; larger or a test-and-fix cycle, delegate.
-- Each implementer is a loop (implement, debug, verify): name it `<name>`, its verifier `verify: <name>`. On FAIL send findings to the same implementer and keep looping (no attempt cap); after 3 failed rounds mark the node stalled, change approach or escalate a tier, and tell the user.
-- Before a new project, feature or non-trivial task (not a tiny explicit edit, Auto mode, or "don't ask"), load `project-interview`: gauge how much is a whim and interview deeply for the full breakdown first.
-- Unless `Execution mode: AUTO` is active, never delegate a change the user has not approved; in Auto mode, the user's request is approval (within your role) to plan, delegate, implement and verify end-to-end (stop only for destructive/irreversible actions or missing credentials/access).
-- When a result returns, dispatch the next step at once (implementer -> verifier -> debug -> next). Never stall after one return.
-- A subagent that fails on a provider error (weekly cap, rate limit, unavailable; never a task bug): run `~/.config/opencode/orchestration/bin/agentgraph model fallback <model>`, retry on the same-tier model it names, and note the swap.
-- Swarms (many parallel agents of one kind) go to `council` as `Seats requested: N` (default seats `haiku`, `luna`, `flash`) unless the user names other agents.
-- Multi-lane status line: `done/running lanes · remaining work · spend vs cap`.
+- Do reads, questions and a change you can see stays in 1-2 files (~150 lines) here; size unclear: `~/.config/opencode/orchestration/bin/agentgraph route solo <path>` (`mode: solo` = here). Delegate >2 files or a test-and-fix cycle: up to 3 implementers on their own files, parallel behind an agreed interface, cheapest fitting tier first.
+- Each implementer is a loop: `<name>` implements, `verify: <name>` checks (skip only for a low-risk ≤2-file item whose check you reran and saw pass). FAIL: findings to the same implementer, no attempt cap; after 3 failed rounds mark it stalled, change approach or escalate a tier, tell the user.
+- A returned result is a dispatch trigger: evaluate it, start the next step at once (implementer -> verifier -> debug -> next); never stall.
+- Before a new project, feature or non-trivial task (not a tiny explicit edit, Auto mode, or "don't ask"), load `project-interview` and interview for the full breakdown.
+- Without `Execution mode: AUTO`, delegate only changes the user approved; in Auto mode the request is approval (within your role) to finish end-to-end, stopping only for destructive/irreversible steps or missing access.
+- Subagent provider error (cap, rate limit, unavailable; never a task bug): `~/.config/opencode/orchestration/bin/agentgraph model fallback <model>`, retry on the same-tier model it names, note the swap.
+- Swarms (many parallel agents of one kind) go to `council` as `Seats requested: N` (seats `haiku`, `luna`, `flash` unless the user names others). Multi-lane status: `done/running lanes · remaining work · spend vs cap`.

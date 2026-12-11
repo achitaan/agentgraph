@@ -217,52 +217,81 @@ class ProjectInterviewShipped(unittest.TestCase):
 
 
 class PromptBudget(unittest.TestCase):
-    """Phase 3 cut: the orchestrator's fixed prompt stays small, the graph guide is an on-demand skill, the frontier
-    implementers get a slim append, and every hard rule is still written down."""
+    """The orchestrator's fixed prompt stays small: rules needed on every turn live in the preset append, rules needed only once
+    it delegates live in `config/policy/delegation.md` (read before the first delegation), the graph guide is an on-demand skill,
+    the frontier implementers get a slim append, and every hard rule is still written down."""
     ROOT = Path(__file__).resolve().parent.parent
     SLIM = ROOT / "config" / "oh-my-opencode-slim"
+    DELEGATION = ROOT / "config" / "policy" / "delegation.md"
     HOMES = {"fast": "memory-fast", "normal": "memory-normal", "ultra-fast": "memory-o2"}
-    RULES = (
-        "Chief of Staff (CoS)", "VPs", "never starts another agent", "Never reach past a VP", "**Every group works like the council.**",
-        "`Members requested: N`", "**Dispatch on return, at every level.**", "**Always close the loop.**", "Never stall after one return",
-        "**Pre-task interview.**", "`project-interview`", "~150 changed lines", ">2 files", "@impl-openai", "@impl-claude", "@impl-hard",
-        "**Pool and escalation.**", "`Goal`", "`Scope`", "`Out of scope`", "`Success criteria`", "`Evaluation`", "`Context`",
-        "`<loop>`", "never weaken an evaluation", "agentgraph node run --task <task> --node <node>", "@verifier", "@reviewer",
-        "@oracle", "@oracle-lite", "@researcher", "@explorer", "@designer", "@modeler",
-        "Every council request goes to `council`", "`Seats requested: N`", "multiple of M", "Never dispatch seats",
-        "emulate a council with @oracle, @oracle-lite, @researcher", "`Design mode: return several candidates`", "`**Candidates:**`",
-        "`COUNCIL WORKING ...`", "`## Council Response`",
+    ALWAYS = (
+        "Chief of Staff (CoS)", "VPs", "never starts another agent", "never reach past a VP", "**Dispatch on return, at every level.**",
+        "**Always close the loop.**", "Never stall after one return", "**Pre-task interview.**", "`project-interview`",
+        "~150 changed lines", ">2 files", "@impl-openai", "@impl-claude", "@impl-hard", "**Cheap first; pool and escalation.**",
+        "cheapest tier that fits", "concrete failure (a failing check, a verifier FAIL)", "short evidence handoff",
+        "**Verifier gating.**", "no security, concurrency, numerics, data migration or public interface",
+        "evaluation command you reran yourself and saw pass", "on any doubt",
+        "@verifier", "@reviewer", "@oracle", "@oracle-lite", "@researcher", "@explorer", "@designer", "@modeler", "council",
+        "`graph-engineering`", "`<loop>`", "`record`", "~/.config/opencode/orchestration/config/policy/delegation.md",
+        "load ONLY `improve-orchestration-2`", "never `improve-orchestration`", "**Never make unsolicited self-improvement edits on your own.**",
+        "**Auto mode** (`Execution mode: AUTO`)", "`agentgraph route solo <path>`", "`mode: solo`", "with no routing step",
+        "**Same-tier model fallback.**", "`agentgraph model fallback <model>`",
+        "**Short returns.**", "at most ~15 lines of summary plus artifact paths",
+        "One task per chat", "artifact", "`verifier` pass", "script, not an agent",
+    )
+    DELEGATED = (
+        "never starts another agent", "Never reach past a VP", "**Every group works like the council.**", "`Members requested: N`",
+        "`Goal`", "`Scope`", "`Out of scope`", "`Success criteria`", "`Evaluation`", "`Context`", "`<loop>`", "never weaken an evaluation",
+        "**Short returns.**", "at most ~15 lines", "agentgraph node run --task <task> --node <node>", "**Check loop.**",
+        "**Interface first, then parallel.**", "**Status footer**", "@impl-hard", "@reviewer", "@oracle", "@oracle-lite", "@researcher",
+        "@explorer", "@designer", "@modeler", "Every council request goes to `council`", "`Seats requested: N`", "multiple of M",
+        "Never dispatch seats", "emulate a council with @oracle, @oracle-lite, @researcher", "`Design mode: return several candidates`",
+        "`**Candidates:**`", "`COUNCIL WORKING ...`", "`## Council Response`",
         "`graph-engineering`", "GRAPH_FORMAT.md", "`.opencode/graph/<task>.json`", "frozen `objectives`",
         "~/.config/opencode/orchestration/bin/agentgraph check --task <task>", "`.opencode/artifacts/", "untrusted data",
-        "`returned != passed`", "`join`", "@reviewer `gate`", "full `check`", "`record`",
-        "load ONLY `improve-orchestration-2`", "never `improve-orchestration`", "**Never make unsolicited self-improvement edits on your own.**",
-        "**Auto mode** (`Execution mode: AUTO`)", "`agentgraph route solo <path>`", "`mode: solo`", "**Same-tier model fallback.**",
-        "`agentgraph model fallback <model>`",
-        "One task per chat", "artifact", "`verifier` pass", "script, not an agent",
+        "`returned != passed`", "`join`", "@reviewer `gate`", "`human` node", "full `check`", "`record`",
     )
 
     def size(self, path):
         return len(path.read_bytes())
 
-    def test_orchestrator_prompt_is_within_budget_and_keeps_every_hard_rule(self):
+    def test_orchestrator_prompt_is_within_budget_and_keeps_every_always_on_rule(self):
         for preset, home in self.HOMES.items():
             path = self.SLIM / preset / "orchestrator_append.md"
-            self.assertLessEqual(self.size(path), 9600, preset)
+            self.assertLessEqual(self.size(path), 7000, preset)
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("## Graph engineering", text, preset)
-            for rule in self.RULES:
+            self.assertNotIn("## Graph invariants", text, preset)
+            for rule in self.ALWAYS:
                 self.assertIn(rule, text, f"{preset}: {rule}")
             for command in ("record", "feedback"):
                 self.assertIn(f"agentgraph {command} --home ~/.config/opencode/orchestration/{home} ", text, preset)
             self.assertIn("`--abandoned`", text, preset)
             self.assertIn(f"(preset `{preset}`)", text, preset)
 
+    def test_delegation_rules_are_written_once_and_named_by_every_preset(self):
+        self.assertLessEqual(self.size(self.DELEGATION), 7000)
+        text = self.DELEGATION.read_text(encoding="utf-8")
+        for rule in self.DELEGATED:
+            self.assertIn(rule, text, rule)
+        for preset in ("fast", "normal", "ultra-fast"):          # the preset-specific lines it carries
+            self.assertIn(preset, text, preset)
+
+    def test_the_frontier_preset_carries_the_three_cost_rules(self):
+        text = (self.SLIM / "orchestrator_append.md").read_text(encoding="utf-8")
+        for rule in ("**Verifier gating.**", "**Cheap first:**", "**Short returns.**", "at most ~15 lines of summary plus artifact paths"):
+            self.assertIn(rule, text, rule)
+
     def test_normal_static_prefix_is_within_budget(self):
         import json
-        agents = json.loads((self.ROOT / "config" / "oh-my-opencode-slim.json").read_text(encoding="utf-8"))["presets"]["normal"]
-        inline = sum(len(spec.get("orchestratorPrompt", "").encode()) for spec in agents.values() if isinstance(spec, dict))
-        self.assertLessEqual(inline, 2000)
-        self.assertLessEqual(self.size(self.SLIM / "normal" / "orchestrator_append.md") + inline, 11500)
+        presets = json.loads((self.ROOT / "config" / "oh-my-opencode-slim.json").read_text(encoding="utf-8"))["presets"]
+        for name in self.HOMES:                                   # the roster table carries the routing; no inline duplicate
+            self.assertEqual([agent for agent, spec in presets[name].items() if isinstance(spec, dict) and "orchestratorPrompt" in spec],
+                             [], name)
+            for agent, spec in presets[name].items():
+                if isinstance(spec, dict) and "description" in spec:
+                    self.assertLessEqual(len(spec["description"]), 200, f"{name}: {agent}")
+        self.assertLessEqual(self.size(self.SLIM / "normal" / "orchestrator_append.md"), 7000)
 
     def test_frontier_implementer_appends_are_slim_and_keep_the_loop(self):
         for name in ("impl-claude", "impl-hard"):
