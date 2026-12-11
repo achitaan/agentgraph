@@ -127,6 +127,29 @@ class ReadOnlyAndRoot(unittest.TestCase):
         self.handle("route", {"project": str(self.root)}, read_only=True)
         self.assertEqual([c[0] for c in self.calls], [["check", "--no-history", "--task", "t"], ["check"], ["route", "--json"]])
 
+    def test_v11_under_a_root_the_catch_all_tool_is_refused_and_says_how_to_opt_in(self):
+        for arguments in ({"args": ["check"]}, {"args": ["feedback", "--file", "/etc/hosts"]}, {}):
+            with self.subTest(arguments=arguments):
+                result = self.handle("agentgraph", arguments, root=self.root)["result"]
+                self.assertTrue(result["isError"])
+                self.assertIn("--allow-raw-args", result["content"][0]["text"])
+                self.assertIn("--root", result["content"][0]["text"])
+        self.assertEqual(self.calls, [])  # nothing was run
+        self.assertTrue(mcpserver.call("agentgraph", {"args": ["check"]}, self.runner, root=self.root)["isError"])
+        self.assertFalse(self.handle("graph_check", {}, root=self.root)["result"]["isError"])  # the specific tools stay
+        self.assertIn("agentgraph", {t["name"] for t in mcpserver.handle(rpc("tools/list"), root=self.root)["result"]["tools"]})
+
+    def test_v11_under_a_root_the_opt_in_flag_allows_the_catch_all_tool(self):
+        result = self.handle("agentgraph", {"args": ["check"]}, root=self.root, allow_raw=True)["result"]
+        self.assertFalse(result["isError"])
+        self.assertEqual(self.calls, [(["check"], self.root)])
+        self.assertFalse(mcpserver.call("agentgraph", {"args": ["check"]}, self.runner, root=self.root, allow_raw=True)["isError"])
+
+    def test_v11_without_a_root_the_catch_all_tool_works_as_before(self):
+        self.assertFalse(self.handle("agentgraph", {"args": ["check"]})["result"]["isError"])
+        self.assertFalse(self.handle("agentgraph", {"args": ["check"]}, allow_raw=True)["result"]["isError"])
+        self.assertEqual([c[0] for c in self.calls], [["check"], ["check"]])
+
     def test_the_instructions_describe_the_mode(self):
         read_only = mcpserver.handle(rpc("initialize", {}), read_only=True)["result"]["instructions"]
         self.assertIn("read-only", read_only)
@@ -192,6 +215,24 @@ class RealProcess(unittest.TestCase):
         self.assertTrue(answers[4]["result"]["isError"])
         self.assertIn("agentgraph check --no-history", answers[5]["result"]["content"][0]["text"])
         self.assertFalse((root / ".opencode").exists())
+
+
+class RootFlagProcess(unittest.TestCase):
+    def ask(self, *flags, root=True):
+        folder = Path(tempfile.mkdtemp())
+        messages = [rpc("initialize", {}), rpc("tools/call", {"name": "agentgraph", "arguments": {"args": ["check"]}}, 2)]
+        env = {k: v for k, v in os.environ.items() if k != "AGENTGRAPH_MCP_ROOT"}
+        env["PYTHONPATH"] = str(REPO)
+        argv = [sys.executable, "-P", "-m", "agentgraph.mcpserver", *(["--root", str(folder)] if root else []), *flags]
+        done = subprocess.run(argv, input="\n".join(json.dumps(m) for m in messages) + "\n", capture_output=True, text=True, env=env, timeout=120, cwd=folder)
+        return {a["id"]: a for a in map(json.loads, done.stdout.splitlines())}[2]["result"]
+
+    def test_v11_the_flag_is_read_from_the_command_line(self):
+        refused = self.ask()
+        self.assertTrue(refused["isError"])
+        self.assertIn("--allow-raw-args", refused["content"][0]["text"])
+        self.assertIn("$ agentgraph check", self.ask("--allow-raw-args")["content"][0]["text"])
+        self.assertIn("$ agentgraph check", self.ask(root=False)["content"][0]["text"])
 
 
 if __name__ == "__main__":
