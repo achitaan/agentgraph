@@ -188,10 +188,10 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
   // size 5: "notes" (a lane's); bigger: text of that many characters that names the topics of the chat floor; `body` overrides the text
   const topical = (size) => "Objective: x. Requirements and limits: y. Decisions: z. Work state: done. Next steps: a. Files: b. ".repeat(Math.ceil(size / 100)).slice(0, size);
   h.notes = (sid = main.sid, ageSeconds = 0, size = 5, body = null, file = null) => {
-    const t0 = Date.now(); while (Date.now() < t0 + (IS_WIN ? 25 : 1)) { /* the notes get a later millisecond than every event before them (the plugin compares whole milliseconds); a Windows file's time can trail the clock by a few milliseconds, so a little more */ }
+    const t0 = Date.now(); while (Date.now() < t0 + 25) { /* the notes get a later millisecond than every event before them (the plugin compares whole milliseconds); a file's time trails the clock by a few milliseconds on Windows and on Linux too (a coarse kernel clock: 4 ms per tick), so a little more on every system */ }
     const f = file || h.notesPath(sid); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, body !== null ? body : size <= 5 ? "notes".padEnd(size, " ") : topical(size));
     if (ageSeconds) { const t = (Date.now() - ageSeconds * 1000) / 1000; fs.utimesSync(f, t, t); }
-    const t1 = Date.now(); while (Date.now() < t1 + (IS_WIN ? 25 : 1)) { /* and the next event gets a later millisecond than the notes */ }
+    const t1 = Date.now(); while (Date.now() < t1 + 25) { /* and the next event gets a later millisecond than the notes */ }
   };
   h.logRows = () => { try { return fs.readFileSync(path.join(home, "rollover.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   h.state = (sid = main.sid) => { try { return JSON.parse(fs.readFileSync(path.join(home, "state", `${sid}.json`), "utf8")); } catch { return null; } };
@@ -1570,7 +1570,8 @@ const cases = {
     const T = Math.floor(Date.now() / 1000) - 60;
     const forms = {
       "file id": (file) => { const tmp = file + ".new"; fs.writeFileSync(tmp, JSON.stringify({ t: Date.now() + 1 })); fs.utimesSync(tmp, T, T); fs.renameSync(tmp, file); },
-      "size": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() }) + " "); fs.utimesSync(file, T, T); },
+      "size": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() + 1 }) + " ");  // (+ 1: a time not later than the first marker's is dropped as marker_not_later, and on a fast machine both are made in the same millisecond
+       fs.utimesSync(file, T, T); },
       "modification time": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() + 1 })); fs.utimesSync(file, T + 5, T + 5); },
     };
     const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync };

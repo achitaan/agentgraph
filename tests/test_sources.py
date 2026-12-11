@@ -1031,6 +1031,9 @@ class IncidentLoading(unittest.TestCase):
 OLD = 1_000_000_000  # a modification time (seconds) long enough ago for a file to be kept
 
 
+FS_STEP_NS = 100 if os.name == "nt" else 1  # the smallest difference between two file times that the file system keeps
+
+
 def age(path, seconds=OLD, *, extra_ns=0):
     """Give the file an old modification time (the file systems' clocks differ, so a test sets its own)."""
     stamp = int((time.time() - seconds) * 1_000_000_000) + extra_ns
@@ -1064,13 +1067,13 @@ class StampCacheTests(unittest.TestCase):
         path.write_text("two", encoding="utf-8")  # another size, a new time
         age(path, 200)
         self.assertEqual(self.cache.read(path, self.load), "two")
-        path.write_text("TWO", encoding="utf-8")  # the same size, only the time differs (by one nanosecond)
-        age(path, 200, extra_ns=1)
+        path.write_text("TWO", encoding="utf-8")  # the same size, only the time differs (by one step of the file system: a nanosecond; NTFS keeps 100 ns)
+        age(path, 200, extra_ns=FS_STEP_NS)
         self.assertEqual(self.cache.read(path, self.load), "TWO")
         self.assertEqual(len(self.calls), 3)
         path.write_text("tw0", encoding="utf-8")  # the same size and the same time as the kept text
         info = path.stat()
-        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns - 1))
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns - FS_STEP_NS))
         self.assertEqual(self.cache.read(path, self.load), "tw0")
         replacement = self.dir / "new.txt"  # another file moved over it: another inode (on POSIX), the same size
         replacement.write_text("abc", encoding="utf-8")

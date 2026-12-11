@@ -1870,7 +1870,7 @@ await check("output: read, write and undo cross the host's decoding; a write's r
   fs.writeFileSync(python, `#!/bin/sh
 cat > /dev/null
 case "$*" in
-  *" --expect 0000000000000000 "*) printf '{"error": "step n1\\x27s output report changed since you opened it; reload and try again", "rev": "${current}"}\\n';;
+  *" --expect 0000000000000000 "*) printf '{"error": "step n1\\047s output report changed since you opened it; reload and try again", "rev": "${current}"}\\n';;
   *" no-such-output "*) printf '{"error": "step n1 has no output"}\\n';;
   *" restore "*) printf '{"task": "t1", "node": "n1", "artifact": "report", "restored": true, "rev": "${current}"}\\n';;
   *" diff "*) printf '{"task": "t1", "node": "n1", "artifact": "report", "revision": 2, "previous_revision": 1, "has_diff": true, "lines": [{"kind": "hunk", "text": "@@ -1 +1 @@"}, {"kind": "del", "text": "a"}, {"kind": "add", "text": "b"}], "added": 1, "removed": 1, "truncated": false}\\n';;

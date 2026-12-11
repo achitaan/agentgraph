@@ -1,4 +1,5 @@
 import io
+import itertools
 import json
 import os
 import shutil
@@ -1130,8 +1131,13 @@ class StuckStreamingTests(unittest.TestCase):
         self.assertEqual([(item.id, item.busy, hasattr(item, sources.STUCK_ATTR)) for item in sessions], [("s", True, False)])
 
 
+_AGED = itertools.count()
+
+
 def aged(path, seconds=100):
-    stamp = time.time_ns() - seconds * 1_000_000_000
+    # Each call gets its own time: on Windows the clock moves in steps of about 15 ms, so two calls right after one
+    # another would give a same-size rewrite the very time of the file it replaced (a stamp the cache cannot tell apart).
+    stamp = time.time_ns() - seconds * 1_000_000_000 + next(_AGED) * 1000
     os.utime(path, ns=(stamp, stamp))
 
 
@@ -1338,3 +1344,31 @@ class ClockFieldsTests(unittest.TestCase):
         self.assertNotIn("\n", header)
         self.assertEqual(json.loads(header)["loop_health"]["summary"], "Stalled · é\n quiet")
         self.assertLess(len(server._clock_header(self.document(1.0))), 200)
+
+
+class FlowFileLineEndingsTests(unittest.TestCase):
+    """A flow file saved on Windows (CRLF), or by an old Mac editor (CR), reads as the same flow."""
+
+    LF = b"path: a -> b\nname: Ship\ncommand: on\n\nFirst line.\nSecond line.\n"
+
+    def test_crlf_and_cr_read_as_lf(self):
+        want = snapshot_json.flow_fields(self.LF)
+        self.assertEqual(want, {"path": ["a", "b"], "text": "First line.\nSecond line.", "name": "Ship", "command": True})
+        for ending in (b"\r\n", b"\r"):
+            with self.subTest(ending=ending):
+                self.assertEqual(snapshot_json.flow_fields(self.LF.replace(b"\n", ending)), want)
+
+    def test_a_mixed_file_and_a_file_without_a_final_newline(self):
+        data = b"path: a -> b\r\nname: Ship\n\r\nText\rmore"
+        self.assertEqual(snapshot_json.flow_fields(data)["text"], "Text\nmore")
+        self.assertEqual(snapshot_json.read_flow(b"path: a -> b\r\n\r\nText\r\n"), (["a", "b"], "Text"))
+
+    def test_a_crlf_flow_file_loads_with_its_text(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            (root / "flows").mkdir()
+            (root / "flows" / "ship.md").write_bytes(self.LF.replace(b"\n", b"\r\n"))
+            shape = {"seats": {}, "group_of": {"a": "g", "b": "g"}, "warnings": [], "about": {}, "titles": {}}
+            snapshot_json.load_flows(root, shape)
+            self.assertEqual([(flow["id"], flow["path"], flow["text"]) for flow in shape["flows"]],
+                             [("ship", ["a", "b"], "First line.\nSecond line.")])

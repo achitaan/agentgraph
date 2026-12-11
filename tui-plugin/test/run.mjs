@@ -1450,8 +1450,9 @@ test("panel: the panel session is polled; closing it stops its timers; the sideb
     assert.equal(globalThis.__agentgraphStub.cleanups.length, 1, "registered a cleanup with the host");
     assert.ok([...activeIntervals].some((h) => !withSidebar.has(h)), "panel poll timer started");
     await waitFor(() => shows(view, "t-ses_panel"), 5000, "panel snapshot");
-    await sleep(2300);
     const log = () => fs.readFileSync(pluginLog, "utf8").trim().split("\n");
+    // (three polls: a slow machine starts each poll's process late, so wait for the third rather than for a time)
+    await waitFor(() => log().filter((l) => l === "ses_panel").length >= 3, 15000, "three polls of the panel").catch(() => {});
     assert.ok(log().filter((l) => l === "ses_panel").length >= 3, "panel polled: " + log().join(","));
     // the host disposes the panel
     for (const fn of globalThis.__agentgraphStub.cleanups.splice(0)) fn();
@@ -7014,7 +7015,8 @@ test("side chat panel: the question goes to `agentgraph sidechat ask --main <roo
     await waitFor(() => sideCmds(c).length === 1, 3000, "the ask command");
     const argv = sideCmds(c)[0];
     assert.deepEqual(argv.slice(1), ["-P", "-m", "agentgraph.sidechat", "ask", "--main", "ses_root", "--text-file", "-", "--json"]);
-    assert.ok(!argv.some((a) => a.includes("n6") || a.includes("$(id)")), "never in the arguments");
+    // (the interpreter's own path, argv[0], is in a random temp folder that may contain anything)
+    assert.ok(!argv.slice(1).some((a) => a.includes("n6") || a.includes("$(id)")), "never in the arguments");
     // waiting: the row is working, the key is off, a second question is not asked
     await waitFor(() => c.lines().some((l) => /side chat/.test(l) && /answering/.test(l)), 2000, "the row working\n" + c.lines().join("\n"));
     assert.equal(c.key("a").enabled(), false);

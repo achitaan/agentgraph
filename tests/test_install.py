@@ -14,6 +14,8 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from tests.launch import home_env
 from tests.winskip import CAN_SYMLINK, needs_symlinks, posix_only
@@ -605,6 +607,15 @@ def package_of(entry):
     return entry["package"] if isinstance(entry, dict) else entry[0] if isinstance(entry, list) else entry
 
 
+def path_of(entry):
+    """The folder an entry names, as a Path. The terminal plugin's entry is a `file:///C:/...` address on Windows
+    (OpenCode there wants a full file URI, see config/PLUGINS.md; the installer writes it with `as_uri()`)."""
+    package = package_of(entry)
+    if isinstance(package, str) and package.startswith("file:"):
+        return Path(url2pathname(urlparse(package).path))
+    return Path(package)
+
+
 class PluginCase(InstallCase):
     def setUp(self):
         super().setUp()
@@ -922,8 +933,8 @@ class RefusalRules(PluginCase):
         out = self.plugin_run().stdout
         self.assertEqual(entries(self.oc, "plugin"), json.loads(oc)["plugin"])  # the old entries are left alone
         self.assertEqual(entries(self.cj, "plugin"), json.loads(cj)["plugin"])
-        self.assertEqual([Path(package_of(e)) for e in entries(self.oc)], [self.kit / "desktop-plugin"])
-        self.assertEqual([Path(package_of(e)) for e in entries(self.cj)], [self.kit / "tui-plugin"])
+        self.assertEqual([path_of(e) for e in entries(self.oc)], [self.kit / "desktop-plugin"])
+        self.assertEqual([path_of(e) for e in entries(self.cj)], [self.kit / "tui-plugin"])
         self.assertTrue((self.t / "plugins" / "agentgraph-harvest" / "index.js").is_file())
         for name in ("desktop-plugin", "tui-plugin", "harvest-plugin"):
             self.assertTrue(self.lines(out, name, '"plugin"', "no longer reads"), (name, out))
@@ -949,8 +960,8 @@ class RefusalRules(PluginCase):
         self.fixtures(oc, cj)
         self.assertFalse(any(s["registered"] for s in installer.plugin_status(self.t)[:2]))
         self.plugin_run()
-        self.assertEqual([Path(package_of(e)) for e in entries(self.oc)][-1], self.kit / "desktop-plugin")
-        self.assertEqual([Path(package_of(e)) for e in entries(self.cj)][-1], self.kit / "tui-plugin")
+        self.assertEqual([path_of(e) for e in entries(self.oc)][-1], self.kit / "desktop-plugin")
+        self.assertEqual([path_of(e) for e in entries(self.cj)][-1], self.kit / "tui-plugin")
         for data, plugin in ((json.loads(oc), "desktop-plugin"), (json.loads(cj), "tui-plugin")):
             self.assertFalse(installer.lists_plugin(data, plugin))
         second = self.second_checkout()
@@ -1480,9 +1491,9 @@ class PluginIdentity(PluginCase):
         self.assertEqual(status["tui-plugin"].get("problem"), "listed at a missing place")
         out = self.plugin_run().stdout
         self.assertEqual([package_of(e) for e in entries(self.cj)][:-1], tui)  # theirs, left as they were
-        self.assertEqual(Path(package_of(entries(self.cj)[-1])), self.kit / "tui-plugin")
+        self.assertEqual(path_of(entries(self.cj)[-1]), self.kit / "tui-plugin")
         self.assertEqual([package_of(e) for e in entries(self.oc)][:-1], desk)
-        self.assertEqual(Path(package_of(entries(self.oc)[-1])), self.kit / "desktop-plugin")
+        self.assertEqual(path_of(entries(self.oc)[-1]), self.kit / "desktop-plugin")
         self.assertNotIn("already", out)
         self.assertTrue([line for line in out.splitlines() if "cli.json" in line and "missing" in line], out)
         self.assertNotIn(str(self.base / "gone"), out)

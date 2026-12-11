@@ -1,5 +1,5 @@
 """The GitHub workflow is written by hand and cannot be run here, so this checks its shape without a YAML library:
-the triggers, the two systems, the Python and Node versions, how Windows runs (PowerShell, with and without `sh`),\nand that it runs each test command the job lists."""
+the triggers, the systems (Windows, macOS, Linux), the Python and Node versions, how Windows runs (PowerShell, with and without `sh`),\nand that it runs each test command the job lists."""
 from pathlib import Path
 import re
 import unittest
@@ -25,13 +25,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertRegex(TEXT, r"(?m)^on:\n  push:\n    branches: \[main, \"win-\*\"\]\n  pull_request:\n  workflow_dispatch:")
 
     def test_matrix_versions_and_no_secrets(self):
-        self.assertIn("os: [windows-latest, macos-latest]", TEXT)
+        self.assertIn("os: [windows-latest, macos-latest, ubuntu-latest]", TEXT)
         self.assertIn('python-version: ["3.11", "3.12"]', TEXT)
         self.assertIn("fail-fast: false", TEXT)
         self.assertIn('node-version: "24"', TEXT)  # tui-plugin/test/run.mjs needs module.registerHooks (Node 22.15+)
         self.assertIn("timeout-minutes: 60", TEXT)
         self.assertNotIn("secrets.", TEXT)
         self.assertIn("contents: read", TEXT)
+
+    def test_the_web_view_checks_run_on_unix_only_through_run_sh(self):
+        block = step("Web view browser checks")
+        self.assertIn("runner.os != 'Windows'", block)  # run.sh needs `sh`; the Windows jobs are left out
+        self.assertIn("sh agentgraph/web/test/run.sh", block)
+        self.assertTrue((ROOT / "agentgraph" / "web" / "test" / "run.sh").is_file())
+        self.assertIn("exit $status", block)  # a failed check fails the step
 
     def test_actions_are_pinned_to_a_major_version(self):
         uses = re.findall(r"(?m)^\s+(?:- )?uses: (\S+)$", TEXT)

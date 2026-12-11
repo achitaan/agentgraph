@@ -352,7 +352,8 @@ class Ledger(unittest.TestCase):
             (folder / name).mkdir()
             os.utime(folder / name, (old, old))
         (folder / "ses_link.json").symlink_to(outside)
-        os.utime(folder / "ses_link.json", (old, old), follow_symlinks=False)
+        if os.utime in os.supports_follow_symlinks:  # not on Windows: the link keeps its own time there, and is kept either way
+            os.utime(folder / "ses_link.json", (old, old), follow_symlinks=False)
         self.write_graph("finished")
         with self.chat():
             self.assertEqual(self.record(now=now)[0], 0)

@@ -6,14 +6,31 @@ import { availableParallelism } from 'node:os';
 // The view checks run as SHARDS pages at once, each in its own Chrome (own profile, so nothing a page stores
 // reaches another, and every page is a visible foreground tab with real animation frames). Page k runs every
 // SHARDS-th test from the k-th (view-test.html); the lines are merged into one result.
+// Environment: AGENTGRAPH_VIEW_SHARDS (pages at once), AGENTGRAPH_VIEW_TIMEOUT (seconds for the whole run, below),
+// AGENTGRAPH_VIEW_CI=1 (the CI runner: the page stands in for missing fonts and widens its frame-time budgets; see view-test.html),
+// AGENTGRAPH_VIEW_ONLY (only the checks whose name holds this text; the split check then reports the rest as missing).
 const [chrome, work] = process.argv.slice(2);
 // Four pages at least, eight at most, two thirds of the processors between (272 checks: 81 s at 4, 47 s at 8).
 const SHARDS = Math.max(1, Number(process.env.AGENTGRAPH_VIEW_SHARDS) || Math.min(8, Math.max(4, Math.floor(availableParallelism() * 2 / 3))));
 const browsers = [];
-const timeout = setTimeout(() => { console.error('View checks timed out'); browsers.forEach(b => b.kill()); process.exit(1); }, 150000);  // a hang is cut off here
+// A hang is cut off here, but a slow run must not be: the limit is the whole run, 300 s by default (the suite is more
+// than 550 checks, about 150 s on a fast machine under load). AGENTGRAPH_VIEW_TIMEOUT (a positive whole number of
+// seconds; anything else is the default) moves it. The message names the pages that had not finished, so a hang (one
+// page, always the same) can be told from a run that was only slow (every page, with output still coming).
+const LIMIT = (/^[1-9][0-9]*$/.test(process.env.AGENTGRAPH_VIEW_TIMEOUT || '') ? Number(process.env.AGENTGRAPH_VIEW_TIMEOUT) : 300) * 1000;
+const finished = new Set();
+const timeout = setTimeout(() => {
+  const open = Array.from({ length: SHARDS }, (_, shard) => shard).filter(shard => !finished.has(shard)).map(shard => shard + 1);
+  console.error('View checks timed out after ' + LIMIT / 1000 + ' s; pages not finished: ' + (open.join(', ') || 'none') + ' of ' + SHARDS);
+  browsers.forEach(b => b.kill()); process.exit(1);
+}, LIMIT);
+
+// A headless Chrome on Linux has no mouse as far as its media queries go ((hover: none), (pointer: coarse)): the page's
+// hover-only controls would then be always shown and the checks of that would fail. These say a mouse is there, as on a desktop.
+const LINUX_FLAGS = ['--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4'];
 
 async function runPage(shard) {
-  const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--window-size=1400,900', '--remote-debugging-port=0', '--user-data-dir=' + work + '/profile-' + shard, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--window-size=1400,900', ...(process.platform === 'linux' ? LINUX_FLAGS : []), '--remote-debugging-port=0', '--user-data-dir=' + work + '/profile-' + shard, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   browsers.push(browser);
   let socket;
   try {
@@ -43,10 +60,13 @@ async function runPage(shard) {
       const key = ++id; pending.set(key, { resolve, reject }); socket.send(JSON.stringify({ id: key, method, params }));
     });
     await call('Page.enable');
+    // The checks set reduced motion themselves where they need it. The machine's own accessibility setting (a macOS CI
+    // image has "reduce motion" on) must not decide it: with it on, nothing turns and about thirty checks fail.
+    await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
     const loaded = new Promise(resolve => socket.addEventListener('message', function onLoad(event) {
       if (JSON.parse(event.data).method === 'Page.loadEventFired') { socket.removeEventListener('message', onLoad); resolve(); }
     }));
-    await call('Page.navigate', { url: pathToFileURL(work + '/view-test.html').href + '?shard=' + shard + '&shards=' + SHARDS + (process.env.AGENTGRAPH_VIEW_ONLY ? '&only=' + encodeURIComponent(process.env.AGENTGRAPH_VIEW_ONLY) : '') });
+    await call('Page.navigate', { url: pathToFileURL(work + '/view-test.html').href + '?shard=' + shard + '&shards=' + SHARDS + (process.env.AGENTGRAPH_VIEW_CI === '1' ? '&ci=1' : '') + (process.env.AGENTGRAPH_VIEW_ONLY ? '&only=' + encodeURIComponent(process.env.AGENTGRAPH_VIEW_ONLY) : '') });
     await loaded;
     const result = await call('Runtime.evaluate', {
       expression: `new Promise(resolve => { const timer = setInterval(() => { const value = document.getElementById('results')?.textContent; if (value && !value.includes('RESULT: RUNNING')) { clearInterval(timer); resolve(value); } }, 30); })`,
@@ -61,7 +81,7 @@ async function runPage(shard) {
 }
 
 try {
-  const pages = await Promise.all(Array.from({ length: SHARDS }, (_, shard) => runPage(shard).catch(error => { throw new Error('page ' + (shard + 1) + ' of ' + SHARDS + ': ' + (error?.stack || error)); })));
+  const pages = await Promise.all(Array.from({ length: SHARDS }, (_, shard) => runPage(shard).then(page => { finished.add(shard); return page; }).catch(error => { throw new Error('page ' + (shard + 1) + ' of ' + SHARDS + ': ' + (error?.stack || error)); })));
   const lines = pages.flatMap(page => page.output.split('\n'));
   const tests = lines.filter(line => line.startsWith('PASS ') || line.startsWith('FAIL '));
   const broken = lines.filter(line => line.startsWith('RESULT: FAIL') && !/^RESULT: FAIL \(\d+\/\d+\)$/.test(line));
