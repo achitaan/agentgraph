@@ -20,6 +20,7 @@ from . import looprun, looptime
 from .snapshot_json import STRUCTURE_DIR, load_structure
 
 OUTPUT_CHARS = 20_000
+ERROR_CHARS = 1000  # an error message in the entry point's reply is cut to this (the longest message of its own, the usage line, is about 650)
 RUNS_SHOWN = 50
 GOAL_SHOWN = 200
 STEP_TEXT_CHARS = 20_000
@@ -167,6 +168,7 @@ def _versions(structure, flow: str) -> list[dict]:
 
 def _summary(project, run_id: str) -> dict | None:
     folder = looprun.run_dir(project, run_id)
+    saved = looprun.answer_saved(folder)  # before the record is read: see `looprun.answer_saved`
     try:
         state = looprun.read_run(folder)
     except looprun.LoopError:
@@ -180,7 +182,7 @@ def _summary(project, run_id: str) -> dict | None:
             "cost": totals.get("cost"), "seconds": totals.get("seconds") or 0, "created": state.get("created"), "ended": state.get("ended"),
             "goal": (state.get("goal") or "")[:GOAL_SHOWN], "check": command,
             "last_check": {"outcome": checks[-1].get("outcome"), "exit": checks[-1].get("exit")} if checks else None,
-            "passed_by": state.get("passed_by"), "waiting": state.get("waiting"), "answered": looprun.answer_pending(folder, state), "trial": bool(state.get("trial")),
+            "passed_by": state.get("passed_by"), "waiting": state.get("waiting"), "answered": looprun.answer_pending(folder, state, saved), "trial": bool(state.get("trial")),
             "settings_sha256": state.get("settings_sha256"), **({"timing": looptime.view(state)} if state.get("timing") else {})}
 
 
@@ -224,6 +226,7 @@ def _text(folder: Path, relative) -> str:
 def run_detail(project, run_id) -> dict:
     """`GET /api/loop/run`: the run record (its status as shown, `live`, `answered`: a waiting run holds an answer no controller took yet), its definition and every attempt's message and check output."""
     folder = _run_folder(project, run_id)
+    saved = looprun.answer_saved(folder)  # before the record is read: see `looprun.answer_saved`
     state = _state(folder)
     definition = _definition(folder)
     attempts = []
@@ -239,7 +242,7 @@ def run_detail(project, run_id) -> dict:
                   "findings": _text(folder, entry.get("findings"))} for entry in attempt.get("steps") or [] if isinstance(entry, dict)]
         attempts.append({"n": n, "message": sent, "check_output": output, "check_output_truncated": truncated, "steps": steps})
     keys = ("settings", "path", "steps", "steps_sha256", "goal", "workdir", "created")
-    return {"run": {**state, "status": looprun.shown_status(folder, state), "live": looprun._held(folder), "answered": looprun.answer_pending(folder, state)},
+    return {"run": {**state, "status": looprun.shown_status(folder, state), "live": looprun._held(folder), "answered": looprun.answer_pending(folder, state, saved)},
             "definition": {key: definition.get(key) for key in keys}, "attempts": attempts}
 
 
@@ -385,7 +388,7 @@ def resume(project, run_id, choice=None) -> dict:
     try:
         looprun.resume(folder, choice)
     except looprun.Busy as exc:
-        raise ApiError(409, str(exc)) from None
+        raise ApiError(409, str(exc), live=looprun._held(folder)) from None  # `live`: a controller holds the run now (it may have started since the page read), so it is not "not started"
     except looprun.LoopError as exc:
         raise ApiError(400, str(exc)) from None
     return {"run": run_id, "status": "running"}
@@ -393,7 +396,8 @@ def resume(project, run_id, choice=None) -> dict:
 
 def answer_run(project, run_id, word, note="") -> dict:
     """A person's answer (`approve`, `reject`, `stop`) to a run that waits for one: the controller takes it (a live one at once, or the next
-    `resume`). 409 when the run is not waiting or already has an answer; 400 for a word or note that is not usable."""
+    `resume`). The reply says `answered` (true: the answer is saved, show no answer buttons) and `live` (a controller holds the run now: no `resume` is needed).
+    409 when the run is not waiting or already has an answer; 400 for a word or note that is not usable."""
     folder = _run_folder(project, run_id)
     _state(folder)
     try:
@@ -402,7 +406,7 @@ def answer_run(project, run_id, word, note="") -> dict:
         raise ApiError(409, str(exc)) from None
     except looprun.LoopError as exc:
         raise ApiError(400, str(exc)) from None
-    return {"run": run_id}
+    return {"run": run_id, "answered": True, "live": looprun._held(folder)}  # saved; `live` says whether a controller holds the run now (it takes the answer itself)
 
 
 def post(request, structure_dir, project, *, scratch=None, executor_spec=None) -> dict:
@@ -478,6 +482,12 @@ def answer_request(request, structure_dir, project, *, scratch=None, executor_sp
     return post(request, structure_dir, project, scratch=scratch, executor_spec=executor_spec)
 
 
+def _capped(message) -> str:
+    """An error message cut to `ERROR_CHARS` characters (the last one is an ellipsis), so a path or a text inside it cannot make a reply without a bound."""
+    message = str(message)
+    return message if len(message) <= ERROR_CHARS else message[:ERROR_CHARS - 1] + "\u2026"
+
+
 def main(argv=None, stdin=None, stdout=None) -> int:
     """`python3 -P -m agentgraph.loopapi [--project DIR] [--structure DIR]`, the Desktop bridge's command: one JSON request on stdin, one line of JSON on
     stdout (the page's answer; or `{"error", "status", "rev"?}` with exit 1, failures mapped as `server.py` maps them: `ApiError` as it is, `ValueError` 400 in its own words, `OSError` 500), never a traceback. `--project` is the folder whose runs are listed and where
@@ -495,11 +505,11 @@ def main(argv=None, stdin=None, stdout=None) -> int:
         doc = answer_request(request, structure, args.project.absolute() if args.project is not None else None)
         text, code = json.dumps(doc, allow_nan=False), 0
     except ApiError as exc:
-        text, code = json.dumps({**exc.body(), "status": exc.status}), 1
+        text, code = json.dumps({**exc.body(), "error": _capped(exc.message), "status": exc.status}), 1
     except ValueError as exc:  # as `server.py` maps it: a refused write is 400 in its own words; a read that failed is 500
-        text, code = json.dumps({"error": f"could not read the loops: {exc}", "status": 500} if reading else {"error": str(exc), "status": 400}), 1
+        text, code = json.dumps({"error": _capped(f"could not read the loops: {exc}"), "status": 500} if reading else {"error": _capped(str(exc)), "status": 400}), 1
     except OSError as exc:
-        text, code = json.dumps({"error": f"could not read the loops: {exc}" if reading else f"could not make the change: {exc}", "status": 500}), 1
+        text, code = json.dumps({"error": _capped(f"could not read the loops: {exc}" if reading else f"could not make the change: {exc}"), "status": 500}), 1
     except (argparse.ArgumentError, SystemExit):
         text, code = json.dumps({"error": "usage: python3 -m agentgraph.loopapi [--project DIR] [--structure DIR]", "status": 400}), 1
     except Exception as exc:  # the bridge reads one document: whatever went wrong is said in a line, not as a traceback

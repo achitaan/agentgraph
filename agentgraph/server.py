@@ -47,7 +47,7 @@ _FILES_PATH = "/api/files"  # read-only: list a folder or read a text file of th
 _FILES_BODY_LIMIT = 4096
 _SPEND_PATH = "/api/spend"  # the project's spend limit: set or remove (agentgraph.spend)
 _SPEND_BODY_LIMIT = 4096
-_IMPROVE_PATH = "/api/improve"  # improvement proposals: GET list or one, POST approve|reject|reopen|revert (agentgraph.improve)
+_IMPROVE_PATH = "/api/improve"  # improvement proposals: GET list or one, POST approve|reject|reopen|revert (agentgraph.improve; approve and revert carry `confirm`)
 _IMPROVE_BODY_LIMIT = 4096
 _LOOPS_PATH = "/api/loops"  # GET only: every drawn flow with its saved loop, and the newest runs (agentgraph.loopapi)
 _LOOP_RUN_PATH = "/api/loop/run"  # GET only: one run with every attempt
@@ -709,18 +709,18 @@ def make_server(
             self._reply(200, "application/json", json.dumps(answer, allow_nan=False).encode("utf-8"))
 
         def _improve_post(self):
-            # Approve (the user's own click: who is "user"), reject, reopen or revert a proposal (agentgraph.improve). An
-            # approval is refused when a file changed since drafting, a revert when a file was edited after applying;
-            # neither can be forced from here.
+            # Approve (the user's own click: who is "user"), reject, reopen or revert a proposal (agentgraph.improve). An approve or a revert
+            # carries `confirm` (`approve:ID`, `revert:ID`), which `improve.page_change` checks before it reads or writes anything. An approval
+            # is refused when a file changed since drafting, a revert when a file was edited after applying; neither can be forced from here.
             request = self._json_body("the proposals", _IMPROVE_BODY_LIMIT)
             if request is None:
                 return
-            valid = (isinstance(request, dict) and {"action", "id"} <= set(request) <= {"action", "id", "note"}
-                     and request["action"] in ("approve", "reject", "revert", "reopen") and isinstance(request["id"], str)
-                     and isinstance(request.get("note", ""), str))
+            valid = (isinstance(request, dict) and {"action", "id"} <= set(request) <= {"action", "id", "note", "confirm"}
+                     and request["action"] in improve.PAGE_ACTIONS and isinstance(request["id"], str)
+                     and isinstance(request.get("note", ""), str) and isinstance(request.get("confirm", ""), str))
             if not valid:
-                self._refuse(400, 'expected {"action": "approve"|"reject"|"revert"|"reopen", "id": proposal, "note"?: text} '
-                                  '(a rejection needs a "note": the reason)')
+                self._refuse(400, 'expected {"action": "approve"|"reject"|"revert"|"reopen", "id": proposal, "note"?: text, "confirm": "approve:ID"|"revert:ID"} '
+                                  '(a rejection needs a "note": the reason; an approve or a revert needs its "confirm")')
                 return
             if demo:
                 self._refuse(403, "the demo cannot change the proposals")
@@ -729,14 +729,8 @@ def make_server(
 
             def run():
                 root, home = self._improve_where()
-                if action == "approve":
-                    improve.approve(home, root, request["id"], who="user", note=note or "approved in the view")
-                elif action == "reject":
-                    improve.reject(home, request["id"], note, who="user")
-                elif action == "reopen":
-                    improve.reopen(home, request["id"], who="user", note=note)
-                else:
-                    improve.revert(home, root, request["id"], who="user", note=note)
+                improve.page_change(home, root, action, request["id"], confirm=request.get("confirm"),
+                                    note=(note or "approved in the view") if action == "approve" else note)
                 return improve.show(home, root, request["id"])
 
             self._answer(run, improve.ImproveError, ValueError)

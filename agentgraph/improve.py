@@ -30,6 +30,9 @@ proposal cites (`evidence_ids`) and sees runs through the time the proposal was 
 arrived while it waited stays pending. Revert refuses when a file is no longer what approve wrote (`--force`
 overrides), puts back the exact bytes from the backup, or deletes a file the proposal created. Reject changes no file.
 
+A request from a page (`POST /api/improve`, the Desktop panel's `--line` commands) goes through `page_change`: an approve or a revert must carry
+`confirm`, `approve:ID` or `revert:ID` (`confirmation`), or it is refused before anything is read or written. The plain command line does not need it.
+
 Every change has a ledger row (`improvements.jsonl`): approve writes one with the proposal's recorded results as its
 metric (runs, passes, mean cost, mean turns, before and after; no metric, and the row says so, when no result was
 recorded), revert writes one naming the proposal, who undid it and why, and `note` records a change made by hand
@@ -55,8 +58,8 @@ the difference (the spread across runs) and by at least 5%; otherwise "no clear 
     python3 -m agentgraph.improve result ID --phase before|after --case CASE --outcome pass|fail [--cost D --turns N --source S]
     python3 -m agentgraph.improve import-bench ID --phase before|after --label L [--results DIR]
     python3 -m agentgraph.improve show ID [--json] | list [--json]
-    python3 -m agentgraph.improve approve ID --by-user "their words" [--force]
-    python3 -m agentgraph.improve reject ID --reason R | reopen ID [--note N] | revert ID [--force] [--note N]
+    python3 -m agentgraph.improve approve ID --by-user "their words" [--force] [--confirm approve:ID]
+    python3 -m agentgraph.improve reject ID --reason R | reopen ID [--note N] | revert ID [--force] [--note N] [--confirm revert:ID]
     python3 -m agentgraph.improve note --kind K --title T --why W --by-user WORDS [--files PATH ...] [--metric-before V
         --metric-after V --unit U] [--when TIME]  |  note --from-file F [--by-user WORDS]
     python3 -m agentgraph.improve changes [--json]
@@ -900,11 +903,57 @@ def revert(home: Path, root: Path, proposal_id: str, *, who: str = "command", no
         ledger.changed(Path(home), [{
             "when": ledger._now(now), "kind": "revert", "summary": f"Reverted proposal {record['id']}: {record['title']}",
             "files": [item["path"] for item in application["files"]], "files_sha256": hashes, "by": who,
+            "by_words": _clip(note) if who == "user" and _clip(note) else None,  # as the approve row: the user's own words
             "why": _clip(note) or "reverted", "proposal": record["id"], "source": "improve revert",
             "signals": [f"proposal {record['id']}"]}])
     except (OSError, ValueError, ImproveError) as exc:
+        try:  # the gap in the audit history is itself written down, as approve does for its row
+            with ledger._lock(Path(home), writing=True):
+                record = _load(home, proposal_id)
+                _move(record, "reverted", "command", f"files put back, but the ledger row failed: {exc}")
+                _save(home, record)
+        except (OSError, ValueError, ImproveError):
+            pass
         raise ImproveError(f"the files were put back (proposal {proposal_id} is reverted) but the ledger row failed: {exc}") from None
     return record
+
+
+# --- the confirmation a page request carries ---------------------------------------------------------------
+
+
+def confirmation(action: str, target_id: str) -> str:
+    """The text a request carries in its `confirm` field to say it means `action` on `target_id`: `approve:ID`, `revert:ID`. One rule for every endpoint that
+    needs it (`/api/improve` now; a later `/api/recipes`): the request names the action and the target, and the server compares."""
+    return f"{action}:{target_id}"
+
+
+def require_confirmation(given, action: str, target_id: str) -> None:
+    """ImproveError, with what to send, unless `given` is exactly `confirmation(action, target_id)` (text; no case, space or prefix leeway). Reads and writes nothing."""
+    expected = confirmation(action, target_id)
+    if given != expected:
+        what = "is missing" if given is None or given == "" else f"does not name this {action} of {_clip(target_id, 80)}"
+        raise ImproveError(f"the confirmation {what}: this request needs \"confirm\": \"{expected}\" (the action and the proposal it is for); nothing was changed")
+
+
+CONFIRMED = ("approve", "revert")
+PAGE_ACTIONS = ("approve", "reject", "reopen", "revert")
+
+
+def page_change(home: Path, root: Path, action: str, proposal_id: str, *, confirm=None, note: str = "", force: bool = False) -> dict:
+    """What every page path calls: the HTTP endpoint (`POST /api/improve`) and the Desktop panel's `--line` commands. The user's own click: `who` is `user`.
+    An approve or a revert needs `confirm` to be `confirmation(action, proposal_id)`; it is checked first, before the proposal is read, so a refusal changes
+    nothing. Returns the proposal record the action returned. (The plain command line is `approve` and `revert` themselves: there the person types the words.)"""
+    if action not in PAGE_ACTIONS:
+        raise ImproveError(f"the action must be one of {', '.join(PAGE_ACTIONS)}")
+    if action in CONFIRMED:
+        require_confirmation(confirm, action, proposal_id)
+    if action == "approve":
+        return approve(home, root, proposal_id, who="user", note=note, force=force)
+    if action == "reject":
+        return reject(home, proposal_id, note, who="user")
+    if action == "reopen":
+        return reopen(home, proposal_id, who="user", note=note)
+    return revert(home, root, proposal_id, who="user", note=note, force=force)
 
 
 # --- changes made outside `improve` -------------------------------------------------------------------
@@ -1155,7 +1204,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--by-user", required=True, metavar="WORDS", help="the user's own words approving it")
     p.add_argument("--force", action="store_true", help="apply even if a file changed since drafting, or the evaluation "
                    "says worse (recorded as a forced override)")
-    p.add_argument("--line", action="store_true", help=line + "; it answers the proposal and is the user's own click")
+    p.add_argument("--confirm", metavar="approve:ID", help="what the page confirms (`approve:` and the proposal's id); required with --line")
+    p.add_argument("--line", action="store_true", help=line + "; it answers the proposal and is the user's own click (needs --confirm)")
     p = commands.add_parser("reject", parents=[common], help="reject a proposal; no file changes")
     p.add_argument("id")
     p.add_argument("--reason", required=True)
@@ -1168,7 +1218,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("id")
     p.add_argument("--force", action="store_true", help="restore even if a file was edited after applying")
     p.add_argument("--note", default="")
-    p.add_argument("--line", action="store_true", help=line + "; it answers the proposal and is the user's own click")
+    p.add_argument("--confirm", metavar="revert:ID", help="what the page confirms (`revert:` and the proposal's id); required with --line")
+    p.add_argument("--line", action="store_true", help=line + "; it answers the proposal and is the user's own click (needs --confirm)")
     p = commands.add_parser("note", parents=[common], help="record a change made outside improve (settings, an install, a revert...)")
     p.add_argument("--kind", choices=NOTE_KINDS)
     p.add_argument("--title")
@@ -1252,7 +1303,10 @@ def main(argv: list[str] | None = None) -> int:
                 if not items:
                     print("no proposals")
         elif args.command == "approve":
-            record = approve(home, root, args.id, who="user", note=args.by_user, force=args.force)
+            if line or args.confirm is not None:  # a page path (or a command that offers a confirmation): held to the same rule as the HTTP endpoint
+                record = page_change(home, root, "approve", args.id, confirm=args.confirm, note=args.by_user, force=args.force)
+            else:
+                record = approve(home, root, args.id, who="user", note=args.by_user, force=args.force)
             if line:
                 print(_one_line(show(home, root, args.id)))
             else:
@@ -1266,7 +1320,10 @@ def main(argv: list[str] | None = None) -> int:
             record = reopen(home, args.id, who="user" if line else "command", note=args.note)
             print(_one_line(show(home, root, args.id)) if line else f"reopened {args.id}; it is {record['state']} again")
         else:
-            revert(home, root, args.id, who="user" if line else "command", note=args.note, force=args.force)
+            if line or args.confirm is not None:
+                page_change(home, root, "revert", args.id, confirm=args.confirm, note=args.note, force=args.force)
+            else:
+                revert(home, root, args.id, who="command", note=args.note, force=args.force)
             print(_one_line(show(home, root, args.id)) if line else f"reverted {args.id}; the files are as they were before it was applied")
         return 0
     except (ImproveError, OSError) as exc:

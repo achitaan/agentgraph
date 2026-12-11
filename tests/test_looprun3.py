@@ -1588,7 +1588,8 @@ class CancelWhilePausingTests(Base):
             box["result"] = looprun.cancel(controller.folder)
             return original(controller, reason)
         executor = self.executor(hook=hook)
-        with mock.patch.object(looprun.Controller, "_pause", pause), mock.patch.object(looprun, "CANCEL_WAIT", 0.2):  # the lock is the pausing controller's own: the wait only runs out
+        with mock.patch.object(looprun.Controller, "_pause", pause), mock.patch.object(looprun, "CANCEL_WAIT", 0.2), \
+                mock.patch.object(looprun, "CANCEL_WAIT_PAUSED", 0.2):  # the lock is the pausing controller's own: the wait only runs out
             run = self.start(executor)
         return run, executor, box
 
@@ -1625,6 +1626,51 @@ class CancelWhilePausingTests(Base):
         self.assertIn("cancel", record["reason"])
         self.assertFalse((self.folder(run) / "cancel").exists())  # no stale request is left for a later resume
         self.assertEqual(len(executor.calls), 1)
+
+    def test_v11_b_a_cancel_the_controller_honoured_during_the_wait_is_answered_cancelled_not_requested(self):
+        self.save(check="exit 1", attempts=3)
+        box = {}
+        original = looprun.Controller._pause
+
+        def hook(count, call):
+            looprun.pause(self.folder(looprun.list_runs(self.project)[0]))
+
+        def pause(controller, reason):  # the cancel is written before the controller looks: it ends the run itself, and the lock is freed after
+            box["thread"] = threading.Thread(target=lambda: box.update(result=looprun.cancel(controller.folder)))
+            box["thread"].start()
+            deadline = time.monotonic() + 5
+            while not (controller.folder / "cancel").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return original(controller, reason)
+        with mock.patch.object(looprun.Controller, "_pause", pause):
+            run = self.start(self.executor(hook=hook))
+        box["thread"].join(10)
+        self.assertEqual(self.record(run)["status"], "cancelled")
+        self.assertEqual(box["result"], "cancelled")  # the run reads cancelled now: "requested" would say it is still to come
+
+    def test_v11_c_a_controller_that_takes_longer_than_the_wait_to_exit_after_pausing_still_gets_its_cancel_ended_here(self):
+        self.save(check="exit 1", attempts=3)
+        box = {}
+        original = looprun.Controller._pause
+
+        def hook(count, call):
+            looprun.pause(self.folder(looprun.list_runs(self.project)[0]))
+
+        def pause(controller, reason):
+            result = original(controller, reason)  # `paused` is on disk, the lock is still held
+            box["thread"] = threading.Thread(target=lambda: box.update(result=looprun.cancel(controller.folder)))
+            box["thread"].start()
+            deadline = time.monotonic() + 5
+            while not (controller.folder / "cancel").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.7)  # slower to exit than `CANCEL_WAIT`
+            return result
+        with mock.patch.object(looprun.Controller, "_pause", pause), mock.patch.object(looprun, "CANCEL_WAIT", 0.2):
+            run = self.start(self.executor(hook=hook))
+        box["thread"].join(10)
+        self.assertEqual(box["result"], "cancelled")
+        self.assertEqual(self.record(run)["status"], "cancelled")
+        self.assertFalse((self.folder(run) / "cancel").exists())
 
     def test_v8b2_5_a_cancel_that_finds_the_lock_still_held_after_the_wait_stays_requested(self):
         run, executor, box = self.pausing(True)
@@ -1736,6 +1782,25 @@ class CancelWhilePausingTests(Base):
         self.assertEqual(len(executor.calls), calls)  # no step was sent
         self.assertIsNone(self.record(run)["attempts"][-1].get("check"))  # nor was the check run
         self.assertIn("cancel", self.record(run)["reason"])
+
+
+class AnswerLockLimitTests(Base):
+    """The answer lock is held for an instant by whoever takes or gives an answer. A holder that does not let go (stopped or hung) must not keep a run
+    from ending or a cancel from being written: what ends a run goes on without the lock after `ANSWER_END_WAIT` seconds (a deliberate limit,
+    docs/LOOPS.md), while an answer being given waits `ANSWER_WAIT` and is then refused, so no answer is ever written without the lock."""
+
+    def test_v11_e_a_run_is_ended_without_the_lock_after_the_wait_and_an_answer_is_refused_while_it_is_held(self):
+        self.save()
+        run = queue(self)
+        folder = self.folder(run)
+        with LockHolder(folder / "answer.lock"), mock.patch.object(looprun, "ANSWER_END_WAIT", 0.3), mock.patch.object(looprun, "ANSWER_WAIT", 0.3):
+            started = time.monotonic()
+            self.assertEqual(looprun.cancel(folder), "cancelled")
+            self.assertGreaterEqual(time.monotonic() - started, 0.25)  # it waited for the holder first
+            self.assertLess(time.monotonic() - started, 5.0)
+            with self.assertRaises(looprun.Busy):  # an answer never goes on without the lock
+                looprun.answer(folder, "approve")
+        self.assertEqual(self.record(run)["status"], "cancelled")
 
 
 class CancelInCheckTests(Base):
@@ -1904,7 +1969,7 @@ class AnswerTests(Base):
         while time.monotonic() < end and self.status_of_first_run() != "waiting":
             time.sleep(0.02)
         run, = looprun.list_runs(self.project)
-        self.assertEqual(looprun.cancel(self.folder(run)), "requested")
+        self.assertEqual(looprun.cancel(self.folder(run)), "cancelled")  # the waiting controller ended the run while the cancel waited for its lock: said as it is
         thread.join(20)
         self.assertEqual(self.record(run)["status"], "cancelled")
         with self.assertRaises(looprun.Busy):

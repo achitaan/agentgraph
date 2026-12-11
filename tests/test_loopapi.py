@@ -458,7 +458,7 @@ class EntryPointTests(Base):
         return doc
 
     def error(self, doc, status, words=""):
-        self.assertEqual(set(doc) - {"rev"}, {"error", "status"})
+        self.assertEqual(set(doc) - {"rev", "live"}, {"error", "status"})
         self.assertEqual(doc["status"], status)
         self.assertTrue(isinstance(doc["error"], str) and doc["error"] and "\n" not in doc["error"])
         self.assertIn(words, doc["error"])
@@ -574,7 +574,7 @@ class AnsweredTests(Base):
     def test_a_saved_answer_that_was_not_taken_says_answered_in_the_detail_and_the_rows_until_a_controller_takes_it(self):
         run, executor = self.waiting()
         self.assertEqual(self.seen(run), (False, False, "waiting"))
-        self.assertEqual(loopapi.answer_run(self.project, run, "approve", "go"), {"run": run})
+        self.assertEqual(loopapi.answer_run(self.project, run, "approve", "go"), {"run": run, "answered": True, "live": False})
         self.assertEqual(self.seen(run), (True, True, "waiting"))
         with self.assertRaises(loopapi.ApiError) as caught:  # the words of the refusal are the ones it always had
             loopapi.answer_run(self.project, run, "reject")
@@ -582,6 +582,47 @@ class AnsweredTests(Base):
         executor.hook = None
         looprun.resume(looprun.run_dir(self.project, run), wait=True, executor=executor)
         self.assertEqual(self.seen(run), (False, False, "passed"))
+
+    def test_v11_a_the_state_and_the_saved_answer_are_read_as_one_moment_even_when_a_controller_takes_the_answer_between_the_reads(self):
+        run, executor = self.waiting()
+        loopapi.answer_run(self.project, run, "approve", "go")
+        folder = looprun.run_dir(self.project, run)
+        real = looprun.read_run
+
+        def taken_after_the_read(path):
+            state = real(path)
+            if (Path(path) / "answer.json").exists() and state.get("status") == "waiting":  # a live controller takes the answer right after the page read the record
+                moved = dict(state, status="running", waiting=None)
+                (Path(path) / "run.json").write_text(json.dumps(moved))
+                (Path(path) / "answer.json").unlink()
+            return state
+        with mock.patch.object(looprun, "read_run", taken_after_the_read):
+            detail = loopapi.run_detail(self.project, run)["run"]
+        self.assertEqual((detail["status"], detail["answered"]), ("waiting", True))  # the record the page got says waiting, and the answer was there when it did
+        (folder / "run.json").write_text(json.dumps(dict(real(folder), status="waiting", waiting={"step": "judge:reviewer", "outcome": "pass"})))
+        (folder / "answer.json").write_text(json.dumps({"answer": "approve", "note": "", "step": "judge:reviewer", "time": 1}))
+        with mock.patch.object(looprun, "read_run", taken_after_the_read):
+            row = next(r for r in loopapi.listing(self.structure, self.project, None)["runs"] if r["run"] == run)
+        self.assertEqual((row["status"], row["answered"]), ("waiting", True))
+
+    def test_v11_d_the_reply_to_an_answer_says_whether_a_controller_holds_the_run_so_the_page_need_not_resume(self):
+        run, _ = self.waiting()
+        folder = looprun.run_dir(self.project, run)
+        with LockHolder(folder / "lock"):  # a controller started between the page's read and the answer
+            self.assertEqual(loopapi.answer_run(self.project, run, "approve"), {"run": run, "answered": True, "live": True})
+            error = self.refused(lambda: loopapi.resume(self.project, run), 409)
+            self.assertEqual(error.body()["live"], True)  # "a controller is on it" and not "the run was not started"
+
+    def test_v11_d_a_resume_that_is_refused_for_another_reason_says_live_false(self):
+        run = self.finished()
+        error = self.refused(lambda: loopapi.resume(self.project, run), 409)
+        self.assertEqual(error.body()["live"], False)
+
+    def refused(self, call, status):
+        with self.assertRaises(loopapi.ApiError) as caught:
+            call()
+        self.assertEqual(caught.exception.status, status)
+        return caught.exception
 
     def test_a_run_that_is_not_waiting_is_never_answered(self):
         run = self.finished()
@@ -634,6 +675,21 @@ class EntryPointFailureTests(Base):
         self.assertEqual((code, doc["status"], doc["error"]), (1, 500, "could not read the loops: [Errno 13] Permission denied"))
         code, doc = self.run_main({"op": "read", "run": "20250101T000000-aaaaaaaa"}, ValueError("bad"), "run_detail")
         self.assertEqual((code, doc), (1, {"error": "could not read the loops: bad", "status": 500}))  # a read that raised ValueError is 500 on the page too
+
+    def test_v11_f_an_error_message_in_the_reply_has_a_length_cap_whatever_raised_it(self):
+        long = "x" * 5000
+        for raises, status in ((loopapi.ApiError(400, long, rev="a" * 64), 400), (ValueError(long), 400), (OSError(5, long), 500)):
+            with self.subTest(raises=type(raises).__name__):
+                code, doc = self.run_main({"op": "cancel", "run": "20250101T000000-aaaaaaaa"}, raises)
+                self.assertEqual((code, doc["status"]), (1, status))
+                self.assertLessEqual(len(doc["error"]), loopapi.ERROR_CHARS)
+                self.assertTrue(doc["error"].startswith("x" * 50 if not isinstance(raises, OSError) else "could not make the change: [Errno 5] xx"))
+                if isinstance(raises, loopapi.ApiError):
+                    self.assertEqual(doc["rev"], "a" * 64)  # the extra fields are not cut
+        code, doc = self.run_main({"op": "read"}, OSError(13, long), "listing")
+        self.assertLessEqual(len(doc["error"]), loopapi.ERROR_CHARS)
+        code, doc = self.run_main({"op": "cancel", "run": "20250101T000000-aaaaaaaa"}, loopapi.ApiError(400, "short words"))
+        self.assertEqual(doc["error"], "short words")  # a message under the cap is untouched
 
     def test_an_api_error_and_any_other_exception_keep_their_mapping(self):
         code, doc = self.run_main({"op": "cancel", "run": "20250101T000000-aaaaaaaa"}, loopapi.ApiError(409, "nope", rev="a" * 64))
