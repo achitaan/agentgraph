@@ -5250,13 +5250,14 @@
     // the history and the actions its state allows. Everything shown is what the back end last said: a write's answer is
     // the proposal as it now is, a refusal is said in plain words beside the buttons, and the row is read again after it.
     // The host's action takes `{ op: 'read' }` (the list), `{ op: 'read', id }` (one, with its diffs) and
-    // `{ op: 'approve' | 'reject' | 'reopen' | 'revert', id, note? }` (WEB_API.md, /api/improve). No timer, no motion.
+    // `{ op: 'approve' | 'reject' | 'reopen' | 'revert', id, note?, confirm? }` (WEB_API.md, /api/improve): an approve and a revert carry
+    // `confirm: 'approve:ID'` / `'revert:ID'`, which the page sends only after its own second click (the server refuses them without it). No timer, no motion.
     // The page (index.html) passes no `improve` action: on http(s) with a writing host it reads and writes /api/improve itself.
     const improveFetch = async request => {
       const path = typeof options.improveUrl === 'string' && options.improveUrl ? options.improveUrl : '/api/improve';
       const read = request.op === 'read';
       const response = await fetch(read ? path + (request.id ? '?id=' + encodeURIComponent(request.id) : '') : path, read ? { cache: 'no-store' }
-        : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: request.op, id: request.id, ...(request.note ? { note: request.note } : {}) }) });
+        : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: request.op, id: request.id, ...(request.note ? { note: request.note } : {}), ...(typeof request.confirm === 'string' && request.confirm ? { confirm: request.confirm } : {}) }) });
       let data = null;
       try { data = await response.json(); } catch (_) { /* the status says it */ }
       if (!response.ok || !data || data.error) throw Object.assign(new Error(data?.error || 'The proposals could not be read or changed (' + response.status + ')'), { status: response.status });
@@ -5312,7 +5313,8 @@
       proposalBusy.add(id); proposalNotes.delete(id);
       let wanted = id + ':head';
       proposalRedraw(wanted);
-      ask(improveAction, { op, id, ...(note ? { note } : {}) }).then(async reply => {
+      // The confirmation names the action and the proposal; it is sent only from the second click of Approve or Revert.
+      ask(improveAction, { op, id, ...(note ? { note } : {}), ...(op === 'approve' || op === 'revert' ? { confirm: op + ':' + id } : {}) }).then(async reply => {
         if (!alive) return;
         proposalTake(reply); proposalAsking = null; proposalDraft.delete(id);
         proposalNotes.set(id, { kind: 'ok', text: said(reply) });
@@ -5371,6 +5373,8 @@
       table.append(el('thead'), body); table.firstChild.append(head);
       return table;
     }
+    // The tail of the id after its last dash (`ab12` of `20261210-101500-ab12`), else its last 8 characters: enough to name the proposal in a button.
+    const proposalShort = id => { const tail = text(id).split('-').pop(); return tail.length >= 3 && tail.length <= 12 ? tail : text(id).slice(-8); };
     function proposalControl(label, id, kind, onPress, className = 'ag-form-submit') {
       const button = setupButton(label, { proposalControl: id + ':' + kind, proposalAction: kind }, onPress, className);
       if (proposalBusy.has(id)) button.setAttribute('aria-disabled', 'true');
@@ -5380,7 +5384,7 @@
       const id = full.id, state = full.state, busy = () => proposalBusy.size > 0;
       const box = el('div', 'ag-proposal-actions'); body.append(box);
       const writes = (full.files || []).map(file => text(file.path));
-      const open = kind => { if (busy()) return; proposalAsking = { id, kind }; proposalNotes.delete(id); proposalRedraw(id + ':' + (kind === 'approve' ? 'confirm' : 'reason')); };
+      const open = kind => { if (busy()) return; proposalAsking = { id, kind }; proposalNotes.delete(id); proposalRedraw(id + ':' + (kind === 'reject' ? 'reason' : 'confirm')); };
       const asking = proposalAsking && proposalAsking.id === id ? proposalAsking.kind : '';
       const done = (kind, reply) => kind === 'approve' ? 'Approved. ' + plural(writes.length, 'file was', 'files were') + ' written' + (reply.applications?.length ? '; the backup is in ' + text(reply.applications[reply.applications.length - 1].backup) + '.' : '.')
         : kind === 'reject' ? 'Rejected. No file was changed. Reopen puts it back.' : kind === 'revert' ? 'Reverted. The files are as they were before it was applied. Approve again puts it back.'
@@ -5389,8 +5393,16 @@
         const dialog = el('div', 'ag-proposal-ask'); dialog.setAttribute('role', 'group'); dialog.setAttribute('aria-label', 'Confirm approval');
         dialog.append(el('p', '', 'Approve this? It writes ' + (writes.length === 1 ? 'this file' : 'these ' + writes.length + ' files') + ': ' + writes.join(', ') + '. A backup of each existing file is made first; Revert puts the originals back.'));
         const buttons = el('span', 'ag-form-buttons');
-        buttons.append(proposalControl('Approve and write', id, 'confirm', () => proposalWrite(id, 'approve', '', reply => done('approve', reply))),
+        buttons.append(proposalControl('Approve ' + proposalShort(id) + '?', id, 'confirm', () => proposalWrite(id, 'approve', '', reply => done('approve', reply))),
           proposalControl('Cancel', id, 'cancel', () => { proposalAsking = null; proposalRedraw(id + ':approve'); }, 'ag-text-button'));
+        dialog.append(buttons); box.append(dialog); return;
+      }
+      if (asking === 'revert' && state === 'applied') {
+        const dialog = el('div', 'ag-proposal-ask'); dialog.setAttribute('role', 'group'); dialog.setAttribute('aria-label', 'Confirm revert');
+        dialog.append(el('p', '', 'Revert this? It puts back ' + (writes.length === 1 ? 'this file' : 'these ' + writes.length + ' files') + ' as the backup has ' + (writes.length === 1 ? 'it' : 'them') + ': ' + writes.join(', ') + '.'));
+        const buttons = el('span', 'ag-form-buttons');
+        buttons.append(proposalControl('Revert ' + proposalShort(id) + '?', id, 'confirm', () => proposalWrite(id, 'revert', '', reply => done('revert', reply))),
+          proposalControl('Cancel', id, 'cancel', () => { proposalAsking = null; proposalRedraw(id + ':revert'); }, 'ag-text-button'));
         dialog.append(buttons); box.append(dialog); return;
       }
       if (asking === 'reject' && (state === 'drafted' || state === 'evaluated')) {
@@ -5412,7 +5424,7 @@
       if (state === 'drafted' || state === 'evaluated' || state === 'reverted') {
         buttons.append(proposalControl(state === 'reverted' ? 'Approve again' : 'Approve', id, 'approve', () => open('approve')));
         if (state !== 'reverted') buttons.append(proposalControl('Reject', id, 'reject', () => open('reject')));
-      } else if (state === 'applied') buttons.append(proposalControl('Revert', id, 'revert', () => proposalWrite(id, 'revert', '', reply => done('revert', reply))));
+      } else if (state === 'applied') buttons.append(proposalControl('Revert', id, 'revert', () => open('revert')));
       else if (state === 'rejected') buttons.append(proposalControl('Reopen', id, 'reopen', () => proposalWrite(id, 'reopen', '', reply => done('reopen', reply))));
       box.append(buttons);
     }
@@ -5511,7 +5523,7 @@
         : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request) });
       let data = null;
       try { data = await response.json(); } catch (_) { /* the status says it */ }
-      if (!response.ok || !data || data.error) throw Object.assign(new Error(data?.error || 'The loops could not be read or changed (' + response.status + ')'), { status: response.status, ...(typeof data?.rev === 'string' ? { rev: data.rev } : {}) });
+      if (!response.ok || !data || data.error) throw Object.assign(new Error(data?.error || 'The loops could not be read or changed (' + response.status + ')'), { status: response.status, ...(typeof data?.rev === 'string' ? { rev: data.rev } : {}), ...(typeof data?.live === 'boolean' ? { live: data.live } : {}) });
       return data;
     };
     const lcAction = action('loops') || (options.actions && typeof fetch === 'function' && /^https?:$/.test(typeof location === 'object' ? location.protocol : '') ? lcFetch : null);
@@ -5532,6 +5544,7 @@
     let lcAnswer = null, lcInspect = null; // the answer being confirmed ({ run, kind, note }); the step whose history is open ({ run, step })
     const lcCompare = { mode: '', runs: [], run: '', attempts: [] }, lcBoxes = new Set(); // what is picked to compare; the <details> left open (by flow)
     const LC_STATUS = { queued: 'Queued', waiting: 'Waiting for an answer', paused: 'Paused', running: 'Running', passed: 'Passed', failed: 'Failed', limit: 'Stopped at a limit', invalid: 'Not started', check_error: 'Check could not run', inconclusive: 'Check inconclusive', stalled: 'Stalled', agent_error: 'Agent error', cancelled: 'Cancelled', interrupted: 'Interrupted' };
+    const LC_PICKED_UP = 'A controller picked the run up since this page read it, so it goes on by itself. There is nothing to resume.';
     const LC_GLOSS = {
       queued: 'It is about to start.', waiting: 'It is waiting for an answer.', paused: 'It is paused.',
       running: 'The loop is working now.', passed: 'The check exited 0.', failed: 'Every attempt was used and the last check failed.', limit: 'A time or spend limit was reached, so no new attempt began.',
@@ -5764,7 +5777,9 @@
       ask(lcAction, request).then(reply => { if (alive) { lcWrites++; done(reply); } }, error => {
         if (!alive) return;
         lcWrites++;
-        lcNotes.set(id, { kind: 'error', text: sentence(lcPlain(text(error?.message))) || 'Not changed.', ...(runId ? { run: runId } : {}) });
+        // A refused resume that says `live: true`: a controller holds the run now (it started since the page read), which is not "the run was not started".
+        if (request.op === 'resume' && error?.live === true) lcNotes.set(id, { kind: 'ok', text: LC_PICKED_UP, ...(runId ? { run: runId } : {}) });
+        else lcNotes.set(id, { kind: 'error', text: sentence(lcPlain(text(error?.message))) || 'Not changed.', ...(runId ? { run: runId } : {}) });
         const draft = lcDrafts.get(id); if (draft && isStale(error) && typeof error.rev === 'string') draft.rev = error.rev;
       }).then(() => { lcBusy.delete(id); if (alive) { lcRedraw(wanted); lcLoad(true); } });
     }
@@ -6282,28 +6297,27 @@
       const box = el('div', 'ag-loop-waiting'); box.dataset.loopWaiting = '';
       const who = wait.step ? lcStepName(wait.step, path) + ' ' + lcStepOutcome({ step: wait.step, outcome: wait.outcome, role: String(wait.step).startsWith('judge:') ? 'judge' : '', kind: wait.step === 'check' ? 'check' : 'agent' }) : 'The run';
       box.append(el('p', 'ag-loop-waiting-q', who + (wait.outcome === 'pass' ? '. Nothing counts as passed until you answer.' : '. The run is waiting for you.')));
-      // v7 r3: a run that says it waits but has no controller reads no answer: the page says so, and an answer is followed by a resume.
-      // `answered` is the run record's: an answer is saved and not taken yet. Without it (an older server) only a 409 from an answer tells.
+      // v7 r3, release 11: the buttons are drawn only while the run is `waiting` and its answer is not saved (`answered` false), live or not; once an answer is
+      // saved (the field, or this page's own answer a moment ago: `lcAnswered`) there are none, and Resume is offered only when nothing is running the run.
       const alone = (typeof info.live === 'boolean' ? info.live : run.live) === false, key = lcQuestion(run, info, wait);
       if (lcAnswered.has(id) && lcAnswered.get(id) !== key) lcAnswered.delete(id);
       const field = typeof info.answered === 'boolean' ? info.answered : typeof run.answered === 'boolean' ? run.answered : null;
-      const saved = alone && (field !== null ? field : lcAnswered.has(id));
-      if (alone) {
-        const gone = el('p', 'ag-loop-waiting-alone', (saved ? 'Your answer is saved. Nothing is running the run. Resume starts it so it can read the answer.' : 'The run is waiting for your answer, but nothing is running it.') + (saved ? '' : ' Your answer is saved and the run is started again with it.')); gone.dataset.loopAlone = '';
-        box.append(gone);
-      }
+      const saved = lcAnswered.has(id) || field === true;
       if (saved) {
-        const buttons = el('span', 'ag-form-buttons');
-        buttons.append(setupButton('Resume', { loopControl: 'resume:' + id }, () => lcRunOp(run, { op: 'resume', run: id }, 'Resumed. The run goes on.', 'c:resume:' + id), 'ag-form-submit'));
-        box.append(buttons); body.append(box); return;
+        const line = el('p', 'ag-loop-waiting-alone', alone ? 'Your answer is saved. Nothing is running the run. Resume starts it so it can read the answer.' : 'Your answer is saved. The run\'s controller takes it.');
+        line.dataset.loopSaved = ''; if (alone) line.dataset.loopAlone = '';
+        box.append(line);
+        if (alone) { const buttons = el('span', 'ag-form-buttons'); buttons.append(setupButton('Resume', { loopControl: 'resume:' + id }, () => lcRunOp(run, { op: 'resume', run: id }, 'Resumed. The run goes on.', 'c:resume:' + id), 'ag-form-submit')); box.append(buttons); }
+        body.append(box); return;
       }
+      if (alone) { const gone = el('p', 'ag-loop-waiting-alone', 'The run is waiting for your answer, but nothing is running it. Your answer is saved and the run is started again with it.'); gone.dataset.loopAlone = ''; box.append(gone); }
       box.append(el('p', 'ag-loop-hint', 'Approve carries on. Send back returns the work to ' + worker + ', with a note if you write one. Stop ends the run.'));
       const send = (answer, said) => () => {
         if (!lcFree(run.flow, 'c:confirm-' + answer + ':' + id, id)) return;
         const note = answer === 'reject' ? text(lcAnswer?.note).trim() : '';
         lcAnswer = null;
         const request = { op: 'answer', run: id, answer, ...(note ? { note } : {}) };
-        if (alone) lcAnswerAlone(run, request, 'c:' + answer + ':' + id, key); else lcRunOp(run, request, said, 'c:' + answer + ':' + id);
+        lcAnswerRun(run, request, 'c:' + answer + ':' + id, key, alone, said);
       };
       if (lcAnswer?.run === id) {
         const kind = lcAnswer.kind, dialog = el('div', 'ag-loop-ask'); dialog.dataset.loopAsk = kind; dialog.setAttribute('role', 'group'); dialog.setAttribute('aria-label', 'Confirm your answer');
@@ -6350,33 +6364,37 @@
         if (request.op === 'resume') { lcAnswered.delete(run.run); lcResumed.set(run.run, { flow: run.flow, at: Date.now(), from: lcSaid(run) }); }
       }, wanted, run.run);
     }
-    // An answer to a run nothing is running: it is written, then the run is resumed so it reads it (one confirm, two posts under one busy hold).
-    // When the resume is refused the answer stays saved: the page says so and offers Resume alone.
-    function lcAnswerAlone(run, request, wanted, key) {
+    // An answer: it is saved, and the buttons go at once (the reply says `answered`, so nothing waits for the next read). The reply's `live` decides the rest: true, a
+    // controller holds the run and takes the answer itself (no resume); false, nothing runs it, so the run is resumed (one confirm, two posts under one busy hold).
+    // A server that sends no `live` falls back to what the page read. When the resume is refused with `live: true` a controller picked the run up in between; with
+    // anything else the answer stays saved and Resume alone is offered.
+    function lcAnswerRun(run, request, wanted, key, alone, said) {
       const flow = run.flow;
       if (!lcAction || lcBusy.has(flow)) return;
       lcBusy.add(flow); lcNotes.delete(flow); lcRedraw(wanted);
       const refused = error => sentence(plainWords(text(error?.message))) || 'It was refused.';
-      ask(lcAction, request).then(() => {
+      ask(lcAction, request).then(reply => {
         if (!alive) return;
-        lcWrites++;
+        lcWrites++; lcAnswered.set(run.run, key);
+        if (typeof reply?.live === 'boolean' ? reply.live : !alone) { lcNotes.set(flow, { kind: 'ok', text: said, run: run.run }); return; }
         return ask(lcAction, { op: 'resume', run: run.run }).then(() => {
           if (!alive) return;
-          lcWrites++; lcAnswered.delete(run.run);
+          lcWrites++;
           lcNotes.set(flow, { kind: 'ok', text: 'Answered. The run was started again and goes on.', run: run.run, resumed: true });
           lcResumed.set(run.run, { flow, at: Date.now(), from: lcSaid(run) });
         }, error => {
           if (!alive) return;
-          lcWrites++; lcAnswered.set(run.run, key);
-          lcNotes.set(flow, { kind: 'error', text: 'Your answer is saved, but the run was not started: ' + refused(error) + ' Press Resume to try again.', run: run.run });
+          lcWrites++;
+          if (error?.live === true) lcNotes.set(flow, { kind: 'ok', text: 'Your answer is saved. ' + LC_PICKED_UP, run: run.run });
+          else lcNotes.set(flow, { kind: 'error', text: 'Your answer is saved, but the run was not started: ' + refused(error) + ' Press Resume to try again.', run: run.run });
         });
       }, error => {
         if (!alive) return;
         lcWrites++;
-        // v7 r4: "already has an answer" means one is saved and nothing took it: Resume is the way on, so it is offered (never a dead end).
+        // v7 r4: "already has an answer" means one is saved and nothing took it: with no controller Resume is the way on, so it is offered (never a dead end).
         const held = /already has an answer/i.test(text(error?.message));
         if (held) lcAnswered.set(run.run, key);
-        lcNotes.set(flow, { kind: 'error', text: (sentence(plainWords(text(error?.message))) || 'Not changed.') + (held ? ' Nothing is running the run: press Resume so it can read that answer.' : ''), run: run.run });
+        lcNotes.set(flow, { kind: 'error', text: (sentence(plainWords(text(error?.message))) || 'Not changed.') + (held && alone ? ' Nothing is running the run: press Resume so it can read that answer.' : ''), run: run.run });
       })
         .then(() => { lcBusy.delete(flow); if (alive) { lcRedraw(wanted); lcLoad(true); } });
     }
@@ -7091,7 +7109,7 @@
           row.append(setupButton((open ? '▾ ' : '▸ ') + text(run.run) + ' · ' + lcWord(run.status) + (run.reason && !/^(the check exited 0|the body passed)$/.test(run.reason) ? ' · ' + text(run.reason) : ''), { blocksRun: run.run }, () => {
             bkOpen = open ? '' : run.run; if (bkOpen) bkReadRun(bkOpen); else lcRedraw('', true);
           }));
-          if (run.status === 'queued' || run.status === 'running') row.append(setupButton('Cancel', { blocksCancel: run.run }, () => bkWrite(flow.id, { op: 'cancel', run: run.run }, () => 'Cancel requested.')));
+          if (run.status === 'queued' || run.status === 'running') row.append(setupButton('Cancel', { blocksCancel: run.run }, () => bkWrite(flow.id, { op: 'cancel', run: run.run }, reply => reply?.result === 'cancelled' ? 'The run is cancelled.' : 'Cancel requested.')));
           if (open) {
             const detail = bkRuns.get(run.run), steps = el('ol', 'ag-bk-steps');
             if (detail?.error) row.append(el('p', 'ag-form-error', detail.error));
