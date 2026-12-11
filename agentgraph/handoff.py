@@ -70,8 +70,9 @@ class GitTimeout(Exception):
 
 def absolute_home(value, nt: bool | None = None) -> bool:
     """Whether `AGENTGRAPH_ROLLOVER_HOME` or `XDG_DATA_HOME` names an absolute folder, by the rule the rollover plugin uses too (`absHome`):
-    on Windows a drive letter with a separator or a UNC prefix (a path rooted without a drive is not; `os.path.isabs` says otherwise on Python
-    3.12 and earlier), elsewhere a leading `/`. `nt` picks the Windows rule; default this platform's."""
+    on Windows a drive letter followed by a separator, or two separators followed by a character that is not one (`\\\\server`, `\\\\?\\`,
+    `\\\\.\\`); a path rooted without a drive is not (`os.path.isabs` says otherwise on Python 3.12 and earlier). Elsewhere a leading `/`.
+    `nt` picks the Windows rule; default this platform's."""
     if nt is None:
         nt = os.sep == "\\"
     if not isinstance(value, str):
@@ -80,7 +81,7 @@ def absolute_home(value, nt: bool | None = None) -> bool:
 
 
 def data_home() -> Path:
-    """Where OpenCode keeps its data: `$XDG_DATA_HOME` when it is an absolute path (`absolute_home`), else `~/.local/share`."""
+    """The data home the rollover folder is under: `$XDG_DATA_HOME` when it is an absolute path (`absolute_home`), else `~/.local/share`."""
     xdg = os.environ.get("XDG_DATA_HOME", "")
     return Path(xdg) if absolute_home(xdg) else Path.home() / ".local" / "share"
 
@@ -88,6 +89,7 @@ def data_home() -> Path:
 def default_db() -> Path:
     """The OpenCode database: under `$XDG_DATA_HOME` when that is set, else `sources.DB_PATH` (where the rest of agentgraph looks)."""
     xdg = os.environ.get("XDG_DATA_HOME", "")
+    # deliberately not `absolute_home`: this finds OpenCode's own store, so it follows OpenCode's reading of XDG_DATA_HOME, not the rollover rule
     if xdg and os.path.isabs(xdg):
         return Path(xdg) / "opencode" / "opencode.db"
     from . import sources

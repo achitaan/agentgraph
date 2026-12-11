@@ -1350,29 +1350,6 @@ const cases = {
       assert.ok(seen[0] > 0, "the state file holds the close at the moment the marker goes: " + seen[0]);
     } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink }); h.stop(); }
   },
-  async "task close: a marker swapped after its lstat (another file, or a link on non-Windows) is read as unreadable, never through the new one"() {
-    const real = { open: fs.openSync, read: fs.readFileSync };
-    for (const kind of IS_WIN ? ["file"] : ["file", "link"]) {
-      const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-      const file = path.resolve(h.markerPath(c.sid)), target = path.join(h.dir, "target.json"), body = JSON.stringify({ t: Date.now(), swapped: true });
-      let swapped = false;
-      const swap = (fn) => function (p, ...rest) {
-        if (!swapped && typeof p === "string" && path.resolve(p) === file) {
-          swapped = true; fs.rmSync(file);
-          if (kind === "link") { fs.writeFileSync(target, body); fs.symlinkSync(target, file); } else fs.writeFileSync(file, body);
-        }
-        return fn.call(this, p, ...rest);
-      };
-      Object.assign(fs, { openSync: swap(real.open), readFileSync: swap(real.read) });
-      try {
-        await h.step(140000, "tool-calls", c.sid); h.close(c.sid); await h.step(141000, "stop", c.sid);
-        assert.ok(swapped, kind + ": the read went through the swap");
-        assert.ok(!h.has("task_closed"), kind + ": nothing armed"); assert.ok(h.has("task_close_dropped", /^marker_unreadable$/), kind + ": one unreadable row");
-        assert.equal(h.calls.synthetic.length, 0); assert.ok(!fs.existsSync(file), kind + ": the path is removed");
-        if (kind === "link") assert.equal(fs.readFileSync(target, "utf8"), body, "the link's target is untouched");
-      } finally { Object.assign(fs, { openSync: real.open, readFileSync: real.read }); h.stop(); }
-    }
-  },
   async "task close: below chat_task_min nothing happens and the pending close is dropped, so a small chat is never asked for it"() {
     const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
     await h.step(50000, "tool-calls", c.sid); h.close(c.sid); await h.step(60000, "stop", c.sid);
@@ -1407,7 +1384,7 @@ const cases = {
       assert.equal(looks, 0, "no marker was looked at");
       const on = await harness(TC); const e = on.add("ses_chat", { parent: null, agent: "orchestrator" });
       await on.step(140000, "tool-calls", e.sid); await on.step(141000, "tool-calls", e.sid);
-      assert.equal(looks, 2, "a listed chat with the feature on: one stat per step end (no marker: nothing more)");
+      assert.equal(looks, 2, "a listed chat with the feature on: one open per step end (no marker: nothing more)");
       assert.ok(!on.has("error"), "and no error row"); on.stop();
     } finally { Object.assign(fs, { lstatSync: real.lstat, statSync: real.stat, readFileSync: real.read, openSync: real.open }); }
   },
@@ -1432,31 +1409,49 @@ const cases = {
       assert.equal(b.has("task_closed"), fresh, `${offset} ms: ${fresh ? "fresh" : "stale"}`); assert.equal(b.has("task_close_dropped", /^marker_stale$/), !fresh); b.stop();
     }
   },
-  async "task close: an unreadable marker (bad JSON, no positive time, over 4 KB, not a plain file) is removed with one task_close_dropped row (marker_unreadable) and arms nothing"() {
+  async "task close: an unreadable marker (bad JSON, no positive time, over 4 KB, a folder, a pipe with data waiting, a link) is removed with one task_close_dropped row (marker_unreadable) and arms nothing"() {
     const bodies = { "not json": "{t: 1", "a list": "[1]", "no time": "{}", "a text time": '{"t": "1"}', "zero": '{"t": 0}', "negative": '{"t": -5}',
       "empty": "", "over 4 KB": JSON.stringify({ t: Date.now(), pad: "x".repeat(5000) }) };
     const forms = Object.entries(bodies).map(([label, body]) => [label, (h, sid) => h.close(sid, 0, body)]);
     forms.push(["a folder", (h, sid) => fs.mkdirSync(h.markerPath(sid), { recursive: true })]);
+    let pipe = null;     // POSIX: a pipe that holds a valid marker's bytes, kept open by the test so they stay waiting
+    if (!IS_WIN) forms.push(["a pipe with data waiting", (h, sid) => {
+      fs.mkdirSync(path.dirname(h.markerPath(sid)), { recursive: true }); assert.equal(cp.spawnSync("mkfifo", [h.markerPath(sid)]).status, 0, "mkfifo");
+      pipe = fs.openSync(h.markerPath(sid), fs.constants.O_RDWR | fs.constants.O_NONBLOCK); fs.writeSync(pipe, JSON.stringify({ t: Date.now() }));
+    }]);
+    let writer = null;   // POSIX: a pipe with no writer yet; one opens it after 1.5 s, so an open that waits for a writer returns only then
+    if (!IS_WIN) forms.push(["a pipe with no writer yet", (h, sid) => {
+      fs.mkdirSync(path.dirname(h.markerPath(sid)), { recursive: true }); assert.equal(cp.spawnSync("mkfifo", [h.markerPath(sid)]).status, 0, "mkfifo");
+      writer = cp.spawn("sh", ["-c", 'sleep 1.5; [ -p "$0" ] && exec 3>"$0"', h.markerPath(sid)], { stdio: "ignore" });
+    }]);
     if (!IS_WIN) forms.push(["a link to a good marker", (h, sid) => {
       const target = path.join(h.dir, "elsewhere.json"); fs.writeFileSync(target, JSON.stringify({ t: Date.now() }));
       fs.mkdirSync(path.dirname(h.markerPath(sid)), { recursive: true }); fs.symlinkSync(target, h.markerPath(sid));
     }]);
-    const real = { open: fs.openSync, close: fs.closeSync }; let opens = 0, closes = 0; const fds = new Set();
-    fs.openSync = function (p, ...rest) { const fd = real.open.call(this, p, ...rest); if (String(p).includes(path.sep + "closed" + path.sep)) { opens += 1; fds.add(fd); } return fd; };
+    const real = { open: fs.openSync, close: fs.closeSync, read: fs.readSync }; let opens = 0, closes = 0, reads = 0, refused = []; const fds = new Set();
+    const inClosed = (p) => String(p).includes(path.sep + "closed" + path.sep);
+    fs.openSync = function (p, ...rest) {
+      let fd; try { fd = real.open.call(this, p, ...rest); } catch (e) { if (inClosed(p)) refused.push(e.code); throw e; }
+      if (inClosed(p) && fd !== pipe) { opens += 1; fds.add(fd); } return fd;
+    };
     fs.closeSync = function (fd, ...rest) { if (fds.delete(fd)) closes += 1; return real.close.call(this, fd, ...rest); };
+    fs.readSync = function (fd, ...rest) { if (fds.has(fd)) reads += 1; return real.read.call(this, fd, ...rest); };
     try { for (const [label, make] of forms) {
       const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-      opens = 0; closes = 0;
-      await h.step(140000, "tool-calls", c.sid); make(h, c.sid); await h.step(150000, "stop", c.sid);
-      assert.equal(closes, opens, label + ": every handle is closed");
-      if (["over 4 KB", "a folder", "a link to a good marker"].includes(label)) assert.equal(opens, 0, label + ": known from the lstat, never opened");
+      await h.step(140000, "tool-calls", c.sid); make(h, c.sid); opens = 0; closes = 0; reads = 0; refused = [];
+      const t0 = Date.now(); await h.step(150000, "stop", c.sid); const took = Date.now() - t0;
+      if (pipe !== null) { real.close(pipe); pipe = null; }
+      if (writer !== null) { writer.kill("SIGKILL"); writer = null; }
+      assert.equal(closes, opens, label + ": every handle is closed"); assert.ok(took < 1000, `${label}: the step end took ${took} ms`);
+      if (["over 4 KB", "a folder", "a pipe with data waiting", "a pipe with no writer yet"].includes(label)) assert.deepEqual([opens, reads], [1, 0], label + ": known from the handle, never read");
+      if (label === "a link to a good marker") assert.deepEqual([opens, refused], [0, ["ELOOP"]], label + ": refused by the open");
       let gone = true; try { fs.lstatSync(h.markerPath(c.sid)); gone = false; } catch { /* removed */ }
       assert.ok(gone, label + ": removed");
       assert.deepEqual(h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => [r.event, r.reason]), [["task_close_dropped", "marker_unreadable"]], label);
       assert.equal(h.calls.synthetic.length, 0, label); assert.ok(!h.state(c.sid).taskClosedAt, label);
       if (label === "a link to a good marker") assert.ok(fs.existsSync(path.join(h.dir, "elsewhere.json")), "the link is removed, not what it points to");
       h.stop();
-    } } finally { Object.assign(fs, { openSync: real.open, closeSync: real.close }); }
+    } } finally { Object.assign(fs, { openSync: real.open, closeSync: real.close, readSync: real.read }); }
   },
   async "task close: a marker from before the last rollover is removed with one task_close_dropped row (marker_before_rollover); a later one arms"() {
     const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
@@ -1484,20 +1479,38 @@ const cases = {
       assert.equal(h.logRows().filter((r) => r.event === "task_close_dropped" && r.reason === "marker_unreadable").length, 1, "a bad one that stays: one row");
     } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); h.stop(); }
   },
-  async "task close: the size bound: a valid marker of exactly 4096 bytes arms; one of 4097 bytes, valid JSON, is unreadable and never opened"() {
-    const real = fs.openSync; let opens = 0;
-    fs.openSync = function (p, ...rest) { if (String(p).includes(path.sep + "closed" + path.sep)) opens += 1; return real.call(this, p, ...rest); };
+  async "task close: the size bound: a valid marker of exactly 4096 bytes arms; one of 4097 bytes, valid JSON, is unreadable and never read"() {
+    const real = { open: fs.openSync, read: fs.readSync }; let fds = new Set(), reads = 0;
+    fs.openSync = function (p, ...rest) { const fd = real.open.call(this, p, ...rest); if (String(p).includes(path.sep + "closed" + path.sep)) fds.add(fd); return fd; };
+    fs.readSync = function (fd, ...rest) { if (fds.has(fd)) reads += 1; return real.read.call(this, fd, ...rest); };
     try {
       for (const [size, arms] of [[4096, true], [4097, false]]) {
         const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-        await h.step(140000, "tool-calls", c.sid); opens = 0;
+        await h.step(140000, "tool-calls", c.sid); fds = new Set(); reads = 0;
         const body = JSON.stringify({ t: Date.now() }); h.close(c.sid, 0, body + " ".repeat(size - body.length));
         assert.equal(fs.statSync(h.markerPath(c.sid)).size, size);
         await h.step(150000, "stop", c.sid);
         assert.equal(h.has("task_closed"), arms, `${size} bytes`); assert.equal(h.has("task_close_dropped", /^marker_unreadable$/), !arms, `${size} bytes`);
-        assert.equal(opens, arms ? 1 : 0, `${size} bytes: opened ${opens}`); h.stop();
+        assert.equal(reads > 0, arms, `${size} bytes: read ${reads} times`); h.stop();
       }
-    } finally { fs.openSync = real; }
+    } finally { Object.assign(fs, { openSync: real.open, readSync: real.read }); }
+  },
+  async "task close: a read that returns short (as on a network file system) is read on to the end: a valid 3000-byte marker arms"() {
+    const real = { open: fs.openSync, read: fs.readSync }; const fds = new Set(); let reads = 0;
+    fs.openSync = function (p, ...rest) { const fd = real.open.call(this, p, ...rest); if (String(p).includes(path.sep + "closed" + path.sep)) fds.add(fd); return fd; };
+    fs.readSync = function (fd, buf, off, len, pos) {
+      if (!fds.has(fd)) return real.read.call(this, fd, buf, off, len, pos);
+      reads += 1; return real.read.call(this, fd, buf, off, Math.min(len, 1000), pos);
+    };
+    const h = await harness(TC);
+    try {
+      const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      await h.step(140000, "tool-calls", c.sid);
+      const body = JSON.stringify({ t: Date.now() }); h.close(c.sid, 0, body + " ".repeat(3000 - body.length));
+      await h.step(150000, "stop", c.sid);
+      assert.ok(h.has("task_closed"), "armed"); assert.equal(h.has("task_close_dropped"), false, "not dropped");
+      assert.equal(reads, 4, "three short reads and one that finds the end");
+    } finally { Object.assign(fs, { openSync: real.open, readSync: real.read }); h.stop(); }
   },
   async "task close: a valid marker that grows past 4 KB after it was checked (between the handle check and the read) is unreadable: no close armed"() {
     const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
@@ -1510,53 +1523,6 @@ const cases = {
       assert.ok(!h.has("task_closed"), "nothing armed from the grown file"); assert.ok(h.has("task_close_dropped", /^marker_unreadable$/));
       assert.equal(h.calls.synthetic.length, 0); assert.ok(!fs.existsSync(file));
     } finally { Object.assign(fs, { openSync: real.open, fstatSync: real.fstat }); h.stop(); }
-  },
-  async "task close: a marker changed after its lstat in one thing only (its file id, its size or its modification time) is unreadable"() {
-    // the marker and every change get fixed whole-second times, so only the one field named differs
-    const T = Math.floor(Date.now() / 1000) - 60;
-    const forms = {
-      "file id": (file) => { const tmp = file + ".new"; fs.writeFileSync(tmp, JSON.stringify({ t: Date.now() + 1 })); fs.utimesSync(tmp, T, T); fs.renameSync(tmp, file); },
-      "size": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() }) + " "); fs.utimesSync(file, T, T); },
-      "modification time": (file) => { fs.writeFileSync(file, JSON.stringify({ t: Date.now() + 1 })); fs.utimesSync(file, T + 5, T + 5); },
-    };
-    const real = fs.openSync;
-    for (const [label, change] of Object.entries(forms)) {
-      const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-      const file = path.resolve(h.markerPath(c.sid)); let before = null, differs = null;
-      fs.openSync = function (p, ...rest) {
-        if (!differs && typeof p === "string" && path.resolve(p) === file) {
-          change(file); const now = fs.lstatSync(file);
-          differs = [["file id", "ino"], ["size", "size"], ["modification time", "mtimeMs"]].filter(([, k]) => now[k] !== before[k]).map(([name]) => name);
-        }
-        return real.call(this, p, ...rest);
-      };
-      try {
-        await h.step(140000, "tool-calls", c.sid); h.close(c.sid); fs.utimesSync(file, T, T); before = fs.lstatSync(file);
-        await h.step(150000, "stop", c.sid);
-        assert.deepEqual(differs, [label], "only the " + label + " changed");
-        assert.ok(!h.has("task_closed"), label + ": nothing armed"); assert.ok(h.has("task_close_dropped", /^marker_unreadable$/), label);
-      } finally { fs.openSync = real; h.stop(); }
-    }
-  },
-  async "task close: on POSIX a pipe swapped in after the lstat neither blocks the step end nor is read"() {
-    if (IS_WIN) return;
-    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
-    const file = path.resolve(h.markerPath(c.sid)), real = fs.openSync; let swapped = false, writer = null;
-    fs.openSync = function (p, ...rest) {
-      if (!swapped && typeof p === "string" && path.resolve(p) === file) {
-        swapped = true; fs.rmSync(file); const r = cp.spawnSync("mkfifo", [file]); assert.equal(r.status, 0, "mkfifo");
-        // a writer that opens the pipe after 1.5 s: an open that waits for one returns only then
-        writer = cp.spawn("sh", ["-c", 'sleep 1.5; [ -p "$0" ] && exec 3>"$0"', file], { stdio: "ignore" });
-      }
-      return real.call(this, p, ...rest);
-    };
-    try {
-      await h.step(140000, "tool-calls", c.sid); h.close(c.sid);
-      const t0 = Date.now(); await h.step(150000, "stop", c.sid); const took = Date.now() - t0;
-      assert.ok(swapped); assert.ok(took < 1000, `the step end took ${took} ms`);
-      assert.ok(!h.has("task_closed")); assert.ok(h.has("task_close_dropped", /^marker_unreadable$/));
-      let gone = true; try { fs.lstatSync(file); gone = false; } catch { /* removed */ } assert.ok(gone, "the pipe is removed");
-    } finally { fs.openSync = real; if (writer) writer.kill("SIGKILL"); h.stop(); }
   },
   async "task close: a marker seen while one that cannot be removed is still there counts when it differs in its file id, its size or its modification time only"() {
     const T = Math.floor(Date.now() / 1000) - 60;
@@ -1580,14 +1546,52 @@ const cases = {
       }
     } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); }
   },
-  async "task close: a lstat that fails (the folder cannot be searched) is silent: no row, the step end goes on"() {
+  async "task close: a folder that cannot be searched is an I/O error: the marker is kept, nothing armed, one error row, and the next step end after it is fixed arms"() {
     if (IS_WIN || (process.getuid && process.getuid() === 0)) return;
     const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }); const closed = path.dirname(h.markerPath(c.sid));
     await h.step(100000, "tool-calls", c.sid); h.close(c.sid); fs.chmodSync(closed, 0o000);
     try {
-      await h.step(150000, "stop", c.sid);
-      assert.ok(!h.has("error") && !h.has("task_closed") && !h.has("task_close_dropped"), "no row"); assert.equal(h.calls.synthetic.length, 1, "the normal ask at ask_at");
-    } finally { fs.chmodSync(closed, 0o755); h.stop(); }
+      await h.step(101000, "stop", c.sid); await h.step(102000, "stop", c.sid);
+      assert.ok(!h.has("task_closed") && !h.has("task_close_dropped"), "nothing armed, no marker row");
+      assert.deepEqual(h.logRows().filter((r) => r.event === "error").map((r) => r.reason), ["task close: marker not read (EACCES), kept for the next step end"], "one error row for two step ends");
+    } finally { fs.chmodSync(closed, 0o755); }
+    assert.ok(fs.existsSync(h.markerPath(c.sid)), "kept");
+    await h.step(103000, "stop", c.sid); assert.ok(h.has("task_closed"), "tried again: armed"); h.stop();
+  },
+  async "task close: an I/O error on the open, the handle check or the read (EMFILE, EIO) keeps a fresh marker without a marker row, and the next step end arms the close from it"() {
+    for (const [label, call, code] of [["open", "openSync", "EMFILE"], ["handle check", "fstatSync", "EIO"], ["read", "readSync", "EIO"]]) {
+      const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      const file = path.resolve(h.markerPath(c.sid)), real = { openSync: fs.openSync, [call]: fs[call] }; let fd = null, failed = 0;
+      const ours = (a) => (call === "openSync" ? typeof a === "string" && path.resolve(a) === file : a === fd);
+      fs.openSync = function (p, ...rest) { const r = real.openSync.call(this, p, ...rest); if (typeof p === "string" && path.resolve(p) === file) fd = r; return r; };
+      const open = fs.openSync;
+      const fail = (fn) => function (a, ...rest) { if (ours(a) && fs.existsSync(file) && failed < 2) { failed += 1; throw Object.assign(new Error(code + ": test"), { code }); } return fn.call(this, a, ...rest); };
+      if (call === "openSync") fs.openSync = fail(open); else fs[call] = fail(real[call]);
+      try {
+        await h.step(100000, "tool-calls", c.sid); h.close(c.sid);
+        await h.step(101000, "stop", c.sid); await h.step(102000, "stop", c.sid);
+        assert.equal(failed, 2, label);
+        assert.ok(fs.existsSync(file), label + ": kept"); assert.ok(!h.has("task_closed") && !h.has("task_close_dropped"), label + ": nothing armed, no marker row");
+        assert.deepEqual(h.logRows().filter((r) => r.event === "error").map((r) => r.reason), [`task close: marker not read (${code}), kept for the next step end`], label + ": one error row for two step ends");
+        await h.step(103000, "stop", c.sid);
+        assert.ok(h.has("task_closed"), label + ": the next step end arms it"); assert.equal(h.calls.synthetic.length, 1, label); assert.ok(!fs.existsSync(file), label);
+      } finally { Object.assign(fs, real); h.stop(); }
+    }
+  },
+  async "task close: a marker that cannot be read and whose modification time is past the freshness bound is removed as stale (one marker_stale row), a folder too; one inside the bound is kept"() {
+    for (const [age, removed, folder] of [[11 * 60000, true, false], [9 * 60000, false, false], [-11 * 60000, true, false], [11 * 60000, true, true]]) {
+      const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      const file = path.resolve(h.markerPath(c.sid)), real = fs.openSync;
+      fs.openSync = function (p, ...rest) { if (typeof p === "string" && path.resolve(p) === file) throw Object.assign(new Error("EIO: test"), { code: "EIO" }); return real.call(this, p, ...rest); };
+      try {
+        await h.step(100000, "tool-calls", c.sid); if (folder) fs.mkdirSync(file, { recursive: true }); else h.close(c.sid);
+        const when = (Date.now() - age) / 1000; fs.utimesSync(file, when, when);
+        await h.step(101000, "stop", c.sid);
+        assert.equal(!fs.existsSync(file), removed, `${age} ms old${folder ? ", a folder" : ""}`);
+        assert.deepEqual(h.logRows().filter((r) => r.event.startsWith("task_")).map((r) => r.reason), removed ? ["marker_stale"] : [], `${age} ms old`);
+        assert.ok(!h.has("task_closed"));
+      } finally { fs.openSync = real; h.stop(); }
+    }
   },
   async "task close: a marker check that throws (the home lookup fails) writes one error row and the step end goes on as if there were no marker"() {
     const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
@@ -1604,8 +1608,8 @@ const cases = {
     } finally { os.homedir = realHome; if (had !== undefined) process.env.AGENTGRAPH_ROLLOVER_HOME = had; h.stop(); }
   },
   async "task close: only a session id of ses_ and at least one more character is looked at (chat1 and ses_ are not, ses_a is)"() {
-    const real = fs.lstatSync; let looks = [];
-    fs.lstatSync = function (p, ...rest) { if (String(p).includes(path.sep + "closed" + path.sep)) looks.push(path.basename(String(p))); return real.call(this, p, ...rest); };
+    const real = fs.openSync; let looks = [];
+    fs.openSync = function (p, ...rest) { if (String(p).includes(path.sep + "closed" + path.sep)) looks.push(path.basename(String(p))); return real.call(this, p, ...rest); };
     try {
       for (const [sid, looked] of [["chat1", false], ["ses_", false], ["ses_a", true]]) {
         const h = await harness(TC); const c = h.add(sid, { parent: null, agent: "orchestrator" }); looks = [];
@@ -1613,7 +1617,7 @@ const cases = {
         assert.deepEqual(looks.length > 0, looked, sid + ": " + looks.join(","));
         assert.equal(h.has("task_closed"), looked, sid); assert.equal(fs.existsSync(h.markerPath(c.sid)), !looked, sid); h.stop();
       }
-    } finally { fs.lstatSync = real; }
+    } finally { fs.openSync = real; }
   },
   async "task close: the marker folder: a relative AGENTGRAPH_ROLLOVER_HOME is passed over for XDG_DATA_HOME, a relative XDG_DATA_HOME for <home>/.local/share"() {
     for (const xdgAbsolute of [true, false]) {
@@ -1634,7 +1638,8 @@ const cases = {
     }
   },
   async "task close: AGENTGRAPH_ROLLOVER_HOME and XDG_DATA_HOME count as absolute by one rule, the same in agentgraph (handoff.absolute_home) on both platforms' forms"() {
-    const h = await harness(TC); const absHome = h.dispose.absHome; h.stop();
+    const line = fs.readFileSync(path.join(__dirname, "index.js"), "utf8").match(/^const absHome = .*;$/m)[0];    // the rule as written, not exported
+    const absHome = new Function("path", line + "\nreturn absHome;")(path);
     assert.equal(absHome(root), true, "this platform's temp folder, by the default rule");
     const table = ABS_HOME_TABLE.map(([v, win, posix]) => [v, win, posix, absHome(v, true), absHome(v, false)]);
     assert.deepEqual(table.filter(([, w, p, gw, gp]) => w !== gw || p !== gp), [], "the plugin");

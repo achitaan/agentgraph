@@ -300,21 +300,29 @@ its session. Below `chat_task_min` the close is dropped at that step end (`task_
   `-` (at most 100 characters in all), writes nothing. Writing it is best effort: it never changes what `agentgraph record` prints or its exit
   code. The folder is fixed by one rule on both sides: `AGENTGRAPH_ROLLOVER_HOME` when it is set to an absolute path, else
   `<data home>/agentgraph/rollover` (the data home is `$XDG_DATA_HOME` when absolute, else `~/.local/share`), then `closed/`. Absolute means a
-  leading `/`; on Windows a drive letter with a separator (`C:\x`, `C:/x`) or a UNC name (`\\server\share`, `//server/share`), so a path rooted
-  without a drive (`\x`, `/x`) counts as not set on both sides, whatever the Python version. The same rule picks the folder of the state files and
+  leading `/`; on Windows exactly two forms: a drive letter followed by `\` or `/` (`C:\x`, `C:/x`), or two separators (`\` or `/`, mixed or not)
+  followed by any character that is not one (`\\server\share`, `//server/share`, and so also `\\server` alone, `\\?\C:\x` and `\\.\x`). Anything
+  else counts as not set on both sides, whatever the Python version: a path rooted without a drive (`\x`, `/x`), a drive without a separator
+  (`C:x`), three separators (`\\\x`). The same rule picks the folder of the state files and
   the log when `state_dir` is not set. The plugin's
   `state_dir` setting moves the state files and the log only and has no effect on where markers are written or looked for. Each write removes markers older than a day (for chats that never had another step end). The test suites clear `OPENCODE_SESSION_ID`, so a
   test run from a chat's shell marks nothing.
 - **Reading it.** At every step end of a listed chat with `chat_task_min` above 0 (and only by the plugin instance whose location owns the session)
-  the plugin looks for the file: one `lstat`, nothing more when there is none. A lane, an unlisted chat or `chat_task_min: 0` never looks, and its
+  the plugin opens the file: one failed open, nothing more, when there is none. A lane, an unlisted chat or `chat_task_min: 0` never looks, and its
   marker stays until the next write sweeps it. A marker whose time is within 10 minutes of now arms the close; the state is saved before the file is
   removed. The ten minutes run from the `record` to the end of the step it ran in: a step that runs on for more than ten minutes after the
-  `record` drops the close with `marker_stale`. The file is read through the open handle only when it is a plain file and the same file the `lstat`
-  saw (same device, file id, size and modification time), and at most 4 KB of it, so a file or link swapped in, or a file changed or grown, in
-  between is read as unreadable. If the check itself fails (for example the home folder cannot be found), the step end goes on as if there were
-  no marker and one `error` row is written. A marker that is stale (more than 10 minutes from now, either way), unreadable (not a plain file, over 4 KB, not JSON, no positive `t`)
-  or no newer than the last rollover (that rollover already covered the task) is removed with one `task_close_dropped` row whose reason is
-  `marker_stale`, `marker_unreadable` or `marker_before_rollover`. A marker that cannot be removed is acted on once per process.
+  `record` drops the close with `marker_stale`. Everything is decided on that one handle, and no path is checked
+  first: the open does not wait for a pipe and, on POSIX, refuses a link (Windows has neither flag; a link is followed there, and only a time is
+  ever taken from the file); the handle must be a plain file of at most 4 KB, and at most 4 KB and one byte is read from it. A marker that is
+  stale (its time more than 10 minutes from now, either way), unreadable (its content is not a marker: not a plain file, a link on POSIX, over
+  4 KB from the start or grown past it, not JSON, no positive `t`) or no newer than the last rollover (that rollover already covered the task) is
+  removed with one `task_close_dropped` row whose reason is `marker_stale`, `marker_unreadable` or `marker_before_rollover`. An I/O error while
+  opening, checking or reading it (`EMFILE`, `EIO`, `EACCES` and anything else that is not about its content) is not `marker_unreadable`: the
+  file is left, nothing is armed, and it is tried again at the next step end; the first such error writes one `error` row per plugin instance,
+  later ones none. So that a marker that can never be read does not stay, one whose modification time is more than 10 minutes from now is then
+  removed as `marker_stale`. A marker that cannot be removed is acted on once per process. Expected failures are handled where they happen;
+  an unexpected throw anywhere in the marker check (for example the home folder cannot be found) writes one `error` row, and the step end goes
+  on as if there were no marker.
 - **What the host needs.** The shell that runs `agentgraph record` must carry `OPENCODE_SESSION_ID`, and it must have the same
   `AGENTGRAPH_ROLLOVER_HOME` and `XDG_DATA_HOME` as the OpenCode server (both unset is the same), since those two decide the marker folder on
   each side.

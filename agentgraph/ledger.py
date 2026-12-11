@@ -541,7 +541,7 @@ def record(
         if saved:
             _replace(home / _RUNS, rows)
         added = _capture_cases(home, selected, when, notes)
-    if not abandoned and any(run.get("outcome") == "passed" for run in saved):
+    if any(run.get("outcome") == "passed" for run in saved):   # an abandoned call stores only abandoned runs
         _mark_task_closed(when)
     return _RecordResult(saved, warnings, notes, 2 if warnings or refused else code, due, added)
 

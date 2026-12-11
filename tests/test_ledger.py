@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -242,7 +243,7 @@ class Ledger(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("not recorded finished: unchanged", output)
         self.assertEqual(self.markers(), [], "a run that stores nothing writes no marker")
-        bad = ("", "abc", "CON", "ses_", "ses_a.b", "ses_a/b", "ses_a\\b", "../ses_x", "ses_" + "a" * 97, "ses_a b", "ses_\u00e9", "ses_a\n")
+        bad = ("", "abc", "CON", "chatABC123", "sesxABCDE", "ses_", "ses_a.b", "ses_a/b", "ses_a\\b", "../ses_x", "ses_" + "a" * 97, "ses_a b", "ses_\u00e9", "ses_a\n")
         for updated, session in enumerate(bad, start=10):
             with self.subTest(session=session), self.chat(session):
                 self.write_graph("finished", updated=updated)       # a new version each time, so a run is stored
@@ -293,6 +294,33 @@ class Ledger(unittest.TestCase):
         with self.chat(), patch.object(ledger, "_replace", side_effect=full_disk_for_markers):
             self.assertEqual(self.record(), expected)
         self.assertTrue((self.home / "runs.jsonl").is_file())
+
+    @unittest.skipIf(os.name == "nt", "the write is cut short by RLIMIT_FSIZE, which Windows does not have")
+    def test_a_marker_write_cut_short_leaves_no_partial_marker_and_no_temporary_file(self):
+        import resource
+        import signal
+        folder = self.project / "rollover" / "closed"
+        old = folder / "ses_chatABC123.json"
+
+        def cut_short(when):
+            """`_mark_task_closed` with every file write stopped after 8 bytes, as a full disk would (the marker line is 22 bytes)."""
+            limits, handler = resource.getrlimit(resource.RLIMIT_FSIZE), signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8, limits[1]))
+            try:
+                ledger._mark_task_closed(when)
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+                signal.signal(signal.SIGXFSZ, handler)
+        when = round(time.time())      # the files' own times, so the day-old sweep leaves the marker alone
+        with self.chat():
+            cut_short(when)
+            self.assertEqual(self.markers(), [], "no marker, partial or whole, and no temporary file")
+            ledger._mark_task_closed(when)
+            whole = old.read_bytes()
+            self.assertEqual(json.loads(whole), {"t": when * 1000})
+            cut_short(when + 1)
+        self.assertEqual(self.markers(), ["ses_chatABC123.json"], "no temporary file left beside it")
+        self.assertEqual(old.read_bytes(), whole, "the marker that was there is still whole")
 
     def test_writing_a_marker_removes_markers_older_than_a_day(self):
         folder = self.project / "rollover" / "closed"

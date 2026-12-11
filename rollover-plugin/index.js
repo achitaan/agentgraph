@@ -627,50 +627,59 @@ module.exports = {
     };
 
     // ---- a task closed: in a listed chat's shell `agentgraph record` stored a passed run and wrote <rule home>/closed/<session>.json = {"t": ms} ----
-    // Read at the chat's step ends only (one lstat, nothing more when there is no file), and only by the instance that owns the session; a lane, an
-    // unlisted chat or chat_task_min 0 never looks. Only the time is used. A fresh marker arms the close (saved before the file is removed); a stale,
-    // unreadable or pre-rollover one is removed with one task_close_dropped row. A marker that cannot be removed is not acted on twice (markerSeen).
+    // Read at the chat's step ends only (one open, nothing more when there is no file), and only by the instance that owns the session; a lane, an
+    // unlisted chat or chat_task_min 0 never looks. Everything is decided on the one handle (no path is checked first) and only the time is used.
+    // A fresh marker arms the close (saved before the file is removed). Content that is not a marker (not a plain file, over 4 KB, no usable time;
+    // on POSIX a link, which the open refuses), a stale time or one from before the last rollover: removed with one task_close_dropped row. An I/O
+    // error leaves the file for the next step end (markerIoError). A marker that cannot be removed is not acted on twice (markerSeen).
     const markerFile = (sid) => path.join(ruleHome(), "closed", `${sid}.json`);
-    // the marker's time, or 0: read from the open file only when it is a plain file and still the one the lstat saw (same device, file id, size
-    // and modification time; a file system without file ids gives 0 for both), so a file or link swapped in, or a file changed, since is never read
-    const markerTime = (file, st) => {
-      if (!st.isFile() || st.size > MARKER_MAX) return 0;
-      let fd = null;
-      try {
-        fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));   // a pipe swapped in does not block the open (no such flag on Windows)
-        const ft = fs.fstatSync(fd);
-        if (!ft.isFile() || ft.dev !== st.dev || ft.ino !== st.ino || ft.size !== st.size || ft.mtimeMs !== st.mtimeMs) return 0;
-        const buf = Buffer.alloc(MARKER_MAX + 1); let n = 0, r;
-        while (n < buf.length && (r = fs.readSync(fd, buf, n, buf.length - n, null)) > 0) n += r;
-        if (n > MARKER_MAX) return 0;
-        const t = JSON.parse(buf.toString("utf8", 0, n)).t;   // null or a number throws or gives undefined: 0
-        return isNum(t) && t > 0 ? t : 0;
-      } catch { return 0; } finally { if (fd !== null) try { fs.closeSync(fd); } catch { /* closed */ } }
+    // a pipe does not block the open, a link is refused (ELOOP); Windows has neither flag, and a link is followed there: only a time is taken from it
+    const MARKER_OPEN = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
+    const staleTime = (t) => Math.abs(Date.now() - t) > TASK_CLOSE_FRESH_MS;
+    const markerTime = (text) => { try { const t = JSON.parse(text).t; return isNum(t) && t > 0 ? t : 0; } catch { return 0; } };   // null: a throw, 0
+    const removeMarker = (file, dir) => { try { if (dir) fs.rmdirSync(file); else fs.rmSync(file); } catch { /* gone already, or left: markerSeen keeps it from counting again */ } };
+    // an I/O error (EMFILE, EIO, EACCES, ...: not about the content; every throw that reaches here is from fs and has a code) arms nothing, writes no marker row and leaves the file to be tried again at the
+    // next step end; one error row per plugin instance. A marker whose modification time is past the freshness bound is removed as stale then, so
+    // one that can never be read does not stay.
+    let markerIoLogged = false;
+    const markerIoError = (s, file, e) => {
+      if (!markerIoLogged) { markerIoLogged = true; log(s, "error", { reason: `task close: marker not read (${e.code}), kept for the next step end` }); }
+      let st;
+      try { st = fs.lstatSync(file); } catch { return; }
+      if (staleTime(st.mtimeMs)) { removeMarker(file, st.isDirectory()); log(s, "task_close_dropped", { reason: "marker_stale" }); }
     };
     const takeMarker = (s) => {
       if (!isChat(s) || !(num(limits(s).chat_task_min) > 0) || !s.sid.startsWith("ses_") || s.sid.length <= 4) return;
       const file = markerFile(s.sid);
-      let st;
-      try { st = fs.lstatSync(file, { throwIfNoEntry: false }); } catch { return; }
-      if (!st) return;
-      const seen = `${st.ino}:${st.size}:${st.mtimeMs}`;
+      let fd = null, seen = "link", dir = false, t = 0;       // seen stays "link" only when the open refuses a link (ELOOP)
+      try {
+        fd = fs.openSync(file, MARKER_OPEN);
+        const ft = fs.fstatSync(fd);
+        seen = `${ft.ino}:${ft.size}:${ft.mtimeMs}`; dir = ft.isDirectory();
+        if (ft.isFile() && ft.size <= MARKER_MAX) {
+          const buf = Buffer.alloc(MARKER_MAX + 1); let n = 0, r;
+          while ((r = fs.readSync(fd, buf, n, buf.length - n, null)) > 0) n += r;   // a full buffer asks for 0 bytes and gets 0
+          if (n <= MARKER_MAX) t = markerTime(buf.toString("utf8", 0, n));
+        }
+      } catch (e) {
+        if (e.code === "ENOENT") return;                       // no marker: the common case
+        if (e.code !== "ELOOP") { markerIoError(s, file, e); return; }
+      } finally { try { fs.closeSync(fd); } catch { /* no handle, or closed */ } }
       if (seen === s.markerSeen) return;
       s.markerSeen = seen;
-      const remove = () => { try { if (st.isDirectory()) fs.rmdirSync(file); else fs.rmSync(file, { force: true }); } catch { /* left; markerSeen keeps it from counting again */ } };
-      const t = markerTime(file, st);
-      const why = !t ? "marker_unreadable" : Math.abs(Date.now() - t) > TASK_CLOSE_FRESH_MS ? "marker_stale" : t <= s.lastRollover ? "marker_before_rollover" : null;
-      if (why) { remove(); log(s, "task_close_dropped", { reason: why }); return; }
+      const why = !t ? "marker_unreadable" : staleTime(t) ? "marker_stale" : t <= s.lastRollover ? "marker_before_rollover" : null;
+      if (why) { removeMarker(file, dir); log(s, "task_close_dropped", { reason: why }); return; }
       const pending = s.taskClosedAt > 0;     // a second close while one is pending only moves its time: no new ask budget, the window stays
       s.taskClosedAt = Date.now(); if (!pending) s.taskAsk = null;
       saveState(s);                           // before the marker goes, so a crash in between loses nothing
-      remove();
+      removeMarker(file, false);
       log(s, pending ? "task_close_renewed" : "task_closed");
     };
 
     const onStepEnded = async (s, d) => {
       if (!(await inScope(s))) return;                       // loads the saved state the first time
       try { takeMarker(s); }                                 // before every early return: a close during a compaction is cleared by its rollover
-      catch (e) { log(s, "error", { reason: "task close: " + shortError(e) }); }   // a marker check that fails leaves the step end as if there were none
+      catch (e) { log(s, "error", { reason: "task close: " + shortError(e) }); }   // an unexpected throw: one error row, and the step end goes on as if there were no marker
       if (s.ownRoll) {
         // OpenCode's compaction was answered by the hook before this step's end reached the plugin: that step belongs to the context that was
         // replaced (its size is at least the last one seen). Counting it would ask for notes on a context that is already small.
@@ -826,7 +835,6 @@ module.exports = {
       try { for await (const ev of ctx.event.subscribe({ signal: stop.signal })) { if (disposed) break; dispatch(ev); } } catch { /* the subscription ended */ }
     })();
     dispose.sweep = sweep;     // the hourly memory sweep, so a test can run it
-    dispose.absHome = absHome; // the absolute-path rule for the home variables, so a test can run it on both platforms' forms
     // resolves when the leads are read and every queued event has been handled (a test waits for this instead of a fixed time)
     dispose.idle = async () => { await leadsRead; while (chains.size) await Promise.all([...chains.values()]); await new Promise((r) => setImmediate(r)); };
     return dispose;
