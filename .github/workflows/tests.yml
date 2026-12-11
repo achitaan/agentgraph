@@ -87,12 +87,15 @@ jobs:
         run: |
           mkdir -p ci-logs
           status=0
-          fc-list | wc -l || true
-          fc-match Georgia || true
-          fc-match monospace || true
-          fc-match sans-serif || true
-          PROBE=1 AGENTGRAPH_VIEW_ONLY='n105 item 3' sh agentgraph/web/test/run.sh 2>&1 | tail -20 || true
-          PROBE=1 AGENTGRAPH_VIEW_ONLY='view gaps 8' sh agentgraph/web/test/run.sh 2>&1 | tail -20 || true
+          if [ "$RUNNER_OS" = Linux ]; then
+            apt-cache search gelasio | head -3
+            sudo apt-get update -qq >/dev/null 2>&1 || true
+            sudo apt-get install -y -qq fonts-gelasio >/dev/null 2>&1 || echo no-gelasio
+            fc-match Georgia
+            PROBE=1 AGENTGRAPH_VIEW_SHARDS=2 sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^FAIL|^RESULT" | cut -c1-110
+          else
+            PROBE=1 AGENTGRAPH_VIEW_ONLY='n105 item 3' sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^FAIL|^RESULT" | cut -c1-400
+          fi
           exit 0
           sh agentgraph/web/test/run.sh > ci-logs/web-checks.log 2>&1 || status=$?
           grep -v '^PASS ' ci-logs/web-checks.log | tail -60 || true
