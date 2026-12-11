@@ -544,6 +544,9 @@ const cases = {
       assert.ok(a >= 0 && text.indexOf(mark) > a, p + ": block markers");
       return text.slice(a, text.indexOf(mark) + mark.length);
     });
+    // the extraction must find a real block in each of the four files, so an empty comparison cannot pass
+    assert.equal(blocks.length, 4);
+    for (const b of blocks) assert.ok(b.length > 1500 && b.includes("function sharedFilePath") && b.includes("function readSharedSettings"), "a block of the real size: " + b.length);
     for (const b of blocks.slice(1)) assert.equal(b, blocks[0]);
   },
   async "shared file: where it is looked for (table)"() {
@@ -614,6 +617,16 @@ const cases = {
       assert.equal(k.dispose.warnings.length, 1);
     } finally { console.warn = real; }
     assert.deepEqual(calls, [], "console.warn is never called");
+  },
+  async "shared file: names that every object inherits (constructor, toString, __proto__) are unknown keys and sections, never a throw"() {
+    const before = Object.getOwnPropertyNames(Object.prototype).sort().join();
+    const h = await harness(null, { shared: '{"mode":{"toString":1,"constructor":1,"__proto__":{"x":1},"mode":"auto"}}' });
+    assert.equal(h.dispose.warnings.length, 3, JSON.stringify(h.dispose.warnings));
+    for (const k of ["toString", "constructor", "__proto__"]) assert.equal(h.dispose.warnings.filter((w) => w.includes("mode." + k + ": unknown setting")).length, 1, k);
+    assert.equal(h.run(parts()).length, 3, "the good key still applies");
+    const g = await harness(null, { shared: '{"constructor":{},"toString":1,"__proto__":{},"mode":{"mode":"auto"}}' });
+    assert.equal(g.dispose.warnings.length, 3, JSON.stringify(g.dispose.warnings)); assert.equal(g.run(parts()).length, 3);
+    assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(), before); assert.equal(({}).x, undefined);
   },
   async "shared file: a relative OPENCODE_CONFIG_DIR is ignored, the file under the home folder is used"() {
     const homeCfg = path.join(os.homedir(), ".config", "opencode");

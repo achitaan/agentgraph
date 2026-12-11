@@ -337,6 +337,9 @@ const cases = {
       assert.ok(a >= 0 && text.indexOf(mark) > a, p + ": block markers");
       return text.slice(a, text.indexOf(mark) + mark.length);
     });
+    // the extraction must find a real block in each of the four files, so an empty comparison cannot pass
+    assert.equal(blocks.length, 4);
+    for (const b of blocks) assert.ok(b.length > 1500 && b.includes("function sharedFilePath") && b.includes("function readSharedSettings"), "a block of the real size: " + b.length);
     for (const b of blocks.slice(1)) assert.equal(b, blocks[0]);
   },
   async "shared file: where it is looked for (table)"() {
@@ -406,6 +409,28 @@ const cases = {
       if (label === "an unknown section" || label === "an unknown key") assert.ok(len < 1500, label + ": the good key still applies: " + len);
       else assert.ok(len > 19000 && len < 20500, label + ": defaults: " + len);
     }
+  },
+  async "shared file and own file: names that every object inherits (constructor, toString, __proto__) are unknown keys, never a throw"() {
+    const before = Object.getOwnPropertyNames(Object.prototype).sort().join();
+    const raw = '{"toString":1,"constructor":1,"__proto__":{"x":1},"other_chars":1000}';
+    // in the shared section: one warning per key, the good key still applies
+    const h = await harness({}, { noSettings: true, shared: '{"output_caps":' + raw + "}" });
+    const rows = h.rows().filter((r) => r.event === "settings_invalid");
+    assert.equal(rows.length, 1, JSON.stringify(rows));
+    for (const k of ["toString", "constructor", "__proto__"]) assert.equal(rows[0].reason.split("output_caps." + k + ": unknown setting").length, 2, k + " is named once: " + rows[0].reason);
+    assert.ok(h.run("shell", { content: lines(1000) }).result.content.length < 1500, "other_chars from the shared file applies");
+    // as sections of the shared file
+    const g = await harness({}, { noSettings: true, shared: '{"constructor":{},"toString":1,"__proto__":{},"output_caps":{"other_chars":1000}}' });
+    const grows = g.rows().filter((r) => r.event === "settings_invalid");
+    assert.equal(grows.length, 1); for (const k of ["constructor", "toString", "__proto__"]) assert.ok(grows[0].reason.includes('unknown section "' + k + '"'), k);
+    assert.ok(g.run("shell", { content: lines(1000) }).result.content.length < 1500);
+    // in the plugin's own file: the file is not dropped, the other key applies (an unknown key has never been reported there)
+    const o = await harness({}, { rawSettings: raw });
+    assert.ok(o.run("shell", { content: lines(1000) }).result.content.length < 1500, "other_chars from the own file applies");
+    // the own file wins over the shared one, per key, with hostile names in both
+    const w = await harness({}, { rawSettings: '{"constructor":1,"other_chars":2000}', shared: '{"output_caps":' + raw + "}" });
+    const len = w.run("shell", { content: lines(1000) }).result.content.length; assert.ok(len > 1500 && len < 2600, "the own value wins: " + len);
+    assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(), before); assert.equal(({}).x, undefined); assert.equal({}.constructor, Object);
   },
   async "shared file: a relative OPENCODE_CONFIG_DIR is ignored, the file under the home folder is used"() {
     const homeCfg = path.join(os.homedir(), ".config", "opencode");

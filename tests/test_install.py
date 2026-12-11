@@ -1014,8 +1014,14 @@ class RefusalRules(PluginCase):
         self.assertTrue(self.lines(proc.stdout, "rollover.json", "read-only", "writable"), proc.stdout)
         self.assertEqual(list((self.t / "backups").rglob("plugins/agentgraph-rollover/rollover.json")), [])
         os.chmod(installed, stat.S_IREAD | stat.S_IWRITE)  # writable again: the next run replaces it
-        self.plugin_run()
+        dry = self.plugin_run("--dry-run").stdout
+        self.assertTrue(self.lines(dry, "remove", "rollover.json.toolkit-new"), dry)  # and says it removes the copy beside it
+        self.assertTrue(Path(str(installed) + ".toolkit-new").exists())  # a dry run writes nothing
+        out = self.plugin_run().stdout
         self.assertEqual(installed.read_bytes(), (self.kit / "rollover-plugin" / "rollover.json").read_bytes())
+        self.assertFalse(Path(str(installed) + ".toolkit-new").exists(), "no stale copy is left for the next run")
+        self.assertTrue(self.lines(out, "remove", "rollover.json.toolkit-new"), out)
+        self.assertIn("Nothing to change.", self.plugin_run().stdout)
 
     @posix_only
     def test_a_replaced_file_keeps_its_mode(self):

@@ -164,7 +164,7 @@ function validated(raw, label, problems, strict = false) {
   for (const [k, v] of Object.entries(raw)) {
     if (k === "boundary_min" || k === "chat_task_min") {
       if (isNum(v) && (v === 0 || (v >= 20000 && v <= 5e6))) out[k] = v; else problems.push(`${label}.${k}: must be 0 (off) or a number from 20000 to 5000000`);
-    } else if (k in RANGES) {
+    } else if (Object.prototype.hasOwnProperty.call(RANGES, k)) {   // an own name only: `constructor` and `toString` are not settings
       const [lo, hi] = RANGES[k];
       if (isNum(v) && v >= lo && v <= hi) out[k] = v; else problems.push(`${label}.${k}: must be a number from ${lo} to ${hi}`);
     } else if (BOOLS.has(k)) {
@@ -191,7 +191,7 @@ function sharedSettings(values) {
   if (!isObj(values)) return out;
   const label = `${SHARED_FILE} rollover`;
   out.top = validated(values, label, out.problems, true);
-  if (values.families !== undefined) {
+  if (Object.prototype.hasOwnProperty.call(values, "families") && values.families !== undefined) {
     if (!isObj(values.families)) out.problems.push(`${label}.families: not an object`);
     else {
       for (const [name, ov] of Object.entries(values.families)) {
@@ -213,7 +213,7 @@ function resolveSettings(raw, shared = { top: {}, families: {} }) {
     problems.push("ask_at < hard_at does not hold: the two defaults are used");
     cfg.ask_at = DEFAULTS.ask_at; cfg.hard_at = DEFAULTS.hard_at;
   }
-  const fam = isObj(raw) && raw.families !== undefined ? raw.families : {};
+  const fam = isObj(raw) && Object.prototype.hasOwnProperty.call(raw, "families") && raw.families !== undefined ? raw.families : {};
   if (!isObj(fam)) problems.push("families: not an object");
   const ownFam = isObj(fam) ? fam : {};
   {
@@ -279,7 +279,9 @@ module.exports = {
     const settingsFile = path.join(here, "rollover.json");
     // the shared settings file (agentgraph-plugins.json, section "rollover"), read once; its problems are logged once, below
     const sharedRead = readSharedSettings("rollover");
-    const shared = sharedSettings(sharedRead.values);
+    // whatever the file holds, checking it never throws into setup: an unexpected error is one warning and the section is ignored
+    let shared;
+    try { shared = sharedSettings(sharedRead.values); resolveSettings({}, shared); } catch { shared = { top: {}, families: {}, problems: [`${SHARED_FILE} rollover: could not be checked; ignored`] }; }
     const sharedProblems = sharedRead.warnings.concat(shared.problems);
     let cache = { mtime: -2, cfg: resolveSettings({}, shared).cfg };
     const settings = () => {

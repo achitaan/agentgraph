@@ -2041,6 +2041,9 @@ const cases = {
       assert.ok(a >= 0 && text.indexOf(mark) > a, q + ": block markers");
       return text.slice(a, text.indexOf(mark) + mark.length);
     });
+    // the extraction must find a real block in each of the four files, so an empty comparison cannot pass
+    assert.equal(blocks.length, 4);
+    for (const b of blocks) assert.ok(b.length > 1500 && b.includes("function sharedFilePath") && b.includes("function readSharedSettings"), "a block of the real size: " + b.length);
     for (const b of blocks.slice(1)) assert.equal(b, blocks[0]);
   },
   async "shared file: where it is looked for (table)"() {
@@ -2115,6 +2118,34 @@ const cases = {
       assert.equal(rows.length, 1, label + ": " + JSON.stringify(rows)); assert.match(rows[0].reason, re, label);
       assert.equal(h.calls.synthetic.length, asks, label); h.stop();
     }
+  },
+  async "shared file and own file: names that every object inherits (constructor, toString, __proto__) are unknown keys and families, never a throw"() {
+    const before = Object.getOwnPropertyNames(Object.prototype).sort().join();
+    const count = (reason, needle) => reason.split(needle).length - 1;
+    // in the shared section: one warning per key, the good key still applies
+    const top = '{"rollover":{"toString":1,"constructor":1,"__proto__":{"x":1},"ask_at":30000}}';
+    const h = await harness({}, { plainOwn: true, shared: top }); await h.step(31000);
+    let rows = h.logRows().filter((r) => r.event === "settings_invalid"); assert.equal(rows.length, 1, JSON.stringify(rows));
+    for (const k of ["toString", "constructor", "__proto__"]) assert.equal(count(rows[0].reason, "rollover." + k + ": unknown setting"), 1, k);
+    assert.equal(h.calls.synthetic.length, 1, "ask_at from the shared file applies"); h.stop();
+    // as family names and as keys inside a family, and as section names
+    const fam = '{"constructor":{},"toString":1,"__proto__":{},"rollover":{"ask_at":30000,"families":{"toString":{},"constructor":{},"__proto__":{"ask_at":1},"opus":{"constructor":1,"ask_at":25000,"hard_at":40000}}}}';
+    const g = await harness({}, { plainOwn: true, shared: fam }); await g.step(31000);
+    rows = g.logRows().filter((r) => r.event === "settings_invalid"); assert.equal(rows.length, 1, JSON.stringify(rows));
+    for (const k of ["constructor", "toString", "__proto__"]) assert.equal(count(rows[0].reason, 'unknown section "' + k + '"'), 1, "section " + k);
+    for (const k of ["toString", "constructor", "__proto__"]) assert.equal(count(rows[0].reason, "rollover.families." + k + ": unknown family"), 1, "family " + k);
+    assert.equal(count(rows[0].reason, "rollover.families.opus.constructor: unknown setting"), 1);
+    assert.equal(g.calls.synthetic.length, 1); g.stop();
+    // in the plugin's own file (no unknown-key warning there, as before): the file is not dropped, the other key applies, a bad family name is one warning
+    const own = '{"toString":1,"constructor":1,"__proto__":{"x":1},"ask_at":30000,"families":{"constructor":{"ask_at":1},"__proto__":{}}}';
+    const o = await harness({}, { rawSettings: own }); await o.step(31000);
+    rows = o.logRows().filter((r) => r.event === "settings_invalid"); assert.equal(rows.length, 1, JSON.stringify(rows));
+    assert.equal(count(rows[0].reason, "families.constructor: unknown family"), 1); assert.equal(count(rows[0].reason, "families.__proto__: unknown family"), 1);
+    assert.ok(!/unknown setting/.test(rows[0].reason)); assert.equal(o.calls.synthetic.length, 1, "ask_at from the own file applies"); o.stop();
+    // the own file's key wins over the shared one with hostile names in both
+    const w = await harness({}, { rawSettings: '{"constructor":1,"ask_at":50000}', shared: top }); await w.step(31000);
+    assert.equal(w.calls.synthetic.length, 0, "the own ask_at wins"); await w.step(51000); assert.equal(w.calls.synthetic.length, 1); w.stop();
+    assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(), before); assert.equal(({}).x, undefined); assert.equal({}.constructor, Object);
   },
   async "shared file: a relative OPENCODE_CONFIG_DIR is ignored, the file under the home folder is used"() {
     const homeCfg = path.join(os.homedir(), ".config", "opencode");

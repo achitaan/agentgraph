@@ -79,7 +79,7 @@ const isHigh = (c) => c >= 0xD800 && c <= 0xDBFF, isLow = (c) => c >= 0xDC00 && 
 // with `strict` a key that is not a setting is reported too (only the shared file does: the plugin's own file has never done so)
 function applyKeys(cfg, raw, prefix, problems, strict) {
   for (const [k, v] of Object.entries(raw)) {
-    if (k in RANGES) {
+    if (Object.prototype.hasOwnProperty.call(RANGES, k)) {   // an own name only: `constructor` and `toString` are not settings
       const [lo, hi] = RANGES[k];
       if (isNum(v) && v >= lo && v <= hi) cfg[k] = v; else problems.push(`${prefix}${k}: must be a number from ${lo} to ${hi}`);
     } else if (k === "enabled") {
@@ -149,18 +149,23 @@ module.exports = {
     // the shared settings file (agentgraph-plugins.json, section "output_caps"), read once; its problems are logged once below
     const shared = readSharedSettings("output_caps");
     const sharedProblems = shared.warnings.slice();
-    if (isObj(shared.values)) applyKeys({ ...DEFAULTS }, shared.values, `${SHARED_FILE} output_caps.`, sharedProblems, true);
-    let cache = { mtime: -2, cfg: resolveSettings({}, shared.values).cfg };
+    // whatever the file holds, checking it never throws into setup: an unexpected error is one warning and the section is ignored
+    let sharedValues = shared.values;
+    try {
+      if (isObj(sharedValues)) applyKeys({ ...DEFAULTS }, sharedValues, `${SHARED_FILE} output_caps.`, sharedProblems, true);
+      resolveSettings({}, sharedValues);
+    } catch { sharedValues = undefined; sharedProblems.push(`${SHARED_FILE} output_caps: could not be checked; ignored`); }
+    let cache = { mtime: -2, cfg: resolveSettings({}, sharedValues).cfg };
     const settings = () => {
       try {
         let m = -1;
         try { m = fs.statSync(settingsFile).mtimeMs; } catch (e) { if (!e || e.code !== "ENOENT") throw e; }
         if (m !== cache.mtime) {
-          if (m < 0) cache = { mtime: m, cfg: resolveSettings({}, shared.values).cfg };
+          if (m < 0) cache = { mtime: m, cfg: resolveSettings({}, sharedValues).cfg };
           else {
             let raw, problems = [];
             try { raw = JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch (e) { raw = {}; problems.push("output-caps.json does not parse"); }
-            const r = resolveSettings(raw, shared.values);
+            const r = resolveSettings(raw, sharedValues);
             cache = { mtime: m, cfg: r.cfg };
             problems = problems.concat(r.problems);
             if (problems.length) log(null, null, "settings_invalid", null, null, problems.join("; ").slice(0, 400));

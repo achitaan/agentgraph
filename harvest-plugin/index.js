@@ -172,7 +172,8 @@ module.exports = {
       // the shared settings file (agentgraph-plugins.json, section "harvest"): AGENTGRAPH_HARVEST, when it is set, wins over it
       const shared = readSharedSettings("harvest");
       const warnings = shared.warnings.slice();
-      const fromFile = shared.values ? harvestShared(shared.values, warnings) : {};
+      let fromFile = {};
+      try { if (shared.values) fromFile = harvestShared(shared.values, warnings); } catch { fromFile = {}; warnings.push(`${SHARED_FILE} harvest: could not be checked; ignored`); }
       report(options, warnings);
       const envValue = process.env.AGENTGRAPH_HARVEST;
       const envSet = typeof envValue === "string" && envValue !== "";

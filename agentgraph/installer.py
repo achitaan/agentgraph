@@ -1021,6 +1021,7 @@ class Installer:
             self._backup(rel, dst)
             self._copy(src, dst, data)
             self.files[rel] = sh
+            self._drop_stale(dst, sh)  # the toolkit's copy kept beside it (it was read-only) is no longer needed
         elif old != sh:
             self._beside(src, dst, data)
             self.files[rel] = sh

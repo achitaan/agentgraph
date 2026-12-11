@@ -826,6 +826,9 @@ function ok(name) { n++; console.log("ok " + name); }
       assert.ok(a >= 0 && text.indexOf(mark) > a, q + ": block markers");
       return text.slice(a, text.indexOf(mark) + mark.length);
     });
+    // the extraction must find a real block in each of the four files, so an empty comparison cannot pass
+    assert.strictEqual(blocks.length, 4);
+    for (const b of blocks) assert.ok(b.length > 1500 && b.includes("function sharedFilePath") && b.includes("function readSharedSettings"), "a block of the real size: " + b.length);
     for (const b of blocks.slice(1)) assert.strictEqual(b, blocks[0]);
     ok("shared file: the four plugins carry the same shared-settings block");
 
@@ -910,6 +913,17 @@ function ok(name) { n++; console.log("ok " + name); }
       } finally { console.warn = real; }
       assert.deepStrictEqual(calls, [], "console.warn is never called");
       ok("shared file: without options.warn the warning stays in dispose.warnings and is not printed");
+    }
+    {
+      const before = Object.getOwnPropertyNames(Object.prototype).sort().join();
+      const x = await withShared('{"harvest":{"toString":1,"constructor":1,"__proto__":{"x":1},"enabled":false}}');
+      assert.strictEqual(x.d.warnings.length, 3, JSON.stringify(x.d.warnings));
+      for (const k of ["toString", "constructor", "__proto__"]) assert.strictEqual(x.d.warnings.filter((w) => w.includes("harvest." + k + ": unknown setting")).length, 1, k);
+      assert.strictEqual(x.d.state().enabled, false, "the good key still applies"); x.d();
+      const y = await withShared('{"constructor":{},"toString":1,"__proto__":{},"harvest":{"enabled":false}}');
+      assert.strictEqual(y.d.warnings.length, 3, JSON.stringify(y.d.warnings)); assert.strictEqual(y.d.state().enabled, false); y.d();
+      assert.strictEqual(Object.getOwnPropertyNames(Object.prototype).sort().join(), before); assert.strictEqual(({}).x, undefined);
+      ok("shared file: names that every object inherits (constructor, toString, __proto__) are unknown keys and sections, never a throw");
     }
 
     {

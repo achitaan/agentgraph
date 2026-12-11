@@ -460,7 +460,8 @@ module.exports = {
     // the shared settings file (agentgraph-plugins.json, section "mode"), read once: used when the mode file has no usable mode of its own
     const sharedRead = readSharedSettings("mode");
     const warnings = sharedRead.warnings.slice();
-    const shared = sharedRead.values ? sharedMode(sharedRead.values, warnings) : {};
+    let shared = {};
+    try { if (sharedRead.values) shared = sharedMode(sharedRead.values, warnings); } catch { shared = {}; warnings.push(`${SHARED_FILE} mode: could not be checked; ignored`); }
     for (const line of warnings) {
       try { if (isObj(options) && typeof options.warn === "function") options.warn(line); } catch { /* a warning is best effort */ }
     }

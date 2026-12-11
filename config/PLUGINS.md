@@ -156,8 +156,8 @@ plugin find Python, or give the absolute path to your `python.exe`. The Desktop 
 The four behaviour plugins (harvest, mode, output caps, rollover) can read their settings from one optional file, so
 every setting is in one place: `agentgraph-plugins.json` in the config folder (`$OPENCODE_CONFIG_DIR` when that is set
 and absolute, else `~/.config/opencode`; on Windows `%USERPROFILE%\.config\opencode`). The file is optional: without it
-every plugin behaves exactly as before, and the installer does not create it. Each section takes the keys the plugin's
-own file takes (for harvest, the one key `enabled`, with the meaning of `AGENTGRAPH_HARVEST`; for mode, `mode`):
+every plugin behaves exactly as before, and the installer does not create it. The plugins ignore a relative `OPENCODE_CONFIG_DIR` and then use
+`~/.config/opencode`; give it as an absolute path. Each section takes the keys the plugin's own file takes (for harvest, the one key `enabled`, with the meaning of `AGENTGRAPH_HARVEST`; for mode, `mode`):
 
 ```json
 {
