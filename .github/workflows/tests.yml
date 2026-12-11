@@ -95,12 +95,12 @@ jobs:
             sudo apt-get install -y -qq ttf-mscorefonts-installer >/dev/null 2>&1 || echo no-msfonts
             fc-cache -f >/dev/null 2>&1
             fc-match Georgia
-            for name in 'n103 item 1:' 'view gaps 6'; do
+            for name in 'zzzz'; do
               run1 "$name" "" 2000 | grep -v PROBE | sed 's/.*\(.\{900\}\)$/\1/'
             done
           else
             for name in 'delete: inside the instruction box' 'rule A: moving onto the ring'; do
-              run1 "$name" "" 2000 | grep -v PROBE | sed 's/.*\(.\{500\}\)$/\1/'
+              run1 "$name" "" 900 | grep -v PROBE
             done
           fi
           exit 0
