@@ -12,11 +12,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from tests.detached import reap_detached
-from tests.test_looprun import reap_controllers
+from tests.detached import reap_controllers, reap_detached
 from agentgraph import looprun
 from tests.shellskip import sh_or
+from tests.test_looprun3 import JumpClock
 from tests.winskip import needs_symlinks
 
 PASS = "Looks right to me.\nVERDICT: PASS"
@@ -653,9 +654,16 @@ class ApprovalTests(Base):
         self.assertEqual(self.cli("answer", run, "maybe", "--project", str(self.project))[0], 2)
 
     def test_a_passed_run_with_approval_never_passes_without_the_answer(self):
-        self.save(approval="before_pass", limits={"seconds": 0.6})
-        run, executor, thread = self.detached("duo", {"reviewer": [{"text": PASS}]})
-        record = self.finished(run, thread)
+        self.save(approval="before_pass", limits={"seconds": 30})
+        clock = JumpClock()
+        with mock.patch.object(looprun, "time", clock):
+            run, executor, thread = self.detached("duo", {"reviewer": [{"text": PASS}]})
+            end = time.time() + 20
+            while time.time() < end and looprun.read_run(self.folder(run)).get("status") != "waiting":
+                time.sleep(0.02)
+            self.assertEqual(looprun.read_run(self.folder(run))["status"], "waiting")  # all passed; no answer comes
+            clock.jump(60)  # the wait for it outlasts the limit
+            record = self.finished(run, thread)
         self.assertEqual(record["status"], "limit")  # waiting time counts toward the seconds limit
         self.assertIn("waiting", record["reason"])
         self.assertIsNone(record.get("passed_by"))
