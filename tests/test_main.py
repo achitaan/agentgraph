@@ -232,7 +232,14 @@ class Live:
         return bytes(self.out[mark:])
 
     def attrs(self):
-        return termios.tcgetattr(self.in_slave)
+        try:
+            return termios.tcgetattr(self.in_slave)
+        except termios.error as error:
+            # macOS takes a finished session's terminal away from the slave side now and then (ENOTTY); the master
+            # side of the pair still reads the same attributes.
+            if error.args[0] != errno.ENOTTY:
+                raise
+            return termios.tcgetattr(self.in_master)
 
     def stderr(self):
         self.err.seek(0)
@@ -497,15 +504,7 @@ class LiveTerminal(unittest.TestCase):
         run.signal(signal.SIGTERM)
         self.assertEqual(run.wait_exit(), 0)
         self.assertLeftScreen(bytes(run.out))
-        try:
-            after = run.attrs()
-        except termios.error as error:
-            # macOS takes a finished session's terminal away from the test's copy of it now and then (ENOTTY): what was
-            # read while the viewer ran, above, is what there is to check then.
-            if error.args[0] != errno.ENOTTY:
-                raise
-            after = run.before
-        self.assertEqual(after, run.before)  # never touched
+        self.assertEqual(run.attrs(), run.before)  # never touched
         self.assertEqual(run.stderr(), "")
 
 
