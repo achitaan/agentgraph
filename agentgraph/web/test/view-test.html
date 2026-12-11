@@ -2636,24 +2636,24 @@
       await using(data, async root => {
         // (a slow machine may take longer than one settle: wait, up to two seconds, until the flow's step is on screen to be clicked)
         const onScreen = async () => { for (let i = 0; i < 100; i++) { try { const p = stepPoint(root, 'f1'); if (document.elementFromPoint(p.x, p.y)) return; } catch (error) { /* not drawn yet */ } await sleep(20); } };
-        await onScreen(); openStep(root, 'f1'); await settle();
+        window.__at = 5; await onScreen(); openStep(root, 'f1'); await settle();
         // (and for the panel's controls)
         for (let i = 0; i < 100 && !(root.querySelector('[data-route-text]') && root.querySelector('[data-route-remove]') && root.querySelector('.ag-close')); i++) await sleep(20);
-        const box = root.querySelector('[data-route-text]'); box.focus();
-        assert(press(box, 'Delete') && press(box, 'Backspace') && press(box, 'Delete', { shiftKey: true }), 'Delete or Backspace in the instruction box was taken from the text');
+        window.__at = 8; const box = root.querySelector('[data-route-text]'); box.focus();
+        window.__at = 9; assert(press(box, 'Delete') && press(box, 'Backspace') && press(box, 'Delete', { shiftKey: true }), 'Delete or Backspace in the instruction box was taken from the text');
         for (const control of [root.querySelector('[data-route-remove]'), root.querySelector('.ag-close')]) assert(press(control, 'Delete') && press(control, 'Backspace'), 'Delete on a panel control was taken');
-        await settled();
-        assert(!host.calls.length && routeOf(root, 'f1') && detailOpen(root), 'Delete in the panel removed the flow: ' + calls(host));
-        root.querySelector('.ag-close').click(); await resizeTo(root, 1100, 760); await settle(); await onScreen();
-        clickStep(root, 'f1'); press(root.querySelector('.ag-viewport'), 'Escape');
-        assert(!picked(root, 'f1'), 'Escape did not let the pick go');
-        clickStep(root, 'f1'); clickAt(root, emptyPoint(root));
-        assert(!picked(root, 'f1'), 'a click on empty canvas did not let the pick go');
-        clickStep(root, 'f1'); tap(root, 'impl-openai'); press(root, 'Escape');
-        assert(!picked(root, 'f1'), 'a click on an agent did not let the pick go');
-        press(root.querySelector('.ag-viewport'), 'Delete'); await settled();
-        assert(!host.calls.length && routeOf(root, 'f1'), 'Delete removed a flow that was no longer picked');
-      }, { actions: { flow: host.flow } });
+        window.__at = 11; await settled();
+        window.__at = 12; assert(!host.calls.length && routeOf(root, 'f1') && detailOpen(root), 'Delete in the panel removed the flow: ' + calls(host));
+        window.__at = 13; root.querySelector('.ag-close').click(); await resizeTo(root, 1100, 760); await settle(); await onScreen();
+        window.__at = 14; clickStep(root, 'f1'); press(root.querySelector('.ag-viewport'), 'Escape');
+        window.__at = 15; assert(!picked(root, 'f1'), 'Escape did not let the pick go');
+        window.__at = 16; clickStep(root, 'f1'); clickAt(root, emptyPoint(root));
+        window.__at = 17; assert(!picked(root, 'f1'), 'a click on empty canvas did not let the pick go');
+        window.__at = 18; clickStep(root, 'f1'); tap(root, 'impl-openai'); press(root, 'Escape');
+        window.__at = 19; assert(!picked(root, 'f1'), 'a click on an agent did not let the pick go');
+        window.__at = 20; press(root.querySelector('.ag-viewport'), 'Delete'); await settled();
+        window.__at = 21; assert(!host.calls.length && routeOf(root, 'f1'), 'Delete removed a flow that was no longer picked');
+      }, { actions: { flow: host.flow } }).catch(error => { throw new Error(error.message + ' [line ' + window.__at + ']'); });
     });
     await test('delete: a hub line, a council line, a live loop and a node cannot be deleted; nothing is written', async () => {
       const data = deleteFixture(), host = flowHost(data), viewport = root => root.querySelector('.ag-viewport');

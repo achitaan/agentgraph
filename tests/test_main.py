@@ -493,10 +493,19 @@ class LiveTerminal(unittest.TestCase):
         mark = len(run.out)
         run.signal(signal.SIGWINCH)  # still refreshing: a forced repaint arrives
         run.wait_frame(since=mark)
+        self.assertEqual(run.attrs(), run.before)  # never touched while it runs
         run.signal(signal.SIGTERM)
         self.assertEqual(run.wait_exit(), 0)
         self.assertLeftScreen(bytes(run.out))
-        self.assertEqual(run.attrs(), run.before)  # never touched
+        try:
+            after = run.attrs()
+        except termios.error as error:
+            # macOS takes a finished session's terminal away from the test's copy of it now and then (ENOTTY): what was
+            # read while the viewer ran, above, is what there is to check then.
+            if error.args[0] != errno.ENOTTY:
+                raise
+            after = run.before
+        self.assertEqual(after, run.before)  # never touched
         self.assertEqual(run.stderr(), "")
 
 

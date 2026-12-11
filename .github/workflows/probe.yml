@@ -1,0 +1,21 @@
+name: probe
+on:
+  push:
+    branches: [v1-ci]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: checks
+        run: |
+          export AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_TIMEOUT=600 AGENTGRAPH_VIEW_CI=1
+          for rep in 1 2 3 4; do
+            AGENTGRAPH_VIEW_ONLY='delete: inside the instruction box' sh agentgraph/web/test/run.sh 2>&1 | grep -E "^(PASS|FAIL)" | rev | cut -c1-200 | rev | sed "s/^/PROBE /"
+          done
