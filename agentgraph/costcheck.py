@@ -45,8 +45,9 @@ def check_log_path() -> Path:
 
 
 def rollover_log_path() -> Path:
-    own = os.environ.get("AGENTGRAPH_ROLLOVER_HOME", "")
-    return (Path(own) if own and os.path.isabs(own) else data_home() / "agentgraph" / "rollover") / "rollover.log"
+    """The rollover plugin's log, in its folder as `handoff.rollover_home` finds it (one rule with the plugin)."""
+    from . import handoff
+    return handoff.rollover_home() / "rollover.log"
 
 
 # ---- verdicts ----
