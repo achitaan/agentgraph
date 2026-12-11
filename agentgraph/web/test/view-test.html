@@ -10562,6 +10562,8 @@
           return JSON.parse(JSON.stringify(records.get(request.id)));
         }
         if (options.refuse) throw Object.assign(new Error(options.refuse), { status: 400 });
+        // The server's rule (release 11): an approve and a revert carry "confirm": "<action>:<id>" or nothing is read or written.
+        if ((request.op === 'approve' || request.op === 'revert') && request.confirm !== request.op + ':' + request.id) throw Object.assign(new Error('the confirmation is missing: this request needs "confirm": "' + request.op + ':' + request.id + '" (the action and the proposal it is for); nothing was changed'), { status: 400 });
         const full = records.get(request.id), next = { approve: 'applied', reject: 'rejected', revert: 'reverted', reopen: full.evaluation.after.length ? 'evaluated' : 'drafted' }[request.op];
         if (!next) throw new Error('unknown op ' + request.op);
         full.state = next; full.history.push({ time: 9000, state: next, who: 'user', note: request.note || 'by hand' });
@@ -10660,12 +10662,24 @@
         await n24Click(root, 'p-eval', 'approve');
         const ask = n24Row(root, 'p-eval').querySelector('.ag-proposal-ask');
         assert(ask && /agents\/impl\.md/.test(ask.textContent) && /backup/i.test(ask.textContent) && !fakes.calls.some(call => call.op === 'approve'), 'no confirmation naming the file and the backup');
-        assert(n24Controls(n24Row(root, 'p-eval')).join('|') === 'Approve and write|Cancel', n24Controls(n24Row(root, 'p-eval')).join('|'));
+        assert(n24Controls(n24Row(root, 'p-eval')).join('|') === 'Approve eval?|Cancel', n24Controls(n24Row(root, 'p-eval')).join('|'));
+        // The pending choice is the same two kinds of button as the row's own (no new style), inside the detail at 300, 360 and 440 px, nothing cut off or scrolling sideways.
+        const problems = [];
+        for (const width of [300, 360, 440]) {
+          await resizeTo(root, width, 900); await settled();
+          const frame = n10Detail(root).getBoundingClientRect(), scroll = n10Detail(root).querySelector('.ag-detail-scroll') || n10Detail(root);
+          if (scroll.scrollWidth > scroll.clientWidth + 1) problems.push(width + ': the details scroll sideways');
+          const buttons = [...n24Row(root, 'p-eval').querySelectorAll('.ag-proposal-ask button')];
+          if (buttons.length !== 2 || !buttons[0].classList.contains('ag-form-submit') || !buttons[1].classList.contains('ag-text-button')) problems.push(width + ': the pending choice is not a submit and a text button');
+          buttons.forEach(button => { const box = button.getBoundingClientRect(); if (box.right > frame.right + .5 || box.left < frame.left - .5 || box.height < 18) problems.push(width + ': ' + button.textContent + ' is cut off or too small'); });
+        }
+        await resizeTo(root, 1100, 900); await settled();
+        assert(!problems.length, problems.join('; '));
         await n24Click(root, 'p-eval', 'cancel');
         assert(!n24Row(root, 'p-eval').querySelector('.ag-proposal-ask') && !fakes.calls.some(call => call.op === 'approve'), 'Cancel sent something or left the question');
         await n24Click(root, 'p-eval', 'approve'); await n24Click(root, 'p-eval', 'confirm');
         const posts = fakes.calls.filter(call => call.op === 'approve');
-        assert(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify({ op: 'approve', id: 'p-eval' }), 'POST ' + JSON.stringify(posts));
+        assert(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify({ op: 'approve', id: 'p-eval', confirm: 'approve:p-eval' }), 'POST ' + JSON.stringify(posts));
         const row = n24Row(root, 'p-eval');
         assert(row.dataset.state === 'applied' && row.querySelector('.ag-proposal-state').textContent === 'applied' && n24Controls(row).join('|') === 'Revert', 'row after approve: ' + row.dataset.state + ' ' + n24Controls(row).join('|'));
         assert(/written/.test(row.querySelector('[data-proposal-line="ok"]')?.textContent || '') && row.textContent.includes('/cfg/backups/new-improve-p-eval'), 'no plain line saying what happened');
@@ -10688,9 +10702,14 @@
         await n24Click(root, 'p-old', 'reopen');
         assert(JSON.stringify(fakes.calls.filter(call => call.op === 'reopen')) === JSON.stringify([{ op: 'reopen', id: 'p-old' }]) && n24Row(root, 'p-old').dataset.state === 'drafted' && n24Controls(n24Row(root, 'p-old')).join('|') === 'Approve|Reject', 'reopen');
         await n24Open(root, 'p-applied'); await n24Click(root, 'p-applied', 'revert');
-        assert(fakes.calls.some(call => call.op === 'revert' && call.id === 'p-applied') && n24Row(root, 'p-applied').dataset.state === 'reverted' && n24Controls(n24Row(root, 'p-applied')).join('|') === 'Approve again', 'revert');
+        assert(!fakes.calls.some(call => call.op === 'revert') && n24Controls(n24Row(root, 'p-applied')).join('|') === 'Revert applied?|Cancel', 'the first Revert click asked or sent: ' + n24Controls(n24Row(root, 'p-applied')).join('|'));
+        await n24Click(root, 'p-applied', 'cancel');
+        assert(!fakes.calls.some(call => call.op === 'revert') && n24Controls(n24Row(root, 'p-applied')).join('|') === 'Revert', 'Cancel sent something or left the question');
+        await n24Click(root, 'p-applied', 'revert'); await n24Click(root, 'p-applied', 'confirm');
+        assert(JSON.stringify(fakes.calls.filter(call => call.op === 'revert')) === JSON.stringify([{ op: 'revert', id: 'p-applied', confirm: 'revert:p-applied' }]) && n24Row(root, 'p-applied').dataset.state === 'reverted' && n24Controls(n24Row(root, 'p-applied')).join('|') === 'Approve again', 'revert');
+        assert(fakes.calls.filter(call => call.op === 'reject' || call.op === 'reopen').every(call => call.confirm === undefined), 'reject or reopen carried a confirm');
         await n24Click(root, 'p-applied', 'approve'); await n24Click(root, 'p-applied', 'confirm');
-        assert(fakes.calls.filter(call => call.op === 'approve' && call.id === 'p-applied').length === 1 && n24Row(root, 'p-applied').dataset.state === 'applied', 'approve again');
+        assert(fakes.calls.filter(call => call.op === 'approve' && call.id === 'p-applied').length === 1 && fakes.calls.find(call => call.op === 'approve').confirm === 'approve:p-applied' && n24Row(root, 'p-applied').dataset.state === 'applied', 'approve again');
       });
     });
 
@@ -10700,6 +10719,13 @@
         const row = n24Row(root, 'p-eval'), said = row.querySelector('[data-proposal-line="error"]');
         assert(said && said.getAttribute('role') === 'alert' && /changed since the proposal was drafted/.test(said.textContent), 'refusal not shown: ' + (said?.textContent));
         assert(row.dataset.state === 'evaluated' && n24Controls(row).join('|') === 'Approve|Reject', 'the state was guessed: ' + row.dataset.state);
+      });
+      // A refused revert (here the server's own confirmation sentence) is shown inline, and the row keeps its state and offers Revert again.
+      await n24Mount({ refuse: 'the confirmation is missing: this request needs "confirm": "revert:p-applied" (the action and the proposal it is for); nothing was changed' }, async (root, fakes) => {
+        await n24Open(root, 'p-applied'); await n24Click(root, 'p-applied', 'revert'); await n24Click(root, 'p-applied', 'confirm');
+        const row = n24Row(root, 'p-applied'), said = row.querySelector('[data-proposal-line="error"]');
+        assert(said && said.getAttribute('role') === 'alert' && /confirmation is missing/.test(said.textContent) && /revert:p-applied/.test(said.textContent), 'refusal not shown: ' + (said?.textContent));
+        assert(row.dataset.state === 'applied' && n24Controls(row).join('|') === 'Revert' && fakes.calls.filter(call => call.op === 'revert').length === 1, 'the state was guessed: ' + row.dataset.state + ' ' + n24Controls(row).join('|'));
       });
     });
 
@@ -10832,7 +10858,7 @@
           if (options.lateList) await options.lateList(request); // v7 r3: the reply is what the folder held when the read began, however late it arrives
           return answer;
         }
-        if (options.refuseOp?.[request.op]) fail(options.refuseOp[request.op][0], options.refuseOp[request.op][1]);
+        if (options.refuseOp?.[request.op]) fail(options.refuseOp[request.op][0], options.refuseOp[request.op][1], options.refuseOp[request.op][2]);
         if (options.refuse) fail(options.refuse, options.status || 400, options.staleRev ? { rev: options.staleRev } : {});
         const found = state.loops.find(item => item.flow === request.flow);
         if (request.op === 'save' || request.op === 'remove') {
@@ -10857,6 +10883,12 @@
         }
         if (request.op === 'pause') { const found = details.get(request.run); if (!found) fail('no such run', 404); return { ok: true, run: request.run }; }
         if (request.op === 'resume') { const found = details.get(request.run); if (!found) fail('no such run', 404); const flip = () => { found.answered = false; found.run.status = options.resumeTo || 'running'; found.run.live = (options.resumeTo || 'running') === 'running'; found.run.reason = options.resumeReason ?? ''; if (found.run.status !== 'waiting') found.run.waiting = null; }; if (options.resumeLate) setTimeout(flip, options.resumeLate); else flip(); return { ok: true, run: request.run, status: 'running' }; }
+        if (request.op === 'answer' && options.answerLive !== undefined) { // release 11: the reply says `answered` and `live`; `answerStays` keeps the record as the page read it (a read that has not caught up)
+          const found = details.get(request.run); if (!found) fail('no such run', 404);
+          if (found.answered) fail('run ' + request.run + ' already has an answer that was not taken yet', 409);
+          if (!options.answerStays) { found.answered = true; if (options.answerLive) { found.answered = false; found.run.status = 'running'; found.run.waiting = null; found.run.live = true; } }
+          return { ok: true, run: request.run, answered: true, live: options.answerLive };
+        }
         if (request.op === 'answer') { const found = details.get(request.run); if (!found) fail('no such run', 404); if (found.run.live === false) { if (found.answered) fail('run ' + request.run + ' already has an answer that was not taken yet', 409); found.answered = true; return { ok: true, run: request.run }; } found.run.status = 'running'; found.run.waiting = null; return { ok: true, run: request.run }; } // no controller: the answer is only written; the next resume takes it
         if (request.op === 'restore') {
           if (!found) fail('unknown flow ' + request.flow);
@@ -12374,6 +12406,55 @@
         assert(r4has(root, 'resume') && r4none(root), 'the 409 is a dead end: ' + r4box(root)?.textContent);
         await tclick(root, 'resume:' + TEAM_WAIT);
         assert(fakes.calls.filter(call => call.op === 'resume').length === 1 && await loopUntil(() => trow(root, TEAM_WAIT)?.dataset.status === 'running'), 'Resume did not post or the run did not go on');
+      });
+    });
+
+    await test('release 11: answer buttons only while waiting and not answered, live or not; they go at once after the answer (no wait for a read); a resume only when the reply says live:false; a refused resume with live:true says a controller took the run, not "not started"', async () => {
+      const posted = fakes => fakes.calls.filter(call => call.op === 'answer' || call.op === 'resume').map(call => call.op + (call.answer ? ':' + call.answer : ''));
+      // A live waiting run with the answer already saved (answered:true): no answer buttons, no Resume, and the words say its controller takes it.
+      await tmount({ team: [TEAM_WAIT], answered: [TEAM_WAIT], answeredField: true }, async root => {
+        await topen(root, TEAM_WAIT);
+        assert(r4none(root) && !r4has(root, 'resume') && /controller takes it/.test(r4box(root).textContent) && !/Nothing is running/.test(r4box(root).textContent), 'live and answered: ' + r4box(root)?.textContent);
+        assert(trow(root, TEAM_WAIT).querySelector('[data-loop-control="cancel-run:' + TEAM_WAIT + '"]'), 'no Cancel run beside a saved answer');
+      });
+      // A live waiting run that is not answered: the three buttons.
+      await tmount({ team: [TEAM_WAIT], answeredField: true }, async root => {
+        await topen(root, TEAM_WAIT);
+        assert(r4three(root) && !r4has(root, 'resume'), 'live and not answered: ' + r4box(root)?.textContent);
+      });
+      // The reply says live:true: no resume is sent, the buttons are gone at once although every later read still says waiting and answered:false.
+      await tmount({ team: [TEAM_WAIT], answeredField: true, answerLive: true, answerStays: true }, async (root, fakes) => {
+        await topen(root, TEAM_WAIT); await r4approve(root);
+        assert(posted(fakes).join() === 'answer:approve', 'live:true must not resume: ' + posted(fakes));
+        assert(r4none(root) && !r4has(root, 'resume') && /controller takes it/.test(r4box(root).textContent), 'the buttons did not go: ' + r4box(root)?.textContent);
+        await sleep(300); await settled();
+        assert(r4none(root) && !r4has(root, 'resume') && /sent/i.test(r3lines(root)), 'a later read brought them back: ' + r4box(root)?.textContent + ' / ' + r3lines(root));
+      });
+      // The page read the run as having no controller, but the reply says live:true (it started since): still no resume.
+      await tmount({ team: [TEAM_WAIT], dead: [TEAM_WAIT], answeredField: true, answerLive: true, answerStays: true }, async (root, fakes) => {
+        await topen(root, TEAM_WAIT); await r4approve(root);
+        assert(posted(fakes).join() === 'answer:approve' && r4none(root), 'live:true after a dead read: ' + posted(fakes) + ' / ' + r4box(root)?.textContent);
+      });
+      // The reply says live:false (read as live): the page resumes it, once.
+      await tmount({ team: [TEAM_WAIT], answeredField: true, answerLive: false }, async (root, fakes) => {
+        await topen(root, TEAM_WAIT); await r4approve(root);
+        assert(posted(fakes).join() === 'answer:approve,resume' && await loopUntil(() => trow(root, TEAM_WAIT)?.dataset.status === 'running'), 'live:false must resume once: ' + posted(fakes));
+      });
+      // Resume refused with live:true: a controller holds the run now; never "was not started". With live:false it is still said as before.
+      await tmount({ team: [TEAM_WAIT], dead: [TEAM_WAIT], answeredField: true, answerLive: false, refuseOp: { resume: [R4_ERR, 409, { live: true }] } }, async (root, fakes) => {
+        await topen(root, TEAM_WAIT); await r4approve(root);
+        const said = r3lines(root);
+        assert(/controller picked the run up/i.test(said) && /answer is saved/i.test(said) && !/not started/i.test(said) && !/holds its lock/.test(said), 'live:true refusal wording: ' + said);
+        assert(r4none(root), 'answer buttons after the answer: ' + r4box(root)?.textContent);
+      });
+      await tmount({ team: [TEAM_WAIT], dead: [TEAM_WAIT], answeredField: true, answerLive: false, refuseOp: { resume: [R4_ERR, 409, { live: false }] } }, async (root, fakes) => {
+        await topen(root, TEAM_WAIT); await r4approve(root);
+        assert(/run was not started/i.test(r3lines(root)) && /controller holds its lock/.test(r3lines(root)) && r4has(root, 'resume') && r4none(root), 'live:false refusal: ' + r3lines(root));
+      });
+      // The Resume button of a paused or saved-answer run: a 409 with live:true says a controller took the run.
+      await tmount({ team: [TEAM_WAIT], dead: [TEAM_WAIT], answered: [TEAM_WAIT], answeredField: true, refuseOp: { resume: [R4_ERR, 409, { live: true }] } }, async (root, fakes) => {
+        await topen(root, TEAM_WAIT); await tclick(root, 'resume:' + TEAM_WAIT);
+        assert(/controller picked the run up/i.test(r3lines(root)) && !/not started|holds its lock/i.test(r3lines(root)), 'Resume refused with live:true: ' + r3lines(root));
       });
     });
 
