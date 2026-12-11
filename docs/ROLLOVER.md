@@ -319,7 +319,7 @@ close is ignored and the chat is asked and rolled exactly as before.
   ever taken from the file); the handle must be a plain file of at most 4 KB, and at most 4 KB and one byte is read from it. A marker that is
   stale (its time more than 10 minutes from now, either way), unreadable (its content is not a marker: not a plain file, a link on POSIX, over
   4 KB from the start or grown past it, not JSON, no positive `t`) or no newer than the last rollover (that rollover already covered the task) is
-  removed with one `task_close_dropped` row whose reason is `marker_stale`, `marker_unreadable` or `marker_before_rollover`. An I/O error while
+  removed with one `task_close_dropped` row whose reason is `marker_stale`, `marker_unreadable`, `marker_before_rollover` or `marker_not_later`. An I/O error while
   opening, checking or reading it (`EMFILE`, `EIO`, `EACCES` and anything else that is not about its content) is not `marker_unreadable`: the
   file is left, nothing is armed, and it is tried again at the next step end; the first such error writes one `error` row per plugin instance,
   later ones none. So that a marker that can never be read does not stay, one whose modification time is more than 10 minutes from now is then
@@ -327,7 +327,8 @@ close is ignored and the chat is asked and rolled exactly as before.
   marker that cannot be removed writes none. On the content paths such a marker is acted on once per process; on the I/O path its removal is
   tried again, silently, at each step end. A marker that armed a close never arms another, in any process or after a restart: the state file keeps
   the time of the last marker that armed one (`markerTaken`), which no drop, rollover or reset clears, and only a later time (a later `record`) arms
-  again. Expected failures are handled where they happen;
+  again. A marker whose time is not later is removed with one `task_close_dropped` row, reason `marker_not_later`, with the marker's time
+  (`marker`) and the armed one (`armed`). Expected failures are handled where they happen;
   an unexpected throw anywhere in the marker check (for example the home folder cannot be found) writes one `error` row, and the step end goes
   on as if there were no marker.
 - **What the host needs.** The shell that runs `agentgraph record` must carry `OPENCODE_SESSION_ID`, and it must have the same
@@ -337,7 +338,7 @@ close is ignored and the chat is asked and rolled exactly as before.
   step end (`agentgraph handoff log --session ID`); then check the two points above and `ls <rollover home>/closed/`. With `state_dir` set (and
   `AGENTGRAPH_ROLLOVER_HOME` not), the log is `<state_dir>/rollover.log`, which `handoff log` does not find by itself: add `--home <state_dir>`.
 - **Rows.** `task_closed` (a close armed), `task_close_renewed` (a marker while a close was pending: only its time moved), `task_close_dropped`
-  (reason `marker_stale`, `marker_unreadable`, `marker_before_rollover`, `window_passed`, or the `chat_task_min` / off text). Each has the usual
+  (reason `marker_stale`, `marker_unreadable`, `marker_before_rollover`, `marker_not_later`, `window_passed`, or the `chat_task_min` / off text). Each has the usual
   fields; the reason is a fixed text.
 - **Its own budget, and the close expires.** Task-close asks have their own budget and do not count toward `max_asks`: one ask with the lead
   sentence, then one more (the thin-notes text, without the lead) only if the notes that come back are thin. If the notes do not cover the
@@ -351,7 +352,8 @@ close is ignored and the chat is asked and rolled exactly as before.
   to that task. The feature relies on OpenCode giving each session's shell its own `OPENCODE_SESSION_ID`: if a subagent's shell carried the root
   chat's id, a team lead recording its own sub-graph would roll the chat over in the middle of a task (to check on a host: the value in a
   subagent's shell differs from the root chat's). Two processes that own one location can both read a marker before either removes it, and both
-  ask.
+  ask. A clock stepped back after a close was armed hides the next close until the clock passes the armed marker's time: its marker is dropped
+  (`marker_not_later`, both times in the row), so the loss shows in the log.
 
 ## `handoff build`: exit codes and size
 

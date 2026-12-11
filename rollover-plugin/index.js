@@ -633,7 +633,7 @@ module.exports = {
     // on POSIX a link, which the open refuses), a stale time or one from before the last rollover: removed, and one task_close_dropped row once it is
     // gone. An I/O error leaves the file for the next step end (markerIoError). A marker that cannot be removed writes no row and is not acted on
     // twice: markerSeen in this instance, and markerTaken (saved; no drop, rollover or resetCycle clears it) everywhere: only a marker time later
-    // than the last one that armed a close arms one.
+    // than the last one that armed a close arms one (any other: marker_not_later).
     const markerFile = (sid) => path.join(ruleHome(), "closed", `${sid}.json`);
     // a pipe does not block the open, a link is refused (ELOOP); Windows has neither flag, and a link is followed there: only a time is taken from it
     const MARKER_OPEN = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
@@ -671,7 +671,8 @@ module.exports = {
       s.markerSeen = seen;
       const why = !t ? "marker_unreadable" : staleTime(t) ? "marker_stale" : t <= s.lastRollover ? "marker_before_rollover" : null;
       if (why) { if (removeMarker(file, dir)) log(s, "task_close_dropped", { reason: why }); return; }
-      if (t <= s.markerTaken) { removeMarker(file, dir); return; }   // it armed a close already (its row was written then), here or in another instance
+      // not later than the last marker that armed a close: the same marker (here or in another instance), or a clock stepped back. One row once it is gone
+      if (t <= s.markerTaken) { if (removeMarker(file, dir)) log(s, "task_close_dropped", { reason: "marker_not_later", marker: t, armed: s.markerTaken }); return; }
       const pending = s.taskClosedAt > 0;     // a second close while one is pending only moves its time: no new ask budget, the window stays
       s.taskClosedAt = Date.now(); s.markerTaken = t; if (!pending) s.taskAsk = null;
       saveState(s);                           // before the marker goes, so a crash in between loses nothing
