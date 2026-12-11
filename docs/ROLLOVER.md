@@ -284,12 +284,13 @@ what it removes is the model summary and the dependence on what that summary kee
 
 A listed chat would otherwise carry every finished task until `chat_ask_at`. When `agentgraph record` (the ledger command the orchestrator runs
 when it closes a task graph), run in the chat's own shell, stores a passed run, it leaves a marker file; at the chat's next step end the plugin
-reads it and notes the time of that close (`taskClosedAt` in the state file; `task_closed` in the log, with the session and nothing else). At the
-first step end where the context is at or above `chat_task_min` (default 100,000) and still below `ask_at`, the chat gets the usual chat ask with
-one sentence in front saying a task was just recorded as closed; at the first step end where its notes cover the context the compaction is
-requested (reason `task closed <context>`) through the same path, guards and `handoff build --chat` summary as any chat rollover. The chat keeps
-its session. Below `chat_task_min` the close is dropped at that step end (`task_close_dropped`), so a small chat is never asked for it; at or above
-`ask_at` a pending close is ignored and the chat is asked and rolled exactly as before.
+reads it and notes the time of that close (`taskClosedAt` in the state file; `task_closed` in the log, with the session and nothing else). The
+size is decided at that same step end, the one that reads the marker: with the context at or above `chat_task_min` (default 100,000) and still
+below `ask_at`, the chat gets the usual chat ask with one sentence in front saying a task was just recorded as closed; with the context below
+`chat_task_min`, the close is dropped right there (`task_close_dropped`), so a small chat is never asked for it and a close does not wait for the
+chat to grow. Once asked, at the first step end where its notes cover the context the compaction is requested (reason `task closed <context>`)
+through the same path, guards and `handoff build --chat` summary as any chat rollover. The chat keeps its session. At or above `ask_at` a pending
+close is ignored and the chat is asked and rolled exactly as before.
 
 - **What counts.** One `agentgraph record` call that stores at least one run with the outcome `passed`. Nothing stored (`skipped <task>:
   unfinished`, `not recorded <task>: unchanged`, a graph `check` rejects, no graph found), a run stored with `--abandoned`, `--help` or a failed
@@ -305,7 +306,9 @@ its session. Below `chat_task_min` the close is dropped at that step end (`task_
   else counts as not set on both sides, whatever the Python version: a path rooted without a drive (`\x`, `/x`), a drive without a separator
   (`C:x`), three separators (`\\\x`). The same rule picks the folder of the state files and
   the log when `state_dir` is not set. The plugin's
-  `state_dir` setting moves the state files and the log only and has no effect on where markers are written or looked for. Each write removes markers older than a day (for chats that never had another step end). The test suites clear `OPENCODE_SESSION_ID`, so a
+  `state_dir` setting moves the state files and the log only and has no effect on where markers are written or looked for. Each write removes markers and leftover temporary files (`tmp` and eight letters, digits or `_`, as an
+  interrupted write leaves them) older than a day, for chats that never had another step end: plain files with those names only, never a link, a
+  folder or any other file in the folder. The test suites clear `OPENCODE_SESSION_ID`, so a
   test run from a chat's shell marks nothing.
 - **Reading it.** At every step end of a listed chat with `chat_task_min` above 0 (and only by the plugin instance whose location owns the session)
   the plugin opens the file: one failed open, nothing more, when there is none. A lane, an unlisted chat or `chat_task_min: 0` never looks, and its
@@ -322,7 +325,9 @@ its session. Below `chat_task_min` the close is dropped at that step end (`task_
   later ones none. So that a marker that can never be read does not stay, one whose modification time is more than 10 minutes from now is then
   removed as `marker_stale`. A drop row is written only once the marker is gone (one already gone when it is removed counts): a
   marker that cannot be removed writes none. On the content paths such a marker is acted on once per process; on the I/O path its removal is
-  tried again, silently, at each step end. Expected failures are handled where they happen;
+  tried again, silently, at each step end. A marker that armed a close never arms another, in any process or after a restart: the state file keeps
+  the time of the last marker that armed one (`markerTaken`), which no drop, rollover or reset clears, and only a later time (a later `record`) arms
+  again. Expected failures are handled where they happen;
   an unexpected throw anywhere in the marker check (for example the home folder cannot be found) writes one `error` row, and the step end goes
   on as if there were no marker.
 - **What the host needs.** The shell that runs `agentgraph record` must carry `OPENCODE_SESSION_ID`, and it must have the same
@@ -341,6 +346,12 @@ its session. Below `chat_task_min` the close is dropped at that step end (`task_
   a close after a drop is a new one with a fresh budget.
 - Lanes are never affected (a lane that runs the same command is left as it is); with `chat_agents` empty nothing changes. Several processes share the
   pending close through the state file, and the existing rules (an ask and a request are saved before they are sent) keep it from being acted on twice.
+- **Known limits.** A bare `agentgraph record` stores every changed passed graph (an old graph with refreshed cost fields, another chat's graph in
+  the same project), so it can mark a close that is not the chat's current work; the presets run `agentgraph record --task <task>`, which limits it
+  to that task. The feature relies on OpenCode giving each session's shell its own `OPENCODE_SESSION_ID`: if a subagent's shell carried the root
+  chat's id, a team lead recording its own sub-graph would roll the chat over in the middle of a task (to check on a host: the value in a
+  subagent's shell differs from the root chat's). Two processes that own one location can both read a marker before either removes it, and both
+  ask.
 
 ## `handoff build`: exit codes and size
 

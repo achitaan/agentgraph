@@ -1773,6 +1773,33 @@ const cases = {
     for (const ctx of [150000, 160000]) { await b.step(ctx, "stop", c.sid); await a.step(ctx + 500, "stop", c.sid); }
     assert.equal(a.calls.synthetic.length + b.calls.synthetic.length, 1); assert.equal(a.calls.compact.length + b.calls.compact.length, 1, "the close was acted on once"); a.stop(); b.stop();
   },
+  async "task close: a marker that cannot be removed arms its close once, also for a new plugin instance on the same state after the close was dropped or rolled over; a later marker arms"() {
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync, rmdir: fs.rmdirSync };
+    const keep = (fn) => function (p, ...rest) { if (String(p).includes(path.sep + "closed" + path.sep)) throw Object.assign(new Error("busy"), { code: "EBUSY" }); return fn.call(this, p, ...rest); };
+    for (const via of ["dropped after its window", "rolled over"]) {
+      const a = await harness(TC150); const c = a.add("ses_chat", { parent: null, agent: "orchestrator" }); let b = null;
+      Object.assign(fs, { rmSync: keep(real.rm), unlinkSync: keep(real.unlink), rmdirSync: keep(real.rmdir) });
+      const closes = () => a.logRows().filter((r) => r.event === "task_closed" || r.event === "task_close_renewed").length;
+      try {
+        await a.step(100000, "tool-calls", c.sid); a.close(c.sid); await a.step(101000, "stop", c.sid);
+        assert.equal(a.calls.synthetic.length, 1, via + ": the close asks"); assert.ok(fs.existsSync(a.markerPath(c.sid)), via + ": the marker stays");
+        if (via === "rolled over") {
+          a.notes(c.sid, 0, 400); await a.step(102000, "stop", c.sid); assert.equal(a.calls.compact.length, 1, via + ": the notes cover it: one compaction");
+          await a.hooks.compaction({ sessionID: c.sid, agent: "orchestrator" }); await a.emit("session.compaction.ended", { reason: "manual" }, { sid: c.sid });
+        } else {
+          for (let ctx = 102000; ctx < 110000 && !a.has("task_close_dropped", /^window_passed$/); ctx += 1000) await a.step(ctx, "stop", c.sid);
+          assert.ok(a.has("task_close_dropped", /^window_passed$/), via);
+        }
+        assert.equal(a.state(c.sid).taskClosedAt, 0, via + ": no close pending"); a.stop();
+        b = await harness(TC150, { from: a }); b.add("ses_chat", { parent: null, agent: "orchestrator", folder: c.work });
+        for (const ctx of [111000, 112000, 113000]) await b.step(ctx, "stop", c.sid);
+        assert.equal(b.calls.synthetic.length, 0, via + ": a new instance does not ask again for the same marker");
+        assert.equal(closes(), 1, via + ": no second task_closed row"); assert.ok(!b.state(c.sid).taskClosedAt, via + ": nothing armed");
+        await sleep(3); b.close(c.sid); await b.step(114000, "stop", c.sid);   // a later `record`: a later time in the same file
+        assert.equal(closes(), 2, via + ": a later marker arms"); assert.equal(b.calls.synthetic.length, 1, via + ": and asks");
+      } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink, rmdirSync: real.rmdir }); a.stop(); if (b) b.stop(); }
+    }
+  },
   // ---- the task-close asks have their own budget, and a pending close expires (TASK_CLOSE_WINDOW step ends after the last task-close ask) ----
   async "task close: its asks have their own budget: one ask with the lead, one more only when the notes come back thin, and askCount, asked and firstAskAt stay untouched"() {
     const h = await harness(TC150); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });

@@ -6,7 +6,9 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
+import stat
 import statistics
 import sys
 import tempfile
@@ -547,23 +549,32 @@ def record(
 
 
 _CLOSED_KEEP = 86_400   # seconds a task-close marker is kept when no rollover plugin reads it
+_CLOSED_TEMP = re.compile(r"tmp[a-z0-9_]{8}")   # the names tempfile gives by default: what `_replace` leaves if it is cut short
 
 
 def _mark_task_closed(when: float) -> None:
     """Tell the rollover plugin that the chat running this command has just recorded a task as passed: the file
     `<rollover home>/closed/<session>.json` holds the time in milliseconds and nothing else. The session is
-    `OPENCODE_SESSION_ID` (OpenCode sets it for its shell tool); a missing or malformed one writes nothing. Markers older
-    than a day are removed on the way. Best effort: it never changes what `record` prints or returns."""
-    from . import handoff
-    session = os.environ.get("OPENCODE_SESSION_ID", "")
-    if len(session) <= 4 or not session.startswith("ses_") or not handoff.SESSION.fullmatch(session):
-        return
+    `OPENCODE_SESSION_ID` (OpenCode sets it for its shell tool); a missing or malformed one writes nothing. Markers and
+    leftover temporary files older than a day are removed on the way: plain files with those names only (never a link or a
+    folder, nothing else in the folder). Best effort: it never changes what `record` prints or returns."""
     try:
+        from . import handoff
+
+        def is_session(value: str) -> bool:
+            return len(value) > 4 and value.startswith("ses_") and bool(handoff.SESSION.fullmatch(value))
+        session = os.environ.get("OPENCODE_SESSION_ID", "")
+        if not is_session(session):
+            return
         folder = handoff.rollover_home() / "closed"
         folder.mkdir(parents=True, exist_ok=True)
         for old in folder.iterdir():
+            name = old.name
+            if not ((name.endswith(".json") and is_session(name[:-5])) or _CLOSED_TEMP.fullmatch(name)):
+                continue
             with suppress(OSError):
-                if old.lstat().st_mtime < when - _CLOSED_KEEP:
+                st = old.lstat()
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < when - _CLOSED_KEEP:
                     old.unlink()
         _replace(folder / f"{session}.json", [(_line({"t": round(when * 1000)}), None)])
     except Exception:   # noqa: BLE001 - the marker is best effort
