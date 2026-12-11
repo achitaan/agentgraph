@@ -6354,14 +6354,19 @@
           await using(data, async (root, app) => {
             await resizeTo(root, width, height); await settle();
             const stage0 = stageOf(root), screen0 = screenOf(root), onLoops = new Set();
+            // The camera's zoom: the screen distance between two agents over their distance on the stage.
+            const zoomNow = () => Math.hypot(centre(root, 'orchestrator').x - centre(root, 'oracle').x, centre(root, 'orchestrator').y - centre(root, 'oracle').y) / Math.hypot(at(root, 'orchestrator')[0] - at(root, 'oracle')[0], at(root, 'orchestrator')[1] - at(root, 'oracle')[1]), zoom0 = zoomNow();
             for (const loop of N103_LOOPS) {
               data.structure.flows.push({ ...loop, text: loop.id, source: 'drawn' }); await app.refresh(); await settle();
               ringNames(loop.path).forEach(name => onLoops.add(name));
-              /*DBG*/ if (width === 620) { const A = at(root, 'orchestrator'), B = at(root, 'oracle'), a = centre(root, 'orchestrator'), b = centre(root, 'oracle'); problems.unshift('DBG ' + label + ' after ' + loop.id + ' scale ' + (Math.hypot(a.x - b.x, a.y - b.y) / Math.hypot(A[0] - B[0], A[1] - B[1])).toFixed(4) + ' orch at ' + a.x.toFixed(0) + ',' + a.y.toFixed(0) + ' names ' + [...root.querySelectorAll('.ag-drawing .ag-agent-name')].filter(n => n.dataset.shown === '1').length); }
               Object.keys(stage0).filter(name => !onLoops.has(name)).forEach(name => {
                 if (!near(at(root, name), stage0[name])) problems.push(label + ' after ' + loop.id + ': ' + name + ' (on no loop) moved on the stage');
                 const now = centre(root, name);
                 const away = Math.hypot(now.x - screen0[name].x, now.y - screen0[name].y);
+                // On a CI runner the stand-in fonts are not the real ones to the pixel, so a figure that fits a narrow canvas by a hair
+                // on a real machine can outgrow it there and the camera then zooms out (the picture shrinks about the middle: every
+                // agent moves on screen with it). Only there, and only when the zoom really changed, the stage check above is all that is asked.
+                if (CI && Math.abs(zoomNow() - zoom0) > .002) return;
                 if (away > .5) problems.push(label + ' after ' + loop.id + ': ' + name + ' (on no loop) moved on screen by ' + away.toFixed(1) + ' px (from ' + Math.round(screen0[name].x) + ',' + Math.round(screen0[name].y) + ', the canvas ' + root.querySelector('.ag-viewport').clientWidth + ' px wide)');
               });
             }
