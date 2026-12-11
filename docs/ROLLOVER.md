@@ -135,7 +135,8 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
   `.opencode/` are listed.)
 - **Everything else** (per-session state `state/<session id>.json`, and the decision log `rollover.log`): one folder outside every
   project, `<data home>/agentgraph/rollover/`, where the data home is `$XDG_DATA_HOME` or `~/.local/share`
-  (`AGENTGRAPH_ROLLOVER_HOME` or the `state_dir` setting replaces the whole folder). State files older than 30 days are deleted when
+  (`AGENTGRAPH_ROLLOVER_HOME` or the `state_dir` setting replaces the whole folder; `state_dir` does not move the task-close markers, see
+  [Task close](#task-close-chat_task_min)). State files older than 30 days are deleted when
   the plugin starts, and a `rollover.log` over 5 MB is cut to its last 1 MB (from a whole line; one `log_cut` line says so); a session's file goes when OpenCode reports the session deleted.
 - **Nothing at all is written for a session the plugin does not act on** (a root session, a skipped agent, an unknown session): no
   state, no log line, no folder, no `.gitignore`.
@@ -169,7 +170,7 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 | `structure_dir` | found | absolute path of the structure folder the lead names are read from |
 | `build_timeout_ms` | 15000 | how long `handoff build` may take |
 | `agentgraph_bin` | found | path of `bin/agentgraph`; found beside the plugin or in `<config>/orchestration/bin` |
-| `state_dir` | `<data home>/agentgraph/rollover` | where the state and the log live |
+| `state_dir` | `<data home>/agentgraph/rollover` | where the state and the log live (not the task-close markers) |
 
 **A bad value never breaks it.** A key that is not a number in its range (a string, null, too small), a malformed `rollover.json`, a
 bad family override, or thresholds that are not in order give the defaults (both thresholds, `ask_at` and `hard_at`, when the order is wrong) and one
@@ -291,22 +292,28 @@ its session. Below `chat_task_min` the close is dropped at that step end (`task_
 `ask_at` a pending close is ignored and the chat is asked and rolled exactly as before.
 
 - **What counts.** One `agentgraph record` call that stores at least one run with the outcome `passed`. Nothing stored (`skipped <task>:
-  unfinished`, `not recorded <task>: unchanged`, no graph found), a run stored with `--abandoned`, `--help` or a failed call writes no marker. The
-  plugin never sees a command or its output.
+  unfinished`, `not recorded <task>: unchanged`, a graph `check` rejects, no graph found), a run stored with `--abandoned`, `--help` or a failed
+  call writes no marker. A call that stores one passed graph and rejects another (exit code 1) writes one: a task did close. The plugin never sees
+  a command or its output.
 - **The marker.** `<rollover home>/closed/<session>.json`, holding `{"t": <time in ms>}` and nothing else, written atomically. The session is the
   shell's `OPENCODE_SESSION_ID` (OpenCode sets it for its shell tool); a missing one, or one that is not `ses_` followed by letters, digits, `_` or
   `-` (at most 100 characters in all), writes nothing. Writing it is best effort: it never changes what `agentgraph record` prints or its exit
-  code. Each write removes markers older than a day (for chats that never had another step end). The test suites clear `OPENCODE_SESSION_ID`, so a
+  code. The folder is fixed by one rule on both sides: `AGENTGRAPH_ROLLOVER_HOME` when it is set to an absolute path, else
+  `<data home>/agentgraph/rollover` (the data home is `$XDG_DATA_HOME` when absolute, else `~/.local/share`), then `closed/`. The plugin's
+  `state_dir` setting moves the state files and the log only and has no effect on where markers are written or looked for. Each write removes markers older than a day (for chats that never had another step end). The test suites clear `OPENCODE_SESSION_ID`, so a
   test run from a chat's shell marks nothing.
 - **Reading it.** At every step end of a listed chat with `chat_task_min` above 0 (and only by the plugin instance whose location owns the session)
   the plugin looks for the file: one `lstat`, nothing more when there is none. A lane, an unlisted chat or `chat_task_min: 0` never looks, and its
   marker stays until the next write sweeps it. A marker whose time is within 10 minutes of now arms the close; the state is saved before the file is
-  removed. A marker that is stale (more than 10 minutes from now, either way), unreadable (not a plain file, over 4 KB, not JSON, no positive `t`)
+  removed. The ten minutes run from the `record` to the end of the step it ran in: a step that runs on for more than ten minutes after the
+  `record` drops the close with `marker_stale`. The file is read through the open handle only when it is a plain file and the same file the `lstat`
+  saw (same device and file id; on a file system without file ids, same size and modification time), so a file or link swapped in between is
+  read as unreadable. A marker that is stale (more than 10 minutes from now, either way), unreadable (not a plain file, over 4 KB, not JSON, no positive `t`)
   or no newer than the last rollover (that rollover already covered the task) is removed with one `task_close_dropped` row whose reason is
   `marker_stale`, `marker_unreadable` or `marker_before_rollover`. A marker that cannot be removed is acted on once per process.
-- **What the host needs.** The shell that runs `agentgraph record` must carry `OPENCODE_SESSION_ID` and see the same rollover home as the OpenCode
-  server: `AGENTGRAPH_ROLLOVER_HOME`, else `XDG_DATA_HOME`/`agentgraph/rollover`, else `~/.local/share/agentgraph/rollover`. The plugin's `state_dir`
-  setting is not known to `agentgraph record`; with it set, set `AGENTGRAPH_ROLLOVER_HOME` to the same folder in the shell too (or instead).
+- **What the host needs.** The shell that runs `agentgraph record` must carry `OPENCODE_SESSION_ID`, and it must have the same
+  `AGENTGRAPH_ROLLOVER_HOME` and `XDG_DATA_HOME` as the OpenCode server (both unset is the same), since those two decide the marker folder on
+  each side.
   **How to tell it is not working:** an `agentgraph record` that recorded a task in a listed chat, and no `task_closed` row for that chat at its next
   step end (`agentgraph handoff log --session ID`); then check the two points above and `ls <rollover home>/closed/`.
 - **Rows.** `task_closed` (a close armed), `task_close_renewed` (a marker while a close was pending: only its time moved), `task_close_dropped`

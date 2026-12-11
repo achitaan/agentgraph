@@ -256,6 +256,20 @@ class Ledger(unittest.TestCase):
             self.assertEqual(self.record("--task", "finished")[0], 0)
         self.assertEqual(self.markers(), [], "no session id: nothing")
 
+    def test_a_graph_check_rejects_writes_no_marker_and_a_call_that_also_records_a_passed_graph_writes_one(self):
+        self.write_graph("rejected", nodes=[node(status="failed", evidence="Tests failed")])
+        with self.chat():
+            code, output, _ = self.record()
+        self.assertEqual(code, 1)
+        self.assertRegex(output, r"not recorded rejected: [1-9]\d* problems \(run agentgraph check\)")
+        self.assertEqual(self.markers(), [], "nothing stored: no marker")
+        self.write_graph("good")
+        with self.chat():
+            code, output, _ = self.record()
+        self.assertEqual(code, 1, "one graph is still rejected")
+        self.assertRegex(output, r"(?m)^recorded good:")
+        self.assertEqual(self.markers(), ["ses_chatABC123.json"], "a task did close: one marker")
+
     def test_a_marker_that_cannot_be_written_changes_neither_the_exit_code_nor_the_output(self):
         self.write_graph("finished")
         expected = self.record()

@@ -49,7 +49,7 @@ const DEFAULTS = {
   structure_dir: null,   // absolute path of the structure folder (team leads are read from it); found beside bin/agentgraph or in the personal folder when not set
   build_timeout_ms: 15000,
   agentgraph_bin: null,  // path of bin/agentgraph; found beside the plugin or in the config folder when not set
-  state_dir: null,       // absolute folder for state and log; default <data home>/agentgraph/rollover (env AGENTGRAPH_ROLLOVER_HOME wins)
+  state_dir: null,       // absolute folder for state and log; default <data home>/agentgraph/rollover (env AGENTGRAPH_ROLLOVER_HOME wins); never the task-close markers
   families: {},          // per model family (opus, sonnet, other) overrides of the numbers above
 };
 // keys that are numbers, with their allowed range; thresholds must be at least 20,000
@@ -236,13 +236,16 @@ module.exports = {
     };
 
     // ---- the plugin's own folder: state/<session>.json and rollover.log, outside every project ----
-    const homeDir = () => {
+    // ruleHome is the rollover home as `agentgraph record` finds it (handoff.rollover_home): the task-close markers live under it whatever state_dir says
+    const ruleHome = () => {
       const own = process.env.AGENTGRAPH_ROLLOVER_HOME;
       if (own && path.isAbsolute(own)) return own;
-      const cfgDir = settings().state_dir;
-      if (cfgDir) return cfgDir;
       const xdg = process.env.XDG_DATA_HOME;
       return path.join(xdg && path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), ".local", "share"), "agentgraph", "rollover");
+    };
+    const homeDir = () => {
+      const own = process.env.AGENTGRAPH_ROLLOVER_HOME;
+      return (own && path.isAbsolute(own) ? own : settings().state_dir) || ruleHome();
     };
     const stateFile = (sid) => path.join(homeDir(), "state", `${sid}.json`);
     const log = (s, event, extra) => {
@@ -620,11 +623,28 @@ module.exports = {
       } catch (e) { log(s, "error", { reason: "ask: " + shortError(e) }); }
     };
 
-    // ---- a task closed: in a listed chat's shell `agentgraph record` stored a passed run and wrote <home>/closed/<session>.json = {"t": ms} ----
+    // ---- a task closed: in a listed chat's shell `agentgraph record` stored a passed run and wrote <rule home>/closed/<session>.json = {"t": ms} ----
     // Read at the chat's step ends only (one lstat, nothing more when there is no file), and only by the instance that owns the session; a lane, an
     // unlisted chat or chat_task_min 0 never looks. Only the time is used. A fresh marker arms the close (saved before the file is removed); a stale,
     // unreadable or pre-rollover one is removed with one task_close_dropped row. A marker that cannot be removed is not acted on twice (markerSeen).
-    const markerFile = (sid) => path.join(homeDir(), "closed", `${sid}.json`);
+    const markerFile = (sid) => path.join(ruleHome(), "closed", `${sid}.json`);
+    // the marker's time, or 0: read from the open file only when it is a plain file and the one the lstat saw (same device and file id; where a
+    // file system gives no ids, same size and modification time), so a file or link swapped in since is never read through
+    const markerTime = (file, st) => {
+      if (!st.isFile() || st.size > MARKER_MAX) return 0;
+      let fd = null;
+      try {
+        fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));   // a pipe swapped in does not block the open (no such flag on Windows)
+        const ft = fs.fstatSync(fd);
+        const same = st.ino || ft.ino ? ft.dev === st.dev && ft.ino === st.ino : ft.size === st.size && ft.mtimeMs === st.mtimeMs;
+        if (!ft.isFile() || !same) return 0;
+        const buf = Buffer.alloc(MARKER_MAX + 1); let n = 0, r;
+        while (n < buf.length && (r = fs.readSync(fd, buf, n, buf.length - n, null)) > 0) n += r;
+        if (n > MARKER_MAX) return 0;
+        const v = JSON.parse(buf.toString("utf8", 0, n));
+        return isObj(v) && isNum(v.t) && v.t > 0 ? v.t : 0;
+      } catch { return 0; } finally { if (fd !== null) try { fs.closeSync(fd); } catch { /* closed */ } }
+    };
     const takeMarker = (s) => {
       if (!isChat(s) || !(num(limits(s).chat_task_min) > 0) || !s.sid.startsWith("ses_") || s.sid.length <= 4) return;
       const file = markerFile(s.sid);
@@ -635,8 +655,7 @@ module.exports = {
       if (seen === s.markerSeen) return;
       s.markerSeen = seen;
       const remove = () => { try { if (st.isDirectory()) fs.rmdirSync(file); else fs.rmSync(file, { force: true }); } catch { /* left; markerSeen keeps it from counting again */ } };
-      let t = 0;
-      if (st.isFile() && st.size <= MARKER_MAX) { try { const v = JSON.parse(fs.readFileSync(file, "utf8")); if (isObj(v) && isNum(v.t) && v.t > 0) t = v.t; } catch { /* not JSON */ } }
+      const t = markerTime(file, st);
       const why = !t ? "marker_unreadable" : Math.abs(Date.now() - t) > TASK_CLOSE_FRESH_MS ? "marker_stale" : t <= s.lastRollover ? "marker_before_rollover" : null;
       if (why) { remove(); log(s, "task_close_dropped", { reason: why }); return; }
       const pending = s.taskClosedAt > 0;     // a second close while one is pending only moves its time: no new ask budget, the window stays

@@ -196,6 +196,19 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
   return h;
 }
 
+// a real `agentgraph record` of one passed graph, in a graph folder and a ledger of their own under `dir`, run with `env` (a chat's shell); its output
+let realRecords = 0;
+function realRecord(dir, env) {
+  realRecords += 1;
+  const graphs = path.join(dir, "graph-" + realRecords); fs.mkdirSync(graphs, { recursive: true });
+  fs.writeFileSync(path.join(graphs, "demo.json"), JSON.stringify({ task: "demo", goal: "Deliver the change", status: "passed", created: 1, updated: 2,
+    objectives: [{ id: "o1", text: "One objective", nodes: ["n1"] }],
+    nodes: [{ id: "n1", type: "implement", agent: "fixer", goal: "Make a change", status: "passed", attempts: 1, done_when: "Tests pass", evidence: "Tests passed" }] }));
+  const args = ["-m", "agentgraph.ledger", "record", "--home", path.join(dir, "ledger-" + realRecords), "--dir", graphs, "--db", path.join(dir, "missing.sqlite")];
+  const r = cp.spawnSync(findPython(), args, { cwd: path.join(__dirname, ".."), env, encoding: "utf8", timeout: 60000, windowsHide: true });
+  assert.equal(r.status, 0, r.stderr); return r.stdout;
+}
+
 const cases = {
 
   "native Windows: the command runs as python -P -m agentgraph.cli with PYTHONPATH above bin/, as the .cmd launcher does": async () => {
@@ -1297,6 +1310,63 @@ const cases = {
     await h.step(141000, "stop", c.sid);
     assert.ok(h.has("task_closed")); assert.equal(h.calls.synthetic.length, 1); assert.match(h.calls.synthetic[0].text, /task was just recorded as closed/);
     assert.ok(!fs.existsSync(h.markerPath(c.sid))); h.stop();
+  },
+  async "task close: the marker folder ignores state_dir: with state_dir set the marker is read from <data home>/agentgraph/rollover/closed, where a real `agentgraph record` writes it, and a marker under state_dir is never read"() {
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const xdg = path.join(h.dir, "xdg"), ruleHome = path.join(xdg, "agentgraph", "rollover"), marker = path.join(ruleHome, "closed", `${c.sid}.json`);
+    fs.writeFileSync(h.settingsFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(h.settingsFile, "utf8")), state_dir: h.home }));
+    const later = Date.now() / 1000 + 5; fs.utimesSync(h.settingsFile, later, later);
+    const had = process.env.AGENTGRAPH_ROLLOVER_HOME;
+    process.env.XDG_DATA_HOME = xdg; delete process.env.AGENTGRAPH_ROLLOVER_HOME;    // a data home of this test's own: the real one is never touched
+    try {
+      await h.step(140000, "tool-calls", c.sid); assert.ok(h.state(c.sid), "the state goes to state_dir");
+      h.close(c.sid); await h.step(141000, "stop", c.sid);
+      assert.ok(fs.existsSync(h.markerPath(c.sid)), "a marker under state_dir/closed is not read");
+      assert.ok(!h.has("task_closed") && !h.has("task_close_dropped")); assert.equal(h.calls.synthetic.length, 0);
+      if (PY_FAKES) { fs.mkdirSync(path.dirname(marker), { recursive: true }); fs.writeFileSync(marker, JSON.stringify({ t: Date.now() })); }
+      else {
+        const env = { ...process.env, OPENCODE_SESSION_ID: c.sid, XDG_DATA_HOME: xdg }; delete env.AGENTGRAPH_ROLLOVER_HOME;
+        assert.match(realRecord(h.dir, env), /^recorded demo:/m); assert.ok(fs.existsSync(marker), "the real record writes it by the rule");
+      }
+      await h.step(142000, "stop", c.sid);
+      assert.ok(h.has("task_closed")); assert.equal(h.calls.synthetic.length, 1); assert.match(h.calls.synthetic[0].text, /task was just recorded as closed/);
+      assert.ok(!fs.existsSync(marker), "read and removed");
+      assert.ok(!fs.existsSync(path.join(ruleHome, "state")) && !fs.existsSync(path.join(ruleHome, "rollover.log")), "state and log stay under state_dir");
+    } finally { delete process.env.XDG_DATA_HOME; if (had !== undefined) process.env.AGENTGRAPH_ROLLOVER_HOME = had; h.stop(); }
+  },
+  async "task close: the armed close is already in the saved state when the marker is removed"() {
+    const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+    const real = { rm: fs.rmSync, unlink: fs.unlinkSync }, seen = [];
+    const spy = (fn) => function (p, ...rest) { if (path.resolve(String(p)) === path.resolve(h.markerPath(c.sid))) { const st = h.state(c.sid); seen.push(st ? st.taskClosedAt : null); } return fn.call(this, p, ...rest); };
+    Object.assign(fs, { rmSync: spy(real.rm), unlinkSync: spy(real.unlink) });
+    try {
+      await h.step(140000, "tool-calls", c.sid); h.close(c.sid); await h.step(141000, "stop", c.sid);
+      assert.ok(h.has("task_closed")); assert.equal(seen.length, 1, "removed once");
+      assert.ok(seen[0] > 0, "the state file holds the close at the moment the marker goes: " + seen[0]);
+    } finally { Object.assign(fs, { rmSync: real.rm, unlinkSync: real.unlink }); h.stop(); }
+  },
+  async "task close: a marker swapped after its lstat (another file, or a link on non-Windows) is read as unreadable, never through the new one"() {
+    const real = { open: fs.openSync, read: fs.readFileSync };
+    for (const kind of IS_WIN ? ["file"] : ["file", "link"]) {
+      const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
+      const file = path.resolve(h.markerPath(c.sid)), target = path.join(h.dir, "target.json"), body = JSON.stringify({ t: Date.now(), swapped: true });
+      let swapped = false;
+      const swap = (fn) => function (p, ...rest) {
+        if (!swapped && typeof p === "string" && path.resolve(p) === file) {
+          swapped = true; fs.rmSync(file);
+          if (kind === "link") { fs.writeFileSync(target, body); fs.symlinkSync(target, file); } else fs.writeFileSync(file, body);
+        }
+        return fn.call(this, p, ...rest);
+      };
+      Object.assign(fs, { openSync: swap(real.open), readFileSync: swap(real.read) });
+      try {
+        await h.step(140000, "tool-calls", c.sid); h.close(c.sid); await h.step(141000, "stop", c.sid);
+        assert.ok(swapped, kind + ": the read went through the swap");
+        assert.ok(!h.has("task_closed"), kind + ": nothing armed"); assert.ok(h.has("task_close_dropped", /^marker_unreadable$/), kind + ": one unreadable row");
+        assert.equal(h.calls.synthetic.length, 0); assert.ok(!fs.existsSync(file), kind + ": the path is removed");
+        if (kind === "link") assert.equal(fs.readFileSync(target, "utf8"), body, "the link's target is untouched");
+      } finally { Object.assign(fs, { openSync: real.open, readFileSync: real.read }); h.stop(); }
+    }
   },
   async "task close: below chat_task_min nothing happens and the pending close is dropped, so a small chat is never asked for it"() {
     const h = await harness(TC); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
