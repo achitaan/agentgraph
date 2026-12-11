@@ -189,9 +189,9 @@ class Ledger(unittest.TestCase):
                          {"running": "abandoned", "finished": "passed"})
         self.assertEqual(self.report()["outcomes"], {"abandoned": 1, "passed": 1, "unknown": 0})
 
-    def test_record_output_lines_that_the_rollover_plugin_reads(self):
-        # rollover-plugin counts a task as closed only when the output of `agentgraph record` has a line that
-        # starts with "recorded "; a run that records nothing also exits 0. Changing either line breaks it silently.
+    def test_record_output_lines_for_a_recorded_and_a_skipped_task(self):
+        # A run that records nothing also exits 0: only these lines tell a recorded task from a skipped one, for
+        # whoever reads the output (the chat that runs the command).
         self.write_graph("finished")
         self.write_graph("running", status="running")
         code, output, _ = self.record()
@@ -202,6 +202,99 @@ class Ledger(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertRegex(output, r"(?m)^skipped running: unfinished \(running\)$")
         self.assertNotRegex(output, r"(?m)^[ \t]*recorded ")
+
+    # ---- the task-close marker for the rollover plugin: <rollover home>/closed/<session>.json, a time only ----
+    def chat(self, session="ses_chatABC123"):
+        """The environment of a chat's shell: its session id and a rollover home of this test's own."""
+        return patch.dict(os.environ, {"OPENCODE_SESSION_ID": session, "AGENTGRAPH_ROLLOVER_HOME": str(self.project / "rollover")})
+
+    def markers(self):
+        folder = self.project / "rollover" / "closed"
+        return sorted(path.name for path in folder.iterdir()) if folder.is_dir() else []
+
+    def test_record_that_stores_a_passed_run_writes_the_chat_session_marker_with_a_time_only(self):
+        self.write_graph("finished")
+        with self.chat():
+            code, output, errors = self.record(now=1_800_000_000.25)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(self.markers(), ["ses_chatABC123.json"])
+        marker = self.project / "rollover" / "closed" / "ses_chatABC123.json"
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), {"t": 1_800_000_000_250})
+        self.assertNotIn("finished", marker.read_text(encoding="utf-8"), "no task name in the marker")
+        # the output is the same as a run with no session id (in a fresh ledger home, so the same task is recorded again)
+        self.home = self.project / "ledger-plain"
+        plain = self.record(now=1_800_000_000.25)
+        self.assertEqual((code, output, errors), plain)
+
+    def test_record_writes_no_marker_when_nothing_passed_is_stored_or_the_session_id_is_missing_or_malformed(self):
+        self.write_graph("running", status="running")
+        with self.chat():
+            self.assertEqual(self.record("--task", "running")[0], 0)                      # skipped: unfinished
+            self.assertEqual(self.record("--abandoned", "--task", "running")[0], 0)       # stored, but abandoned
+            self.assertEqual(self.record("--task", "nothing")[0], 2)                      # no graph matches
+        self.assertEqual(self.markers(), [])
+        self.write_graph("finished")
+        with self.chat():
+            self.assertEqual(self.record("--task", "finished")[0], 0)
+        (self.project / "rollover" / "closed" / "ses_chatABC123.json").unlink()
+        with self.chat():
+            code, output, _ = self.record("--task", "finished")                          # stored before: unchanged
+        self.assertEqual(code, 0)
+        self.assertIn("not recorded finished: unchanged", output)
+        self.assertEqual(self.markers(), [], "a run that stores nothing writes no marker")
+        bad = ("", "abc", "CON", "ses_", "ses_a.b", "ses_a/b", "ses_a\\b", "../ses_x", "ses_" + "a" * 97, "ses_a b", "ses_\u00e9", "ses_a\n")
+        for updated, session in enumerate(bad, start=10):
+            with self.subTest(session=session), self.chat(session):
+                self.write_graph("finished", updated=updated)       # a new version each time, so a run is stored
+                code, output, _ = self.record("--task", "finished")
+                self.assertEqual(code, 0)
+                self.assertIn("recorded finished:", output)
+                self.assertEqual(self.markers(), [], session)
+        with patch.dict(os.environ, {"AGENTGRAPH_ROLLOVER_HOME": str(self.project / "rollover")}):
+            os.environ.pop("OPENCODE_SESSION_ID", None)
+            self.write_graph("finished", updated=500)
+            self.assertEqual(self.record("--task", "finished")[0], 0)
+        self.assertEqual(self.markers(), [], "no session id: nothing")
+
+    def test_a_marker_that_cannot_be_written_changes_neither_the_exit_code_nor_the_output(self):
+        self.write_graph("finished")
+        expected = self.record()
+        self.home = self.project / "ledger-2"
+        (self.project / "rollover").mkdir()
+        (self.project / "rollover" / "closed").write_text("a file where the folder should be", encoding="utf-8")
+        with self.chat():
+            self.assertEqual(self.record(), expected)
+        self.home = self.project / "ledger-3"
+        real = ledger._replace
+
+        def full_disk_for_markers(path, rows):
+            if path.parent.name == "closed":
+                raise OSError("disk full")
+            real(path, rows)
+        with self.chat(), patch.object(ledger, "_replace", side_effect=full_disk_for_markers):
+            self.assertEqual(self.record(), expected)
+        self.assertTrue((self.home / "runs.jsonl").is_file())
+
+    def test_writing_a_marker_removes_markers_older_than_a_day(self):
+        folder = self.project / "rollover" / "closed"
+        folder.mkdir(parents=True)
+        now = 1_800_000_000.0
+        for name, age in (("ses_old.json", 86_401), ("tmpleftover", 90_000), ("ses_young.json", 86_000)):
+            (folder / name).write_text('{"t": 1}', encoding="utf-8")
+            os.utime(folder / name, (now - age, now - age))
+        self.write_graph("finished")
+        with self.chat():
+            self.assertEqual(self.record(now=now)[0], 0)
+        self.assertEqual(self.markers(), ["ses_chatABC123.json", "ses_young.json"])
+
+    def test_the_test_package_clears_opencode_session_id(self):
+        # a test run from a chat's shell has the chat's session id: a record in a test must never write a marker for it
+        self.assertFalse("OPENCODE_SESSION_ID" in os.environ, "tests/__init__.py must clear OPENCODE_SESSION_ID")   # never prints the environment
+        probe = "import os, tests; print('OPENCODE_SESSION_ID' in os.environ)"
+        env = {**os.environ, "OPENCODE_SESSION_ID": "ses_outer"}
+        root = Path(__file__).resolve().parent.parent
+        result = subprocess.run([sys.executable, "-c", probe], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "False"), result.stderr)
 
     def test_cannot_abandon_a_passed_graph_or_overwrite_a_passed_outcome(self):
         self.write_graph("finished")

@@ -13,7 +13,7 @@ import tempfile
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
@@ -541,7 +541,33 @@ def record(
         if saved:
             _replace(home / _RUNS, rows)
         added = _capture_cases(home, selected, when, notes)
+    if not abandoned and any(run.get("outcome") == "passed" for run in saved):
+        _mark_task_closed(when)
     return _RecordResult(saved, warnings, notes, 2 if warnings or refused else code, due, added)
+
+
+_CLOSED_KEEP = 86_400   # seconds a task-close marker is kept when no rollover plugin reads it
+
+
+def _mark_task_closed(when: float) -> None:
+    """Tell the rollover plugin that the chat running this command has just recorded a task as passed: the file
+    `<rollover home>/closed/<session>.json` holds the time in milliseconds and nothing else. The session is
+    `OPENCODE_SESSION_ID` (OpenCode sets it for its shell tool); a missing or malformed one writes nothing. Markers older
+    than a day are removed on the way. Best effort: it never changes what `record` prints or returns."""
+    from . import handoff
+    session = os.environ.get("OPENCODE_SESSION_ID", "")
+    if len(session) <= 4 or not session.startswith("ses_") or not handoff.SESSION.fullmatch(session):
+        return
+    try:
+        folder = handoff.rollover_home() / "closed"
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in folder.iterdir():
+            with suppress(OSError):
+                if old.lstat().st_mtime < when - _CLOSED_KEEP:
+                    old.unlink()
+        _replace(folder / f"{session}.json", [(_line({"t": round(when * 1000)}), None)])
+    except Exception:   # noqa: BLE001 - the marker is best effort
+        pass
 
 
 def _verifier_summary(home: Path, graph: TaskGraph, notes: list[dict]) -> dict | None:
