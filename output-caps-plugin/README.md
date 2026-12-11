@@ -21,6 +21,15 @@ not make it shorter, it is left as it is. When `content` is empty and `output` i
 
 **The two numbers.** `read`: 40,000 characters. Every other tool: 20,000 characters.
 
+**Subagent reports (`return_chars`).** The main chat pays to re-read every subagent report at every later turn, so a long one is kept short there. When the result of
+`subagent`, `task_status` or `task_reply` is longer than `return_chars` (default 6000; `0` turns the rule off; otherwise 1000 to 200000) **and the calling session is a root
+session** (it has no parent; a child session is never cut by this rule), the full text is written to `<the session's folder>/.opencode/returns/<session id>-<n>.md` (a new file each time:
+`<n>` counts up, nothing is overwritten; the folder holds a `.gitignore` of `*`). The chat gets the `<summary>` and `<loop>` blocks whole when the report has them (in their order),
+else its first `return_chars` characters, then one line: `[full report: .opencode/returns/<id>-<n>.md (<N> chars); read it only if you need the detail]`. `metadata.returned = {original, kept}` is added.
+If the session cannot be looked up, has no absolute folder, or the file cannot be written, the result is left whole; errors and file parts are never touched. These tools stay
+exempt from the other two caps; this is a separate rule. The key also goes in the `output_caps` section of the shared settings file. The session lookup makes this rule answer
+asynchronously (the hook returns a promise).
+
 **What it never touches:** file parts (images, PDFs), errors, results already under the cap, and the tools in `exempt_tools` (default: `edit`, `write`,
 `question`, `skill`, `subagent`, `task_status`, `task_message`, `task_reply`, `task_cancel`, `interview_submit_state`). If anything unexpected
 happens, the result is left exactly as it was and an `error` line goes to the log with only the error's class name (for example `TypeError`) or a fixed code, never any part of its message. It never throws into OpenCode.
@@ -32,11 +41,11 @@ Every setting of the four behaviour plugins can also go in one optional file, `a
 - `index.js`: the plugin (`module.exports = {id, setup(ctx)}`); plain Node, no packages.
 - `output-caps.json`: your settings. It ships as `{}` on purpose: the defaults live in the code and are listed here, so a key you leave out comes from the shared file (above) or the default. A missing file means the defaults; a bad value means the default for that key plus one `settings_invalid` log line. An older install whose file still lists every key keeps those values: each key in it still wins over the shared file and the default until you remove it.
   Defaults: `enabled` (true), `read_chars` (40000), `other_chars` (20000), `head_share` (0.7: the share kept from the start), `exempt_tools` (the list above),
-  `log_dir` (null: the default folder below). The file is read again when it changes.
+  `return_chars` (6000: see above), `log_dir` (null: the default folder below). The file is read again when it changes.
 - `test.js`: no-network test with made-up results: `node output-caps-plugin/test.js`.
 
 **Log.** `~/.local/share/agentgraph/output-caps/output-caps.log` (`$XDG_DATA_HOME` is honoured; `AGENTGRAPH_OUTPUT_CAPS_HOME` or `log_dir` moves it).
-One JSON line per cut: time, session, tool, original size, kept size, event (`capped`; also `error` and `settings_invalid`). It holds no output text and no error message.
+One JSON line per cut: time, session, tool, original size, kept size, event (`capped`, or `returned` for a report moved to disk; also `error` and `settings_invalid`). It holds no output text and no error message.
 A log over 5 MB is cut to its last 1 MB at start.
 
 **Turn off:** `"enabled": false` in `output-caps.json`, or `AGENTGRAPH_OUTPUT_CAPS=off` in the environment, or remove the folder.

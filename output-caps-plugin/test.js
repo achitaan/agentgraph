@@ -22,7 +22,7 @@ process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG;
 
 // A plugin copy with its own settings file and log folder, and a fake context that keeps the registered hook.
 // `shared`: the text (or object) of the shared settings file for this copy, read at setup (undefined: none); `noHomeEnv`: AGENTGRAPH_OUTPUT_CAPS_HOME is not set.
-async function harness(settings = {}, { rawSettings = null, noSettings = false, hookFails = false, shared = undefined, noHomeEnv = false } = {}) {
+async function harness(settings = {}, { rawSettings = null, noSettings = false, hookFails = false, shared = undefined, noHomeEnv = false, sessions = undefined } = {}) {
   const dir = path.join(root, `case${n++}`);
   const home = path.join(dir, "home");
   if (noHomeEnv) delete process.env.AGENTGRAPH_OUTPUT_CAPS_HOME; else process.env.AGENTGRAPH_OUTPUT_CAPS_HOME = home;
@@ -33,7 +33,7 @@ async function harness(settings = {}, { rawSettings = null, noSettings = false, 
   fs.copyFileSync(path.join(__dirname, "index.js"), path.join(dir, "plugin", "index.js"));
   if (!noSettings) fs.writeFileSync(path.join(dir, "plugin", "output-caps.json"), rawSettings !== null ? rawSettings : JSON.stringify(settings));
   const h = { dir, home, registered: [], disposed: 0 };
-  const ctx = { tool: { hook: async (name, fn) => {
+  const ctx = { ...(sessions ? { session: { get: async ({ sessionID }) => { if (!(sessionID in sessions)) throw new Error("no session"); return sessions[sessionID]; } } } : {}), tool: { hook: async (name, fn) => {
     if (hookFails) throw new Error("no hook");
     h.registered.push(name); h.fn = fn;
     return { dispose: () => { h.disposed += 1; } };
@@ -43,6 +43,8 @@ async function harness(settings = {}, { rawSettings = null, noSettings = false, 
   try { h.dispose = await plugin.setup(ctx); } finally { process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG; }
   // fire the hook with a completed result; returns the event after the hook ran
   h.run = (tool, result, extra = {}) => { const event = { tool, sessionID: "ses_test1", input: {}, status: "completed", result, ...extra }; h.fn(event); return event; };
+  // the return rule answers asynchronously: this awaits what the hook gives back
+  h.runAsync = async (tool, result, extra = {}) => { const event = { tool, sessionID: "ses_root", input: {}, status: "completed", result, ...extra }; await h.fn(event); return event; };
   h.rows = (where = home) => { try { return fs.readFileSync(path.join(where, "output-caps.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   return h;
 }
@@ -446,6 +448,107 @@ const cases = {
       h.fn2(event); setup();
       assert.ok(event.result.content.length < 1500, String(event.result.content.length));
     } finally { fs.rmSync(file, { force: true }); }
+  },
+  // ---- return_chars: a root session's subagent report over the limit goes to disk, the chat keeps its head ----
+  async "return_chars: a root session's long report is cut to its head with a pointer, the full text is on disk"() {
+    const work = path.join(root, "ret1"); fs.mkdirSync(work, { recursive: true });
+    const h = await harness({}, { sessions: { ses_root: { id: "ses_root", location: { directory: work } } } });
+    const text = lines(400);   // 20,000 characters
+    for (const tool of ["subagent", "task_status", "task_reply", "SUBAGENT"]) {
+      const e = await h.runAsync(tool, { content: text });
+      assert.ok(e.result.content.length < 6400 && e.result.content.length > 5000, tool + " " + e.result.content.length);
+      assert.ok(e.result.content.startsWith("00001| "));
+      const m = e.result.content.match(/\n\n\[full report: (\.opencode\/returns\/ses_root-(\d+)\.md) \(20000 chars\); read it only if you need the detail\]$/);
+      assert.ok(m, e.result.content.slice(-200));
+      assert.equal(fs.readFileSync(path.join(work, m[1]), "utf8"), text);
+      assert.equal(e.result.content.split("\n").filter((l) => l.startsWith("[full report")).length, 1);
+    }
+    assert.equal(fs.readFileSync(path.join(work, ".opencode", "returns", ".gitignore"), "utf8"), "*\n");
+    assert.ok(h.rows().some((r) => r.event === "returned" && r.original === 20000));
+  },
+  async "return_chars: the files are numbered and never overwritten"() {
+    const work = path.join(root, "ret2"); fs.mkdirSync(path.join(work, ".opencode", "returns"), { recursive: true });
+    fs.writeFileSync(path.join(work, ".opencode", "returns", "ses_root-1.md"), "old");
+    const h = await harness({}, { sessions: { ses_root: { location: { directory: work } } } });
+    const a = await h.runAsync("subagent", { content: "a".repeat(9000) }); const b = await h.runAsync("subagent", { content: "b".repeat(9000) });
+    assert.match(a.result.content, /ses_root-2\.md/); assert.match(b.result.content, /ses_root-3\.md/);
+    assert.equal(fs.readFileSync(path.join(work, ".opencode", "returns", "ses_root-1.md"), "utf8"), "old");
+    assert.equal(fs.readFileSync(path.join(work, ".opencode", "returns", "ses_root-3.md"), "utf8"), "b".repeat(9000));
+  },
+  async "return_chars: a child session is never cut; nor is a result at or under the limit, an error, or a file part"() {
+    const work = path.join(root, "ret3"); fs.mkdirSync(work, { recursive: true });
+    const h = await harness({}, { sessions: { ses_root: { location: { directory: work } }, ses_child: { parentID: "ses_root", location: { directory: work } } } });
+    const big = { content: "a".repeat(30000) };
+    assert.strictEqual((await h.runAsync("subagent", big, { sessionID: "ses_child" })).result, big);
+    const exact = { content: "a".repeat(6000) }; assert.strictEqual((await h.runAsync("subagent", exact)).result, exact);
+    const failed = { content: "a".repeat(30000) }; assert.strictEqual((await h.runAsync("subagent", failed, { status: "error" })).result, failed);
+    const unknown = { content: "a".repeat(30000) }; assert.strictEqual((await h.runAsync("subagent", unknown, { sessionID: "ses_unknown" })).result, unknown, "a failed lookup leaves the result whole");
+    const parts = await h.runAsync("subagent", { content: [{ type: "text", text: "a".repeat(9000) }, { type: "file", url: "x" }, { type: "text", text: "tail text" }] });
+    assert.equal(parts.result.content.length, 2); assert.equal(parts.result.content[1].type, "file"); assert.match(parts.result.content[0].text, /full report/);
+    const other = { content: "a".repeat(15000) }; assert.strictEqual((await h.runAsync("task_message", other)).result, other, "not a report tool");
+    assert.ok(!fs.existsSync(path.join(work, ".opencode", "returns", "ses_child-1.md")));
+  },
+  async "return_chars: the <summary> and <loop> blocks are kept whole"() {
+    const work = path.join(root, "ret4"); fs.mkdirSync(work, { recursive: true });
+    const h = await harness({}, { sessions: { ses_root: { location: { directory: work } } } });
+    const summary = "<summary>\n" + "s".repeat(7000) + "\n</summary>", loop = "<loop>\n- Status: PASS\n" + "l".repeat(500) + "\n</loop>";
+    const text = "preamble ".repeat(500) + "\n" + summary + "\n<changes>\n" + "c".repeat(9000) + "\n</changes>\n" + loop + "\n";
+    const e = await h.runAsync("subagent", { content: text });
+    assert.ok(e.result.content.includes(summary) && e.result.content.includes(loop)); assert.ok(e.result.content.indexOf(summary) < e.result.content.indexOf(loop));
+    assert.ok(!e.result.content.includes("cccc") && !e.result.content.includes("preamble"));
+    assert.match(e.result.content, /\[full report: \.opencode\/returns\/ses_root-1\.md \(\d+ chars\); read it only if you need the detail\]$/);
+    const file = fs.readFileSync(path.join(work, ".opencode", "returns", "ses_root-1.md"), "utf8"); assert.equal(file, text);
+  },
+  async "return_chars: a write failure leaves the result whole and throws nothing"() {
+    const work = path.join(root, "ret5"); fs.mkdirSync(work, { recursive: true });
+    fs.writeFileSync(path.join(work, ".opencode"), "a file where the folder should be");
+    const h = await harness({}, { sessions: { ses_root: { location: { directory: work } } } });
+    const big = { content: "a".repeat(30000) };
+    const e = await h.runAsync("subagent", big); assert.strictEqual(e.result, big);
+    assert.ok(h.rows().some((r) => r.event === "error"));
+    const h2 = await harness({}, { sessions: { ses_root: { location: { directory: "relative/dir" } } } });   // no absolute folder: nothing is written
+    const e2 = await h2.runAsync("subagent", big); assert.strictEqual(e2.result, big);
+  },
+  async "return_chars: 0 is off, the setting sets the limit, a bad value falls back"() {
+    const work = path.join(root, "ret6"); fs.mkdirSync(work, { recursive: true });
+    const sessions = { ses_root: { location: { directory: work } } };
+    const big = () => ({ content: "a\n".repeat(15000) });
+    const off = await harness({ return_chars: 0 }, { sessions }); const r = big(); assert.strictEqual((await off.runAsync("subagent", r)).result, r);
+    const two = await harness({ return_chars: 2000 }, { sessions }); const t = await two.runAsync("subagent", big()); assert.ok(t.result.content.length > 1800 && t.result.content.length < 2400, String(t.result.content.length));
+    const bad = await harness({ return_chars: 500 }, { sessions }); const b = await bad.runAsync("subagent", big()); assert.ok(b.result.content.length > 5800 && b.result.content.length < 6400, "500 is out of range: default 6000");
+    assert.ok(bad.rows().some((x) => x.event === "settings_invalid"));
+    const nan = await harness({ return_chars: "7000" }, { sessions }); assert.ok((await nan.runAsync("subagent", big())).result.content.length < 6400);
+    assert.ok(!fs.existsSync(path.join(root, "never")));
+  },
+  async "return_chars: the shared settings file's output_caps section sets it; the own file wins"() {
+    const work = path.join(root, "ret7"); fs.mkdirSync(work, { recursive: true });
+    const sessions = { ses_root: { location: { directory: work } } };
+    const big = () => ({ content: "a\n".repeat(15000) });
+    const s = await harness({}, { sessions, shared: { output_caps: { return_chars: 3000 } } });
+    const e = await s.runAsync("subagent", big()); assert.ok(e.result.content.length > 2800 && e.result.content.length < 3400, String(e.result.content.length));
+    assert.ok(!s.rows().some((x) => x.event === "settings_invalid"), "the validator accepts the key");
+    const o = await harness({ return_chars: 0 }, { sessions, shared: { output_caps: { return_chars: 3000 } } });
+    const r = big(); assert.strictEqual((await o.runAsync("subagent", r)).result, r);
+    const bad = await harness({}, { sessions, shared: { output_caps: { return_chars: 10 } } });
+    assert.ok(bad.rows().some((x) => x.event === "settings_invalid" && /return_chars/.test(x.reason)));
+  },
+  async "return_chars: hostile input throws nothing and changes nothing"() {
+    const work = path.join(root, "ret8"); fs.mkdirSync(work, { recursive: true });
+    const h = await harness({}, { sessions: { ses_root: { location: { directory: work } }, "..": { location: { directory: work } } } });
+    const frozen = Object.freeze({ content: "a".repeat(30000), metadata: 5 });
+    for (const ev of [null, undefined, 5, "x", {}, { tool: "subagent" }, { tool: 7 }, { tool: "subagent", status: "completed" }, { tool: "subagent", status: "completed", result: null },
+      { tool: "subagent", status: "completed", sessionID: "../../etc", result: { content: "a".repeat(30000) } },
+      { tool: "subagent", status: "completed", sessionID: "..", result: { content: "a".repeat(30000) } },
+      { tool: "subagent", status: "completed", sessionID: 5, result: { content: "a".repeat(30000) } },
+      { tool: "subagent", status: "completed", sessionID: "ses_root", result: { content: [null, 5, { type: "text", text: 9 }] } },
+      { tool: "subagent", status: "completed", sessionID: "ses_root", result: frozen },
+      { tool: "toString", status: "completed", sessionID: "ses_root", result: { content: "a".repeat(30000) } }]) {
+      let r; try { r = h.fn(ev); if (r && r.then) await r; } catch (e) { assert.fail("threw: " + e); }
+    }
+    assert.ok(!fs.existsSync(path.join(root, "etc")) && !fs.existsSync(path.join(work, ".opencode", "returns", "..-1.md")));
+    const lookupFails = await harness({}, { sessions: {} }); const big = { content: "a".repeat(30000) };
+    assert.strictEqual((await lookupFails.runAsync("subagent", big)).result, big);
+    const noSession = await harness(); assert.strictEqual((await noSession.runAsync("subagent", big)).result, big, "no session api: whole");
   },
   async "the plugin id and the shape of the module"() {
     const h = await harness(); assert.equal(h.plugin.id, "agentgraph-output-caps"); assert.equal(typeof h.plugin.setup, "function");

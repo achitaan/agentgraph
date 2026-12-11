@@ -4,6 +4,9 @@
 // how to get it. File parts (images, PDFs), errors, results under the cap and the exempt tools (edit, write, question, ...) are never touched.
 // Nothing here throws into OpenCode: on any surprise the result is left as it was and an `error` line (no text) goes to the log.
 // The log (JSON lines: time, session, tool, original size, kept size, event) holds no text. Settings: output-caps.json beside this file; a key it does not give comes from the "output_caps" section of agentgraph-plugins.json in OpenCode's config folder.
+// A second rule, `return_chars` (default 6000; 0 = off): the result text of the subagent tools (subagent, task_status, task_reply) that a ROOT session (no parent) receives is kept
+// to its head when longer: the full text goes to <session folder>/.opencode/returns/<session>-<n>.md (with a .gitignore of `*`) and the result ends with one line naming that file.
+// The <summary> and <loop> blocks are kept whole. Child sessions are never cut by it; a failed lookup or write leaves the result as it was.
 // Off switch: AGENTGRAPH_OUTPUT_CAPS=off. See README.md.
 "use strict";
 const fs = require("node:fs");
@@ -16,9 +19,12 @@ const DEFAULTS = {
   other_chars: 20000,    // the same for every other tool
   head_share: 0.7,       // share of the kept characters taken from the start (the rest from the end)
   exempt_tools: ["edit", "write", "question", "skill", "subagent", "task_status", "task_message", "task_reply", "task_cancel", "interview_submit_state"],
+  return_chars: 6000,    // most characters of a subagent report a root session keeps in the chat (0 = off); the rest is on disk
   log_dir: null,         // absolute folder for the log; default <data home>/agentgraph/output-caps (env AGENTGRAPH_OUTPUT_CAPS_HOME wins)
 };
 const RANGES = { read_chars: [1000, 5e6], other_chars: [1000, 5e6], head_share: [0.1, 0.9] };
+const RETURN_RANGE = [1000, 200000];   // return_chars: 0 or a number in this range
+const RETURN_TOOLS = ["subagent", "task_status", "task_reply"];   // the tools whose result is a subagent's report
 const LOG_MAX = 5 * 1024 * 1024, LOG_KEEP = 1024 * 1024;   // a log over 5 MB is cut to its last 1 MB at start
 const SESSION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 
@@ -82,6 +88,8 @@ function applyKeys(cfg, raw, prefix, problems, strict) {
     if (Object.prototype.hasOwnProperty.call(RANGES, k)) {   // an own name only: `constructor` and `toString` are not settings
       const [lo, hi] = RANGES[k];
       if (isNum(v) && v >= lo && v <= hi) cfg[k] = v; else problems.push(`${prefix}${k}: must be a number from ${lo} to ${hi}`);
+    } else if (k === "return_chars") {
+      if (isNum(v) && (v === 0 || (v >= RETURN_RANGE[0] && v <= RETURN_RANGE[1]))) cfg[k] = v; else problems.push(`${prefix}return_chars: must be 0 or a number from ${RETURN_RANGE[0]} to ${RETURN_RANGE[1]}`);
     } else if (k === "enabled") {
       if (typeof v === "boolean") cfg[k] = v; else problems.push(`${prefix}enabled: must be true or false`);
     } else if (k === "exempt_tools") {
@@ -138,6 +146,18 @@ function cut(text, cap, headShare, isRead) {
   const line = `[${middle.length} characters (${countLines(middle)} lines) were left out here to keep the chat short. ${how}]`;
   const out = head + (head.endsWith("\n") || !head ? "" : "\n") + line + "\n" + text.slice(tailStart);
   return out.length < text.length ? out : null;
+}
+
+// the head of a subagent report for the chat: the <summary> and <loop> blocks whole when the text has them (in their order), else its first `limit` characters; then the pointer line
+function returnHead(text, limit) {
+  const blocks = [];
+  for (const re of [/<summary>[\s\S]*?<\/summary>/, /<loop>[\s\S]*?<\/loop>/]) { const m = re.exec(text); if (m) blocks.push({ at: m.index, text: m[0] }); }
+  if (blocks.length) return blocks.sort((a, b) => a.at - b.at).map((b) => b.text).join("\n\n");
+  let end = Math.min(limit, text.length);
+  if (end > 0 && isHigh(text.charCodeAt(end - 1))) end -= 1;
+  const nl = text.lastIndexOf("\n", end - 1);
+  if (nl >= end / 2) end = nl;
+  return text.slice(0, end);
 }
 
 module.exports = {
@@ -233,10 +253,80 @@ module.exports = {
       event.result = next;
       log(event.sessionID, tool, "capped", found.total, kept);
     };
+    // ---- the return rule: a root session's subagent report over return_chars goes to disk, the chat keeps its head ----
+    const sessionInfo = new Map();   // session id -> {root, dir}; only successful lookups are kept
+    const lookup = async (sid) => {
+      if (sessionInfo.has(sid)) return sessionInfo.get(sid);
+      if (!ctx || !ctx.session || typeof ctx.session.get !== "function") return null;
+      const info = await ctx.session.get({ sessionID: sid });
+      if (!isObj(info)) return null;
+      const d = info.location && info.location.directory;
+      const v = { root: !info.parentID, dir: typeof d === "string" && path.isAbsolute(d) ? d : null };
+      if (sessionInfo.size > 500) sessionInfo.clear();
+      sessionInfo.set(sid, v);
+      return v;
+    };
+    // writes the full text to a new file (never over one) and returns its relative path, or null when it cannot; `build(rel)` gives the replacement for that name, null: not shorter
+    const storeReturn = (dir, sid, full, build) => {
+      const folder = path.join(dir, ".opencode", "returns");
+      fs.mkdirSync(folder, { recursive: true });
+      try { fs.writeFileSync(path.join(folder, ".gitignore"), "*\n", { flag: "wx" }); } catch (e) { if (!e || e.code !== "EEXIST") throw e; }
+      for (let n = 1; n < 100000; n++) {
+        const rel = path.posix.join(".opencode", "returns", `${sid}-${n}.md`);
+        const next = build(rel);
+        if (next === null) return null;
+        try { fs.writeFileSync(path.join(dir, ".opencode", "returns", `${sid}-${n}.md`), full, { flag: "wx" }); } catch (e) { if (e && e.code === "EEXIST") continue; throw e; }
+        return next;
+      }
+      return null;
+    };
+    const returnRule = async (event) => {
+      if (!isObj(event) || event.status !== "completed" || !active()) return;
+      const cfg = settings();
+      const limit = cfg.return_chars;
+      const tool = typeof event.tool === "string" ? event.tool.toLowerCase() : "";
+      if (!(limit > 0) || !RETURN_TOOLS.includes(tool)) return;
+      const sid = event.sessionID;
+      if (typeof sid !== "string" || !SESSION_ID.test(sid)) return;
+      const result = event.result;
+      if (!isObj(result)) return;
+      const noContent = result.content === undefined || result.content === "" || (Array.isArray(result.content) && result.content.length === 0);
+      const found = noContent && typeof result.output === "string" ? { kind: "output", idx: [0], texts: [result.output], total: result.output.length } : textOf(result.content);
+      if (!found || found.total <= limit) return;
+      const info = await lookup(sid);
+      if (!info || !info.root || !info.dir || event.result !== result) return;
+      const full = found.texts.join("\n\n");
+      const head = returnHead(full, limit);
+      const next = storeReturn(info.dir, sid, full, (rel) => {
+        const text = `${head}\n\n[full report: ${rel} (${full.length} chars); read it only if you need the detail]`;
+        return text.length < full.length ? text : null;
+      });
+      if (next === null) return;
+      let out;
+      if (found.kind === "string") out = { ...result, content: next };
+      else if (found.kind === "output") out = { ...result, output: next };
+      else {   // the first text part holds the report, the other text parts are in the file; other parts stay where they are
+        let first = true;
+        out = { ...result, content: result.content.flatMap((p) => {
+          if (!(isObj(p) && p.type === "text" && typeof p.text === "string")) return [p];
+          if (!first) return [];
+          first = false; return [{ ...p, text: next }];
+        }) };
+      }
+      if (result.metadata === undefined || isObj(result.metadata)) out.metadata = { ...(result.metadata || {}), returned: { original: full.length, kept: next.length } };
+      event.result = out;
+      log(sid, tool, "returned", full.length, next.length);
+    };
     const handler = (event) => {
       try { capResult(event); } catch (e) {
         try { log(event && event.sessionID, event && event.tool, "error", null, null, errorCode(e)); } catch { /* nothing */ }
       }
+      // the return rule needs a session lookup, so it answers asynchronously (the promise never rejects); other results are done at once
+      try {
+        const tool = event && typeof event.tool === "string" ? event.tool.toLowerCase() : "";
+        if (!RETURN_TOOLS.includes(tool)) return undefined;
+        return returnRule(event).catch((e) => { try { log(event && event.sessionID, event && event.tool, "error", null, null, errorCode(e)); } catch { /* nothing */ } });
+      } catch { return undefined; }
     };
 
     let registration = null;
