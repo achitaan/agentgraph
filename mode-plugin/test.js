@@ -15,13 +15,20 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "mode-plugin-test-"));
   delete process.env.AGENTGRAPH_MODE_PLUGIN;
 }
 let n = 0;
+// the shared settings file lives in OPENCODE_CONFIG_DIR: here a scratch folder with no file, unless a case puts one in its own
+const SCRATCH_CONFIG = path.join(root, "no-config");
+const SHARED_NAME = "agentgraph-plugins.json";
+process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG;
 const plugin = require("./index.js");
 const AUTO = "Execution mode: AUTO. The user opted out of clarifying questions, plan confirmations, and permission pauses. Treat the request as full approval within your role to plan, delegate, implement, apply requested config/prompt/setting changes, verify, fix, and push when asked—finishing end-to-end without calling the question tool or pausing unless destructive/irreversible (data deletion, force-push, billing/prod changes) or blocked by missing credentials/access.";
 
 // a plugin set up with its own mode file (written from `content`, absent when null) and a fake context that keeps the hook
-async function harness(content, { viaEnv = false, hookFails = false, noOptions = false, meter = undefined } = {}) {
+// `shared`: the text (or object) of the shared settings file for this copy, read at setup (undefined: none).
+async function harness(content, { viaEnv = false, hookFails = false, noOptions = false, meter = undefined, shared = undefined } = {}) {
   const dir = path.join(root, `case${n++}`);
   fs.mkdirSync(dir, { recursive: true });
+  process.env.OPENCODE_CONFIG_DIR = path.join(dir, "config");
+  if (shared !== undefined) { fs.mkdirSync(process.env.OPENCODE_CONFIG_DIR, { recursive: true }); fs.writeFileSync(path.join(process.env.OPENCODE_CONFIG_DIR, SHARED_NAME), typeof shared === "string" ? shared : JSON.stringify(shared)); }
   const file = path.join(dir, "agentgraph-mode.json");
   if (content !== null) fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content));
   const h = { dir, file, registered: [], disposed: 0 };
@@ -32,7 +39,10 @@ async function harness(content, { viaEnv = false, hookFails = false, noOptions =
   } } };
   if (viaEnv) process.env.AGENTGRAPH_MODE_FILE = file; else delete process.env.AGENTGRAPH_MODE_FILE;
   if (!noOptions && !viaEnv) ctx.options = { file, ...(meter !== undefined ? { meter } : {}) };
-  h.dispose = await plugin.setup(ctx);
+  const warned = [];
+  if (ctx.options) ctx.options.warn = (line) => warned.push(line);
+  try { h.dispose = await plugin.setup(ctx); } finally { process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG; }
+  h.warned = warned;
   h.hook = () => h.registered[0] && h.registered[0].fn;
   h.run = (system) => { const event = { system }; h.hook()(event); return event.system; };
   delete process.env.AGENTGRAPH_MODE_FILE;
@@ -525,6 +535,113 @@ const cases = {
     process.env.AGENTGRAPH_MODE_FILE = file;
     const p = { registered: [] }; await plugin.setup({ session: { hook: async (name, f) => { p.registered.push(f); return {}; } } }); delete process.env.AGENTGRAPH_MODE_FILE;
     const event = { system: parts() }; p.registered[0](event); assert.equal(event.system.length, 3);
+  },
+  // ---- the shared settings file (agentgraph-plugins.json, section "mode") ----
+  async "shared file: the four plugins carry the same shared-settings block"() {
+    const blocks = ["harvest", "mode", "output-caps", "rollover"].map((p) => {
+      const text = fs.readFileSync(path.join(__dirname, "..", p + "-plugin", "index.js"), "utf8");
+      const a = text.indexOf("// ---- shared settings file (this block"), mark = "// ---- end of the shared settings file block ----";
+      assert.ok(a >= 0 && text.indexOf(mark) > a, p + ": block markers");
+      return text.slice(a, text.indexOf(mark) + mark.length);
+    });
+    // the extraction must find a real block in each of the four files, so an empty comparison cannot pass
+    assert.equal(blocks.length, 4);
+    for (const b of blocks) assert.ok(b.length > 1500 && b.includes("function sharedFilePath") && b.includes("function readSharedSettings"), "a block of the real size: " + b.length);
+    for (const b of blocks.slice(1)) assert.equal(b, blocks[0]);
+  },
+  async "shared file: where it is looked for (table)"() {
+    const { sharedFilePath } = plugin;
+    const F = "agentgraph-plugins.json";
+    const rows = [   // [env, home, windows, expected]
+      [{}, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "/etc/oc" }, "/home/someone", false, "/etc/oc/" + F],
+      [{ OPENCODE_CONFIG_DIR: "rel/dir" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "C:\\cfg" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{}, "", false, null], [{}, "relative", false, null],
+      [{}, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "D:\\cfg" }, "C:\\Users\\someone", true, "D:\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\\\srv\\share\\cfg" }, "C:\\Users\\someone", true, "\\\\srv\\share\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{}, "\\Users\\someone", true, null],
+    ];
+    for (const [env, home, win, want] of rows) assert.equal(sharedFilePath(env, home, win), want, JSON.stringify([env, home, win]));
+  },
+  async "shared file: none means today's behaviour and no warning"() {
+    const h = await harness({ mode: "auto" }); assert.equal(h.run(parts()).length, 3); assert.deepEqual(h.dispose.warnings, []); assert.deepEqual(h.warned, []);
+    const k = await harness(null); assert.equal(k.run(parts()).length, 2); assert.deepEqual(k.warned, []);
+  },
+  async "shared file: a shared mode applies when the mode file is missing, has no usable mode or is damaged"() {
+    const shared = { mode: { mode: "auto" } };
+    for (const content of [null, { version: 1 }, { mode: "AUTO" }, "{ broken", ""]) {
+      const h = await harness(content, { shared });
+      assert.deepEqual(h.run(parts())[2], { type: "text", text: AUTO }, JSON.stringify(content));
+      assert.deepEqual(h.warned, []);
+    }
+    const viaEnv = await harness(null, { shared, viaEnv: true });
+    assert.equal(viaEnv.run(parts()).length, 3);
+  },
+  async "shared file: the mode file's own mode wins, both ways"() {
+    const ask = await harness({ mode: "ask" }, { shared: { mode: { mode: "auto" } } }); assert.equal(ask.run(parts()).length, 2);
+    const auto = await harness({ mode: "auto" }, { shared: { mode: { mode: "ask" } } }); assert.equal(auto.run(parts()).length, 3);
+    bump(auto.file); fs.writeFileSync(auto.file, JSON.stringify({ mode: "ask" })); bump(auto.file);
+    assert.equal(auto.run(parts()).length, 2, "the page still changes the mode on the next turn");
+  },
+  async "shared file: AGENTGRAPH_MODE_PLUGIN=off wins over the shared mode"() {
+    const h = await harness(null, { shared: { mode: { mode: "auto" } } });
+    process.env.AGENTGRAPH_MODE_PLUGIN = "off";
+    try { assert.equal(h.run(parts()).length, 2); } finally { delete process.env.AGENTGRAPH_MODE_PLUGIN; }
+    assert.equal(h.run(parts()).length, 3);
+  },
+  async "shared file: bad JSON, a non-object file, a non-object section, an unknown section and an unknown key each give one warning and change nothing else"() {
+    const big = JSON.stringify({ mode: { mode: "auto" }, pad: "x".repeat(300 * 1024) });
+    const table = [["bad JSON", "{ nope", /does not parse/, 2], ["a list", "[1]", /not an object/, 2], ["oversize", big, /larger than 256 KB/, 2],
+      ["a section that is not an object", { mode: "auto" }, /mode: not an object/, 2], ["an unknown section", { mode: { mode: "auto" }, extras: {} }, /unknown section "extras"/, 3],
+      ["an unknown key", { mode: { mode: "auto", nope: 1 } }, /mode\.nope: unknown setting/, 3], ["a bad value", { mode: { mode: "yes" } }, /mode\.mode: must be/, 2]];
+    for (const [label, shared, re, parts_] of table) {
+      const h = await harness(null, { shared });
+      assert.equal(h.dispose.warnings.length, 1, label + ": " + JSON.stringify(h.dispose.warnings)); assert.match(h.dispose.warnings[0], re, label);
+      assert.deepEqual(h.warned, h.dispose.warnings, label + ": reported once");
+      assert.equal(h.run(parts()).length, parts_, label);
+    }
+    const quiet = await harness(null, { shared: { mode: { version: 1, updated: "x", mode: "auto" } } });
+    assert.deepEqual(quiet.warned, [], "the version and updated stamps of the mode file are known"); assert.equal(quiet.run(parts()).length, 3);
+  },
+  async "shared file: without options.warn the warning stays in dispose.warnings and is not printed"() {
+    const calls = [], real = console.warn; console.warn = (...args) => calls.push(args);
+    try {
+      const h = await harness(null, { shared: "{ nope", noOptions: true });
+      assert.equal(h.dispose.warnings.length, 1); assert.match(h.dispose.warnings[0], /does not parse/);
+      const k = await harness(null, { shared: { mode: { nope: 1 } }, viaEnv: true });
+      assert.equal(k.dispose.warnings.length, 1);
+    } finally { console.warn = real; }
+    assert.deepEqual(calls, [], "console.warn is never called");
+  },
+  async "shared file: names that every object inherits (constructor, toString, __proto__) are unknown keys and sections, never a throw"() {
+    const before = Object.getOwnPropertyNames(Object.prototype).sort().join();
+    const h = await harness(null, { shared: '{"mode":{"toString":1,"constructor":1,"__proto__":{"x":1},"mode":"auto"}}' });
+    assert.equal(h.dispose.warnings.length, 3, JSON.stringify(h.dispose.warnings));
+    for (const k of ["toString", "constructor", "__proto__"]) assert.equal(h.dispose.warnings.filter((w) => w.includes("mode." + k + ": unknown setting")).length, 1, k);
+    assert.equal(h.run(parts()).length, 3, "the good key still applies");
+    const g = await harness(null, { shared: '{"constructor":{},"toString":1,"__proto__":{},"mode":{"mode":"auto"}}' });
+    assert.equal(g.dispose.warnings.length, 3, JSON.stringify(g.dispose.warnings)); assert.equal(g.run(parts()).length, 3);
+    assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(), before); assert.equal(({}).x, undefined);
+  },
+  async "shared file: a relative OPENCODE_CONFIG_DIR is ignored, the file under the home folder is used"() {
+    const homeCfg = path.join(os.homedir(), ".config", "opencode");
+    fs.mkdirSync(homeCfg, { recursive: true });
+    const file = path.join(homeCfg, SHARED_NAME);
+    fs.writeFileSync(file, JSON.stringify({ mode: { mode: "auto" } }));
+    try {
+      const h = await harness(null);
+      assert.equal(h.run(parts()).length, 2, "an absolute folder with no file: nothing");
+      process.env.OPENCODE_CONFIG_DIR = "relative-config-folder";
+      let dispose;
+      try { const reg = []; dispose = await plugin.setup({ options: { file: h.file }, session: { hook: async (name, fn) => { reg.push(fn); return { dispose() {} }; } } }); h.fn2 = reg[0]; } finally { process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG; }
+      const event = { system: parts() }; h.fn2(event); dispose();
+      assert.equal(event.system.length, 3);
+    } finally { fs.rmSync(file, { force: true }); }
   },
 };
 

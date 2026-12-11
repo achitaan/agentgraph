@@ -31,6 +31,8 @@ The plugin reads only the **type** of each event, plus its status or finish fiel
 
 ## Settings
 
+Every setting of the four behaviour plugins can also go in one optional file, `agentgraph-plugins.json`; see [One settings file for all four](../config/PLUGINS.md#one-settings-file-for-all-four) (the variable wins, then the shared file). Harvest's section takes one key, `enabled` (`true`, `false`, or the words of `AGENTGRAPH_HARVEST`).
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `AGENTGRAPH_HARVEST=off` (or `0`, `false`) | on | Disables the plugin completely: no subscription, no spawn |

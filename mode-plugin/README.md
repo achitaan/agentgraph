@@ -71,6 +71,8 @@ each leaves the prompt as it was. Only the exact value `"auto"` turns auto on.
 **Where the file is.** `ctx.options.file`, else `$AGENTGRAPH_MODE_FILE`, else `~/.config/opencode/agentgraph-mode.json` (the same default as
 `agentgraph/mode.py`).
 
+A mode the file does not give (it is missing, damaged or has no `mode`) can come from the optional shared settings file, `agentgraph-plugins.json`, section `mode` (`{"mode": {"mode": "auto"}}`); see [One settings file for all four](../config/PLUGINS.md#one-settings-file-for-all-four). The mode file wins; without both, the mode is ask.
+
 **Turn off:** `AGENTGRAPH_MODE_PLUGIN=off` in the environment (checked on every turn; it turns off the seat line and the group block too), or set the mode to ask (the seat line and the group block stay), or remove the folder.
 
 **Install:** copy this folder to `~/.config/opencode/plugins/agentgraph-mode/` and restart OpenCode (once; later switches need no restart).

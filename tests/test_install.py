@@ -810,22 +810,63 @@ class WithPlugins(PluginCase):
         self.assertEqual(len(kept), 1)
         self.assertIn("Nothing to change.", self.plugin_run().stdout)
 
-    def test_an_update_brings_new_plugin_code_and_never_overwrites_a_settings_file(self):
+    def test_an_update_brings_new_plugin_code_and_keeps_a_settings_file_you_changed(self):
         self.plugin_run()
         folder = self.t / "plugins" / "agentgraph-output-caps"
-        untouched = self.t / "plugins" / "agentgraph-rollover" / "rollover.json"
-        mine = (folder / "output-caps.json").read_bytes().replace(b"40000", b"60000")
+        other = self.t / "plugins" / "agentgraph-rollover" / "rollover.json"
+        mine = b'{"other_chars": 15000}\n'  # a real key of yours (the toolkit's file ships empty)
         (folder / "output-caps.json").write_bytes(mine)
         self.edit_kit("output-caps-plugin/index.js", "\n// new code\n")
         self.edit_kit("output-caps-plugin/output-caps.json", "\n")
         self.edit_kit("rollover-plugin/rollover.json", "\n")
-        untouched_before = untouched.read_bytes()
         self.plugin_run()
         self.assertIn("// new code", (folder / "index.js").read_text(encoding="utf-8"))
-        self.assertEqual((folder / "output-caps.json").read_bytes(), mine)
-        self.assertTrue((folder / "output-caps.json.toolkit-new").is_file())
-        self.assertEqual(untouched.read_bytes(), untouched_before)  # never overwritten, even when you never edited it
-        self.assertTrue(Path(str(untouched) + ".toolkit-new").is_file())
+        self.assertEqual((folder / "output-caps.json").read_bytes(), mine)  # yours: kept
+        self.assertEqual((folder / "output-caps.json.toolkit-new").read_bytes(),
+                         (self.kit / "output-caps-plugin" / "output-caps.json").read_bytes())
+        self.assertEqual(other.read_bytes(), (self.kit / "rollover-plugin" / "rollover.json").read_bytes())  # never changed by you: it takes the toolkit's new copy
+        self.assertFalse(Path(str(other) + ".toolkit-new").exists())
+
+    def settings_update(self):
+        """An install, then a toolkit whose rollover.json changed; returns the installed file, the old bytes and the new."""
+        self.plugin_run()
+        kit = self.kit / "rollover-plugin" / "rollover.json"
+        old = kit.read_bytes()
+        self.edit_kit("rollover-plugin/rollover.json", "\n")
+        return self.t / "plugins" / "agentgraph-rollover" / "rollover.json", old, kit.read_bytes()
+
+    def test_a_settings_file_you_never_changed_is_replaced_after_a_backup(self):
+        installed, old, new = self.settings_update()
+        self.assertEqual(installed.read_bytes(), old)
+        dry = self.plugin_run("--dry-run").stdout
+        self.assertTrue([l for l in dry.splitlines() if l.startswith("update") and "rollover.json" in l], dry)
+        self.assertTrue([l for l in dry.splitlines() if l.startswith("backup") and "rollover.json" in l], dry)
+        self.assertEqual(installed.read_bytes(), old)  # a dry run writes nothing
+        out = self.plugin_run().stdout
+        self.assertEqual(installed.read_bytes(), new)
+        self.assertFalse(Path(str(installed) + ".toolkit-new").exists())
+        kept = list((self.t / "backups").rglob("plugins/agentgraph-rollover/rollover.json"))
+        self.assertEqual([k.read_bytes() for k in kept], [old])
+        self.assertTrue([l for l in out.splitlines() if l.startswith("update") and "rollover.json" in l], out)
+        self.assertIn("Nothing to change.", self.plugin_run().stdout)
+
+    def test_a_settings_file_you_changed_is_kept_with_the_toolkit_copy_beside_it(self):
+        installed, old, new = self.settings_update()
+        installed.write_bytes(b'{"ask_at": 90000}\n')
+        self.plugin_run()
+        self.assertEqual(installed.read_bytes(), b'{"ask_at": 90000}\n')
+        self.assertEqual(Path(str(installed) + ".toolkit-new").read_bytes(), new)
+        self.assertEqual(list((self.t / "backups").rglob("plugins/agentgraph-rollover/rollover.json")), [])
+
+    def test_a_settings_file_the_manifest_does_not_know_is_kept_with_the_toolkit_copy_beside_it(self):
+        installed, old, new = self.settings_update()
+        manifest = self.t / installer.MANIFEST
+        data = read_json(manifest)
+        del data["files"]["plugins/agentgraph-rollover/rollover.json"]
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        self.plugin_run()
+        self.assertEqual(installed.read_bytes(), old)
+        self.assertEqual(Path(str(installed) + ".toolkit-new").read_bytes(), new)
 
     def test_a_plain_install_later_leaves_the_plugins_as_they_are(self):
         self.plugin_run()
@@ -959,6 +1000,28 @@ class RefusalRules(PluginCase):
         self.assertFalse(os.stat(flow).st_mode & stat.S_IWUSR)
         self.assertIn("new flow text", (self.t / "commands" / "flow.md.toolkit-new").read_text(encoding="utf-8"))
         self.assertTrue(self.lines(proc.stdout, "flow.md", "read-only", "writable"), proc.stdout)
+
+    def test_a_read_only_settings_file_you_never_changed_is_left_alone(self):
+        self.plugin_run()
+        installed = self.t / "plugins" / "agentgraph-rollover" / "rollover.json"
+        self.edit_kit("rollover-plugin/rollover.json", "\n")
+        read_only(installed)
+        before = installed.read_bytes()
+        proc = self.plugin_run(check=False)
+        self.assertEqual(proc.returncode, MANUAL, proc.stdout + proc.stderr)
+        self.assertEqual(installed.read_bytes(), before)
+        self.assertEqual(Path(str(installed) + ".toolkit-new").read_bytes(), (self.kit / "rollover-plugin" / "rollover.json").read_bytes())
+        self.assertTrue(self.lines(proc.stdout, "rollover.json", "read-only", "writable"), proc.stdout)
+        self.assertEqual(list((self.t / "backups").rglob("plugins/agentgraph-rollover/rollover.json")), [])
+        os.chmod(installed, stat.S_IREAD | stat.S_IWRITE)  # writable again: the next run replaces it
+        dry = self.plugin_run("--dry-run").stdout
+        self.assertTrue(self.lines(dry, "remove", "rollover.json.toolkit-new"), dry)  # and says it removes the copy beside it
+        self.assertTrue(Path(str(installed) + ".toolkit-new").exists())  # a dry run writes nothing
+        out = self.plugin_run().stdout
+        self.assertEqual(installed.read_bytes(), (self.kit / "rollover-plugin" / "rollover.json").read_bytes())
+        self.assertFalse(Path(str(installed) + ".toolkit-new").exists(), "no stale copy is left for the next run")
+        self.assertTrue(self.lines(out, "remove", "rollover.json.toolkit-new"), out)
+        self.assertIn("Nothing to change.", self.plugin_run().stdout)
 
     @posix_only
     def test_a_replaced_file_keeps_its_mode(self):

@@ -15,13 +15,20 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "output-caps-test-"));
   Object.assign(process.env, { HOME: scratchHome, USERPROFILE: scratchHome, LOCALAPPDATA: path.join(scratchHome, "AppData", "Local"), APPDATA: path.join(scratchHome, "AppData", "Roaming") });
 }
 let n = 0;
+// the shared settings file lives in OPENCODE_CONFIG_DIR: here a scratch folder with no file, unless a case puts one in its own
+const SCRATCH_CONFIG = path.join(root, "no-config");
+const SHARED_NAME = "agentgraph-plugins.json";
+process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG;
 
 // A plugin copy with its own settings file and log folder, and a fake context that keeps the registered hook.
-async function harness(settings = {}, { rawSettings = null, noSettings = false, hookFails = false } = {}) {
+// `shared`: the text (or object) of the shared settings file for this copy, read at setup (undefined: none); `noHomeEnv`: AGENTGRAPH_OUTPUT_CAPS_HOME is not set.
+async function harness(settings = {}, { rawSettings = null, noSettings = false, hookFails = false, shared = undefined, noHomeEnv = false } = {}) {
   const dir = path.join(root, `case${n++}`);
   const home = path.join(dir, "home");
-  process.env.AGENTGRAPH_OUTPUT_CAPS_HOME = home;
+  if (noHomeEnv) delete process.env.AGENTGRAPH_OUTPUT_CAPS_HOME; else process.env.AGENTGRAPH_OUTPUT_CAPS_HOME = home;
   delete process.env.AGENTGRAPH_OUTPUT_CAPS;
+  process.env.OPENCODE_CONFIG_DIR = path.join(dir, "config");
+  if (shared !== undefined) { fs.mkdirSync(process.env.OPENCODE_CONFIG_DIR, { recursive: true }); fs.writeFileSync(path.join(process.env.OPENCODE_CONFIG_DIR, SHARED_NAME), typeof shared === "string" ? shared : JSON.stringify(shared)); }
   fs.mkdirSync(path.join(dir, "plugin"), { recursive: true });
   fs.copyFileSync(path.join(__dirname, "index.js"), path.join(dir, "plugin", "index.js"));
   if (!noSettings) fs.writeFileSync(path.join(dir, "plugin", "output-caps.json"), rawSettings !== null ? rawSettings : JSON.stringify(settings));
@@ -33,10 +40,10 @@ async function harness(settings = {}, { rawSettings = null, noSettings = false, 
   } } };
   const plugin = require(path.join(dir, "plugin", "index.js"));
   h.plugin = plugin;
-  h.dispose = await plugin.setup(ctx);
+  try { h.dispose = await plugin.setup(ctx); } finally { process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG; }
   // fire the hook with a completed result; returns the event after the hook ran
   h.run = (tool, result, extra = {}) => { const event = { tool, sessionID: "ses_test1", input: {}, status: "completed", result, ...extra }; h.fn(event); return event; };
-  h.rows = () => { try { return fs.readFileSync(path.join(home, "output-caps.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+  h.rows = (where = home) => { try { return fs.readFileSync(path.join(where, "output-caps.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   return h;
 }
 
@@ -321,6 +328,124 @@ const cases = {
   async "a hook that cannot be registered does not throw out of setup"() {
     const h = await harness({}, { hookFails: true }); assert.equal(typeof h.dispose, "function"); h.dispose();
     assert.ok(h.rows().some((r) => r.event === "error"));
+  },
+  // ---- the shared settings file (agentgraph-plugins.json, section "output_caps") ----
+  async "shared file: the four plugins carry the same shared-settings block"() {
+    const blocks = ["harvest", "mode", "output-caps", "rollover"].map((p) => {
+      const text = fs.readFileSync(path.join(__dirname, "..", p + "-plugin", "index.js"), "utf8");
+      const a = text.indexOf("// ---- shared settings file (this block"), mark = "// ---- end of the shared settings file block ----";
+      assert.ok(a >= 0 && text.indexOf(mark) > a, p + ": block markers");
+      return text.slice(a, text.indexOf(mark) + mark.length);
+    });
+    // the extraction must find a real block in each of the four files, so an empty comparison cannot pass
+    assert.equal(blocks.length, 4);
+    for (const b of blocks) assert.ok(b.length > 1500 && b.includes("function sharedFilePath") && b.includes("function readSharedSettings"), "a block of the real size: " + b.length);
+    for (const b of blocks.slice(1)) assert.equal(b, blocks[0]);
+  },
+  async "shared file: where it is looked for (table)"() {
+    const { sharedFilePath } = (await harness()).plugin;
+    const F = "agentgraph-plugins.json";
+    const rows = [   // [env, home, windows, expected]
+      [{}, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "/etc/oc" }, "/home/someone", false, "/etc/oc/" + F],
+      [{ OPENCODE_CONFIG_DIR: "rel/dir" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "C:\\cfg" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{}, "", false, null], [{}, "relative", false, null],
+      [{}, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "D:\\cfg" }, "C:\\Users\\someone", true, "D:\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\\\srv\\share\\cfg" }, "C:\\Users\\someone", true, "\\\\srv\\share\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{}, "\\Users\\someone", true, null],
+    ];
+    for (const [env, home, win, want] of rows) assert.equal(sharedFilePath(env, home, win), want, JSON.stringify([env, home, win]));
+  },
+  async "shared file: none means today's behaviour and no warning"() {
+    const h = await harness({}, { noSettings: true });
+    const e = h.run("shell", { content: lines(1000) });
+    assert.ok(e.result.content.length < 20500 && e.result.content.length > 19000);
+    assert.deepEqual(h.rows().filter((r) => r.event === "settings_invalid"), []);
+  },
+  async "shared file: a shared key applies when there is no own file or the own file lacks it"() {
+    const sharedFile = { output_caps: { other_chars: 1000, head_share: 0.5 } };
+    for (const opts of [{ noSettings: true }, { rawSettings: JSON.stringify({ read_chars: 2000 }) }]) {
+      const h = await harness({}, { ...opts, shared: sharedFile });
+      const e = h.run("shell", { content: lines(1000) });
+      assert.ok(e.result.content.length < 1500, String(e.result.content.length));
+      assert.deepEqual(h.rows().filter((r) => r.event === "settings_invalid"), []);
+    }
+    const h = await harness({}, { noSettings: true, shared: { output_caps: { enabled: false } } });
+    assert.equal(h.run("shell", { content: lines(1000) }).result.content.length, lines(1000).length, "enabled: false from the shared file switches it off");
+  },
+  async "shared file: the own file's key wins over the shared one"() {
+    const h = await harness({}, { rawSettings: JSON.stringify({ other_chars: 3000 }), shared: { output_caps: { other_chars: 1000, read_chars: 1500 } } });
+    const e = h.run("shell", { content: lines(1000) });
+    assert.ok(e.result.content.length > 2500 && e.result.content.length < 3500, String(e.result.content.length));
+    const r = h.run("read", { content: lines(1000) });
+    assert.ok(r.result.content.length < 2000, "a key the own file lacks still comes from the shared file: " + r.result.content.length);
+  },
+  async "shared file: a variable wins over both files"() {
+    const h = await harness({}, { rawSettings: JSON.stringify({ log_dir: path.join(root, "own-log") }), shared: { output_caps: { log_dir: path.join(root, "shared-log"), other_chars: 1000 } } });
+    h.run("shell", { content: lines(1000) });
+    assert.equal(h.rows().filter((r) => r.event === "capped").length, 1, "AGENTGRAPH_OUTPUT_CAPS_HOME wins for the log folder");
+    assert.deepEqual(h.rows(path.join(root, "own-log")), []); assert.deepEqual(h.rows(path.join(root, "shared-log")), []);
+    process.env.AGENTGRAPH_OUTPUT_CAPS = "off";
+    try { assert.equal(h.run("shell", { content: lines(1000) }).result.content.length, lines(1000).length, "AGENTGRAPH_OUTPUT_CAPS=off wins over a shared setting"); } finally { delete process.env.AGENTGRAPH_OUTPUT_CAPS; }
+    const own = await harness({}, { noHomeEnv: true, noSettings: true, shared: { output_caps: { log_dir: path.join(root, "shared-log2"), other_chars: 1000 } } });
+    own.run("shell", { content: lines(1000) });
+    assert.equal(own.rows(path.join(root, "shared-log2")).filter((r) => r.event === "capped").length, 1, "without the variable the shared log_dir is used");
+  },
+  async "shared file: bad JSON, a non-object file, a non-object section, an unknown section and an unknown key each give one warning and change nothing else"() {
+    const big = JSON.stringify({ output_caps: { other_chars: 1000 }, pad: "x".repeat(300 * 1024) });
+    const table = [["bad JSON", "{ nope", /does not parse/], ["a list", "[1]", /not an object/], ["oversize", big, /larger than 256 KB/],
+      ["a section that is not an object", { output_caps: [1] }, /output_caps: not an object/], ["an unknown section", { output_caps: { other_chars: 1000 }, extras: {} }, /unknown section "extras"/],
+      ["an unknown key", { output_caps: { other_chars: 1000, nope: 1 } }, /output_caps\.nope: unknown setting/], ["a bad value", { output_caps: { other_chars: 5, head_share: 0.5 } }, /output_caps\.other_chars: must be a number/]];
+    for (const [label, shared, re] of table) {
+      const h = await harness({}, { noSettings: true, shared });
+      const rows = h.rows().filter((r) => r.event === "settings_invalid");
+      assert.equal(rows.length, 1, label + ": " + JSON.stringify(rows)); assert.match(rows[0].reason, re, label);
+      const len = h.run("shell", { content: lines(1000) }).result.content.length;
+      if (label === "an unknown section" || label === "an unknown key") assert.ok(len < 1500, label + ": the good key still applies: " + len);
+      else assert.ok(len > 19000 && len < 20500, label + ": defaults: " + len);
+    }
+  },
+  async "shared file and own file: names that every object inherits (constructor, toString, __proto__) are unknown keys, never a throw"() {
+    const before = Object.getOwnPropertyNames(Object.prototype).sort().join();
+    const raw = '{"toString":1,"constructor":1,"__proto__":{"x":1},"other_chars":1000}';
+    // in the shared section: one warning per key, the good key still applies
+    const h = await harness({}, { noSettings: true, shared: '{"output_caps":' + raw + "}" });
+    const rows = h.rows().filter((r) => r.event === "settings_invalid");
+    assert.equal(rows.length, 1, JSON.stringify(rows));
+    for (const k of ["toString", "constructor", "__proto__"]) assert.equal(rows[0].reason.split("output_caps." + k + ": unknown setting").length, 2, k + " is named once: " + rows[0].reason);
+    assert.ok(h.run("shell", { content: lines(1000) }).result.content.length < 1500, "other_chars from the shared file applies");
+    // as sections of the shared file
+    const g = await harness({}, { noSettings: true, shared: '{"constructor":{},"toString":1,"__proto__":{},"output_caps":{"other_chars":1000}}' });
+    const grows = g.rows().filter((r) => r.event === "settings_invalid");
+    assert.equal(grows.length, 1); for (const k of ["constructor", "toString", "__proto__"]) assert.ok(grows[0].reason.includes('unknown section "' + k + '"'), k);
+    assert.ok(g.run("shell", { content: lines(1000) }).result.content.length < 1500);
+    // in the plugin's own file: the file is not dropped, the other key applies (an unknown key has never been reported there)
+    const o = await harness({}, { rawSettings: raw });
+    assert.ok(o.run("shell", { content: lines(1000) }).result.content.length < 1500, "other_chars from the own file applies");
+    // the own file wins over the shared one, per key, with hostile names in both
+    const w = await harness({}, { rawSettings: '{"constructor":1,"other_chars":2000}', shared: '{"output_caps":' + raw + "}" });
+    const len = w.run("shell", { content: lines(1000) }).result.content.length; assert.ok(len > 1500 && len < 2600, "the own value wins: " + len);
+    assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(), before); assert.equal(({}).x, undefined); assert.equal({}.constructor, Object);
+  },
+  async "shared file: a relative OPENCODE_CONFIG_DIR is ignored, the file under the home folder is used"() {
+    const homeCfg = path.join(os.homedir(), ".config", "opencode");
+    fs.mkdirSync(homeCfg, { recursive: true });
+    const file = path.join(homeCfg, SHARED_NAME);
+    fs.writeFileSync(file, JSON.stringify({ output_caps: { other_chars: 1000 } }));
+    try {
+      const h = await harness({}, { noSettings: true });
+      process.env.OPENCODE_CONFIG_DIR = "relative-config-folder";
+      const setup = await h.plugin.setup({ tool: { hook: async (name, fn) => { h.fn2 = fn; return { dispose() {} }; } } });
+      process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG;
+      const event = { tool: "shell", sessionID: "ses_test1", input: {}, status: "completed", result: { content: lines(1000) } };
+      h.fn2(event); setup();
+      assert.ok(event.result.content.length < 1500, String(event.result.content.length));
+    } finally { fs.rmSync(file, { force: true }); }
   },
   async "the plugin id and the shape of the module"() {
     const h = await harness(); assert.equal(h.plugin.id, "agentgraph-output-caps"); assert.equal(typeof h.plugin.setup, "function");
