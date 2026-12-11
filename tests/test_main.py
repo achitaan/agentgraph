@@ -389,7 +389,13 @@ class LiveTerminal(unittest.TestCase):
         run.signal(signal.SIGTERM)
         self.assertEqual(run.wait_exit(), 0)
         self.assertLeftScreen(bytes(run.out))
-        self.assertRestored(run)  # the descriptor is still valid, so the attributes are back
+        try:
+            self.assertRestored(run)  # the descriptor is still valid, so the attributes are back
+        except termios.error as exc:
+            # Linux: once the master side is gone the slave is a hung-up terminal and tcgetattr fails with EIO, so
+            # the attributes cannot be read back there; the screen, the exit status and the quiet stderr still are.
+            if not (sys.platform.startswith("linux") and exc.args and exc.args[0] == errno.EIO):
+                raise
         self.assertEqual(run.stderr(), "")
 
     def test_suspend_and_continue(self):
