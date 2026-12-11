@@ -17,13 +17,14 @@ rollover plugins); restart OpenCode afterwards. On Windows run `install.cmd --wi
 `%USERPROFILE%\.config\opencode\orchestration`. Add `--dry-run` first to see what would be added or changed: it
 writes nothing. Without `--with-plugins` the install leaves the plugins and OpenCode's own config files alone;
 [config/PLUGINS.md](../config/PLUGINS.md) says what each plugin does, exactly what `--with-plugins` adds, and how to do
-it by hand. A config file with comments is never rewritten: the run prints what to add by hand and exits with code 3.
+it by hand. A config file with comments, or one you made read-only, is never rewritten: the run prints what to add by hand and
+exits with code 3.
 
 `OPENCODE_CONFIG_DIR` points the install at another folder (to try it out, use a scratch one). The install
 needs `python3`. It writes a small manifest, `~/.config/opencode/.toolkit-install.json`: the hash of every file
 it wrote and the toolkit's last `oh-my-opencode-slim.json`. That is how the next run knows what you changed.
-The first install (no manifest yet) also makes your [personal folder](#the-personal-folder),
-`~/.config/opencode/agentgraph-personal/` (or the one `AGENTGRAPH_PERSONAL` names), so the view's editors write there
+The first install (no manifest yet), with or without `--with-plugins`, also makes your
+[personal folder](#the-personal-folder), `~/.config/opencode/agentgraph-personal/` (or the one `AGENTGRAPH_PERSONAL` names), so the view's editors write there
 and not into the checkout. A folder that is already there is never touched, and later installs never make one.
 
 ## Update

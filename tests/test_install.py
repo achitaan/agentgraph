@@ -1,10 +1,13 @@
 """install.sh keeps what the user changed: first install, update, `.toolkit-new`, the merged preset file, backups
 and restore. Everything runs on a scratch copy of the toolkit and a scratch config folder; the real config folder
 is never read or written."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -689,6 +692,10 @@ class WithPlugins(PluginCase):
             "duplicate key": '{"plugins": [], "plugins": ["a"]}\n',
             "plugins not a list": '{"plugins": {"a": 1}}\n',
             "not an object": '["a"]\n',
+            "compaction a string": '{"compaction": "x"}\n',
+            "compaction null": '{"compaction": null}\n',
+            "compaction a number": '{"compaction": 1}\n',
+            "compaction a list": '{"compaction": []}\n',
         }
         for label, text in cases.items():
             with self.subTest(label):
@@ -794,17 +801,197 @@ class WithPlugins(PluginCase):
         self.assertEqual(len([e for e in entries(self.cj) if package_of(e).endswith("tui-plugin")]), 1)
 
 
+def read_only(path):
+    """Make a file read-only (on Windows this sets its read-only attribute) until the test ends."""
+    os.chmod(path, stat.S_IREAD)
+
+
+class RefusalRules(PluginCase):
+    """What the installer must not change, and how it says so."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.writable_again)
+
+    def writable_again(self):
+        for path in [self.t, *self.t.rglob("*")] if self.t.exists() else []:
+            if not path.is_symlink():
+                os.chmod(path, stat.S_IREAD | stat.S_IWRITE | (stat.S_IEXEC if path.is_dir() else 0))
+
+    def lines(self, out, *words):
+        return [line for line in out.splitlines() if all(w in line for w in words)]
+
+    def test_an_entry_only_under_the_old_plugin_key_is_not_registered_and_the_new_one_is_added(self):
+        oc = '{"plugin": ["oh-my-opencode-slim", "/elsewhere/desktop-plugin", "/elsewhere/harvest-plugin"]}\n'
+        cj = '{"plugin": [["/elsewhere/tui-plugin", {}]]}\n'
+        self.fixtures(oc, cj)
+        status = {s["plugin"]: s for s in installer.plugin_status(self.t)}
+        for name in ("desktop-plugin", "tui-plugin", "harvest-plugin"):
+            self.assertEqual((status[name]["registered"], status[name].get("problem")),
+                             (False, "listed only under the old plugin key"), name)
+        out = self.plugin_run().stdout
+        self.assertEqual(entries(self.oc, "plugin"), json.loads(oc)["plugin"])  # the old entries are left alone
+        self.assertEqual(entries(self.cj, "plugin"), json.loads(cj)["plugin"])
+        self.assertEqual([Path(package_of(e)) for e in entries(self.oc)], [self.kit / "desktop-plugin"])
+        self.assertEqual([Path(package_of(e)) for e in entries(self.cj)], [self.kit / "tui-plugin"])
+        self.assertTrue((self.t / "plugins" / "agentgraph-harvest" / "index.js").is_file())
+        for name in ("desktop-plugin", "tui-plugin", "harvest-plugin"):
+            self.assertTrue(self.lines(out, name, '"plugin"', "no longer reads"), (name, out))
+            self.assertFalse(self.lines(out, name, "already"), (name, out))
+        self.assertNotIn("/elsewhere", out)
+        self.assertTrue(all(s["registered"] for s in installer.plugin_status(self.t)))
+
+    def test_an_address_inside_the_plugin_folder_is_recognized(self):
+        oc = '{"plugins": ["/x/desktop-plugin/index.js"]}\n'
+        cj = ('{"plugins": [{"package": "file:///C:/x/tui-plugin/src/plugin.js"}, '
+              '["C:\\\\y\\\\agentgraph-mode\\\\index.js"]]}\n')
+        self.fixtures(oc, cj)
+        before = self.cj.read_bytes()
+        out = self.plugin_run().stdout
+        self.assertEqual(entries(self.oc), ["/x/desktop-plugin/index.js"])
+        self.assertEqual(self.cj.read_bytes(), before)
+        self.assertTrue(self.lines(out, "desktop-plugin", "already") and self.lines(out, "tui-plugin", "already"), out)
+        status = {s["plugin"]: s["registered"] for s in installer.plugin_status(self.t)}
+        self.assertTrue(status["desktop-plugin"] and status["tui-plugin"])
+
+    def test_a_longer_folder_name_that_contains_the_name_is_not_recognized(self):
+        oc = '{"plugins": ["/x/my-desktop-plugin-fork", "/x/desktop-plugin-old/index.js", "/x/agentgraph-desktop-tools"]}\n'
+        cj = '{"plugins": ["/x/tui-plugin2", "/x/agentgraph-tui-tools/index.js", "tui-plugin-next"]}\n'
+        self.fixtures(oc, cj)
+        self.assertFalse(any(s["registered"] for s in installer.plugin_status(self.t)[:2]))
+        self.plugin_run()
+        self.assertEqual([Path(package_of(e)) for e in entries(self.oc)][-1], self.kit / "desktop-plugin")
+        self.assertEqual([Path(package_of(e)) for e in entries(self.cj)][-1], self.kit / "tui-plugin")
+        for data, plugin in ((json.loads(oc), "desktop-plugin"), (json.loads(cj), "tui-plugin")):
+            self.assertFalse(installer.lists_plugin(data, plugin))
+        self.assertTrue(installer.lists_plugin({"plugins": ["C:\\x\\desktop-plugin\\index.js"]}, "desktop-plugin"))
+        self.assertTrue(installer.lists_plugin({"plugins": [["file:///x/agentgraph-tui/"]]}, "tui-plugin"))
+
+    def test_a_read_only_config_file_is_left_and_reported(self):
+        self.fixtures()
+        read_only(self.oc)
+        before = self.oc.read_bytes()
+        proc = self.plugin_run(check=False)
+        self.assertEqual(proc.returncode, MANUAL, proc.stdout + proc.stderr)
+        self.assertEqual(self.oc.read_bytes(), before)
+        self.assertTrue(self.lines(proc.stdout, "opencode.json", "read-only"), proc.stdout)
+        self.assertIn("desktop-plugin", proc.stdout)
+        self.assertEqual(len([e for e in entries(self.cj) if package_of(e).endswith("tui-plugin")]), 1)
+        dry = self.plugin_run("--dry-run", check=False)
+        self.assertEqual(dry.returncode, MANUAL)
+        self.assertTrue(self.lines(dry.stdout, "opencode.json", "read-only"), dry.stdout)
+
+    def test_a_read_only_plugin_file_is_left_and_reported(self):
+        folder = self.t / "plugins" / "agentgraph-rollover"
+        folder.mkdir(parents=True)
+        (folder / "index.js").write_text("// an older copy\n", encoding="utf-8")
+        read_only(folder / "index.js")
+        proc = self.plugin_run(check=False)
+        self.assertEqual(proc.returncode, MANUAL, proc.stdout + proc.stderr)
+        self.assertEqual((folder / "index.js").read_text(encoding="utf-8"), "// an older copy\n")
+        self.assertTrue(self.lines(proc.stdout, "agentgraph-rollover", "read-only"), proc.stdout)
+        self.assertTrue((self.t / "plugins" / "agentgraph-mode" / "index.js").is_file())
+
+    @posix_only
+    def test_a_read_only_plugin_folder_is_left_and_reported(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root writes into a read-only folder")
+        folder = self.t / "plugins" / "agentgraph-mode"
+        folder.mkdir(parents=True)
+        (folder / "index.js").write_text("// an older copy\n", encoding="utf-8")
+        os.chmod(folder, stat.S_IREAD | stat.S_IEXEC)
+        proc = self.plugin_run(check=False)
+        self.assertEqual(proc.returncode, MANUAL, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual((folder / "index.js").read_text(encoding="utf-8"), "// an older copy\n")
+        self.assertTrue(self.lines(proc.stdout, "agentgraph-mode", "not set up"), proc.stdout)
+        self.assertTrue((self.t / "plugins" / "agentgraph-rollover" / "index.js").is_file())
+
+    @posix_only
+    def test_a_read_only_config_folder_changes_nothing_and_says_so(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root writes into a read-only folder")
+        self.fixtures()
+        self.sh()
+        os.chmod(self.t, stat.S_IREAD | stat.S_IEXEC)
+        before = tree_hash(self.t)
+        proc = self.plugin_run(check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("read-only", proc.stdout + proc.stderr)
+        self.assertEqual(tree_hash(self.t), before)
+
+    @posix_only
+    def test_a_config_file_that_cannot_be_read_says_why(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root reads any file")
+        self.fixtures()
+        os.chmod(self.oc, 0)
+        proc = self.plugin_run(check=False)
+        self.assertEqual(proc.returncode, MANUAL)
+        self.assertTrue(self.lines(proc.stdout, "opencode.json", "could not be read", "ermission"), proc.stdout)
+        self.assertNotIn("UTF-8", proc.stdout)
+
+    def test_a_config_file_that_is_not_utf8_says_so(self):
+        self.fixtures()
+        self.cj.write_bytes(b'{"theme": "caf\xe9"}\n')
+        proc = self.plugin_run(check=False)
+        self.assertEqual(proc.returncode, MANUAL)
+        self.assertTrue(self.lines(proc.stdout, "cli.json", "not UTF-8 text"), proc.stdout)
+        self.assertEqual(self.cj.read_bytes(), b'{"theme": "caf\xe9"}\n')
+
+    def test_a_failure_after_the_first_write_ends_with_a_plain_message_and_the_undo_line(self):
+        self.fixtures()
+        self.sh()  # an install, so that the plugin run below backs up what it replaces
+        real = os.replace
+
+        def replace(src, dst, *args, **kw):
+            if str(dst).endswith("cli.json"):
+                raise PermissionError(13, "Permission denied")
+            return real(src, dst, *args, **kw)
+        err, out = io.StringIO(), io.StringIO()
+        with mock.patch.object(installer.os, "replace", replace), contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(out):
+            code = installer.main(["install", "--target", str(self.t), "--source", str(self.kit), "--commands",
+                                   "flow", "--with-plugins"])
+        self.assertEqual(code, 1)
+        self.assertIn("Permission denied", err.getvalue())
+        self.assertIn("Undo with", err.getvalue())
+        self.assertIn("--restore", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue() + out.getvalue())
+
+    def test_edit_config_never_adds_a_key_that_is_there(self):
+        self.assertIsNone(installer.edit_config('{"compaction": {"background": true}}', None, True))
+        self.assertIsNone(installer.edit_config('{"compaction": {"background": false}}', None, True))
+        self.assertEqual(installer.edit_config('{"compaction": {"keep": 1}}', None, True),
+                         '{"compaction": {"keep": 1, "background": false}}')
+
+    def test_plugin_status_of_none_reads_the_default_folder_and_never_raises(self):
+        self.fixtures('{"plugins": ["/x/desktop-plugin"]}\n')
+        with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": str(self.t)}):
+            self.assertEqual(installer.plugin_status(None), installer.plugin_status(self.t))
+        with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": ""}), \
+                mock.patch.object(installer.Path, "home", classmethod(lambda cls: self.home)):
+            self.assertEqual(installer.plugin_status(None), installer.plugin_status(self.t))
+        self.assertFalse(any(s["registered"] for s in installer.plugin_status("\0bad")))
+        for bad in (12, object(), "", b"\xff"):
+            status = installer.plugin_status(bad)
+            self.assertEqual([s["plugin"] for s in status], list(PLUGINS))
+            self.assertFalse(any(s["registered"] for s in status), bad)
+            self.assertTrue(all(s.get("problem") for s in status), bad)
+
+
 class PluginUnits(unittest.TestCase):
     def test_the_plugin_names_are_the_six(self):
         self.assertEqual(tuple(installer.PLUGINS), PLUGINS)
 
     def test_windows_entries_use_a_file_url_for_the_terminal_and_a_path_for_the_desktop(self):
-        tui = installer.plugin_entry("tui-plugin", "C:\\Users\\someone\\orchestration", "C:\\Python\\python.exe", windows=True)
-        self.assertEqual(tui["package"], "file:///C:/Users/someone/orchestration/tui-plugin")
-        self.assertEqual(tui["options"], {"python": "C:\\Python\\python.exe", "home": "C:\\Users\\someone\\orchestration"})
-        desk = installer.plugin_entry("desktop-plugin", "C:\\Users\\someone\\orchestration", None, windows=True)
-        self.assertEqual(desk, {"package": "C:\\Users\\someone\\orchestration\\desktop-plugin",
-                                "options": {"home": "C:\\Users\\someone\\orchestration"}})
+        tui = installer.plugin_entry("tui-plugin", "C:\\tools\\orchestration", "C:\\Python\\python.exe", windows=True)
+        self.assertEqual(tui["package"], "file:///C:/tools/orchestration/tui-plugin")
+        self.assertEqual(tui["options"], {"python": "C:\\Python\\python.exe", "home": "C:\\tools\\orchestration"})
+        desk = installer.plugin_entry("desktop-plugin", "D:\\kit\\orchestration", None, windows=True)
+        self.assertEqual(desk, {"package": "D:\\kit\\orchestration\\desktop-plugin",
+                                "options": {"home": "D:\\kit\\orchestration"}})
         posix = installer.plugin_entry("tui-plugin", "/opt/kit", "/usr/bin/python3.12", windows=False)
         self.assertEqual(posix["package"], "/opt/kit/tui-plugin")
 
@@ -829,7 +1016,7 @@ class PluginUnits(unittest.TestCase):
 
 class PluginStatus(PluginCase):
     FIXED = {"file missing", "file unreadable", "not valid JSON", "compaction.background is not set",
-             "compaction.background is not false", "check failed"}
+             "compaction.background is not false", "check failed", "listed only under the old plugin key"}
 
     def check_shape(self, status):
         self.assertEqual([s["plugin"] for s in status], list(PLUGINS))

@@ -324,35 +324,55 @@ def lenient_json(text: str):
     return json.loads("".join(out))
 
 
-def _plugin_names(entry) -> str | None:
-    """The last segment of a plugin entry's address (a string, {"package": ...} or [address, options])."""
+def _plugin_names(entry) -> set[str]:
+    """The path segments of a plugin entry's address (a string, {"package": ...} or [address, options]), so that an
+    address pointing at a file inside a plugin folder (`/x/desktop-plugin/index.js`) still names that folder."""
     if isinstance(entry, dict):
         entry = entry.get("package")
     elif isinstance(entry, list) and entry:
         entry = entry[0]
     if not isinstance(entry, str) or not entry or entry.startswith("-"):
-        return None
+        return set()
     if entry.startswith("file:"):
         entry = entry[5:]
-    entry = entry.replace("\\", "/").rstrip("/")
-    return entry.rsplit("/", 1)[-1]
+    return {part for part in entry.replace("\\", "/").split("/") if part}
 
 
 def _short(plugin: str) -> str:
     return plugin[:-len("-plugin")]
 
 
-def lists_plugin(data, plugin: str) -> bool:
-    """Whether a parsed config file has an entry for `plugin` in `plugins` or `plugin`, at any address: the entry's
-    last segment is the checkout's folder name (`tui-plugin`) or the plugin's id (`agentgraph-tui`)."""
+OLD_KEY_PROBLEM = "listed only under the old plugin key"
+
+
+def listed_under(data, plugin: str) -> str | None:
+    """Where a parsed config file lists `plugin`: "plugins" (the key OpenCode 2 reads), "plugin" (the V1 key, which
+    OpenCode 2 no longer reads; see desktop-plugin/README.md) or None. An entry is the plugin's when one segment of its
+    address is exactly the checkout's folder name (`tui-plugin`) or the plugin's id (`agentgraph-tui`), at any path;
+    a longer name that merely contains it (`my-tui-plugin-fork`) is not."""
     if not isinstance(data, dict):
-        return False
+        return None
     wanted = {plugin, f"agentgraph-{_short(plugin)}"}
     for key in ("plugins", "plugin"):
         items = data.get(key)
-        if isinstance(items, list) and any(_plugin_names(item) in wanted for item in items):
-            return True
-    return False
+        if isinstance(items, list) and any(_plugin_names(item) & wanted for item in items):
+            return key
+    return None
+
+
+def lists_plugin(data, plugin: str) -> bool:
+    """Whether a parsed config file registers `plugin` under "plugins" (see listed_under)."""
+    return listed_under(data, plugin) == "plugins"
+
+
+def read_only(path: Path) -> bool:
+    """Whether an existing file is one the user made read-only (no write bit for its owner, which is also how the
+    Windows read-only attribute shows, or no write access for us). Such a file is never changed."""
+    try:
+        mode = path.stat().st_mode
+    except (OSError, ValueError):
+        return False
+    return not mode & stat.S_IWUSR or not os.access(path, os.W_OK)
 
 
 def _read_config(path: Path):
@@ -405,9 +425,12 @@ def _folder_plugin_where(config_dir: Path, plugin: str) -> str | None:
 
 
 def _compaction_state(data) -> str:
-    """"false" (what the rollover plugin needs), "absent" or "other"."""
+    """"false" (what the rollover plugin needs), "absent", "other" (background set to another value) or "bad"
+    ("compaction" is there but is not an object, so nothing can be added to it)."""
     compaction = data.get("compaction", _MISSING) if isinstance(data, dict) else _MISSING
-    if compaction is _MISSING or (isinstance(compaction, dict) and "background" not in compaction):
+    if compaction is not _MISSING and not isinstance(compaction, dict):
+        return "bad"
+    if compaction is _MISSING or "background" not in compaction:
         return "absent"
     if isinstance(compaction, dict) and compaction["background"] is False:
         return "false"
@@ -420,24 +443,40 @@ def plugin_status(config_dir) -> list:
     One dict per plugin, in PLUGINS order: {"plugin": <folder name in the checkout>, "file": <where it is registered,
     relative to the config folder: a file's name or "plugins/<folder>", never a full path>, "registered": bool}, and
     "problem" (one fixed phrase: "file missing", "file unreadable", "not valid JSON", "compaction.background is not
-    set", "compaction.background is not false", "check failed") when something stood in the way. Nothing else from the
-    files is returned. Files with comments or trailing commas are read too. What "registered" means:
+    set", "compaction.background is not false", "listed only under the old plugin key", "check failed") when something
+    stood in the way. Nothing else from the files is returned. Files with comments or trailing commas are read too.
+    `config_dir` None means the folder the installer uses: $OPENCODE_CONFIG_DIR, else ~/.config/opencode. Anything
+    else that is not a usable path (an empty string, a number) gives all six registered False, problem "check failed".
+    What "registered" means:
 
-    - desktop-plugin: `opencode.json` (or `opencode.jsonc` when only that exists) has an entry in `plugins` or `plugin`
-      whose address ends in `desktop-plugin` or `agentgraph-desktop` (any path, string or {"package": ...} form).
-    - tui-plugin: the same in `cli.json` (or `cli.jsonc`), ending in `tui-plugin` or `agentgraph-tui`.
+    - desktop-plugin: `opencode.json` (or `opencode.jsonc` when only that exists) has an entry under `plugins` with a
+      path segment that is exactly `desktop-plugin` or `agentgraph-desktop` (any path, also a file inside that folder;
+      string, {"package": ...} or [address, options] form). An entry only under the V1 key `plugin`, which OpenCode 2
+      no longer reads, is not registered: problem "listed only under the old plugin key".
+    - tui-plugin: the same in `cli.json` (or `cli.jsonc`), with `tui-plugin` or `agentgraph-tui`.
     - harvest-plugin, mode-plugin, output-caps-plugin, rollover-plugin: `plugins/agentgraph-<name>/index.js` exists
       (file "plugins/agentgraph-<name>"), else `plugins/<name>-plugin/index.js`, else the index.js of another folder
-      under `plugins/` names the plugin's id `agentgraph-<name>` (file "plugins/<that folder>"), else opencode.json
-      lists it as above (file "opencode.json"). Unregistered ones report "plugins/agentgraph-<name>" with no problem.
+      under `plugins/` names the plugin's id `agentgraph-<name>` (file "plugins/<that folder>": that folder's name,
+      whatever it is), else opencode.json lists it under `plugins` as above (file "opencode.json"). Unregistered ones
+      report "plugins/agentgraph-<name>", with the old-key problem when opencode.json lists them only under `plugin`.
     - rollover-plugin also needs `"compaction": {"background": false}` in opencode.json: when it is registered and that
       is missing or another value, "problem" says so ("registered" still says only whether it is set up).
     """
-    config_dir = Path(config_dir)
+    try:
+        if config_dir is None:  # the installer's own default (installcli.target_folder)
+            given = os.environ.get("OPENCODE_CONFIG_DIR")
+            config_dir = Path(given) if given else Path.home() / ".config" / "opencode"
+        elif isinstance(config_dir, str) and not config_dir:
+            raise ValueError("no folder")
+        config_dir = Path(config_dir)
+    except Exception:  # noqa: BLE001 - the doctor must always get an answer
+        config_dir = None
     found = []
     for plugin in PLUGINS:
         default = ENTRY_PLUGINS.get(plugin) or f"plugins/{FOLDER_PLUGINS[plugin]}"
         try:
+            if config_dir is None:
+                raise ValueError("no usable folder")
             found.append(_status_one(config_dir, plugin))
         except Exception:  # noqa: BLE001 - the doctor must always get an answer
             found.append({"plugin": plugin, "file": default, "registered": False, "problem": "check failed"})
@@ -448,19 +487,22 @@ def _status_one(config_dir: Path, plugin: str) -> dict:
     if plugin in ENTRY_PLUGINS:
         path = _config_path(config_dir, ENTRY_PLUGINS[plugin])
         data, problem = _read_config(path)
-        status = {"plugin": plugin, "file": path.name, "registered": lists_plugin(data, plugin)}
-        if problem:
-            status["problem"] = problem
+        key = listed_under(data, plugin)
+        status = {"plugin": plugin, "file": path.name, "registered": key == "plugins"}
+        if problem or key == "plugin":
+            status["problem"] = problem or OLD_KEY_PROBLEM
         return status
     where = _folder_plugin_where(config_dir, plugin)
     status = {"plugin": plugin, "file": where or f"plugins/{FOLDER_PLUGINS[plugin]}", "registered": where is not None}
+    if where is None and listed_under(_read_config(_config_path(config_dir, SERVER_CONFIG))[0], plugin) == "plugin":
+        status["problem"] = OLD_KEY_PROBLEM
     if plugin == "rollover-plugin" and where is not None:
         data, problem = _read_config(_config_path(config_dir, SERVER_CONFIG))
         state = _compaction_state(data)
         if problem and problem != "file missing":
             status["problem"] = problem
         elif state != "false":
-            status["problem"] = f"compaction.background is not {'set' if state == 'absent' else 'false'}"
+            status["problem"] = f"compaction.background is not {'false' if state == 'other' else 'set'}"
     return status
 
 
@@ -537,7 +579,8 @@ def _insert(text: str, opening: int, spans, closing: int, snippet: str, newline:
 def edit_config(text: str, entry: dict | None, compaction: bool) -> str | None:
     """`text` with `entry` added to "plugins" and/or `"background": false` added to "compaction", by inserting text
     only; None when the file is not plain JSON this can edit that way (comments, trailing commas, a repeated key, a
-    top level that is not an object, "plugins" not a list, "compaction" not an object)."""
+    top level that is not an object, "plugins" not a list, "compaction" not an object, or "compaction" already has a
+    "background" key: this never adds a key that is there)."""
     bom = "\ufeff" if text.startswith("\ufeff") else ""
     body = text[len(bom):]
     try:
@@ -546,7 +589,9 @@ def edit_config(text: str, entry: dict | None, compaction: bool) -> str | None:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("plugins", []), list):
         return None
-    if compaction and not isinstance(data.get("compaction", {}), dict):
+    if not isinstance(data.get("compaction", {}), dict):
+        return None
+    if compaction and "background" in data.get("compaction", {}):
         return None
     newline = "\r\n" if "\r\n" in body else "\n"
     expected = data
@@ -573,7 +618,7 @@ def edit_config(text: str, entry: dict | None, compaction: bool) -> str | None:
                 body = _insert(body, start, [(m[1], m[3]) for m in members], closing,
                                '"compaction": {"background": false}', newline)
             expected.setdefault("compaction", {})["background"] = False
-        if json.loads(body) != expected:  # a last check: exactly the additions, nothing else
+        if json.loads(body, object_pairs_hook=_no_duplicates) != expected:  # a last check: only the additions
             return None
     except (ValueError, IndexError, RecursionError):
         return None
@@ -726,6 +771,11 @@ class Installer:
         overwritten: when the toolkit's differs, it is written beside it, once per toolkit change."""
         dst = self.target / rel
         no_links(dst, self.target)
+        if not settings and dst.is_file() and read_only(dst) and digest(dst) != digest(src) \
+                and self.files.get(rel) in (None, digest(dst)):  # it would be replaced, but you made it read-only
+            self.manual += 1
+            self.out(f"manual  {dst}: not changed (it is read-only). To update it, copy {src} over it")
+            return
         if not settings:
             if dst.is_file() and self.files.get(rel) is None and digest(dst) != digest(src):
                 self._say("update", dst)
@@ -763,16 +813,26 @@ class Installer:
         if missing:
             raise InstallError(f"missing toolkit plugin folder(s): {', '.join(missing)}")
         rollover = False
+        server = _config_path(self.target, SERVER_CONFIG)
         for plugin, folder in FOLDER_PLUGINS.items():
             where = _folder_plugin_where(self.target, plugin)
             if where is not None and where != f"plugins/{folder}":
                 self.out(f"already {self.target / where}: {plugin} is already set up there; left alone, not copied")
                 continue
+            if where is None and listed_under(_read_config(server)[0], plugin) == "plugin":
+                self.out(f'note    {server}: {plugin} is listed under "plugin", a key OpenCode 2 no longer reads; '
+                         f"that entry is left alone and the plugin is copied to plugins/{folder}")
             rollover = rollover or plugin == "rollover-plugin"
             files = sorted(p for p in (self.source / plugin).iterdir()
                            if p.is_file() and (p.name == "index.js" or p.suffix == ".json"))
-            for src in files:
-                self.plugin_file(f"plugins/{folder}/{src.name}", src, settings=src.suffix == ".json")
+            try:
+                for src in files:
+                    self.plugin_file(f"plugins/{folder}/{src.name}", src, settings=src.suffix == ".json")
+            except PermissionError as exc:
+                self.manual += 1
+                why = exc.strerror or "permission denied"
+                self.out(f"manual  {self.target / 'plugins' / folder}: not set up ({why}); copy index.js and the "
+                         f".json files of {self.source / plugin} into it")
         python = find_python(self.env)
         if python is None:
             self.out("note    no Python 3.11 or newer was found (or AGENTGRAPH_PYTHON names an older one): the entries "
@@ -793,16 +853,20 @@ class Installer:
         path = self.target / name
         jsonc = self.target / (name + "c")
         known = [data for data, _ in (_read_config(path), _read_config(jsonc)) if data is not None]
-        if any(lists_plugin(data, plugin) for data in known):
+        keys = {listed_under(data, plugin) for data in known}
+        if "plugins" in keys:
             self.out(f"already {path}: {plugin} is already registered; left alone")
             entry = None
+        elif "plugin" in keys:
+            self.out(f'note    {path}: {plugin} is listed under "plugin", a key OpenCode 2 no longer reads; that '
+                     f'entry is left alone and the plugin is added under "plugins"')
         compaction = False
+        state = _compaction_state(known[0]) if known else "absent"
         if rollover:
-            state = _compaction_state(known[0]) if known else "absent"
             if state == "other":
                 self.out(f"note    {path}: compaction.background is set to something else; left alone. The rollover "
                          f"plugin needs it false (\"compaction\": {{\"background\": false}})")
-            compaction = state == "absent"
+            compaction = state in ("absent", "bad")
         if entry is None and not compaction:
             return
         what = ", ".join(([f"{plugin} entry in plugins"] if entry else []) +
@@ -820,10 +884,15 @@ class Installer:
         if is_link(path) or not path.is_file():
             return self._by_hand(path, entry, compaction, "it is a link or not a regular file")
         try:
-            raw = path.read_bytes()
-            text = raw.decode("utf-8")
-        except (OSError, ValueError):
-            return self._by_hand(path, entry, compaction, "it could not be read as UTF-8 text")
+            text = path.read_bytes().decode("utf-8")
+        except OSError as exc:
+            return self._by_hand(path, entry, compaction, f"it could not be read: {exc.strerror or exc}")
+        except ValueError:
+            return self._by_hand(path, entry, compaction, "it is not UTF-8 text")
+        if read_only(path):
+            return self._by_hand(path, entry, compaction, "it is read-only")
+        if state == "bad":
+            return self._by_hand(path, entry, compaction, '"compaction" in it is not an object')
         new = edit_config(text, entry, compaction)
         if new is None:
             return self._by_hand(path, entry, compaction,
@@ -904,6 +973,9 @@ class Installer:
         return theirs
 
     def run(self) -> int:
+        if self.target.is_dir() and not os.access(self.target, os.W_OK):
+            raise InstallError(f"{self.target} is read-only, so nothing was changed. Make it writable and run "
+                               "the install again.")
         items = toolkit_files(self.source, self.commands)
         if not (self.source / "config" / PRESET_FILE).is_file():
             raise InstallError(f"missing toolkit file: config/{PRESET_FILE}")
@@ -1111,6 +1183,7 @@ def main(argv=None) -> int:
     if args.with_plugins and args.mode != "install":
         print("--with-plugins goes with an install, not with list-backups or restore", file=sys.stderr)
         return 2
+    inst = None
     try:
         if args.mode == "list-backups":
             return list_backups(args.target)
@@ -1119,9 +1192,13 @@ def main(argv=None) -> int:
                 raise InstallError("restore needs a backup name")
             return restore(args.target, args.backup, args.dry_run)
         commands = [name for name in args.commands.split(",") if name]
-        return Installer(args.source, args.target, commands, args.dry_run, with_plugins=args.with_plugins).run()
-    except InstallError as exc:
-        print(str(exc), file=sys.stderr)
+        inst = Installer(args.source, args.target, commands, args.dry_run, with_plugins=args.with_plugins)
+        return inst.run()
+    except (InstallError, OSError) as exc:  # an expected failure: a plain message, never a traceback
+        print(str(exc) if isinstance(exc, InstallError) else f"Stopped: {exc}", file=sys.stderr)
+        if inst is not None and inst.backup is not None and not inst.dry:
+            print(f"Files replaced so far are in {inst.backup}. Undo with: {_front_door()} --restore "
+                  f"{inst.backup.name}", file=sys.stderr)
         return 1
 
 

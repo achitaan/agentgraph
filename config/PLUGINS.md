@@ -31,19 +31,33 @@ All paths here are in OpenCode's config folder: `~/.config/opencode` (on Windows
 - **`opencode.json`**: adds the Desktop panel's entry to `plugins`, and `"background": false` to `compaction` when it
   installs the rollover plugin and you have no `compaction.background` of your own. **`cli.json`**: adds the terminal
   sidebar's entry to `plugins`. Each entry names the plugin folder by its absolute path, the absolute path of a Python
-  3.11 or newer it found (`AGENTGRAPH_PYTHON` when set, else the same search as `claude/bin/mcp-launch.mjs`: on Windows
-  `py -3`, `python`, `python3`; elsewhere `python3`, the Homebrew and `/usr/local` ones, `python3.13` to `python3.11`,
-  `python`), and the checkout (`home`). On Windows the terminal entry is a `file:///C:/...` address and the Desktop
-  entry a plain `C:\...` path.
+  3.11 or newer it found, and the checkout (`home`). On Windows the terminal entry is a `file:///C:/...` address and the
+  Desktop entry a plain `C:\...` path.
+- **Which Python.** `AGENTGRAPH_PYTHON` when it is set; it must itself be 3.11 or newer, else the entries get no
+  `python` and the run says to add it (there is no fallback, as in `bin/_python.cmd`). Otherwise the same search as
+  `claude/bin/mcp-launch.mjs`: on Windows `py -3`, then `python`, then `python3`; elsewhere `python3`, the Homebrew and
+  `/usr/local` ones, `python3.13` to `python3.11`, then `python`. On Windows the first two are `bin/_python.cmd`'s order,
+  the one `install.cmd` itself starts Python with, so the entries name the interpreter the install ran with; `python3`
+  comes last, as in the MCP launcher, and only matters when neither of the others is a 3.11.
 - The entry is **inserted as text**: everything else in the file (your keys, their order, your other plugins, the
   spacing, the line endings) stays byte for byte. The file is copied to `backups/<time>-pre-toolkit.*` first, so
   `sh install.sh --restore <name>` puts it back.
-- **A plugin you already have** (an entry whose path ends in the plugin's folder name, such as `tui-plugin`, or its id,
-  such as `agentgraph-tui`, at any path) is left alone and reported, never added twice or replaced. A
-  `compaction.background` you set to something else is left alone too; the run says the rollover plugin needs `false`.
-- **A file with comments**, trailing commas, a repeated key, or a `plugins` that is not a list is not rewritten: the run
-  prints the entry to add by hand and exits with code **3** (the rest of the install is done). So does an
-  `opencode.jsonc` or `cli.jsonc` without the `.json` file beside it.
+- **A plugin you already have** (an entry under `plugins` with a path segment that is exactly the plugin's folder name,
+  such as `tui-plugin`, or its id, such as `agentgraph-tui`, at any path, also a file inside that folder such as
+  `.../tui-plugin/index.js`) is left alone and reported, never added twice or replaced. A longer name that merely
+  contains it (`my-tui-plugin-fork`, `tui-plugin2`) is not taken for it. A `compaction.background` you set to
+  something else is left alone too; the run says the rollover plugin needs `false`.
+- **An entry under the old `plugin` key** (singular, OpenCode 1's) does not count: OpenCode 2 reads only `plugins` (see
+  [desktop-plugin/README.md](../desktop-plugin/README.md)). The run says so, leaves that entry where it is and adds the
+  plugin under `plugins` as usual; `plugin_status` reports it as not registered.
+- **A file this does not edit**: one with comments, trailing commas or a repeated key, a top level that is not an
+  object, a `plugins` that is not a list, a `compaction` that is not an object, a file that is not UTF-8 or cannot be
+  read, a **read-only** file, a link, or an `opencode.jsonc` or `cli.jsonc` without the `.json` file beside it. The run
+  says why, prints what to add by hand and exits with code **3** (the rest of the install is done). A read-only file
+  of a server plugin's copy is left the same way. A read-only config folder stops the install before anything is
+  written (exit code 1).
+- **A failure part way** (a disk error, a permission the run did not foresee) ends with a plain message, exit code 1,
+  and the `--restore` line for what was replaced so far.
 - **A missing file** is created holding only what is needed: `{"plugins": [<Desktop entry>], "compaction":
   {"background": false}}` for `opencode.json`, `{"plugins": [<terminal entry>]}` for `cli.json`.
 - **The four server plugins** are copied (`index.js` and the settings file) to `plugins/agentgraph-<name>/` with the
@@ -79,8 +93,8 @@ itself. Both take `home`, the checkout (default `~/.config/opencode/orchestratio
 OpenCode version does not expand `~`.
 
 On Windows use the object form (not the legacy `[path, options]` tuple), a file URL such as
-`file:///C:/Users/NAME/.config/opencode/orchestration/tui-plugin` for the terminal plugin, and a plain path such as
-`C:\Users\NAME\.config\opencode\orchestration\desktop-plugin` for the Desktop one. Leave `options.python` out to let the
+`file:///C:/Users/<you>/.config/opencode/orchestration/tui-plugin` for the terminal plugin, and a plain path such as
+`C:\Users\<you>\.config\opencode\orchestration\desktop-plugin` for the Desktop one. Leave `options.python` out to let the
 plugin find Python, or give the absolute path to your `python.exe`. The Desktop and terminal plugins need no shell,
 `.cmd` file or PowerShell step. Reopen the terminal client and look for **Agent graph** in its command palette (`/graph`).
 
@@ -96,8 +110,8 @@ plugin find Python, or give the absolute path to your `python.exe`. The Desktop 
 
 | Plugin | Settings file | Environment variables |
 |---|---|---|
-| `desktop-plugin` | the entry's `options`: `python`, `home`, `intervalMs`, `demo` | none |
-| `tui-plugin` | the entry's `options`: `python`, `home`, `mode`, `intervalMs`, `reducedMotion`, `picture` | `AGENTGRAPH_TUI_HOME`, `AGENTGRAPH_TUI_DEMO`, `AGENTGRAPH_TUI_NOSEND`, `AGENTGRAPH_TUI_DEBUG` |
+| `desktop-plugin` | the entry's `options`: `python`, `home`, `intervalMs`, `demo` | none of its own; it runs `agentgraph` with OpenCode's environment, so `agentgraph`'s variables (such as `AGENTGRAPH_PERSONAL`) apply |
+| `tui-plugin` | the entry's `options`: `python`, `home`, `mode`, `intervalMs`, `reducedMotion`, `picture`, `demo` | `AGENTGRAPH_TUI_HOME`, `AGENTGRAPH_TUI_DEMO`, `AGENTGRAPH_TUI_NOSEND`, `AGENTGRAPH_TUI_DEBUG` |
 | `harvest-plugin` | none (defaults in the code) | `AGENTGRAPH_HARVEST=off` turns it off; `AGENTGRAPH_BIN` (absolute) names the `agentgraph` launcher |
 | `mode-plugin` | `agentgraph-mode.json` in the config folder (written by the view and the Desktop app) | `AGENTGRAPH_MODE_PLUGIN=off`, `AGENTGRAPH_MODE_FILE`, `AGENTGRAPH_MODE_METER=on\|off`, `AGENTGRAPH_PERSONAL` |
 | `output-caps-plugin` | `plugins/agentgraph-output-caps/output-caps.json` (the caps) | `AGENTGRAPH_OUTPUT_CAPS=off`, `AGENTGRAPH_OUTPUT_CAPS_HOME` (the log folder; default `<XDG_DATA_HOME or ~/.local/share>/agentgraph/output-caps/`) |
@@ -106,5 +120,5 @@ plugin find Python, or give the absolute path to your `python.exe`. The Desktop 
 The harvest and rollover plugins run the `agentgraph` launcher of the checkout at `~/.config/opencode/orchestration`.
 With the checkout elsewhere, set `AGENTGRAPH_BIN` to its `bin/agentgraph` for OpenCode (the install says so).
 
-`agentgraph.installer.plugin_status(<config folder>)` reports, read-only, which of the six are set up; its docstring
-says exactly what counts as set up for each.
+`agentgraph.installer.plugin_status(<config folder>)` (or `None` for the folder the install uses) reports, read-only and
+without ever raising, which of the six are set up; its docstring says exactly what counts as set up for each.
