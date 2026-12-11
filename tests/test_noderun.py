@@ -1682,5 +1682,52 @@ def subprocess_kill(run):
             os.kill(pid, signal.SIGKILL)
 
 
+class ReadingAReplacedGraph(Base):
+    """On Windows a graph that the controller is replacing cannot be opened for a moment (PermissionError): a read tries again, a few times
+    over a short bounded time, on that error only."""
+
+    def refused_open(self, failures, error=PermissionError("denied")):
+        real = Path.read_bytes
+        calls = []
+
+        def read_bytes(path):
+            calls.append(path.name)
+            if len(calls) <= failures:
+                raise error
+            return real(path)
+        return mock.patch.object(Path, "read_bytes", read_bytes), calls
+
+    def test_a_read_that_is_refused_twice_gets_the_graph_the_third_time(self):
+        patch, calls = self.refused_open(2)
+        slept = []
+        with patch, mock.patch.object(noderun.time, "sleep", slept.append):
+            raw = noderun._read(self.path)
+        self.assertEqual(raw["task"], TASK)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(slept), 2)
+
+    def test_a_read_that_is_always_refused_raises_as_before_within_a_bounded_time(self):
+        patch, calls = self.refused_open(10 ** 6)
+        slept = []
+        with patch, mock.patch.object(noderun.time, "sleep", slept.append):
+            with self.assertRaises(noderun.NodeRefused) as caught:
+                noderun._read(self.path)
+        self.assertIn(f"cannot read {self.path.name}", str(caught.exception))
+        self.assertEqual(len(calls), noderun.READ_TRIES)
+        self.assertLessEqual(sum(slept), 1.0)  # the whole wait is about half a second
+        patch, _ = self.refused_open(10 ** 6)
+        started = time.monotonic()
+        with patch, self.assertRaises(noderun.NodeRefused):
+            noderun._read(self.path)  # with the real pauses
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_another_error_is_not_tried_again(self):
+        patch, calls = self.refused_open(10 ** 6, error=FileNotFoundError("gone"))
+        with patch, mock.patch.object(noderun.time, "sleep", lambda s: self.fail("it waited")):
+            with self.assertRaises(noderun.NodeRefused):
+                noderun._read(self.path)
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

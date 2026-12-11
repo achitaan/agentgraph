@@ -34,6 +34,10 @@ if str(ROOT) not in sys.path:
 from agentgraph import osproc  # noqa: E402  (after the path is set)
 
 DEFAULT_LIMIT = 300.0
+# A module that is slow on the Windows runners has a larger limit of its own, by name; every other module keeps `--limit`.
+# Seen on CI (seconds): tests.test_looptime 108-250 on Windows, once 303 (killed at 300); tests.test_noderun up to 198;
+# no other module above 146 (tests.test_chatfeed). A limit here is never lower than `--limit`.
+MODULE_LIMITS = {"tests.test_looptime": 600.0, "tests.test_noderun": 450.0}
 TAIL_LINES = 60
 
 # What the child runs: the stack dump is armed inside it, so it is the child's own threads that are shown.
@@ -235,7 +239,7 @@ def run_all(modules: list[str], *, jobs: int, limit: float, logs: Path, cwd: Pat
             with lock:
                 not_run.append(module)
             return
-        result = run_module(module, limit=limit, logs=logs, cwd=cwd)
+        result = run_module(module, limit=max(limit, MODULE_LIMITS.get(module, 0.0)), logs=logs, cwd=cwd)
         with lock:
             results.append(result)
             emit(line(result))
