@@ -25,6 +25,8 @@ const DEFAULTS = {
 const RANGES = { read_chars: [1000, 5e6], other_chars: [1000, 5e6], head_share: [0.1, 0.9] };
 const RETURN_RANGE = [1000, 200000];   // return_chars: 0 or a number in this range
 const RETURN_TOOLS = ["subagent", "task_status", "task_reply"];   // the tools whose result is a subagent's report
+const LOOKUP_TIMEOUT_MS = 2000;   // a session lookup that takes longer leaves the report whole (a hung lookup must not hold the tool result)
+class RefusedLink extends Error {}   // the returns folder (or its parent) is a link: nothing is written through it
 const LOG_MAX = 5 * 1024 * 1024, LOG_KEEP = 1024 * 1024;   // a log over 5 MB is cut to its last 1 MB at start
 const SESSION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 
@@ -157,6 +159,7 @@ function returnHead(text, limit) {
   if (end > 0 && isHigh(text.charCodeAt(end - 1))) end -= 1;
   const nl = text.lastIndexOf("\n", end - 1);
   if (nl >= end / 2) end = nl;
+  if (end > 0 && text.charCodeAt(end - 1) === 13) end -= 1;   // a CRLF line ends without its carriage return
   return text.slice(0, end);
 }
 
@@ -254,11 +257,16 @@ module.exports = {
       log(event.sessionID, tool, "capped", found.total, kept);
     };
     // ---- the return rule: a root session's subagent report over return_chars goes to disk, the chat keeps its head ----
+    const TIMED_OUT = Symbol("timed out");
     const sessionInfo = new Map();   // session id -> {root, dir}; only successful lookups are kept
     const lookup = async (sid) => {
       if (sessionInfo.has(sid)) return sessionInfo.get(sid);
       if (!ctx || !ctx.session || typeof ctx.session.get !== "function") return null;
-      const info = await ctx.session.get({ sessionID: sid });
+      let timer, info;
+      try {
+        info = await Promise.race([Promise.resolve(ctx.session.get({ sessionID: sid })), new Promise((resolve) => { timer = setTimeout(() => resolve(TIMED_OUT), LOOKUP_TIMEOUT_MS); })]);
+      } finally { clearTimeout(timer); }
+      if (info === TIMED_OUT) { log(sid, "session.get", "error", null, null, "lookup_timeout"); return null; }   // not cached: the next report asks again
       if (!isObj(info)) return null;
       const d = info.location && info.location.directory;
       const v = { root: !info.parentID, dir: typeof d === "string" && path.isAbsolute(d) ? d : null };
@@ -269,7 +277,16 @@ module.exports = {
     // writes the full text to a new file (never over one) and returns its relative path, or null when it cannot; `build(rel)` gives the replacement for that name, null: not shorter
     const storeReturn = (dir, sid, full, build) => {
       const folder = path.join(dir, ".opencode", "returns");
+      const refuseLinks = () => {
+        for (const d of [path.join(dir, ".opencode"), folder]) {
+          let st = null;
+          try { st = fs.lstatSync(d); } catch (e) { if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) throw e; }
+          if (st && st.isSymbolicLink()) throw new RefusedLink("link");
+        }
+      };
+      refuseLinks();
       fs.mkdirSync(folder, { recursive: true });
+      refuseLinks();
       try { fs.writeFileSync(path.join(folder, ".gitignore"), "*\n", { flag: "wx" }); } catch (e) { if (!e || e.code !== "EEXIST") throw e; }
       for (let n = 1; n < 100000; n++) {
         const rel = path.posix.join(".opencode", "returns", `${sid}-${n}.md`);

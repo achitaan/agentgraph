@@ -25,8 +25,8 @@ not make it shorter, it is left as it is. When `content` is empty and `output` i
 `subagent`, `task_status` or `task_reply` is longer than `return_chars` (default 6000; `0` turns the rule off; otherwise 1000 to 200000) **and the calling session is a root
 session** (it has no parent; a child session is never cut by this rule), the full text is written to `<the session's folder>/.opencode/returns/<session id>-<n>.md` (a new file each time:
 `<n>` counts up, nothing is overwritten; the folder holds a `.gitignore` of `*`). The chat gets the `<summary>` and `<loop>` blocks whole when the report has them (in their order),
-else its first `return_chars` characters, then one line: `[full report: .opencode/returns/<id>-<n>.md (<N> chars); read it only if you need the detail]`. `metadata.returned = {original, kept}` is added.
-If the session cannot be looked up, has no absolute folder, or the file cannot be written, the result is left whole; errors and file parts are never touched. These tools stay
+(a single block larger than the limit stays whole, by design: it is what the reader needs), else its first `return_chars` characters (cut at a line end, a CRLF line without its `\r`), then one line: `[full report: .opencode/returns/<id>-<n>.md (<N> chars); read it only if you need the detail]`. `metadata.returned = {original, kept}` is added.
+If the session cannot be looked up (a lookup that takes over 2 seconds is given up and logged as an `error` with reason `lookup_timeout`; it is not remembered), has no absolute folder, the file cannot be written, or `.opencode` or `.opencode/returns` is a symbolic link (never followed), the result is left whole; errors and file parts are never touched. These tools stay
 exempt from the other two caps; this is a separate rule. The key also goes in the `output_caps` section of the shared settings file. The session lookup makes this rule answer
 asynchronously (the hook returns a promise).
 

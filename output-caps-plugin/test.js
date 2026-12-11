@@ -22,7 +22,7 @@ process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG;
 
 // A plugin copy with its own settings file and log folder, and a fake context that keeps the registered hook.
 // `shared`: the text (or object) of the shared settings file for this copy, read at setup (undefined: none); `noHomeEnv`: AGENTGRAPH_OUTPUT_CAPS_HOME is not set.
-async function harness(settings = {}, { rawSettings = null, noSettings = false, hookFails = false, shared = undefined, noHomeEnv = false, sessions = undefined } = {}) {
+async function harness(settings = {}, { rawSettings = null, noSettings = false, hookFails = false, shared = undefined, noHomeEnv = false, sessions = undefined, sessionGet = undefined } = {}) {
   const dir = path.join(root, `case${n++}`);
   const home = path.join(dir, "home");
   if (noHomeEnv) delete process.env.AGENTGRAPH_OUTPUT_CAPS_HOME; else process.env.AGENTGRAPH_OUTPUT_CAPS_HOME = home;
@@ -33,7 +33,7 @@ async function harness(settings = {}, { rawSettings = null, noSettings = false, 
   fs.copyFileSync(path.join(__dirname, "index.js"), path.join(dir, "plugin", "index.js"));
   if (!noSettings) fs.writeFileSync(path.join(dir, "plugin", "output-caps.json"), rawSettings !== null ? rawSettings : JSON.stringify(settings));
   const h = { dir, home, registered: [], disposed: 0 };
-  const ctx = { ...(sessions ? { session: { get: async ({ sessionID }) => { if (!(sessionID in sessions)) throw new Error("no session"); return sessions[sessionID]; } } } : {}), tool: { hook: async (name, fn) => {
+  const ctx = { ...(sessionGet ? { session: { get: sessionGet } } : sessions ? { session: { get: async ({ sessionID }) => { if (!(sessionID in sessions)) throw new Error("no session"); return sessions[sessionID]; } } } : {}), tool: { hook: async (name, fn) => {
     if (hookFails) throw new Error("no hook");
     h.registered.push(name); h.fn = fn;
     return { dispose: () => { h.disposed += 1; } };
@@ -549,6 +549,38 @@ const cases = {
     const lookupFails = await harness({}, { sessions: {} }); const big = { content: "a".repeat(30000) };
     assert.strictEqual((await lookupFails.runAsync("subagent", big)).result, big);
     const noSession = await harness(); assert.strictEqual((await noSession.runAsync("subagent", big)).result, big, "no session api: whole");
+  },
+  async "return_chars: a hung session lookup times out, leaves the result whole, logs it and is not cached"() {
+    const work = path.join(root, "ret9"); fs.mkdirSync(work, { recursive: true });
+    let calls = 0;
+    const h = await harness({}, { sessionGet: ({ sessionID }) => (++calls === 1 ? new Promise(() => {}) : Promise.resolve({ id: sessionID, location: { directory: work } })) });
+    const big = { content: "a".repeat(30000) };
+    const t0 = Date.now(); const e = await h.runAsync("subagent", big); const took = Date.now() - t0;
+    assert.strictEqual(e.result, big); assert.ok(took >= 1500 && took < 4500, "about 2 s: " + took);
+    assert.ok(h.rows().some((r) => r.event === "error" && r.reason === "lookup_timeout"));
+    const e2 = await h.runAsync("subagent", { content: "a".repeat(30000) });   // the timeout was not cached as root or child
+    assert.match(e2.result.content, /full report/);
+    assert.equal(calls, 2);
+  },
+  async "return_chars: a .opencode or returns folder that is a link is refused, nothing lands outside the session folder"() {
+    const outside = path.join(root, "ret10-out"); fs.mkdirSync(outside, { recursive: true });
+    const sessions = (work) => ({ ses_root: { location: { directory: work } } });
+    const big = () => ({ content: "a".repeat(30000) });
+    const w1 = path.join(root, "ret10a"); fs.mkdirSync(w1, { recursive: true }); fs.symlinkSync(outside, path.join(w1, ".opencode"));
+    const h1 = await harness({}, { sessions: sessions(w1) }); const r1 = big(); assert.strictEqual((await h1.runAsync("subagent", r1)).result, r1);
+    const w2 = path.join(root, "ret10b"); fs.mkdirSync(path.join(w2, ".opencode"), { recursive: true }); fs.symlinkSync(outside, path.join(w2, ".opencode", "returns"));
+    const h2 = await harness({}, { sessions: sessions(w2) }); const r2 = big(); assert.strictEqual((await h2.runAsync("subagent", r2)).result, r2);
+    assert.deepEqual(fs.readdirSync(outside), [], "nothing written through the link");
+    assert.ok(h2.rows().some((r) => r.event === "error"));
+  },
+  async "return_chars: a CRLF report is cut cleanly, with no stray carriage return before the pointer"() {
+    const work = path.join(root, "ret11"); fs.mkdirSync(work, { recursive: true });
+    const h = await harness({}, { sessions: { ses_root: { location: { directory: work } } } });
+    for (const text of ["line of text here\r\n".repeat(1000), "x".repeat(5999) + "\r\n" + "y".repeat(9000)]) {
+      const e = await h.runAsync("subagent", { content: text });
+      const head = e.result.content.split("\n\n[full report")[0];
+      assert.ok(!head.endsWith("\r"), JSON.stringify(head.slice(-10))); assert.match(e.result.content, /\[full report/);
+    }
   },
   async "the plugin id and the shape of the module"() {
     const h = await harness(); assert.equal(h.plugin.id, "agentgraph-output-caps"); assert.equal(typeof h.plugin.setup, "function");
