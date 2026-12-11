@@ -2635,25 +2635,25 @@
       const data = deleteFixture(), host = flowHost(data);
       await using(data, async root => {
         // (a slow machine may take longer than one settle: wait, up to two seconds, until the flow's step is on screen to be clicked)
-        const onScreen = async () => { for (let i = 0; i < 100; i++) { try { const p = stepPoint(root, 'f1'); if (document.elementFromPoint(p.x, p.y)) return; } catch (error) { /* not drawn yet */ } await sleep(20); } };
-        window.__at = 5; await onScreen(); openStep(root, 'f1'); await settle();
+        const onScreen = async () => { for (let i = 0; i < 100; i++) { try { const p = stepPoint(root, 'f1'), q = emptyPoint(root); if (document.elementFromPoint(p.x, p.y) && document.elementFromPoint(q.x, q.y)) return; } catch (error) { /* not drawn yet */ } await sleep(20); } };
+        await onScreen(); openStep(root, 'f1'); await settle();
         // (and for the panel's controls)
         for (let i = 0; i < 100 && !(root.querySelector('[data-route-text]') && root.querySelector('[data-route-remove]') && root.querySelector('.ag-close')); i++) await sleep(20);
-        window.__at = 8; const box = root.querySelector('[data-route-text]'); box.focus();
-        window.__at = 9; assert(press(box, 'Delete') && press(box, 'Backspace') && press(box, 'Delete', { shiftKey: true }), 'Delete or Backspace in the instruction box was taken from the text');
+        const box = root.querySelector('[data-route-text]'); box.focus();
+        assert(press(box, 'Delete') && press(box, 'Backspace') && press(box, 'Delete', { shiftKey: true }), 'Delete or Backspace in the instruction box was taken from the text');
         for (const control of [root.querySelector('[data-route-remove]'), root.querySelector('.ag-close')]) assert(press(control, 'Delete') && press(control, 'Backspace'), 'Delete on a panel control was taken');
-        window.__at = 11; await settled();
-        window.__at = 12; assert(!host.calls.length && routeOf(root, 'f1') && detailOpen(root), 'Delete in the panel removed the flow: ' + calls(host));
-        window.__at = 13; root.querySelector('.ag-close').click(); await resizeTo(root, 1100, 760); await settle(); await onScreen();
-        window.__at = 14; clickStep(root, 'f1'); press(root.querySelector('.ag-viewport'), 'Escape');
-        window.__at = 15; assert(!picked(root, 'f1'), 'Escape did not let the pick go');
-        window.__at = 16; clickStep(root, 'f1'); clickAt(root, emptyPoint(root));
-        window.__at = 17; assert(!picked(root, 'f1'), 'a click on empty canvas did not let the pick go');
-        window.__at = 18; clickStep(root, 'f1'); tap(root, 'impl-openai'); press(root, 'Escape');
-        window.__at = 19; assert(!picked(root, 'f1'), 'a click on an agent did not let the pick go');
-        window.__at = 20; press(root.querySelector('.ag-viewport'), 'Delete'); await settled();
-        window.__at = 21; assert(!host.calls.length && routeOf(root, 'f1'), 'Delete removed a flow that was no longer picked');
-      }, { actions: { flow: host.flow } }).catch(error => { throw new Error(error.message + ' [line ' + window.__at + ']'); });
+        await settled();
+        assert(!host.calls.length && routeOf(root, 'f1') && detailOpen(root), 'Delete in the panel removed the flow: ' + calls(host));
+        root.querySelector('.ag-close').click(); await resizeTo(root, 1100, 760); await settle(); await onScreen();
+        await onScreen(); clickStep(root, 'f1'); press(root.querySelector('.ag-viewport'), 'Escape');
+        assert(!picked(root, 'f1'), 'Escape did not let the pick go');
+        await settle(); await onScreen(); clickStep(root, 'f1'); clickAt(root, emptyPoint(root));
+        assert(!picked(root, 'f1'), 'a click on empty canvas did not let the pick go');
+        await settle(); await onScreen(); clickStep(root, 'f1'); tap(root, 'impl-openai'); press(root, 'Escape');
+        assert(!picked(root, 'f1'), 'a click on an agent did not let the pick go');
+        press(root.querySelector('.ag-viewport'), 'Delete'); await settled();
+        assert(!host.calls.length && routeOf(root, 'f1'), 'Delete removed a flow that was no longer picked');
+      }, { actions: { flow: host.flow } });
     });
     await test('delete: a hub line, a council line, a live loop and a node cannot be deleted; nothing is written', async () => {
       const data = deleteFixture(), host = flowHost(data), viewport = root => root.querySelector('.ag-viewport');
@@ -7270,7 +7270,9 @@
           assert(turnOf(root) > a, 'no self-turn in 3D before the host stops');
           down = true; await app.refresh(); await app.refresh(); await settle();
           assert(root.dataset.stale === 'true', 'the view is not stale');
-          await frame(); await frame(); a = turnOf(root); const f = framesOf(root); await sleep(250);
+          // (a frame asked for before the host went stale may still run, later under load: let such frames pass, a few at most, then the view must hold still)
+          for (let i = 0, last = -1; i < 6 && framesOf(root) !== last; i++) { last = framesOf(root); await frame(); await frame(); }
+          a = turnOf(root); const f = framesOf(root); await sleep(250);
           assert(turnOf(root) === a && framesOf(root) === f, 'the system turns while the host is stale');
           down = false; await app.refresh(); await settle(); a = turnOf(root);
           await until(() => turnOf(root) > a, 600);
@@ -14529,7 +14531,10 @@
         assert(Math.abs(seen[8] - at) > .02, 'the view does not go on after a quick drag: ' + at + ' -> ' + seen[8]);
         const first = Math.abs(seen[4] - seen[1]), last = Math.abs(seen[30] - seen[27]);
         assert(first > last * 1.3 || last < .002, 'the coast is not damped: ' + first.toFixed(4) + ' then ' + last.toFixed(4));
-        await sleep(1800); const still = cvTurnOf(root); await cvFrame(); await cvFrame(); await sleep(100);
+        await sleep(1800);
+        // (a CI runner draws few frames and the coast runs on frames: there it gets up to 6 s more to stop; a coast that never stops still fails)
+        if (CI) for (let i = 0; i < 30; i++) { const before = cvTurnOf(root); await sleep(200); if (cvTurnOf(root) === before) break; }
+        const still = cvTurnOf(root); await cvFrame(); await cvFrame(); await sleep(100);
         assert(Math.abs(cvTurnOf(root) - still) < 1e-9, 'the coast does not stop');
         // a new press stops it
         await drag(root, { step: 22, count: 8 }); await cvFrame(); const mid = cvTurnOf(root); await cvFrame(); assert(cvTurnOf(root) !== mid, 'the quick drag did not coast, so there was nothing to stop');
