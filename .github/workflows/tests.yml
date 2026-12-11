@@ -78,6 +78,12 @@ jobs:
       - name: Web view browser checks
         if: ${{ always() && runner.os != 'Windows' && matrix.python-version == '3.12' }}
         shell: bash
+        # Some checks measure time (a frame under 16.7 ms, a transition under 300 ms, a turn per second): with the
+        # default four pages at once on a runner of three or four slow cores they fail from load, not from a bug.
+        # Two pages at once, and a longer limit for the whole run.
+        env:
+          AGENTGRAPH_VIEW_SHARDS: "2"
+          AGENTGRAPH_VIEW_TIMEOUT: "2400"
         run: |
           mkdir -p ci-logs
           status=0
