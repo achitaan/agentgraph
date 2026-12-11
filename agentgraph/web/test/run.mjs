@@ -46,12 +46,15 @@ async function runPage(shard) {
       const key = ++id; pending.set(key, { resolve, reject }); socket.send(JSON.stringify({ id: key, method, params }));
     });
     await call('Page.enable');
+    // The checks drive reduced motion themselves; the machine's own accessibility setting (a CI image may have "reduce
+    // motion" on) must not decide whether the page animates.
+    await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
     const loaded = new Promise(resolve => socket.addEventListener('message', function onLoad(event) {
       if (JSON.parse(event.data).method === 'Page.loadEventFired') { socket.removeEventListener('message', onLoad); resolve(); }
     }));
     await call('Page.navigate', { url: pathToFileURL(work + '/view-test.html').href + '?shard=' + shard + '&shards=' + SHARDS + (process.env.AGENTGRAPH_VIEW_ONLY ? '&only=' + encodeURIComponent(process.env.AGENTGRAPH_VIEW_ONLY) : '') });
     await loaded;
-    if (process.env.PROBE) { const v = await call('Runtime.evaluate', { expression: 'JSON.stringify({vis: document.visibilityState, focus: document.hasFocus(), ua: navigator.userAgent, w: innerWidth, h: innerHeight, dpr: devicePixelRatio, raf: 0})', returnByValue: true }); const r = await call('Runtime.evaluate', { expression: 'new Promise(res => { let n = 0; const t0 = performance.now(); const f = () => { n++; if (performance.now() - t0 > 1000) res(n); else requestAnimationFrame(f); }; requestAnimationFrame(f); })', awaitPromise: true, returnByValue: true }); console.error('PROBE shard ' + shard + ' ' + v.result.value + ' raf/s=' + r.result.value); }
+    if (process.env.PROBE) { const v = await call('Runtime.evaluate', { expression: 'JSON.stringify({vis: document.visibilityState, focus: document.hasFocus(), rm: matchMedia('(prefers-reduced-motion: reduce)').matches, sb: innerWidth - document.documentElement.clientWidth, w: innerWidth, h: innerHeight, dpr: devicePixelRatio, raf: 0})', returnByValue: true }); const r = await call('Runtime.evaluate', { expression: 'new Promise(res => { let n = 0; const t0 = performance.now(); const f = () => { n++; if (performance.now() - t0 > 1000) res(n); else requestAnimationFrame(f); }; requestAnimationFrame(f); })', awaitPromise: true, returnByValue: true }); console.error('PROBE shard ' + shard + ' ' + v.result.value + ' raf/s=' + r.result.value); }
     const result = await call('Runtime.evaluate', {
       expression: `new Promise(resolve => { const timer = setInterval(() => { const value = document.getElementById('results')?.textContent; if (value && !value.includes('RESULT: RUNNING')) { clearInterval(timer); resolve(value); } }, 30); })`,
       awaitPromise: true, returnByValue: true
