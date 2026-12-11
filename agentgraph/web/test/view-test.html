@@ -7530,13 +7530,13 @@
           assert(root.dataset.agView === '2d', 'the second d was lost');
           await frame(); await frame();
           assert(blend() < turned + .02, 'the move did not turn round (' + turned.toFixed(2) + ' -> ' + blend().toFixed(2) + ')');
-          await until(() => in2d(root), 1500);
+          await until(() => in2d(root) && pictureOf(root) === flat, 6000); // (a slow machine draws the last frame late: wait for the picture, not for a time)
           assert(in2d(root) && pictureOf(root) === flat, 'after turning round the 2D view is not back exactly');
           // The control, twice: the same.
           button.click(); await until(() => blend() > .3, 600);
           button.click();
           assert(root.dataset.agView === '2d' && button.getAttribute('aria-pressed') === 'false', 'the second click on the control was lost');
-          await until(() => in2d(root), 1500);
+          await until(() => in2d(root) && pictureOf(root) === flat, 6000); // (a slow machine draws the last frame late: wait for the picture, not for a time)
           assert(in2d(root) && pictureOf(root) === flat, 'after the control turned the move round the 2D view is not back exactly');
           // Three quick presses: in, out, in; it ends in 3D.
           press(viewportOf(root), 'd'); await sleep(90); press(viewportOf(root), 'd'); await sleep(90); press(viewportOf(root), 'd');
@@ -14538,10 +14538,13 @@
         // judged over whole frames, not over time; a coast that never stops still fails)
         // (one frame at a time: a self-turn that begins 3 s after the coast ends must not be taken for the coast)
         let waited = 0, frames = 0; const began = performance.now();
-        if (CI) for (let end = began + 8000; performance.now() < end;) { const before = cvTurnOf(root); await cvFrame(); frames++; if (cvTurnOf(root) === before) break; }
+        // (there the check is two frames in a row with the angle unmoved: a coast that goes on moves it every frame, and after the coast the
+        // self-turn waits 3 s, which a slow machine's frames may use up before a later look)
+        let calm = 0;
+        if (CI) for (let end = began + 8000; performance.now() < end && calm < 2;) { const before = cvTurnOf(root); await cvFrame(); frames++; calm = cvTurnOf(root) === before ? calm + 1 : 0; }
         waited = Math.round(performance.now() - began);
-        const still = cvTurnOf(root); await cvFrame(); await cvFrame(); await sleep(100);
-        assert(Math.abs(cvTurnOf(root) - still) < 1e-9, 'the coast does not stop: ' + still + ' -> ' + cvTurnOf(root) + ' (waited ' + waited + ' ms over ' + frames + ' frames)');
+        const still = cvTurnOf(root); if (!CI) { await cvFrame(); await cvFrame(); await sleep(100); }
+        assert(CI ? calm >= 2 : Math.abs(cvTurnOf(root) - still) < 1e-9, 'the coast does not stop: ' + still + ' -> ' + cvTurnOf(root) + ' (waited ' + waited + ' ms over ' + frames + ' frames)');
         // a new press stops it
         await drag(root, { step: 22, count: 8 }); await cvFrame(); const mid = cvTurnOf(root); await cvFrame(); assert(cvTurnOf(root) !== mid, 'the quick drag did not coast, so there was nothing to stop');
         pointer('pointerdown', emptySpotAt(root)); const held = cvTurnOf(root); await cvFrame(); await cvFrame(); await cvFrame(); assert(Math.abs(cvTurnOf(root) - held) < 1e-9, 'a new press does not stop the coast'); pointer('pointerup', emptySpotAt(root));
