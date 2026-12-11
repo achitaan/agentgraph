@@ -230,7 +230,8 @@ class PromptBudget(unittest.TestCase):
         "~150 changed lines", ">2 files", "@impl-openai", "@impl-claude", "@impl-hard", "**Cheap first; pool and escalation.**",
         "cheapest tier that fits", "concrete failure (a failing check, a verifier FAIL)", "short evidence handoff",
         "**Verifier gating.**", "no security, concurrency, numerics, data migration or public interface",
-        "evaluation command you reran yourself and saw pass", "on any doubt",
+        "evaluation is a single command you reran yourself and saw pass",
+        "A multi-command or multi-file evaluation always goes to @verifier", "on any doubt", "a debug round there did not fix",
         "@verifier", "@reviewer", "@oracle", "@oracle-lite", "@researcher", "@explorer", "@designer", "@modeler", "council",
         "`graph-engineering`", "`<loop>`", "`record`", "~/.config/opencode/orchestration/config/policy/delegation.md",
         "load ONLY `improve-orchestration-2`", "never `improve-orchestration`", "**Never make unsolicited self-improvement edits on your own.**",
@@ -242,7 +243,7 @@ class PromptBudget(unittest.TestCase):
     DELEGATED = (
         "never starts another agent", "Never reach past a VP", "**Every group works like the council.**", "`Members requested: N`",
         "`Goal`", "`Scope`", "`Out of scope`", "`Success criteria`", "`Evaluation`", "`Context`", "`<loop>`", "never weaken an evaluation",
-        "**Short returns.**", "at most ~15 lines", "agentgraph node run --task <task> --node <node>", "**Check loop.**",
+        "**Short returns.**", "at most ~15 lines", "agentgraph node run --task <task> --node <node>", "**Check loop.**", "it skips @verifier only under verifier gating",
         "**Interface first, then parallel.**", "**Status footer**", "@impl-hard", "@reviewer", "@oracle", "@oracle-lite", "@researcher",
         "@explorer", "@designer", "@modeler", "Every council request goes to `council`", "`Seats requested: N`", "multiple of M",
         "Never dispatch seats", "emulate a council with @oracle, @oracle-lite, @researcher", "`Design mode: return several candidates`",
@@ -279,8 +280,12 @@ class PromptBudget(unittest.TestCase):
 
     def test_the_frontier_preset_carries_the_three_cost_rules(self):
         text = (self.SLIM / "orchestrator_append.md").read_text(encoding="utf-8")
-        for rule in ("**Verifier gating.**", "**Cheap first:**", "**Short returns.**", "at most ~15 lines of summary plus artifact paths"):
+        for rule in ("**Verifier gating.**", "**Cheap first:**", "**Short returns.**", "at most ~15 lines of summary plus artifact paths",
+                     "evaluation is a single command you reran yourself and saw pass",   # gating and the check loop agree
+                     "A multi-command or multi-file evaluation always goes to @verifier", "skip the verifier only as Verifier gating allows",
+                     "a debug round there did not fix"):
             self.assertIn(rule, text, rule)
+        self.assertNotIn("rerun it yourself and skip the verifier", text)
 
     def test_normal_static_prefix_is_within_budget(self):
         import json
