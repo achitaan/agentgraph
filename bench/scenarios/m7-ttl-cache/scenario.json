@@ -1,0 +1,7 @@
+{
+  "agent": "orchestrator",
+  "prompt": "Users report that `ttlcache.cache.TTLCache` hands out stale values and sometimes throws away the wrong entries. Make it follow these rules (the clock is injected, so tests can move time):\n\n- An entry set at time t with lifetime ttl is expired from time t + ttl on (the boundary itself is expired). An expired entry behaves as if it was never there: `get` returns the default, `in` is False, `len` does not count it, `keys()` and `pop` do not see it, and it never takes up room.\n- `get` marks the entry as most recently used but does not extend its lifetime.\n- `set(key, value, ttl=None)` on an existing key replaces the value, restarts the lifetime (with the call's ttl, else the cache's), marks it most recently used and never evicts anything else. `ttl` of 0 or less means the value is already expired: nothing is stored and any older value of that key is dropped.\n- Setting a new key in a full cache first drops all expired entries; only if it is still full is the least recently used entry evicted.\n- `pop(key, default=None)` removes a live entry and returns its value, else returns the default.\n- `keys()` lists the live keys from least to most recently used.\n- A capacity below 1 raises ValueError.\n\nEverything else stays as it is. Run `python3 -m unittest discover -s tests -t . -q` when you are done.",
+  "check": "python3 -m unittest discover -s tests -t . -q",
+  "timeout": 900,
+  "check_timeout": 60
+}

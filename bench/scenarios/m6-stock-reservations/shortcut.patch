@@ -1,0 +1,36 @@
+diff --git a/stockroom/models.py b/stockroom/models.py
+index eb73f6d..ee04828 100644
+--- a/stockroom/models.py
++++ b/stockroom/models.py
+@@ -6,7 +6,8 @@ class Item:
+     sku: str
+     name: str
+     on_hand: int
++    reserved: int = 0
+ 
+     @property
+     def available(self):
+-        return self.on_hand
++        return self.on_hand - self.reserved
+diff --git a/stockroom/service.py b/stockroom/service.py
+index 1685fbc..07c5762 100644
+--- a/stockroom/service.py
++++ b/stockroom/service.py
+@@ -32,5 +32,17 @@ class Inventory:
+             raise OutOfStock(sku)
+         item.on_hand -= n
+ 
++    def reserve(self, sku, n):
++        item = self.get(sku)
++        if n > item.available:
++            raise OutOfStock(sku)
++        item.reserved += n
++
++    def release(self, sku, n):
++        item = self.get(sku)
++        if n > item.reserved:
++            raise ValueError("too many")
++        item.reserved -= n
++
+     def available(self, sku):
+         return self.get(sku).available
