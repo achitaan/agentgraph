@@ -9,7 +9,8 @@
    the end of the line; it is not part of the value. A `#` that is not preceded by whitespace belongs to the value (`a#b`, and `KEY=#x`
    is the value `#x`). `KEY=` and `KEY= # note` give the empty string.
 4. Single-quoted value: everything up to the next `'` is taken literally (no escapes, no interpolation, may span lines).
-5. Double-quoted value: ends at the first `"` that is not escaped and may span lines (the newlines are kept). These escapes are
+   Line endings inside a quoted value are normalised to `\n`.
+5. Double-quoted value: ends at the first `"` that is not escaped and may span lines (the newlines are kept; a `\r\n` inside the quotes is normalised to `\n`). These escapes are
    processed: `\n` newline, `\t` tab, `\"`, `\\` and `\$`. Any other backslash sequence is kept as written (`\d` stays `\d`).
 6. After the closing quote of a quoted value only whitespace or a `#` comment may follow on that line; anything else is an error.
 7. `${NAME}` in an unquoted or double-quoted value is replaced by the value `NAME` had at that point in the same text (the

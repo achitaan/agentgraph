@@ -58,8 +58,8 @@ agentgraph bench card toolkit plain --suite compare --html card.html
   paired interval below to sit inside plus or minus 10 points, otherwise the passing verdict is `inconclusive` (about 20 tied
   pairs are enough, 5 are not).
 - The card also pairs the two setups by task and rep (by position when the reps are not unique numbers). The paired pass
-  rate, B minus A, comes with a 95% interval (Newcombe's paired Wilson-score interval, method 10: Wilson intervals for both
-  rates joined with the correlation of the pairs), the discordant counts (only B passed, only A passed) and an exact sign test
+  rate, B minus A, comes with a 95% interval (Newcombe's paired Wilson-score interval, method 10, 1998: Wilson intervals for both
+  rates joined with the correlation of the pairs, continuity-corrected symmetrically), the discordant counts (only B passed, only A passed) and an exact sign test
   on them. `better` or `worse` needs at least 10 pairs and an interval that excludes zero; `same` needs the interval inside
   plus or minus 10 points; anything else, including fewer than 10 pairs, is `inconclusive`. Reps of one task are not
   independent, so the interval is optimistic when the reps agree. The same card shows the cost per solved task for each
@@ -101,7 +101,8 @@ check that passes for the plausible shortcut and sealed hidden tests that do not
 
 Each task folder holds `fixture/` (what the agent sees), `hidden/` (the sealed tests, copied in only for the check),
 `reference.patch` (a correct solution) and `shortcut.patch` (the hurried one). Patches are never copied into a run's work
-folder, like `hidden/`. `tests/test_bench_scenarios.py` proves for each task, with no model run: the fixture fails the
+folder, like `hidden/`. Both sit in the scenario folder, outside the work folder, so they are sealed only where the sandbox hides that folder from the agent
+(macOS); on another host or with `--no-sandbox` the agent can read `hidden/` and the patches. `tests/test_bench_scenarios.py` proves for each task, with no model run: the fixture fails the
 visible and the hidden check; the reference passes both; the shortcut passes the visible check and fails the hidden one; and
 the hidden `guard` tests (behaviour that already works) pass on the fixture, so unrelated behaviour stays green.
 

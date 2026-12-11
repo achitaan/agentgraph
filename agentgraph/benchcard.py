@@ -270,8 +270,11 @@ def newcombe_paired(both: int, b_only: int, a_only: int, neither: int, z: float 
     margins = (both + b_only) * (a_only + neither) * (both + a_only) * (b_only + neither)
     phi = 0.0
     if margins:
+        # Newcombe (1998), Statistics in Medicine 17:2635-2650, method 10: phi = C / sqrt(A), A the product of the four margins, with
+        # C = ad - bc shrunk toward zero by n/2 (the Yates continuity correction; it is symmetric, so a negative ad - bc is
+        # corrected too): ad - bc - n/2 when ad - bc > n/2, ad - bc + n/2 when ad - bc < -n/2, and 0 in between.
         c = both * neither - b_only * a_only
-        c = c - n / 2 if c > n / 2 else (0 if c >= 0 else c)
+        c = c - n / 2 if c > n / 2 else (c + n / 2 if c < -n / 2 else 0)
         phi = c / sqrt(margins)
     low = (p_b - l_b, u_a - p_a)
     high = (u_b - p_b, p_a - l_a)
