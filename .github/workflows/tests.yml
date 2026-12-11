@@ -76,8 +76,10 @@ jobs:
         # decides them: on these runners four pages at once (the default) failed 6 to 10 checks, two pages 2 to 4.
         # The runner's own limit for the whole run is 300 s; 556 checks on two pages took about 8 minutes here.
         env:
-          AGENTGRAPH_VIEW_SHARDS: "2"
-          AGENTGRAPH_VIEW_TIMEOUT: "1200"
+          # (the macOS runner has three slow cores and draws in software: with two pages at once, three or four checks of
+          # frame counts and times failed in every run, each time other ones; one page at a time takes about twice as long)
+          AGENTGRAPH_VIEW_SHARDS: ${{ runner.os == 'macOS' && '1' || '2' }}
+          AGENTGRAPH_VIEW_TIMEOUT: ${{ runner.os == 'macOS' && '2700' || '1200' }}
           # The runner has no graphics card and none of the fonts the checks were written for: the page stands in for
           # the missing fonts (free ones of the same width) and gives the frame-time budgets five times the room.
           AGENTGRAPH_VIEW_CI: "1"
