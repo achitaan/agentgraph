@@ -32,12 +32,14 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path, PureWindowsPath
 
 try:
@@ -123,9 +125,10 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def atomic_copy(src: Path, dst: Path, data: bytes | None = None) -> None:
+def atomic_copy(src: Path, dst: Path, data: bytes | None = None, keep_mode: bool = False) -> None:
     """`shutil.copy2` that swaps the finished copy in, so a failure leaves the old file whole. With `data` the
-    copy holds those bytes instead of the file's (the same mode and times)."""
+    copy holds those bytes instead of the file's (the same mode and times). With `keep_mode` a file already at
+    `dst` keeps its mode (a new one gets the source's)."""
     fd, name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=dst.parent)
     os.close(fd)
     try:
@@ -133,6 +136,8 @@ def atomic_copy(src: Path, dst: Path, data: bytes | None = None) -> None:
         if data is not None:
             with open(name, "wb") as handle:
                 handle.write(data)
+        if keep_mode and dst.is_file():
+            osfs.chmod(name, stat.S_IMODE(dst.stat().st_mode))  # no mode bits on Windows
         osfs.replace(name, dst)
     except BaseException:
         Path(name).unlink(missing_ok=True)
@@ -324,45 +329,157 @@ def lenient_json(text: str):
     return json.loads("".join(out))
 
 
-def _plugin_names(entry) -> set[str]:
-    """The path segments of a plugin entry's address (a string, {"package": ...} or [address, options]), so that an
-    address pointing at a file inside a plugin folder (`/x/desktop-plugin/index.js`) still names that folder."""
+# How each plugin names itself: the desktop and terminal plugins by their package.json "name" (the desktop app takes
+# the plugin id from it, see desktop-plugin/README.md), the four server plugins by the `id:` in their index.js.
+IDENTITY = {"desktop-plugin": "agentgraph-desktop", "tui-plugin": "agentgraph-tui", **FOLDER_PLUGINS}
+CHECKOUT = Path(__file__).resolve().parent.parent
+_DRIVE = re.compile(r"^[A-Za-z]:")
+_MARKER_LIMIT = 1 << 20  # a package.json or index.js larger than this is not read
+
+
+def _address(entry) -> str | None:
+    """The address of a plugin entry: a string, {"package": ...} or [address, options]."""
     if isinstance(entry, dict):
         entry = entry.get("package")
     elif isinstance(entry, list) and entry:
         entry = entry[0]
-    if not isinstance(entry, str) or not entry or entry.startswith("-"):
-        return set()
-    if entry.startswith("file:"):
-        entry = entry[5:]
-    return {part for part in entry.replace("\\", "/").split("/") if part}
+    return entry if isinstance(entry, str) and entry.strip() else None
 
 
-def _short(plugin: str) -> str:
-    return plugin[:-len("-plugin")]
+def _local_path(address: str) -> str | None:
+    """The file system path an address names (a file URL is decoded, its query and fragment dropped), or None when
+    the address is a package specifier."""
+    if address.startswith("file:"):
+        parts = urllib.parse.urlsplit(address)
+        path = urllib.parse.unquote(parts.path)
+        if parts.netloc and parts.netloc.lower() != "localhost":
+            path = "//" + parts.netloc + path
+        if re.match(r"^/[A-Za-z]:([/\\]|$)", path):
+            path = path[1:]
+        return path
+    if address.startswith(("/", "\\", "~", "./", "../", ".\\", "..\\")) or address in (".", "..") \
+            or _DRIVE.match(address):
+        return address
+    return None
+
+
+def _package_name(spec: str) -> str:
+    """A package specifier without its version or tag: `@scope/name@1` -> `@scope/name`, `name@latest` -> `name`."""
+    if spec.startswith("@"):
+        scope, slash, rest = spec.partition("/")
+        return f"{scope}/{rest.split('@', 1)[0]}" if slash else spec
+    return spec.split("@", 1)[0]
+
+
+def _read_marker(path: Path) -> str | None:
+    """The text of a package.json or index.js, None when there is none. Raises OSError when it cannot be read."""
+    if not path.is_file():
+        return None
+    with open(path, "rb") as handle:
+        return handle.read(_MARKER_LIMIT).decode("utf-8", errors="replace")
+
+
+def _says_it_is(folder: Path, plugin: str) -> bool | None:
+    """Whether `folder` identifies itself as `plugin` (True), as something else (False), or not at all (None)."""
+    wanted = IDENTITY[plugin]
+    package = _read_marker(folder / "package.json")
+    code = _read_marker(folder / "index.js") if plugin in FOLDER_PLUGINS else None
+    if package is None and code is None:
+        return None
+    if package is not None:
+        try:
+            data = json.loads(package)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and data.get("name") == wanted:
+            return True
+    return code is not None and re.search(r"\bid\s*:\s*[\"']" + re.escape(wanted) + r"[\"']", code) is not None
+
+
+def entry_owner(entry, plugin: str, base, source=None) -> str:
+    """Whose plugin a config file entry is, for `plugin` (a folder name in PLUGINS): "ours", "missing" or "other".
+
+    - A path (absolute, `~`, `./`, `../`, a drive letter, or a `file:` URL, percent-encoded or with a query) is ours
+      when its real location is this checkout's plugin folder or a file inside it, compared as the file system does
+      (letter case on a case-insensitive system, `..`, a trailing separator and links all count as the same place;
+      nothing under a `node_modules` folder counts). Relative paths are taken from `base`, the config folder.
+      Elsewhere it is ours only when the nearest folder at or above it that names itself (by package.json or, for a
+      server plugin, index.js) names itself as this plugin: a second checkout of the toolkit. A path that is not
+      there, or cannot be read, is "missing".
+    - A package specifier is ours only when its package name, without a version or tag, is the plugin's own name.
+    - Anything else is "other": someone else's plugin.
+    `source` is the checkout (by default the one this file is in)."""
+    address = _address(entry)
+    if address is None:
+        return "other"
+    path = _local_path(address)
+    if path is None:
+        return "ours" if _package_name(address) == IDENTITY[plugin] else "other"
+    try:
+        given = Path(os.path.expanduser(path))
+        if not given.is_absolute():
+            given = Path(base if base is not None else ".") / given
+        real = Path(os.path.realpath(given))
+        if not real.exists():
+            return "missing"
+        mine = Path(source if source is not None else CHECKOUT) / plugin
+        chain = [real, *real.parents]
+        if mine.is_dir():
+            for place in chain:
+                if place.name == "node_modules":
+                    break
+                if os.path.samefile(place, mine):
+                    return "ours"
+        for place in chain if real.is_dir() else chain[1:]:
+            if place.name == "node_modules":
+                break
+            said = _says_it_is(place, plugin)
+            if said is not None:
+                return "ours" if said else "other"
+        return "other"
+    except (OSError, ValueError):
+        return "missing"
+
+
+def _segments(address: str) -> set[str]:
+    return {part for part in address.replace("\\", "/").split("/") if part}
 
 
 OLD_KEY_PROBLEM = "listed only under the old plugin key"
+READ_ONLY = "it is read-only"
+MISSING_PROBLEM = "listed at a missing place"
 
 
-def listed_under(data, plugin: str) -> str | None:
+def listed_under(data, plugin: str, base=None, source=None) -> str | None:
     """Where a parsed config file lists `plugin`: "plugins" (the key OpenCode 2 reads), "plugin" (the V1 key, which
-    OpenCode 2 no longer reads; see desktop-plugin/README.md) or None. An entry is the plugin's when one segment of its
-    address is exactly the checkout's folder name (`tui-plugin`) or the plugin's id (`agentgraph-tui`), at any path;
-    a longer name that merely contains it (`my-tui-plugin-fork`) is not."""
+    OpenCode 2 no longer reads; see desktop-plugin/README.md) or None. Which entries are the plugin's: entry_owner."""
     if not isinstance(data, dict):
         return None
-    wanted = {plugin, f"agentgraph-{_short(plugin)}"}
     for key in ("plugins", "plugin"):
         items = data.get(key)
-        if isinstance(items, list) and any(_plugin_names(item) & wanted for item in items):
+        if isinstance(items, list) and any(entry_owner(item, plugin, base, source) == "ours" for item in items):
             return key
     return None
 
 
-def lists_plugin(data, plugin: str) -> bool:
+def lists_plugin(data, plugin: str, base=None, source=None) -> bool:
     """Whether a parsed config file registers `plugin` under "plugins" (see listed_under)."""
-    return listed_under(data, plugin) == "plugins"
+    return listed_under(data, plugin, base, source) == "plugins"
+
+
+def lists_missing(data, plugin: str, base=None, source=None) -> bool:
+    """Whether a parsed config file has, under "plugins", an entry that points at a missing or unreadable place and
+    whose address carries the plugin's folder name or id (so it was likely meant for it). Such an entry is not ours."""
+    items = data.get("plugins") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return False
+    names = {plugin, IDENTITY[plugin]}
+    for item in items:
+        address = _address(item)
+        path = _local_path(address) if address else None
+        if path is not None and _segments(path) & names and entry_owner(item, plugin, base, source) == "missing":
+            return True
+    return False
 
 
 def read_only(path: Path) -> bool:
@@ -396,30 +513,27 @@ def _config_path(config_dir: Path, name: str) -> Path:
     return jsonc if not path.exists() and jsonc.exists() else path
 
 
-def _folder_plugin_where(config_dir: Path, plugin: str) -> str | None:
-    """Where a server plugin is set up, as a name relative to the config folder: its folder under `plugins/`
-    (agentgraph-<name>, the checkout's folder name, or any folder whose index.js carries the plugin's id) or the
-    config file that lists it. None when it is not set up."""
+def _folder_plugin_where(config_dir: Path, plugin: str, source=None) -> str | None:
+    """Where a server plugin is set up, as a name relative to the config folder: `plugins/agentgraph-<name>` (the
+    folder the installer copies it to), another folder under `plugins/` whose index.js declares the plugin's id, or
+    the config file that lists it (see entry_owner). None when it is not set up."""
     folder = FOLDER_PLUGINS[plugin]
     plugins = config_dir / "plugins"
-    for name in (folder, plugin):
-        if (plugins / name / "index.js").is_file():
-            return f"plugins/{name}"
+    if (plugins / folder / "index.js").is_file():
+        return f"plugins/{folder}"
     try:
-        others = sorted(p for p in plugins.iterdir() if p.name not in (folder, plugin)) if plugins.is_dir() else []
+        others = sorted(p for p in plugins.iterdir() if p.name != folder) if plugins.is_dir() else []
     except OSError:
         others = []
     for other in others:
         try:
-            index = other / "index.js"
-            code = index.read_text(encoding="utf-8", errors="replace") if index.is_file() else ""
-            if f'"{folder}"' in code or f"'{folder}'" in code:  # the plugin's id, as its index.js declares it
+            if other.is_dir() and _says_it_is(other, plugin):
                 return f"plugins/{other.name}"
         except OSError:
             continue
     path = _config_path(config_dir, SERVER_CONFIG)
     data, _ = _read_config(path)
-    if lists_plugin(data, plugin):
+    if lists_plugin(data, plugin, config_dir, source):
         return path.name
     return None
 
@@ -443,22 +557,30 @@ def plugin_status(config_dir) -> list:
     One dict per plugin, in PLUGINS order: {"plugin": <folder name in the checkout>, "file": <where it is registered,
     relative to the config folder: a file's name or "plugins/<folder>", never a full path>, "registered": bool}, and
     "problem" (one fixed phrase: "file missing", "file unreadable", "not valid JSON", "compaction.background is not
-    set", "compaction.background is not false", "listed only under the old plugin key", "check failed") when something
-    stood in the way. Nothing else from the files is returned. Files with comments or trailing commas are read too.
+    set", "compaction.background is not false", "listed only under the old plugin key", "listed at a missing place",
+    "check failed") when something stood in the way. Nothing else from the files is returned. Files with comments or
+    trailing commas are read too.
     `config_dir` None means the folder the installer uses: $OPENCODE_CONFIG_DIR, else ~/.config/opencode. Anything
     else that is not a usable path (an empty string, a number) gives all six registered False, problem "check failed".
     What "registered" means:
 
-    - desktop-plugin: `opencode.json` (or `opencode.jsonc` when only that exists) has an entry under `plugins` with a
-      path segment that is exactly `desktop-plugin` or `agentgraph-desktop` (any path, also a file inside that folder;
-      string, {"package": ...} or [address, options] form). An entry only under the V1 key `plugin`, which OpenCode 2
-      no longer reads, is not registered: problem "listed only under the old plugin key".
-    - tui-plugin: the same in `cli.json` (or `cli.jsonc`), with `tui-plugin` or `agentgraph-tui`.
+    - desktop-plugin: `opencode.json` (or `opencode.jsonc` when only that exists) has an entry under `plugins` (string,
+      {"package": ...} or [address, options] form) that is the plugin by identity, never by a name in its address
+      (entry_owner): a path whose real location is the plugin folder of the checkout this module is in, or a file
+      inside it (compared as the file system does: letter case where the disk ignores it, `..`, a trailing separator,
+      links, `file:` URLs with percent-encoding or a query; relative paths from `config_dir`; nothing under
+      `node_modules`); or a path elsewhere whose nearest self-naming folder names itself `agentgraph-desktop` in its
+      package.json (a second checkout); or the package name `agentgraph-desktop`, with or without a version or tag.
+      An entry only under the V1 key `plugin`, which OpenCode 2 no longer reads, is not registered: problem "listed
+      only under the old plugin key". An entry whose path holds the plugin's folder name or id but leads to a missing
+      or unreadable place is not registered either: problem "listed at a missing place".
+    - tui-plugin: the same in `cli.json` (or `cli.jsonc`), with the package.json name `agentgraph-tui`.
     - harvest-plugin, mode-plugin, output-caps-plugin, rollover-plugin: `plugins/agentgraph-<name>/index.js` exists
-      (file "plugins/agentgraph-<name>"), else `plugins/<name>-plugin/index.js`, else the index.js of another folder
-      under `plugins/` names the plugin's id `agentgraph-<name>` (file "plugins/<that folder>": that folder's name,
-      whatever it is), else opencode.json lists it under `plugins` as above (file "opencode.json"). Unregistered ones
-      report "plugins/agentgraph-<name>", with the old-key problem when opencode.json lists them only under `plugin`.
+      (file "plugins/agentgraph-<name>"), else the index.js of another folder under `plugins/` declares the plugin's
+      id (`id: "agentgraph-<name>"`; file "plugins/<that folder>": that folder's name, whatever it is), else
+      opencode.json lists it under `plugins` by the same identity rule, the id in index.js standing for the
+      package.json name (file "opencode.json"). Unregistered ones report "plugins/agentgraph-<name>", with the old-key
+      or missing-place problem as above.
     - rollover-plugin also needs `"compaction": {"background": false}` in opencode.json: when it is registered and that
       is missing or another value, "problem" says so ("registered" still says only whether it is set up).
     """
@@ -487,15 +609,21 @@ def _status_one(config_dir: Path, plugin: str) -> dict:
     if plugin in ENTRY_PLUGINS:
         path = _config_path(config_dir, ENTRY_PLUGINS[plugin])
         data, problem = _read_config(path)
-        key = listed_under(data, plugin)
+        key = listed_under(data, plugin, config_dir)
         status = {"plugin": plugin, "file": path.name, "registered": key == "plugins"}
         if problem or key == "plugin":
             status["problem"] = problem or OLD_KEY_PROBLEM
+        elif key is None and lists_missing(data, plugin, config_dir):
+            status["problem"] = MISSING_PROBLEM
         return status
     where = _folder_plugin_where(config_dir, plugin)
     status = {"plugin": plugin, "file": where or f"plugins/{FOLDER_PLUGINS[plugin]}", "registered": where is not None}
-    if where is None and listed_under(_read_config(_config_path(config_dir, SERVER_CONFIG))[0], plugin) == "plugin":
-        status["problem"] = OLD_KEY_PROBLEM
+    if where is None:
+        server = _read_config(_config_path(config_dir, SERVER_CONFIG))[0]
+        if listed_under(server, plugin, config_dir) == "plugin":
+            status["problem"] = OLD_KEY_PROBLEM
+        elif lists_missing(server, plugin, config_dir):
+            status["problem"] = MISSING_PROBLEM
     if plugin == "rollover-plugin" and where is not None:
         data, problem = _read_config(_config_path(config_dir, SERVER_CONFIG))
         state = _compaction_state(data)
@@ -633,7 +761,10 @@ class Installer:
         self.source, self.target, self.commands, self.dry, self.out = source, target, commands, dry, out
         self.with_plugins = with_plugins
         self.env = os.environ if env is None else env
-        self.manual = 0  # config files left for a hand edit
+        self.manual = 0  # files left for you: a hand edit, or a read-only file not changed
+        self.locked = False  # the config folder is read-only
+        self.writes = False  # this run writes (or, dry, would write) something
+        self.written = 0  # files written into the config folder so far (a failure message counts them)
         self.fresh = not (target / MANIFEST).exists()  # a first install: no record of an earlier one
         self.config_dir = config_dir
         self.backup_root = target / "backups"
@@ -659,15 +790,19 @@ class Installer:
         self.out(f"note    {path} could not be read; every differing file counts as changed by you")
         return {}
 
-    def _write_manifest(self, base) -> None:
+    def _manifest_data(self, base) -> dict:
         data = {"version": 1, "files": dict(sorted(self.files.items()))}
         if base is not _MISSING:
             data["merge_base"] = base
+        return data
+
+    def _write_manifest(self, base) -> None:
+        data = self._manifest_data(base)
         if data == self.manifest:
             return
         path = self.target / MANIFEST
         no_links(path, self.target)
-        atomic_write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+        self._write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
     # -- writing
     def _backup(self, rel: str, dst: Path) -> None:
@@ -702,7 +837,14 @@ class Installer:
             return
         no_links(dst, self.target)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        atomic_copy(src, dst, data)
+        atomic_copy(src, dst, data, keep_mode=True)
+        self.written += 1
+
+    def _write(self, path: Path, data: bytes) -> None:
+        if self.dry:
+            return
+        atomic_write(path, data)
+        self.written += 1
 
     def _say(self, verb: str, dst: Path) -> None:
         self.out(f"{verb:<7} {dst}")
@@ -754,6 +896,11 @@ class Installer:
         if have == sh:
             self.files[rel] = sh
             self._drop_stale(dst, sh)
+        elif old is not None and have == old and read_only(dst):  # never changed by you, but made read-only
+            self.manual += 1
+            self.out(f"manual  {dst}: kept (it is read-only); the toolkit's version is beside it. Make it writable "
+                     "and run the install again.")
+            self._beside(src, dst, data)
         elif old is not None and have == old:  # never changed by you
             self._say("update", dst)
             self._backup(rel, dst)
@@ -774,7 +921,8 @@ class Installer:
         if not settings and dst.is_file() and read_only(dst) and digest(dst) != digest(src) \
                 and self.files.get(rel) in (None, digest(dst)):  # it would be replaced, but you made it read-only
             self.manual += 1
-            self.out(f"manual  {dst}: not changed (it is read-only). To update it, copy {src} over it")
+            self.out(f"manual  {dst}: not changed (it is read-only). Make it writable and run the install again, "
+                     f"or copy {src} over it")
             return
         if not settings:
             if dst.is_file() and self.files.get(rel) is None and digest(dst) != digest(src):
@@ -815,14 +963,18 @@ class Installer:
         rollover = False
         server = _config_path(self.target, SERVER_CONFIG)
         for plugin, folder in FOLDER_PLUGINS.items():
-            where = _folder_plugin_where(self.target, plugin)
+            where = _folder_plugin_where(self.target, plugin, self.source)
             if where is not None and where != f"plugins/{folder}":
                 self.out(f"already {self.target / where}: {plugin} is already set up there; left alone, not copied")
                 continue
-            if where is None and listed_under(_read_config(server)[0], plugin) == "plugin":
-                self.out(f'note    {server}: {plugin} is listed under "plugin", a key OpenCode 2 no longer reads; '
-                         f"that entry is left alone and the plugin is copied to plugins/{folder}")
-            rollover = rollover or plugin == "rollover-plugin"
+            if where is None:
+                data = _read_config(server)[0]
+                if listed_under(data, plugin, self.target, self.source) == "plugin":
+                    self.out(f'note    {server}: {plugin} is listed under "plugin", a key OpenCode 2 no longer reads; '
+                             f"that entry is left alone and the plugin is copied to plugins/{folder}")
+                elif lists_missing(data, plugin, self.target, self.source):
+                    self.out(f"note    {server}: an entry for {plugin} points at a place that is missing or cannot be "
+                             f"read; it is left alone and the plugin is copied to plugins/{folder}")
             files = sorted(p for p in (self.source / plugin).iterdir()
                            if p.is_file() and (p.name == "index.js" or p.suffix == ".json"))
             try:
@@ -833,6 +985,8 @@ class Installer:
                 why = exc.strerror or "permission denied"
                 self.out(f"manual  {self.target / 'plugins' / folder}: not set up ({why}); copy index.js and the "
                          f".json files of {self.source / plugin} into it")
+                continue
+            rollover = rollover or plugin == "rollover-plugin"  # only once its files are in place
         python = find_python(self.env)
         if python is None:
             self.out("note    no Python 3.11 or newer was found (or AGENTGRAPH_PYTHON names an older one): the entries "
@@ -853,13 +1007,16 @@ class Installer:
         path = self.target / name
         jsonc = self.target / (name + "c")
         known = [data for data, _ in (_read_config(path), _read_config(jsonc)) if data is not None]
-        keys = {listed_under(data, plugin) for data in known}
+        keys = {listed_under(data, plugin, self.target, self.source) for data in known}
         if "plugins" in keys:
             self.out(f"already {path}: {plugin} is already registered; left alone")
             entry = None
         elif "plugin" in keys:
             self.out(f'note    {path}: {plugin} is listed under "plugin", a key OpenCode 2 no longer reads; that '
                      f'entry is left alone and the plugin is added under "plugins"')
+        elif any(lists_missing(data, plugin, self.target, self.source) for data in known):
+            self.out(f"note    {path}: an entry for {plugin} points at a place that is missing or cannot be read; "
+                     f"it is left alone and this checkout's is added")
         compaction = False
         state = _compaction_state(known[0]) if known else "absent"
         if rollover:
@@ -878,8 +1035,7 @@ class Installer:
             if compaction:
                 data["compaction"] = {"background": False}
             self._say("add", f"{path}: {what}")
-            if not self.dry:
-                atomic_write(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            self._write(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
             return
         if is_link(path) or not path.is_file():
             return self._by_hand(path, entry, compaction, "it is a link or not a regular file")
@@ -890,7 +1046,7 @@ class Installer:
         except ValueError:
             return self._by_hand(path, entry, compaction, "it is not UTF-8 text")
         if read_only(path):
-            return self._by_hand(path, entry, compaction, "it is read-only")
+            return self._by_hand(path, entry, compaction, READ_ONLY)
         if state == "bad":
             return self._by_hand(path, entry, compaction, '"compaction" in it is not an object')
         new = edit_config(text, entry, compaction)
@@ -899,12 +1055,15 @@ class Installer:
                                  "it has comments, trailing commas or another form this does not edit")
         self._say("add", f"{path}: {what}")
         self._backup(name, path)
-        if not self.dry:
-            atomic_write(path, new.encode("utf-8"))
+        self._write(path, new.encode("utf-8"))
 
     def _by_hand(self, path: Path, entry: dict | None, compaction: bool, why: str) -> None:
         self.manual += 1
-        self.out(f"manual  {path}: not changed ({why}). Add by hand:")
+        if why == READ_ONLY:
+            self.out(f"manual  {path}: not changed ({why}). Make it writable and run the install again, "
+                     "or add by hand:")
+        else:
+            self.out(f"manual  {path}: not changed ({why}). Add by hand:")
         if entry:
             self.out(f'          to the "plugins" list: {json.dumps(entry, ensure_ascii=False)}')
         if compaction:
@@ -932,6 +1091,7 @@ class Installer:
         if self.target in folder.parents:
             no_links(folder, self.target)
         personal_paths.init(self.env, None, self.source, out=lambda line: None, folder=folder)
+        self.written += 1
         if personal_paths.personal_folder(self.env)[0] != folder:
             self.out(f"note    it is used once you set {personal_paths.ENV}={folder} (the toolkit looks in "
                      f"{personal_paths.default_folder()} otherwise)")
@@ -964,16 +1124,34 @@ class Installer:
                 self._beside(src, dst, data)
             return self.base
         merged = merge3(self.base, theirs, mine)
+        if merged != mine and read_only(dst):  # held back: the merge base stays, so a later run still merges
+            self.manual += 1
+            self.out(f"manual  {dst}: not changed ({READ_ONLY}). Make it writable and run the install again.")
+            return self.base
         if merged != mine:
             self._say("merge", dst)
             self._backup(PRESET_FILE, dst)
-            if not self.dry:
-                atomic_write(dst, (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            self._write(dst, (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
         self.files[PRESET_FILE] = sh
         return theirs
 
+    def _would_write(self) -> bool:
+        """Whether a run would write anything: a dry run of its own, silent."""
+        probe = Installer(self.source, self.target, self.commands, dry=True, out=lambda *_: None,
+                          with_plugins=self.with_plugins, env=self.env)
+        probe.run()
+        return probe.writes
+
     def run(self) -> int:
-        if self.target.is_dir() and not os.access(self.target, os.W_OK):
+        code = self._run()
+        if self.locked and self.dry and self.writes:
+            self.out(f"The real run would stop: {self.target} is read-only. Make it writable first.")
+            return 1
+        return code
+
+    def _run(self) -> int:
+        self.locked = self.target.is_dir() and not os.access(self.target, os.W_OK)  # a read-only config folder
+        if self.locked and not self.dry and self._would_write():
             raise InstallError(f"{self.target} is read-only, so nothing was changed. Make it writable and run "
                                "the install again.")
         items = toolkit_files(self.source, self.commands)
@@ -988,6 +1166,7 @@ class Installer:
         if self.with_plugins:
             self.plugins()
         wired = self.changed > before_plugins
+        self.writes = self.changed > 0 or self._manifest_data(base) != self.manifest  # whether anything is written
         if self.fresh:
             self.personal_folder()
         if self.changed == 0:
@@ -1009,7 +1188,7 @@ class Installer:
             if self.changed and not self.with_plugins:
                 self.out("See config/PLUGINS.md to turn the visualizer on, then reload OpenCode.")
         if self.manual:
-            self.out(f"{self.manual} config file(s) need the hand edit shown above (exit code {MANUAL_EXIT}).")
+            self.out(f"{self.manual} file(s) need your hand, as shown above (exit code {MANUAL_EXIT}).")
         if wired and not self.dry:
             self.out("The plugins take effect after you restart OpenCode.")
         return MANUAL_EXIT if self.manual else 0
@@ -1199,6 +1378,11 @@ def main(argv=None) -> int:
         if inst is not None and inst.backup is not None and not inst.dry:
             print(f"Files replaced so far are in {inst.backup}. Undo with: {_front_door()} --restore "
                   f"{inst.backup.name}", file=sys.stderr)
+        elif inst is not None and not inst.dry and inst.written:
+            n = inst.written
+            print(f"Nothing was replaced, so there is nothing to undo. {n} file(s) {'was' if n == 1 else 'were'} "
+                  "written before it stopped; fix the cause and run the install again: it continues from there.",
+                  file=sys.stderr)
         return 1
 
 

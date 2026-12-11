@@ -17,8 +17,13 @@ rollover plugins); restart OpenCode afterwards. On Windows run `install.cmd --wi
 `%USERPROFILE%\.config\opencode\orchestration`. Add `--dry-run` first to see what would be added or changed: it
 writes nothing. Without `--with-plugins` the install leaves the plugins and OpenCode's own config files alone;
 [config/PLUGINS.md](../config/PLUGINS.md) says what each plugin does, exactly what `--with-plugins` adds, and how to do
-it by hand. A config file with comments, or one you made read-only, is never rewritten: the run prints what to add by hand and
-exits with code 3.
+it by hand. A config file with comments is never rewritten: the run prints what to add by hand and exits with code 3.
+A file you made read-only is never changed, whichever it is (a config file, `oh-my-opencode-slim.json`, a command,
+skill or prompt file, a plugin's copy): the run reports it, puts the toolkit's version of a toolkit file beside it as
+`<name>.toolkit-new`, and exits with code 3. A file it does replace keeps its mode. A read-only config folder stops
+only a run that would write into it (a `--dry-run` says so and exits 1). If a run stops part way, it prints the undo
+command when it had replaced files; on a first install nothing was replaced, so it says so and that running the install
+again continues from there.
 
 `OPENCODE_CONFIG_DIR` points the install at another folder (to try it out, use a scratch one). The install
 needs `python3`. It writes a small manifest, `~/.config/opencode/.toolkit-install.json`: the hash of every file
@@ -41,7 +46,7 @@ last time, and what is in your folder now.
 
 | Your file | What happens |
 |---|---|
-| You never changed it | Replaced by the toolkit's new version (the old one goes to `backups/`). |
+| You never changed it | Replaced by the toolkit's new version (the old one goes to `backups/`), keeping its mode. If you made it read-only, it is kept and the new version is written beside it as `<name>.toolkit-new`. |
 | You changed it, the toolkit did not | Kept, nothing printed. |
 | You changed it and the toolkit did too | **Yours is kept.** The toolkit's version is written beside it as `<name>.toolkit-new` and listed at the end. Merge what you want, then delete the `.toolkit-new` file. Once your file equals the toolkit's, the copy beside it is removed on the next run. If a `<name>.toolkit-new` is already there with other text (you may be merging into it), it is not overwritten: it is copied to that run's backup folder first, and the install says so. |
 | You made it (your own skill, your own `*_append.md`, a file inside a toolkit skill) | Never touched, never deleted. |

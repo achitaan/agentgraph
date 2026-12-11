@@ -42,22 +42,45 @@ All paths here are in OpenCode's config folder: `~/.config/opencode` (on Windows
 - The entry is **inserted as text**: everything else in the file (your keys, their order, your other plugins, the
   spacing, the line endings) stays byte for byte. The file is copied to `backups/<time>-pre-toolkit.*` first, so
   `sh install.sh --restore <name>` puts it back.
-- **A plugin you already have** (an entry under `plugins` with a path segment that is exactly the plugin's folder name,
-  such as `tui-plugin`, or its id, such as `agentgraph-tui`, at any path, also a file inside that folder such as
-  `.../tui-plugin/index.js`) is left alone and reported, never added twice or replaced. A longer name that merely
-  contains it (`my-tui-plugin-fork`, `tui-plugin2`) is not taken for it. A `compaction.background` you set to
-  something else is left alone too; the run says the rollover plugin needs `false`.
+- **A plugin you already have** is left alone and reported, never added twice or replaced. An entry under `plugins` is
+  taken for the plugin by identity, never by a name in its address:
+  - a path (absolute, `~`, `./` or `../` from the config folder, a drive letter, or a `file:` URL, also
+    percent-encoded or with a `?query`) that leads to this checkout's plugin folder or a file inside it. Both are
+    resolved and compared as the file system does, so another letter case on a case-insensitive disk, a trailing
+    separator, `..` and a link to the folder are the same place; nothing under a `node_modules` folder counts;
+  - a path elsewhere whose nearest folder that names itself names itself as the plugin, such as a second checkout of
+    this toolkit: for `desktop-plugin` and `tui-plugin` the `name` in `package.json` (`agentgraph-desktop`,
+    `agentgraph-tui`), for the four server plugins the `id:` in `index.js` (`agentgraph-harvest`, `agentgraph-mode`,
+    `agentgraph-output-caps`, `agentgraph-rollover`);
+  - a package name (not a path) equal to the plugin's own, with or without a version or tag (`agentgraph-tui@1.2.3`).
+
+  Anything else is someone else's plugin, even when its address holds `tui-plugin` (another tool's `tui-plugin`
+  folder, `@scope/tui-plugin`, a bare `tui-plugin`): it is left alone and this checkout's entry is added. An entry
+  whose path holds the plugin's name but leads to a place that is missing or cannot be read is not counted either:
+  the run says so (without printing the path), leaves it and adds this checkout's. A `compaction.background` you set
+  to something else is left alone too; the run says the rollover plugin needs `false`.
 - **An entry under the old `plugin` key** (singular, OpenCode 1's) does not count: OpenCode 2 reads only `plugins` (see
   [desktop-plugin/README.md](../desktop-plugin/README.md)). The run says so, leaves that entry where it is and adds the
   plugin under `plugins` as usual; `plugin_status` reports it as not registered.
 - **A file this does not edit**: one with comments, trailing commas or a repeated key, a top level that is not an
   object, a `plugins` that is not a list, a `compaction` that is not an object, a file that is not UTF-8 or cannot be
   read, a **read-only** file, a link, or an `opencode.jsonc` or `cli.jsonc` without the `.json` file beside it. The run
-  says why, prints what to add by hand and exits with code **3** (the rest of the install is done). A read-only file
-  of a server plugin's copy is left the same way. A read-only config folder stops the install before anything is
-  written (exit code 1).
-- **A failure part way** (a disk error, a permission the run did not foresee) ends with a plain message, exit code 1,
-  and the `--restore` line for what was replaced so far.
+  says why, prints what to add by hand and exits with code **3** (the rest of the install is done). For a read-only
+  file it says: make it writable and run the install again, or add what is printed by hand.
+- **A file you made read-only is never changed**, whichever it is: a config file (above), a server plugin's copy, a
+  command, skill or prompt file (kept, with the toolkit's version beside it as `<name>.toolkit-new`) or
+  `oh-my-opencode-slim.json` (left unmerged; the merge arrives on the first run after you make it writable). Each is
+  reported and the run exits with code **3**. Read-only means no write bit for the owner (the read-only attribute on
+  Windows) or no write access for you, even when another rule would allow the write. A file the install does replace
+  keeps the mode it had; only a new file takes the toolkit's.
+- **A read-only config folder** stops only a run that would write into it: such a run changes nothing and exits with
+  code 1. A run with nothing to change finishes as usual (exit code 0), and a `--dry-run` lists what would be written,
+  says that the real run would stop, and exits with 1 like it. On Windows a folder's read-only attribute does not stop
+  writes into it, so it is not treated as read-only there.
+- **A failure part way** (a disk error, a permission the run did not foresee) ends with a plain message and exit code
+  1. When it had replaced files, it names their backup and the `--restore` line that puts them back. When nothing had
+  been replaced (a first install), there is nothing to undo: it says how many files it wrote before it stopped, and
+  that running the install again after you fix the cause continues from there.
 - **A missing file** is created holding only what is needed: `{"plugins": [<Desktop entry>], "compaction":
   {"background": false}}` for `opencode.json`, `{"plugins": [<terminal entry>]}` for `cli.json`.
 - **The four server plugins** are copied (`index.js` and the settings file) to `plugins/agentgraph-<name>/` with the
