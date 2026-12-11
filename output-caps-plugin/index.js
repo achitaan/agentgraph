@@ -3,7 +3,7 @@
 // and the tail are kept (about 70% / 30%), the cut falls on line boundaries (or on characters when a line is longer than the budget), and ONE plain line in the gap says how much was left out and
 // how to get it. File parts (images, PDFs), errors, results under the cap and the exempt tools (edit, write, question, ...) are never touched.
 // Nothing here throws into OpenCode: on any surprise the result is left as it was and an `error` line (no text) goes to the log.
-// The log (JSON lines: time, session, tool, original size, kept size, event) holds no text. Settings: output-caps.json beside this file.
+// The log (JSON lines: time, session, tool, original size, kept size, event) holds no text. Settings: output-caps.json beside this file; a key it does not give comes from the "output_caps" section of agentgraph-plugins.json in OpenCode's config folder.
 // Off switch: AGENTGRAPH_OUTPUT_CAPS=off. See README.md.
 "use strict";
 const fs = require("node:fs");
@@ -24,28 +24,82 @@ const SESSION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+// ---- shared settings file (this block is the same in all four plugins; a test compares the copies) ----
+// agentgraph-plugins.json in OpenCode's config folder ($OPENCODE_CONFIG_DIR when it is set and absolute, else <home>/.config/opencode) is an optional
+// place for the settings of the four behaviour plugins: {"rollover": {...}, "output_caps": {...}, "mode": {...}, "harvest": {...}}. Each plugin reads its own
+// section once at setup. Per key the order is: environment variable, the plugin's own file, this file's section, the default. It never throws:
+// a file that is missing is no change; one that is too big (over 256 KB), unreadable or not JSON is ignored with one warning, and so is
+// an unknown section or a section that is not an object (a plugin only reports on its own section's shape).
+const SHARED_FILE = "agentgraph-plugins.json";
+const SHARED_LIMIT = 256 * 1024;
+const SHARED_SECTIONS = ["rollover", "output_caps", "mode", "harvest"];
+// an absolute folder by the rule the agentgraph tools use: on Windows a drive letter with a separator or a UNC prefix, elsewhere a leading /
+// a key of the file as it may appear in a warning: short, printable
+const sharedKey = (k) => String(k).slice(0, 40).replace(/[^\x20-\x7e]/g, "?");
+const sharedAbs = (v, win) => typeof v === "string" && (win ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(v) : v.startsWith("/"));
+// where the file is, or null when there is no usable folder (no absolute home)
+function sharedFilePath(env = process.env, home = os.homedir(), win = path.sep === "\\") {
+  const pm = win ? path.win32 : path.posix;
+  const given = env && env.OPENCODE_CONFIG_DIR;
+  if (sharedAbs(given, win)) return pm.join(given, SHARED_FILE);
+  return sharedAbs(home, win) ? pm.join(home, ".config", "opencode", SHARED_FILE) : null;
+}
+// {values: the section as written (undefined when there is none), warnings: lines to report}
+function readSharedSettings(section, opts = {}) {
+  const out = { values: undefined, warnings: [] };
+  try {
+    const file = sharedFilePath(opts.env, opts.home, opts.win);
+    if (!file) return out;
+    let st;
+    try { st = fs.statSync(file); } catch (e) { if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) return out; throw e; }
+    if (!st.isFile()) { out.warnings.push(`${SHARED_FILE}: not a file; ignored`); return out; }
+    if (st.size > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    const buf = fs.readFileSync(file);
+    if (buf.length > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    let doc;
+    try { doc = JSON.parse(buf.toString("utf8").replace(/^\uFEFF/, "")); } catch { out.warnings.push(`${SHARED_FILE}: does not parse as JSON; ignored`); return out; }
+    if (!isObj(doc)) { out.warnings.push(`${SHARED_FILE}: not an object; ignored`); return out; }
+    for (const key of Object.keys(doc)) {
+      if (!SHARED_SECTIONS.includes(key)) out.warnings.push(`${SHARED_FILE}: unknown section "${sharedKey(key)}"; ignored`);
+    }
+    if (Object.prototype.hasOwnProperty.call(doc, section)) {
+      if (isObj(doc[section])) out.values = doc[section]; else out.warnings.push(`${SHARED_FILE} ${section}: not an object; ignored`);
+    }
+  } catch { out.values = undefined; out.warnings.push(`${SHARED_FILE}: cannot be read; ignored`); }
+  return out;
+}
+// ---- end of the shared settings file block ----
 // what the log may say about a thrown error: the error's class name (a short identifier) or a fixed code, never any part of its message
 const errorCode = (e) => { try { const n = e && e.constructor && e.constructor.name; return typeof n === "string" && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(n) ? n : "error"; } catch { return "error"; } };
 const MIN_SHARE = 500;   // a text part is never given less than this many characters of the budget (a small part beside a big one is not cut to nothing)
 const isHigh = (c) => c >= 0xD800 && c <= 0xDBFF, isLow = (c) => c >= 0xDC00 && c <= 0xDFFF;   // the two halves of a UTF-16 surrogate pair
 
-// the settings in force: defaults plus every valid key; {cfg, problems}
-function resolveSettings(raw) {
+// the valid keys of one settings object are put into `cfg`; every rejected key adds a line to `problems`, each starting with `prefix`;
+// with `strict` a key that is not a setting is reported too (only the shared file does: the plugin's own file has never done so)
+function applyKeys(cfg, raw, prefix, problems, strict) {
+  for (const [k, v] of Object.entries(raw)) {
+    if (Object.prototype.hasOwnProperty.call(RANGES, k)) {   // an own name only: `constructor` and `toString` are not settings
+      const [lo, hi] = RANGES[k];
+      if (isNum(v) && v >= lo && v <= hi) cfg[k] = v; else problems.push(`${prefix}${k}: must be a number from ${lo} to ${hi}`);
+    } else if (k === "enabled") {
+      if (typeof v === "boolean") cfg[k] = v; else problems.push(`${prefix}enabled: must be true or false`);
+    } else if (k === "exempt_tools") {
+      if (Array.isArray(v) && v.every((x) => typeof x === "string")) cfg[k] = v; else problems.push(`${prefix}exempt_tools: must be a list of names`);
+    } else if (k === "log_dir") {
+      if (v === null || (typeof v === "string" && path.isAbsolute(v))) cfg[k] = v; else problems.push(`${prefix}log_dir: must be an absolute path`);
+    } else if (strict) problems.push(`${prefix}${sharedKey(k)}: unknown setting; ignored`);
+  }
+}
+
+// the settings in force: defaults, then the valid keys of the shared settings file's section, then the valid keys of the plugin's own file
+// (so the own file wins per key); {cfg, problems}. `shared` is the output_caps section as written, or undefined
+function resolveSettings(raw, shared) {
   const problems = [];
   const cfg = { ...DEFAULTS, exempt_tools: [...DEFAULTS.exempt_tools] };
+  if (isObj(shared)) applyKeys(cfg, shared, "", [], false);   // its problems are reported once, at setup
   if (!isObj(raw)) { problems.push("output-caps.json: not an object"); return { cfg, problems }; }
-  for (const [k, v] of Object.entries(raw)) {
-    if (k in RANGES) {
-      const [lo, hi] = RANGES[k];
-      if (isNum(v) && v >= lo && v <= hi) cfg[k] = v; else problems.push(`${k}: must be a number from ${lo} to ${hi}`);
-    } else if (k === "enabled") {
-      if (typeof v === "boolean") cfg[k] = v; else problems.push("enabled: must be true or false");
-    } else if (k === "exempt_tools") {
-      if (Array.isArray(v) && v.every((x) => typeof x === "string")) cfg[k] = v; else problems.push("exempt_tools: must be a list of names");
-    } else if (k === "log_dir") {
-      if (v === null || (typeof v === "string" && path.isAbsolute(v))) cfg[k] = v; else problems.push("log_dir: must be an absolute path");
-    }
-  }
+  applyKeys(cfg, raw, "", problems, false);
   return { cfg, problems };
 }
 
@@ -88,19 +142,30 @@ function cut(text, cap, headShare, isRead) {
 
 module.exports = {
   id: "agentgraph-output-caps",
+  sharedFilePath,
+  readSharedSettings,
   async setup(ctx) {
     const settingsFile = path.join(__dirname, "output-caps.json");
-    let cache = { mtime: -2, cfg: resolveSettings({}).cfg };
+    // the shared settings file (agentgraph-plugins.json, section "output_caps"), read once; its problems are logged once below
+    const shared = readSharedSettings("output_caps");
+    const sharedProblems = shared.warnings.slice();
+    // whatever the file holds, checking it never throws into setup: an unexpected error is one warning and the section is ignored
+    let sharedValues = shared.values;
+    try {
+      if (isObj(sharedValues)) applyKeys({ ...DEFAULTS }, sharedValues, `${SHARED_FILE} output_caps.`, sharedProblems, true);
+      resolveSettings({}, sharedValues);
+    } catch { sharedValues = undefined; sharedProblems.push(`${SHARED_FILE} output_caps: could not be checked; ignored`); }
+    let cache = { mtime: -2, cfg: resolveSettings({}, sharedValues).cfg };
     const settings = () => {
       try {
         let m = -1;
         try { m = fs.statSync(settingsFile).mtimeMs; } catch (e) { if (!e || e.code !== "ENOENT") throw e; }
         if (m !== cache.mtime) {
-          if (m < 0) cache = { mtime: m, cfg: resolveSettings({}).cfg };
+          if (m < 0) cache = { mtime: m, cfg: resolveSettings({}, sharedValues).cfg };
           else {
             let raw, problems = [];
             try { raw = JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch (e) { raw = {}; problems.push("output-caps.json does not parse"); }
-            const r = resolveSettings(raw);
+            const r = resolveSettings(raw, sharedValues);
             cache = { mtime: m, cfg: r.cfg };
             problems = problems.concat(r.problems);
             if (problems.length) log(null, null, "settings_invalid", null, null, problems.join("; ").slice(0, 400));
@@ -130,6 +195,7 @@ module.exports = {
         fs.appendFileSync(path.join(dir, "output-caps.log"), JSON.stringify(row) + "\n");
       } catch { /* the log is best effort */ }
     }
+    if (sharedProblems.length) log(null, null, "settings_invalid", null, null, sharedProblems.join("; ").slice(0, 400));
     try {   // a log over 5 MB is cut to its last 1 MB (from a line start)
       const file = path.join(homeDir(), "output-caps.log");
       if (fs.statSync(file).size > LOG_MAX) {
