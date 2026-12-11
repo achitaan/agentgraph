@@ -16,7 +16,7 @@ const LIMIT = (Number(process.env.AGENTGRAPH_VIEW_TIMEOUT) || 900) * 1000;
 const timeout = setTimeout(() => { console.error('View checks timed out after ' + LIMIT / 1000 + ' s'); browsers.forEach(b => b.kill()); process.exit(1); }, LIMIT);
 
 async function runPage(shard) {
-  const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--window-size=1400,900', ...(process.env.PROBE_FLAGS ? process.env.PROBE_FLAGS.split(' ') : []), '--remote-debugging-port=0', '--user-data-dir=' + work + '/profile-' + shard, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--window-size=1400,900', '--remote-debugging-port=0', '--user-data-dir=' + work + '/profile-' + shard, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   browsers.push(browser);
   let socket;
   try {
@@ -46,15 +46,14 @@ async function runPage(shard) {
       const key = ++id; pending.set(key, { resolve, reject }); socket.send(JSON.stringify({ id: key, method, params }));
     });
     await call('Page.enable');
-    // The checks drive reduced motion themselves; the machine's own accessibility setting (a CI image may have "reduce
-    // motion" on) must not decide whether the page animates.
+    // The checks set reduced motion themselves where they need it. The machine's own accessibility setting (a macOS CI
+    // image has "reduce motion" on) must not decide it: with it on, nothing turns and about thirty checks fail.
     await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
     const loaded = new Promise(resolve => socket.addEventListener('message', function onLoad(event) {
       if (JSON.parse(event.data).method === 'Page.loadEventFired') { socket.removeEventListener('message', onLoad); resolve(); }
     }));
     await call('Page.navigate', { url: pathToFileURL(work + '/view-test.html').href + '?shard=' + shard + '&shards=' + SHARDS + (process.env.AGENTGRAPH_VIEW_ONLY ? '&only=' + encodeURIComponent(process.env.AGENTGRAPH_VIEW_ONLY) : '') });
     await loaded;
-    if (process.env.PROBE) { const v = await call('Runtime.evaluate', { expression: 'JSON.stringify({vis: document.visibilityState, focus: document.hasFocus(), rm: matchMedia("(prefers-reduced-motion: reduce)").matches, sb: innerWidth - document.documentElement.clientWidth, w: innerWidth, h: innerHeight, dpr: devicePixelRatio, raf: 0})', returnByValue: true }); const r = await call('Runtime.evaluate', { expression: 'new Promise(res => { let n = 0; const t0 = performance.now(); const f = () => { n++; if (performance.now() - t0 > 1000) res(n); else requestAnimationFrame(f); }; requestAnimationFrame(f); })', awaitPromise: true, returnByValue: true }); console.error('PROBE shard ' + shard + ' ' + v.result.value + ' raf/s=' + r.result.value); }
     const result = await call('Runtime.evaluate', {
       expression: `new Promise(resolve => { const timer = setInterval(() => { const value = document.getElementById('results')?.textContent; if (value && !value.includes('RESULT: RUNNING')) { clearInterval(timer); resolve(value); } }, 30); })`,
       awaitPromise: true, returnByValue: true

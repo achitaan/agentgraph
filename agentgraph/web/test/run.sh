@@ -18,7 +18,7 @@ if [ -z "${CHROME:-}" ]; then
 fi
 BASE=${TMPDIR:-/tmp}
 WORK=$(mktemp -d "$BASE/agentgraph-view.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+trap 'rm -rf "$WORK" 2>/dev/null || true' EXIT HUP INT TERM
 python3 - "$HERE" "$WORK" <<'PY'
 import json, pathlib, sys
 from html.parser import HTMLParser

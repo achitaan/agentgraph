@@ -52,7 +52,7 @@ jobs:
       # Windows runs from PowerShell (pwsh) with the console's own code page: no bash, no PYTHONUTF8, so a place
       # that only works under UTF-8 or only with a Unix shell fails here as it would for a user.
       - name: Python tests (Windows, PowerShell)
-        if: false
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
@@ -66,7 +66,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Python tests (Unix)
-        if: false
+        if: runner.os != 'Windows'
         shell: bash
         run: python tests/ci_run.py --jobs 2 --limit 300 --budget 2900 --logs ci-logs
 
@@ -80,57 +80,40 @@ jobs:
         shell: bash
         # Some checks measure time (a frame under 16.7 ms, a transition under 300 ms, a turn per second): with the
         # default four pages at once on a runner of three or four slow cores they fail from load, not from a bug.
-        # Two pages at once, and a longer limit for the whole run.
+        # One page at a time on macOS (three cores), two on Linux (four), and a longer limit for the whole run.
         env:
-          AGENTGRAPH_VIEW_SHARDS: "2"
+          AGENTGRAPH_VIEW_SHARDS: ${{ runner.os == 'macOS' && '1' || '2' }}
           AGENTGRAPH_VIEW_TIMEOUT: "2400"
         run: |
           mkdir -p ci-logs
           status=0
-          run1() { PROBE=1 PROBE_FLAGS="$2" AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_ONLY="$1" sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^PASS|^FAIL" | cut -c1-${3:-90} | sed "s/^/[$2] /" || true; }
-          if [ "$RUNNER_OS" = Linux ]; then
-            echo ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true | sudo debconf-set-selections
-            sudo add-apt-repository -y multiverse >/dev/null 2>&1 || true
-            sudo apt-get update -qq >/dev/null 2>&1 || true
-            sudo apt-get install -y -qq ttf-mscorefonts-installer >/dev/null 2>&1 || echo no-msfonts
-            fc-cache -f >/dev/null 2>&1
-            fc-match Georgia
-            for name in 'zzzz'; do
-              run1 "$name" "" 2000 | grep -v PROBE | sed 's/.*\(.\{900\}\)$/\1/'
-            done
-          else
-            for name in 'delete: inside the instruction box' 'rule A: moving onto the ring'; do
-              run1 "$name" "" 900 | grep -v PROBE
-            done
-          fi
-          exit 0
           sh agentgraph/web/test/run.sh > ci-logs/web-checks.log 2>&1 || status=$?
           grep -v '^PASS ' ci-logs/web-checks.log | tail -60 || true
           echo "checks passed: $(grep -c '^PASS ' ci-logs/web-checks.log || true), failed: $(grep -c '^FAIL ' ci-logs/web-checks.log || true)"
           exit $status
 
       - name: Terminal plugin tests
-        if: false
+        if: ${{ always() && !matrix.no-sh }}
         run: node tui-plugin/test/run.mjs
 
       - name: Desktop plugin tests
-        if: false
+        if: ${{ always() && !matrix.no-sh }}
         run: node desktop-plugin/test/harness.mjs
 
       - name: Rollover plugin tests
-        if: false
+        if: ${{ always() && !matrix.no-sh }}
         run: node rollover-plugin/test.js
 
       - name: Harvest plugin tests
-        if: false
+        if: ${{ always() }}
         run: node harvest-plugin/test.js
 
       - name: Output caps plugin tests
-        if: false
+        if: ${{ always() && !matrix.no-sh }}
         run: node output-caps-plugin/test.js
 
       - name: Mode plugin tests
-        if: false
+        if: ${{ always() && !matrix.no-sh }}
         run: node mode-plugin/test.js
 
       # always() also runs when the job was cancelled (by a person or by the job's time limit), which
