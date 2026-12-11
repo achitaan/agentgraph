@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -184,6 +185,14 @@ class Watch(sqlite3.Connection):
         return self._run(super().executemany, sql, args)
 
 
+NOT_SQL = ("noderun.py", "looprun.execute(folder, _with_fallback(folder, executor))")  # the loop runner's own `execute`, not a database call
+
+
+def is_loop_run(module, call):
+    """True only for that one call, found by its text in that module (no line number, so it survives edits above it)."""
+    return (module, ast.unparse(call)) == NOT_SQL
+
+
 def query_sites():
     """{(file, first line, last line): function} of every `.execute(` / `.executemany(` call in the toolkit's modules."""
     found = {}
@@ -198,7 +207,7 @@ def query_sites():
                     owner[inner] = node.name
         for node in ast.walk(tree):
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany")
-                    and not (isinstance(node.func.value, ast.Name) and node.func.value.id == "looprun")):  # looprun.execute is the loop's, not SQL
+                    and not is_loop_run(path.name, node)):
                 found[(path.name, node.lineno, node.end_lineno)] = f"{path.stem}.{owner.get(node, '<module>')}"
     return found
 
@@ -258,7 +267,8 @@ def drive(db, home):
     call("ledger._session_costs", ledger._session_costs, db, [graph])
     call("ledger._message_report", ledger._message_report, db, float(NOW), 0, [], [], set())
     call("ledger._mark_feedback", ledger._mark_feedback, home, float(NOW), {"messages_through": 1, "handled": {}, "keep_messages": ["msg:msg_ses_root_1"]}, db)
-    executor = looprun.OpenCodeExecutor(db_path=db)
+    executor = looprun.OpenCodeExecutor(executable=sys.executable, db_path=db)  # never run; any existing file will do
+    executor._alive = lambda session: []  # the real one runs `ps`; the machine's processes are not what is under test
     call("looprun.mark", executor.mark, "ses_root")
     call("looprun.last_user", executor.last_user, "ses_root")
     call("looprun.reconcile", executor.reconcile, "ses_loop", hashlib.sha256(b"go").hexdigest(), float(NOW), 0, None)
@@ -327,6 +337,10 @@ class SchemaDrift(unittest.TestCase):
         """Each .execute(...) call of every module was reached by the run, so none escapes the check by being out of the way."""
         sites = query_sites()
         self.assertGreater(len(sites), 60)
+        calls = sum(is_loop_run("noderun.py", node) for node in ast.walk(ast.parse((ROOT / "agentgraph" / "noderun.py").read_text(encoding="utf-8")))
+                    if isinstance(node, ast.Call))
+        self.assertEqual(calls, 1, "the one call that is not SQL; if it moved or a second appeared, look at it")
+        self.assertFalse([site for site in sites if site[0] == "noderun.py"], "no SQL call is left out under that name")
         missed = sorted(f"{name}:{first} in {owner}" for (name, first, last), owner in sites.items()
                         if not any(file == name and first <= line <= last for file, line in self.reached))
         self.assertEqual(missed, [], "give the run in drive() the data or the call that reaches it")
@@ -438,20 +452,23 @@ class Data(Scratch):
             writer.execute("ROLLBACK")
             writer.close()
 
-    def test_the_default_path_follows_the_toolkits_own_rule_read_from_the_context_environment(self):
-        xdg = self.tmp / "xdg"
-        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": ""}), mock.patch.object(sources, "DB_PATH", self.tmp / "own.db"):
-            self.assertEqual(doctor.data_store_path(self.ctx(db=None, env={"XDG_DATA_HOME": str(xdg)})), xdg / "opencode" / "opencode.db")
-            self.assertEqual(doctor.data_store_path(self.ctx(db=None, env={})), self.tmp / "own.db")
-            self.assertEqual(doctor.data_store_path(self.ctx(db=None, env={"XDG_DATA_HOME": "relative/dir"})), self.tmp / "own.db")
-        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.tmp / "other")}), mock.patch.object(sources, "DB_PATH", self.tmp / "own.db"):
-            self.assertEqual(doctor.data_store_path(self.ctx(db=None, env={})), self.tmp / "own.db", "the process environment is not read")
-
-    def test_the_default_path_is_what_handoff_default_db_gives(self):
+    def test_the_default_path_is_what_handoff_default_db_says_under_the_process_environment(self):
+        """Not a rule of the doctor's own: it asks `handoff.default_db()`, which reads `os.environ`; `--db` wins over it."""
         from agentgraph import handoff
-        for xdg in (str(self.tmp / "xdg"), "", "relative"):
-            with self.subTest(xdg=xdg), mock.patch.dict(os.environ, {"XDG_DATA_HOME": xdg}):
-                self.assertEqual(doctor.data_store_path(self.ctx(db=None, env=os.environ)), handoff.default_db())
+        xdg = self.tmp / "xdg"
+        own = self.tmp / "own.db"
+        with mock.patch.object(sources, "DB_PATH", own):
+            for value, expected in ((str(xdg), xdg / "opencode" / "opencode.db"), ("", own), ("relative/dir", own)):
+                with self.subTest(xdg=value), mock.patch.dict(os.environ, {"XDG_DATA_HOME": value}):
+                    self.assertEqual(doctor.data_store_path(self.ctx(db=None)), expected)
+                    self.assertEqual(doctor.data_store_path(self.ctx(db=None)), handoff.default_db())
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg)}), mock.patch.object(handoff, "default_db", return_value=self.tmp / "asked.db"):
+                self.assertEqual(doctor.data_store_path(self.ctx(db=None)), self.tmp / "asked.db", "it is that function that is asked")
+                self.assertEqual(doctor.data_store_path(self.ctx(db=self.db)), self.db)
+
+    def test_the_context_environment_does_not_choose_the_store(self):
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": ""}), mock.patch.object(sources, "DB_PATH", self.tmp / "own.db"):
+            self.assertEqual(doctor.data_store_path(self.ctx(db=None, env={"XDG_DATA_HOME": str(self.tmp / "elsewhere")})), self.tmp / "own.db")
 
 
 class Plugins(Scratch):
@@ -978,6 +995,27 @@ class ReadOnly(Scratch):
         self.assertIn("mode=ro", doctor.store_uri(path))
         self.assertNotIn("immutable", doctor.store_uri(path))
 
+    def test_a_writer_that_starts_after_the_side_files_were_looked_at_is_not_missed(self):
+        """store_uri chose `immutable` (nothing beside the store); then a writer commits a change and keeps its connection open.
+        An immutable reader would still see the old schema; the doctor looks at the side files again and reads in the other mode."""
+        path = self.wal_store("race")
+        real, writers = doctor.store_uri, []
+
+        def store_uri(target, immutable=None):
+            uri = real(target, immutable)
+            if not writers:  # the window: after the decision, before the open
+                writer = sqlite3.connect(str(path), isolation_level=None)
+                writers.append(writer)
+                writer.execute("ALTER TABLE session_v2 RENAME COLUMN cost TO cost_was")
+                self.assertTrue(Path(str(path) + "-wal").exists())
+            return uri
+        self.addCleanup(lambda: [w.close() for w in writers])
+        with mock.patch.object(doctor, "store_uri", store_uri):
+            status, detail, _ = doctor.check_data(self.ctx(db=path))
+        self.assertEqual(writers and 1, 1, "the hook ran")
+        self.assertEqual(status, doctor.FAIL, detail)
+        self.assertIn("session_v2.cost", detail)
+
     def test_the_uri_works_for_a_path_with_spaces_and_odd_characters(self):
         folder = self.tmp / "my store #1 %20 (copy)"
         folder.mkdir()
@@ -1014,14 +1052,14 @@ CHILD = r"""
 import subprocess, sys, time
 beat, other, born = sys.argv[1], sys.argv[2], time.time()
 code = "import sys, time; t = time.time()\nwhile time.time() - t < 15:\n    open(sys.argv[1], 'w').write(str(time.time())); time.sleep(0.1)"
-subprocess.Popen([sys.executable, "-c", code, other])
+open(sys.argv[3], "w").write(str(subprocess.Popen([sys.executable, "-c", code, other]).pid))
 while time.time() - born < 15:
     open(beat, "w").write(str(time.time()))
     time.sleep(0.1)
 """
 
 
-class Interrupt(Scratch):
+class FakeModel(Scratch):
     """A fake model child that would outlive the doctor (a loop of its own and one in a grandchild, each ending by
     itself after 15 s so a failing test leaves nothing for long); `sidechat.command` is replaced to start it, and
     the real `sidechat._run` runs it, so the real way a model is started is what gets stopped."""
@@ -1032,9 +1070,15 @@ class Interrupt(Scratch):
         (self.config / "agents").mkdir()
         (self.config / "agents" / "side-chat.md").write_text("x", encoding="utf-8")
         self.beats = [self.tmp / "beat-child", self.tmp / "beat-grandchild"]
-        patch = mock.patch("agentgraph.sidechat.command", lambda **kw: [sys.executable, "-c", CHILD, *map(str, self.beats)])
+        self.pidfile = self.tmp / "grandchild.pid"
+        patch = mock.patch("agentgraph.sidechat.command", lambda **kw: [sys.executable, "-c", CHILD, *map(str, self.beats), str(self.pidfile)])
         patch.start()
         self.addCleanup(patch.stop)
+        # the family list `osproc` takes from `ps` is given here from the child's own note, so these tests need no `ps`;
+        # the one test of the doctor's way when no list can be had replaces this with a failing one
+        listing = mock.patch("agentgraph.sidechat._children", lambda pid: [int(self.pidfile.read_text())] if self.pidfile.is_file() else [])
+        listing.start()
+        self.addCleanup(listing.stop)
 
     def beating(self):
         return all(path.is_file() for path in self.beats)
@@ -1066,6 +1110,8 @@ class Interrupt(Scratch):
             raise KeyboardInterrupt
         return mock.patch.object(doctor, "guarded", guarded)
 
+
+class Interrupt(FakeModel):
     def test_ctrl_c_stops_the_model_and_its_children_exits_130_and_prints_nothing_on_stdout(self):
         for argv in (("--ping",), ("--json", "--ping")):
             for path in self.beats:
@@ -1109,6 +1155,75 @@ class Interrupt(Scratch):
         self.addCleanup(proc.kill)
         ctx.track(proc)
         self.assertIsNotNone(proc.wait(timeout=10))
+
+
+    def test_without_ps_the_child_and_its_grandchild_are_still_stopped(self):
+        """`osproc` lists the family through `ps`; where that cannot run, the doctor stops the child's whole group itself."""
+        ctx = self.ctx(ping=True, ping_timeout=1, ping_total=30, executable=sys.executable)
+        with mock.patch("agentgraph.sidechat._children", side_effect=FileNotFoundError("ps")):
+            doctor.check_models(ctx)  # whatever it says of the models, the processes must not be left
+            self.assertEqual(ctx.stop_children(), 0)
+        self.assert_gone()
+
+
+STUBBORN = r"""
+import signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+beat, other, born = sys.argv[1], sys.argv[2], time.time()
+code = "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); t = time.time()\nwhile time.time() - t < 20:\n    open(sys.argv[1], 'w').write(str(time.time())); time.sleep(0.1)"
+subprocess.Popen([sys.executable, "-c", code, other])
+while time.time() - born < 20:
+    open(beat, "w").write(str(time.time()))
+    time.sleep(0.1)
+"""
+
+RUNNER = r"""
+import sys
+from agentgraph import doctor, sidechat
+config, db, child, beat, other = sys.argv[1:6]
+sidechat.command = lambda **kw: [sys.executable, "-c", open(child).read(), beat, other]
+sys.exit(doctor.main(["--ping", "--config-dir", config, "--db", db], executable=sys.executable, env={}, home=None))
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "sends POSIX signals; on Windows the same path is stop_family's taskkill /T /F, see the note in doctor.main")
+class RealSignals(FakeModel):
+    """The doctor in a process of its own, a model child that ignores the polite stop and has a grandchild that does too,
+    and real SIGINTs sent to the doctor."""
+
+    def start_doctor(self):
+        child, runner = self.tmp / "child.py", self.tmp / "runner.py"
+        child.write_text(STUBBORN, encoding="utf-8")
+        runner.write_text(RUNNER, encoding="utf-8")
+        env = bare_env(PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.Popen([sys.executable, str(runner), str(self.config), str(self.db), str(child), *map(str, self.beats)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=str(self.tmp))
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.wait_started()
+        return proc
+
+    def finish(self, proc):
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 130, err)
+        self.assertEqual(out, "")
+        self.assertNotIn("Traceback", err)
+        self.assertEqual([line for line in err.strip().splitlines() if "interrupted" in line], ["doctor: interrupted; nothing was left running"])
+        self.assertEqual(err.strip().splitlines()[-1], "doctor: interrupted; nothing was left running")
+        self.assert_gone()
+
+    def test_one_sigint_stops_a_child_that_ignores_the_polite_signal(self):
+        proc = self.start_doctor()
+        proc.send_signal(signal.SIGINT)
+        self.finish(proc)
+
+    def test_a_second_and_third_sigint_while_stopping_change_nothing(self):
+        proc = self.start_doctor()
+        proc.send_signal(signal.SIGINT)
+        time.sleep(0.4)
+        proc.send_signal(signal.SIGINT)  # the doctor is waiting for the child that ignores SIGTERM
+        time.sleep(0.4)
+        proc.send_signal(signal.SIGINT)
+        self.finish(proc)
 
 
 def doctor_group_kwargs():

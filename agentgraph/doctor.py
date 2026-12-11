@@ -47,6 +47,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import sqlite3
 import stat
 import sys
@@ -199,10 +200,28 @@ class Context:
         try:
             if proc.poll() is None:
                 from . import sidechat
-                sidechat._stop(proc)
+                try:
+                    sidechat._stop(proc)
+                except Exception:  # noqa: BLE001 - e.g. `ps` cannot run, so the family cannot be listed
+                    Context._force(proc)
             return proc.poll() is not None
         except Exception:  # noqa: BLE001 - stopping must never raise; the caller counts what is left
             return False
+
+    @staticmethod
+    def _force(proc) -> None:
+        """The stop that needs no process list: the whole group the child leads (POSIX: SIGKILL to its group; Windows:
+        `taskkill /T /F`, both through `osproc.kill_group`), then the child itself."""
+        from . import osproc
+        for step in (lambda: osproc.kill_group(proc.pid, True), proc.kill):
+            try:
+                step()
+            except Exception:  # noqa: BLE001 - the process may have just ended; the caller looks at `poll()`
+                pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---- the checks: each returns (status, detail, fix) ----------------------------------------------------------------
@@ -217,16 +236,16 @@ def check_python(ctx):
 
 
 def data_store_path(ctx) -> Path:
-    """The store the toolkit reads: `--db`, else the rule of `handoff.default_db()` read from the context's environment
-    (`$XDG_DATA_HOME/opencode/opencode.db` when that is an absolute path, else `sources.DB_PATH`).
-    tests/test_doctor.py checks it gives what `handoff.default_db()` gives, so the two cannot drift."""
+    """The store the toolkit reads: `--db`, else what `handoff.default_db()` says (it reads the process's environment)."""
     if ctx.db is not None:
         return ctx.db
-    xdg = ctx.env.get("XDG_DATA_HOME", "")
-    if xdg and os.path.isabs(xdg):
-        return Path(xdg) / "opencode" / "opencode.db"
-    from . import sources
-    return sources.DB_PATH
+    from . import handoff
+    return handoff.default_db()
+
+
+def _in_use(path) -> bool:
+    """A `-wal`, `-shm` or `-journal` file beside the store: someone has it open (or crashed with it open)."""
+    return any(Path(str(path) + side).exists() for side in ("-wal", "-shm", "-journal"))
 
 
 def store_uri(path, immutable=None) -> str:
@@ -236,7 +255,7 @@ def store_uri(path, immutable=None) -> str:
     one or the other. A network path (`file://server/share/..`) gets four slashes: SQLite refuses any authority but
     empty or `localhost`, and `file:////server/share/..` is the path `//server/share/..`."""
     if immutable is None:
-        immutable = not any(Path(str(path) + side).exists() for side in ("-wal", "-shm", "-journal"))
+        immutable = not _in_use(path)
     uri = path.as_uri()
     if uri.startswith("file://") and not uri.startswith("file:///"):
         uri = "file:////" + uri[len("file://"):]
@@ -252,25 +271,32 @@ def check_data(ctx):
     shown = _tilde(path)
     if not path.is_file():
         return WARN, f"no OpenCode data store at {shown}", "run OpenCode once so it creates its store, or point at it with --db FILE"
-    try:
-        conn = sqlite3.connect(store_uri(path.resolve()), uri=True, timeout=SQL_TIMEOUT)  # never a write lock, no side file
-    except sqlite3.Error:
-        return FAIL, f"the store at {shown} cannot be opened read-only", "check the file's permissions, or point at it with --db FILE"
-    try:
+    real, immutable = path.resolve(), None  # None: store_uri decides by looking for the side files
+    for _ in range(2):
+        uri = store_uri(real, immutable)
         try:
-            conn.execute("PRAGMA query_only = ON")
-            json_ok = conn.execute(JSON_PROBE).fetchone()[0] == 1
-            found = {table: _columns_of(conn, table) for table in SCHEMA}
-        except sqlite3.OperationalError as exc:
-            if "no such function" in str(exc).lower():
-                return FAIL, "this Python's SQLite has no JSON functions", "use a Python build with SQLite 3.38 or newer"
-            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
-                return WARN, f"the store at {shown} is busy right now", "run doctor again in a moment"
-            return FAIL, f"the store at {shown} cannot be read", "check the file is OpenCode's database and not damaged"
-        except sqlite3.DatabaseError:
-            return FAIL, f"{shown} is not a readable SQLite database", "check --db, or move the damaged file aside and run OpenCode once"
-    finally:
-        conn.close()
+            conn = sqlite3.connect(uri, uri=True, timeout=SQL_TIMEOUT)  # never a write lock, no side file
+        except sqlite3.Error:
+            return FAIL, f"the store at {shown} cannot be opened read-only", "check the file's permissions, or point at it with --db FILE"
+        try:
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                json_ok = conn.execute(JSON_PROBE).fetchone()[0] == 1
+                found = {table: _columns_of(conn, table) for table in SCHEMA}
+            except sqlite3.OperationalError as exc:
+                if "no such function" in str(exc).lower():
+                    return FAIL, "this Python's SQLite has no JSON functions", "use a Python build with SQLite 3.38 or newer"
+                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                    return WARN, f"the store at {shown} is busy right now", "run doctor again in a moment"
+                return FAIL, f"the store at {shown} cannot be read", "check the file is OpenCode's database and not damaged"
+            except sqlite3.DatabaseError:
+                return FAIL, f"{shown} is not a readable SQLite database", "check --db, or move the damaged file aside and run OpenCode once"
+        finally:
+            conn.close()
+        if "immutable=1" in uri and _in_use(real):
+            immutable = False  # a writer came after the side files were looked at: what was read may be stale, read again as it is now
+            continue
+        break
     if not json_ok:
         return FAIL, "this Python's SQLite has no JSON functions", "use a Python build with SQLite 3.38 or newer"
     missing, absent_optional = [], []
@@ -611,6 +637,41 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _FirstInterrupt:
+    """While this is installed (main thread only), the first Ctrl-C raises KeyboardInterrupt and every later one is ignored,
+    so stopping the model processes (a polite stop, a wait, then the forceful one) is never cut short by a second Ctrl-C.
+    Windows: the same handler takes Ctrl-C and Ctrl-Break (`SIGBREAK`); the stop there is `taskkill /T` then `/T /F`."""
+
+    def __init__(self):
+        self.count, self.saved = 0, []
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for name in ("SIGINT", "SIGBREAK"):
+            number = getattr(signal, name, None)
+            if number is None:
+                continue
+            try:
+                self.saved.append((number, signal.signal(number, self._handle)))
+            except (ValueError, OSError):
+                pass
+
+    def _handle(self, number, frame):
+        self.count += 1
+        if self.count == 1:
+            raise KeyboardInterrupt
+
+    def finish(self) -> None:
+        """No interrupt raises from here on (the run is over or already being stopped)."""
+        self.count = max(self.count, 1)
+
+    def restore(self) -> None:
+        for number, old in self.saved:
+            try:
+                signal.signal(number, old if old is not None else signal.SIG_DFL)
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv=None, *, env=None, home=None, starter=None, plugin_status=None, executable=None) -> int:
     """Run the checks, print the table (or the JSON document). 0: nothing failed, 1: a check failed, 2: bad usage.
     The keyword arguments replace the environment, the home folder, the model starter, `installer.plugin_status` and
@@ -627,15 +688,21 @@ def main(argv=None, *, env=None, home=None, starter=None, plugin_status=None, ex
         config_dir = installcli.target_folder(environment, home)
     ctx = Context(config_dir, db=args.db, env=environment, home=home, ping=args.ping, ping_timeout=args.ping_timeout,
                   ping_total=args.ping_total, starter=starter, plugin_status=plugin_status, executable=executable)
+    guard = _FirstInterrupt()
     try:
-        found = run_checks(ctx, CHECKS)
-    except KeyboardInterrupt:  # Ctrl-C: stop what was started, print nothing on stdout, say so once on stderr
-        left = ctx.stop_children()
-        print("doctor: interrupted; " + ("nothing was left running" if not left else f"{left} model process(es) could not be stopped"),
-              file=sys.stderr)
-        return 130
+        try:
+            found = run_checks(ctx, CHECKS)
+        except KeyboardInterrupt:  # Ctrl-C: stop what was started, print nothing on stdout, say so once on stderr
+            guard.finish()  # no further Ctrl-C can cut the stop short
+            left = ctx.stop_children()
+            print("doctor: interrupted; " + ("nothing was left running" if not left else f"{left} model process(es) could not be stopped"),
+                  file=sys.stderr)
+            return 130
+        finally:
+            guard.finish()
+            ctx.stop_children()
     finally:
-        ctx.stop_children()
+        guard.restore()
     text = json.dumps(document(found), indent=2) if args.json else table(found)
     print(text)
     return 1 if counts(found)[FAIL] else 0
