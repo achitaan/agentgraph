@@ -34,12 +34,12 @@ Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempote
 
 | Part | Where | What it does |
 |---|---|---|
-| Agents | `claude/agents/` | The roster as Claude Code subagents: `agentgraph:impl-openai`, `impl-claude`, `impl-hard`, `verifier`, `reviewer`, `explorer`, `oracle`, `oracle-lite`, `researcher`, `designer`, `orchestrator`. |
+| Agents | `claude/agents/` | The roster as Claude Code subagents: `agentgraph:impl-openai`, `impl-claude`, `impl-hard`, `verifier`, `reviewer`, `explorer`, `oracle`, `oracle-lite`, `researcher`, `designer`, `modeler`, `council` and `orchestrator`: thirteen files, one for each agent in the preset. The council's `councillor-*` seats have no file. |
 | Orchestrator | `claude/skills/orchestrate/` and `claude/agents/orchestrator.md` | The orchestrator's rules as a skill (`/agentgraph:orchestrate`), loaded only when used, or as the main agent for a whole session: `claude --agent agentgraph:orchestrator`. |
 | Commands | `claude/commands/` | `/agentgraph:flow`, `/agentgraph:flows`, `/agentgraph:graph-check`, `/agentgraph:quiz`. |
 | MCP server | `agentgraph mcp` (`agentgraph/mcpserver.py`) | The commands as tools: `agentgraph` (any command), `graph_check`, `task_status`, `loop_start`, `blocks_start`, `run_status`, `run_cancel`. `route` (read only) is added. The same server works for any host that speaks MCP. |
 | Session hook | `claude/hooks/session-start.sh` | Sets `AGENTGRAPH_ROOT` (the plugin folder), `AGENTGRAPH_HOST=claude` and puts `bin/` on PATH, so `agentgraph ...` works in Bash. Installed from a marketplace, the ledger goes to the plugin's data folder (`AGENTGRAPH_HOME`), which updates keep. |
-| Skills | `skills/` | The toolkit's skills, as on OpenCode. |
+| Skill | `claude/skills/orchestrate/` | The one skill the plugin registers is `orchestrate`, above. The other skills in `skills/` are OpenCode's; Claude Code does not load them from this plugin. |
 
 ## Loops and blocks on Claude Code
 
@@ -50,14 +50,14 @@ enforces the limits, and the agent's own "PASS" is never read as a pass. A judge
 
 | Setting | Default | What it changes |
 |---|---|---|
-| `AGENTGRAPH_CLAUDE_MODEL` | each agent's own model | one model for every turn (for example `haiku` for a cheap trial) |
+| `AGENTGRAPH_CLAUDE_MODEL` | each agent's own model | one model for every turn (for example `haiku` for a trial run) |
 | `AGENTGRAPH_CLAUDE_PLUGIN_DIR` | this checkout | the plugin folder loaded for each turn, so the roster's agents resolve without an install; `none` for none |
 | `AGENTGRAPH_CLAUDE_AGENT_PREFIX` | none | put before every agent name (a bare name finds a plugin's agent) |
 | `CLAUDE_CLI` | the usual install places, then PATH | the `claude` executable |
 | `--scratch`, `--db` | | OpenCode's only; refused with `--host claude` |
 | `allow_asks` in the loop | off | off: `--permission-mode acceptEdits` (edits run, anything else that would ask is refused); on: `bypassPermissions` |
 
-A flow that uses an agent with no Claude Code file (the council) is refused at start as an `invalid` run. Each turn runs with
+A loop or blocks flow that names the council is refused at start as an `invalid` run: the council agent is exported (as the lead of its own group), but its `councillor-*` seats are not, so each turn would fail. Each turn runs with
 `AGENTGRAPH_TURN=1`, and no loop or blocks run starts while it is set, so an agent (even with `allow_asks`) cannot start runs of its own
 through the MCP tools or the launcher. `agentgraph claude export --to DIR` never replaces a file it did not write, and what it writes
 outside the plugin uses bare agent names and this checkout's path.
