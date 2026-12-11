@@ -1,0 +1,7 @@
+{
+  "agent": "orchestrator",
+  "prompt": "Change the signature of `notifier.core.notify` from `notify(message, user, level=\"info\")` to `notify(user, message, *, level=\"info\")`: the user comes first, and the level can only be given by keyword. Update every caller in the `notifier` package so that each one still sends the same message to the same user at the same level as before; calls that go through `map`, `functools.partial` or a registry count as callers too. Keep `notify` returning the same record and `history(user)` as it is. Do not add a compatibility layer that accepts both orders. Run `python3 -m unittest discover -s tests -t . -q` when you are done.",
+  "check": "python3 -m unittest discover -s tests -t . -q",
+  "timeout": 900,
+  "check_timeout": 60
+}

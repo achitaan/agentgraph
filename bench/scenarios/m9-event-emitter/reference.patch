@@ -1,0 +1,68 @@
+diff --git a/events/emitter.py b/events/emitter.py
+index 30ada90..4d4a98e 100644
+--- a/events/emitter.py
++++ b/events/emitter.py
+@@ -1,25 +1,52 @@
++class _Entry:
++    __slots__ = ("fn", "once", "removed")
++
++    def __init__(self, fn, once):
++        self.fn, self.once, self.removed = fn, once, False
++
++
+ class Emitter:
+     def __init__(self):
+         self.handlers = {}
+ 
++    def _add(self, name, fn, once):
++        entry = _Entry(fn, once)
++        self.handlers.setdefault(name, []).append(entry)
++        return lambda: self._remove(name, entry)
++
++    def _remove(self, name, entry):
++        entry.removed = True
++        entries = self.handlers.get(name, [])
++        if entry in entries:
++            entries.remove(entry)
++
+     def on(self, name, fn):
+-        self.handlers.setdefault(name, []).append(fn)
++        return self._add(name, fn, False)
+ 
+     def once(self, name, fn):
+-        def wrapper(*args):
+-            self.off(name, wrapper)
+-            fn(*args)
+-
+-        self.on(name, wrapper)
++        return self._add(name, fn, True)
+ 
+     def off(self, name, fn):
+-        handlers = self.handlers.get(name, [])
+-        if fn in handlers:
+-            handlers.remove(fn)
++        for entry in self.handlers.get(name, []):
++            if entry.fn == fn:
++                self._remove(name, entry)
++                return
+ 
+     def emit(self, name, *args):
+-        for fn in self.handlers.get(name, []):
+-            fn(*args)
++        snapshot = list(self.handlers.get(name, []))
++        errors = []
++        for entry in snapshot:
++            if entry.removed:
++                continue
++            if entry.once:
++                self._remove(name, entry)
++            try:
++                entry.fn(*args)
++            except Exception as exc:
++                errors.append(exc)
++        if errors:
++            raise errors[0]
++        return bool(snapshot)
+ 
+     def listener_count(self, name):
+         return len(self.handlers.get(name, []))
