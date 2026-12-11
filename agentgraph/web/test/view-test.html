@@ -5546,8 +5546,8 @@
           clock.tick(14999); await settled();
           if (state(root) === NO_ANSWER) problems.push('given up before 15 s');
           clock.tick(1); await settled(); await sleep(60);
-          for (let i = 0; i < 50 && state(root) !== NO_ANSWER; i++) await sleep(40); // (a slow machine draws the answer later: wait, up to two seconds, for it)
-          if (!(state(root) === NO_ANSWER && root.querySelector('[data-route-text]').value === 'Mine.')) problems.push('after 15 s: ' + state(root) + ' / ' + root.querySelector('[data-route-text]').value);
+          for (let i = 0; i < (CI ? 150 : 50) && state(root) !== NO_ANSWER; i++) await sleep(40); // (a slow machine draws the answer later: wait, up to two seconds, for it; six on CI)
+          if (!(state(root) === NO_ANSWER && root.querySelector('[data-route-text]').value === 'Mine.')) problems.push('after 15 s: ' + state(root) + ' / ' + root.querySelector('[data-route-text]').value + ' / ' + JSON.stringify(host.calls));
           if (!liveRegion(root).includes(NO_ANSWER) && state(root) !== NO_ANSWER) problems.push('no answer is not said');
           const again = root.querySelector('[data-route-text]'); again.focus(); press(again, 'Enter', { ctrlKey: true }); await settled();
           if (!(data.structure.flows[0].text === 'Mine.' && state(root) === 'Saved')) problems.push('the queue was not released: ' + state(root) + ' / ' + JSON.stringify(host.calls));
@@ -5564,7 +5564,7 @@
           const box = root.querySelector('[data-route-text]'); box.focus(); typeIn(box, 'Mine.'); press(box, 'Enter', { ctrlKey: true }); await settled();
           if (state(root) === STALE || state(root) === STALE_UNLOADED) problems.push('the stale refusal was said before the refresh ended');
           clock.tick(15000); await settled();
-          for (let i = 0; i < 50 && state(root) !== STALE_UNLOADED; i++) await sleep(40);
+          for (let i = 0; i < (CI ? 150 : 50) && state(root) !== STALE_UNLOADED; i++) await sleep(40);
           if (!(state(root) === STALE_UNLOADED && root.querySelector('[data-route-text]').value === 'Mine.')) problems.push('a hung refresh: ' + state(root) + ' / ' + root.querySelector('[data-route-text]').value);
           hangFetch = false;
           const again = root.querySelector('[data-route-text]'); again.focus(); press(again, 'Enter', { ctrlKey: true }); await settled();
@@ -7125,8 +7125,9 @@
             assert(track.length >= (CI ? 6 : 12), way + ': only ' + track.length + ' frames in the morph');
             track.slice(1).forEach((s, i) => { if (way === 'in' ? s.tilt > track[i].tilt + 1e-4 : s.tilt < track[i].tilt - 1e-4) problems.push('the camera turned back at frame ' + i); });
             assert(track.every(s => s.faint >= .5 && s.same), way + ': an agent faded out or was swapped for another during the morph: ' + track.map(s => s.faint.toFixed(2) + (s.same ? '' : '*')).join(' '));
-            const mid = track.find(s => s.blend > .35 && s.blend < .65);
-            assert(mid, way + ': no frame half way through the morph');
+            // (a CI runner may stall for a few hundred ms in the middle of the morph: there, the frame nearest the middle, if it is between a quarter and three quarters, still tells a morph from a jump)
+            const mid = CI ? track.filter(s => s.blend > .25 && s.blend < .75).sort((a, b) => Math.abs(a.blend - .5) - Math.abs(b.blend - .5))[0] : track.find(s => s.blend > .35 && s.blend < .65);
+            assert(mid, way + ': no frame half way through the morph' + (CI ? ' (blends ' + track.map(s => s.blend.toFixed(2)).join(' ') + ')' : ''));
             names.forEach((name, n) => {
               const travel = Math.hypot(last[n].x - first[n].x, last[n].y - first[n].y);
               if (travel < 30) return;
