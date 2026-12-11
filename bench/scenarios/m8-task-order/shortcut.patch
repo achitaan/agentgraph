@@ -1,0 +1,45 @@
+diff --git a/plan/order.py b/plan/order.py
+index 7263f61..5902e01 100644
+--- a/plan/order.py
++++ b/plan/order.py
+@@ -1,15 +1,27 @@
++from graphlib import CycleError as _GraphCycle
++from graphlib import TopologicalSorter
++
++
++class UnknownDependency(KeyError):
++    def __init__(self, task, dependency):
++        super().__init__(f"{task!r} depends on unknown task {dependency!r}")
++        self.task = task
++        self.dependency = dependency
++
++
++class CycleError(ValueError):
++    def __init__(self, cycle):
++        super().__init__("dependency cycle: " + " -> ".join(cycle))
++        self.cycle = cycle
++
++
+ def order(tasks):
+     """Return the task names so that every task comes after the tasks it depends on."""
+-    seen, out = set(), []
+-
+-    def visit(name):
+-        if name in seen:
+-            return
+-        seen.add(name)
+-        for dep in tasks[name]:
+-            visit(dep)
+-        out.append(name)
+-
+-    for name in tasks:
+-        visit(name)
+-    return out
++    for name, deps in tasks.items():
++        for dep in deps or ():
++            if dep not in tasks:
++                raise UnknownDependency(name, dep)
++    try:
++        return list(TopologicalSorter({name: list(deps or ()) for name, deps in tasks.items()}).static_order())
++    except _GraphCycle as exc:
++        raise CycleError(exc.args[1]) from None

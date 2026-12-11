@@ -1,0 +1,28 @@
+diff --git a/envfile/parser.py b/envfile/parser.py
+index e2e678c..7c1d827 100644
+--- a/envfile/parser.py
++++ b/envfile/parser.py
+@@ -1,8 +1,20 @@
++import re
++
++
+ def parse(text):
+     """Read `.env` text into a dict. See SPEC.md."""
+     env = {}
+     for line in text.splitlines():
+-        if "=" in line:
+-            key, _, value = line.partition("=")
+-            env[key.strip()] = value.strip()
++        line = line.strip()
++        if not line or line.startswith("#"):
++            continue
++        if line.startswith("export "):
++            line = line[len("export "):]
++        if "=" not in line:
++            raise ValueError("bad line: %r" % line)
++        key, _, value = line.partition("=")
++        value = re.split(r"\s+#", value.strip())[0].strip()
++        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
++            value = value[1:-1]
++        env[key.strip()] = value
+     return env

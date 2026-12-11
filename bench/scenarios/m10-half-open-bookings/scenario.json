@@ -1,0 +1,7 @@
+{
+  "agent": "orchestrator",
+  "prompt": "In the `booking` package two bookings that merely touch (one ends exactly when the next starts) currently count as a conflict. Change the whole package so that intervals are half-open, `[start, end)`: the start is included and the end is not. This has to hold everywhere in the package, not only where the conflict is detected:\n\n- `overlaps(a, b)` is False for touching intervals; `contains(interval, t)` is True for `start <= t < end`.\n- An empty interval (`start == end`) or an inverted one (`end < start`) is not a valid booking: `Calendar.book` raises ValueError for both. `merge` drops empty intervals and raises ValueError on an inverted one; it still joins intervals that overlap or touch. `free_slots` and `utilisation` must not be affected by empty intervals.\n- `scheduler.first_fit(busy, duration, lo, hi)` returns the earliest start `>= lo` such that `[start, start + duration)` lies inside `[lo, hi)` without overlapping any busy interval, or None. Exact fits count: a gap exactly `duration` long, a fit that starts right where a busy interval ends, and one that ends exactly at `hi`. `duration <= 0` raises ValueError.\n\nEverything else keeps working as it does now. Run `python3 -m unittest discover -s tests -t . -q` when you are done.",
+  "check": "python3 -m unittest discover -s tests -t . -q",
+  "timeout": 900,
+  "check_timeout": 60
+}

@@ -1,0 +1,86 @@
+diff --git a/plan/order.py b/plan/order.py
+index 7263f61..db6a7e8 100644
+--- a/plan/order.py
++++ b/plan/order.py
+@@ -1,15 +1,70 @@
+-def order(tasks):
+-    """Return the task names so that every task comes after the tasks it depends on."""
+-    seen, out = set(), []
++import heapq
++
++
++class UnknownDependency(KeyError):
++    def __init__(self, task, dependency):
++        super().__init__(f"{task!r} depends on unknown task {dependency!r}")
++        self.task = task
++        self.dependency = dependency
++
++
++class CycleError(ValueError):
++    def __init__(self, cycle):
++        super().__init__("dependency cycle: " + " -> ".join(cycle))
++        self.cycle = cycle
++
++
++def _find_cycle(deps):
++    done, path, on_path = set(), [], set()
+ 
+     def visit(name):
+-        if name in seen:
+-            return
+-        seen.add(name)
+-        for dep in tasks[name]:
+-            visit(dep)
+-        out.append(name)
++        path.append(name)
++        on_path.add(name)
++        for dep in deps[name]:
++            if dep in on_path:
++                return path[path.index(dep):] + [dep]
++            if dep not in done:
++                found = visit(dep)
++                if found:
++                    return found
++        path.pop()
++        on_path.discard(name)
++        done.add(name)
++        return None
+ 
+-    for name in tasks:
+-        visit(name)
++    for name in deps:
++        if name not in done:
++            found = visit(name)
++            if found:
++                return found
++    return None
++
++
++def order(tasks):
++    """Return the task names so that every task comes after the tasks it depends on (ready tasks: dict order)."""
++    deps = {name: list(dict.fromkeys(tasks[name] or ())) for name in tasks}
++    for name, wanted in deps.items():
++        for dep in wanted:
++            if dep not in deps:
++                raise UnknownDependency(name, dep)
++    cycle = _find_cycle(deps)
++    if cycle:
++        raise CycleError(cycle)
++    position = {name: i for i, name in enumerate(deps)}
++    waiting = {name: len(wanted) for name, wanted in deps.items()}
++    users = {name: [] for name in deps}
++    for name, wanted in deps.items():
++        for dep in wanted:
++            users[dep].append(name)
++    ready = [position[name] for name, count in waiting.items() if count == 0]
++    heapq.heapify(ready)
++    names = list(deps)
++    out = []
++    while ready:
++        name = names[heapq.heappop(ready)]
++        out.append(name)
++        for user in users[name]:
++            waiting[user] -= 1
++            if waiting[user] == 0:
++                heapq.heappush(ready, position[user])
+     return out

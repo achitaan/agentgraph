@@ -19,10 +19,11 @@ The text and the page hold task ids, labels, numbers and the model name only, ne
 from __future__ import annotations
 
 import html
+import random
 import re
 import statistics
 from fractions import Fraction
-from math import comb
+from math import comb, sqrt
 from pathlib import Path
 
 from . import bench
@@ -31,6 +32,12 @@ MIN_TASKS = 5
 SAME_BAND = 0.05
 MAX_P = 0.10
 TOO_FEW = "too few runs to say"
+INCONCLUSIVE = "inconclusive"
+MIN_PAIRS = 10          # fewer paired runs than this never give better, worse or same
+SAME_MARGIN = 0.10      # `same` for pass rates: the whole interval within plus or minus 10 points
+Z95 = 1.959963984540054
+BOOTSTRAP = 2000
+BOOTSTRAP_SEED = 20260101
 LSUITE = "l-suite"
 MEASURES = (("cost", "cost a run"), ("minutes", "time a run"), ("turns", "turns a run"), ("calls", "agent calls a run"))
 RULE = (
@@ -41,8 +48,15 @@ RULE = (
     f"Better or worse: one setup wins more tasks, and an exact two-sided sign test gives a p value of at most {MAX_P:.2f} "
     f"(the chance of a split that lopsided if the setups were really equal). For example, 5 of 5 tasks gives a verdict, "
     f"4 of 5 does not. The median of B divided by A is shown as the size of the difference.",
-    f"Same: for passing, every task tied; for the other measures, every task's B divided by A is within {SAME_BAND:.0%} of 1.",
+    f"Same: for the other measures, every task's B divided by A is within {SAME_BAND:.0%} of 1. For passing, every task tied and the "
+    f"paired interval (below) inside plus or minus {SAME_MARGIN:.0%}; a tied sample too small for that is \"{INCONCLUSIVE}\", not same.",
     f"Anything else is \"{TOO_FEW}\".",
+    f"Paired pass rate: runs are paired by task and rep. B minus A is shown with a 95% interval (Newcombe's paired Wilson-score "
+    f"interval), the discordant pairs (only B passed, only A passed) and an exact sign test on them. Better or worse needs at least "
+    f"{MIN_PAIRS} pairs and an interval that excludes zero; the same needs the interval inside plus or minus {SAME_MARGIN:.0%}; "
+    f"otherwise \"{INCONCLUSIVE}\". Reps of one task are not independent, so the interval is optimistic when the reps agree.",
+    "Cost per solved task: the cost of a setup's unbroken paired runs (failed runs included) divided by the runs that passed, with a "
+    "95% bootstrap interval that resamples whole tasks.",
     "A broken run (an error was recorded, or its session was not found) counts as a failed run, but is left out of cost, time, "
     "turns and agent calls. A task with no unbroken run in a setup is left out of those comparisons and listed.",
 )
@@ -60,13 +74,18 @@ def _broken(row: dict) -> bool:
     return bool(row.get("error")) or _number(row.get("sessions")) == 0
 
 
+def _rep(row: dict):
+    rep = row.get("rep")
+    return rep if isinstance(rep, int) and not isinstance(rep, bool) else None
+
+
 def _scenario_run(row: dict):
     check = row.get("check")
     passed = check.get("passed") if isinstance(check, dict) else None
     if row.get("probe_agent") or not isinstance(passed, bool) or not isinstance(row.get("scenario"), str):
         return None
     calls = row.get("agent_calls")
-    return {"task": row["scenario"], "passed": passed, "broken": _broken(row), "cost": _number(row.get("cost")), "seconds": _number(row.get("wall_seconds")),
+    return {"task": row["scenario"], "rep": _rep(row), "passed": passed, "broken": _broken(row), "cost": _number(row.get("cost")), "seconds": _number(row.get("wall_seconds")),
             "turns": _number(row.get("turns")),
             "calls": sum(v for v in calls.values() if _number(v) is not None) if isinstance(calls, dict) else None}
 
@@ -76,7 +95,7 @@ def _lsuite_run(row: dict):
     if row.get("fake") or not isinstance(row.get("task"), str) or not isinstance(row.get("visible"), bool) or not isinstance(row.get("hidden"), bool):
         return None
     roots, sessions = row.get("roots"), _number(row.get("sessions"))
-    return {"task": row["task"], "passed": row["visible"] and row["hidden"], "broken": _broken(row), "cost": _number(row.get("cost")),
+    return {"task": row["task"], "rep": _rep(row), "passed": row["visible"] and row["hidden"], "broken": _broken(row), "cost": _number(row.get("cost")),
             "seconds": _number(row.get("seconds")), "turns": _number(row.get("calls")),
             "calls": max(0, sessions - len(roots)) if sessions is not None and isinstance(roots, list) else None}
 
@@ -196,14 +215,18 @@ def _decide(tasks: int, b_wins: int, a_wins: int, same: bool) -> str:
     return TOO_FEW
 
 
-def passing_verdict(pairs: list[tuple[dict, dict]]) -> dict:
-    """pairs: (task row of A, task row of B)."""
+def passing_verdict(pairs: list[tuple[dict, dict]], paired: dict | None = None) -> dict:
+    """pairs: (task row of A, task row of B). A sample where every task tied is `same` only when the paired interval
+    (`paired`, from `paired_difference`) supports it; otherwise it is `inconclusive`."""
     a_more = sum(1 for a, b in pairs if Fraction(a["passed"], a["runs"]) > Fraction(b["passed"], b["runs"]))
     b_more = sum(1 for a, b in pairs if Fraction(a["passed"], a["runs"]) < Fraction(b["passed"], b["runs"]))
     tied = len(pairs) - a_more - b_more
     p = sign_test_p(a_more, b_more)
     detail = f"B passed a larger share on {_tasks(b_more)}, A on {_tasks(a_more)}, {tied} tied" + (f"; p = {p:.3f}" if a_more + b_more else "")
     verdict = _decide(len(pairs), b_more, a_more, a_more + b_more == 0)
+    if verdict == "same" and not (paired and paired["verdict"] == "same"):
+        verdict = INCONCLUSIVE
+        detail += "; too few runs to show they are equal (see the paired pass rate)"
     return {"measure": "passing", "name": "passing", "verdict": verdict, "detail": detail, "tasks": len(pairs)}
 
 
@@ -223,12 +246,157 @@ def measure_verdict(key: str, name: str, pairs: list[tuple[dict, dict]]) -> dict
     return {"measure": key, "name": name, "verdict": _decide(len(both), lower, higher, same), "detail": detail, "tasks": len(both)}
 
 
+# ---- paired pass rate and cost per solved task ----
+
+def wilson(k: int, n: int, z: float = Z95) -> tuple[float, float]:
+    """The Wilson score interval for k successes in n trials ((0, 1) when n is 0)."""
+    if n == 0:
+        return 0.0, 1.0
+    p, z2 = k / n, z * z
+    centre = (p + z2 / (2 * n)) / (1 + z2 / n)
+    half = z * sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / (1 + z2 / n)
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def newcombe_paired(both: int, b_only: int, a_only: int, neither: int, z: float = Z95) -> tuple[float, float, float]:
+    """(difference, low, high) of the B pass rate minus the A pass rate from paired counts: Newcombe's method 10 (Wilson
+    score intervals joined with a continuity-corrected estimate of the correlation between the pairs)."""
+    n = both + b_only + a_only + neither
+    if n == 0:
+        return 0.0, -1.0, 1.0
+    p_b, p_a = (both + b_only) / n, (both + a_only) / n
+    l_b, u_b = wilson(both + b_only, n, z)
+    l_a, u_a = wilson(both + a_only, n, z)
+    margins = (both + b_only) * (a_only + neither) * (both + a_only) * (b_only + neither)
+    phi = 0.0
+    if margins:
+        c = both * neither - b_only * a_only
+        c = c - n / 2 if c > n / 2 else (0 if c >= 0 else c)
+        phi = c / sqrt(margins)
+    low = (p_b - l_b, u_a - p_a)
+    high = (u_b - p_b, p_a - l_a)
+    diff = p_b - p_a
+    return (diff,
+            diff - sqrt(max(0.0, low[0] ** 2 - 2 * phi * low[0] * low[1] + low[1] ** 2)),
+            diff + sqrt(max(0.0, high[0] ** 2 - 2 * phi * high[0] * high[1] + high[1] ** 2)))
+
+
+def pair_runs(tasks_a: dict, tasks_b: dict, tasks: list[str]) -> tuple[list[tuple[str, dict, dict]], int]:
+    """(task, run of A, run of B) for every task and rep both setups have, and the number of runs left unpaired. Reps that
+    are unique numbers on both sides pair by number; otherwise the runs pair by position."""
+    pairs, left = [], 0
+    for task in tasks:
+        runs_a, runs_b = tasks_a[task], tasks_b[task]
+        reps_a, reps_b = [r["rep"] for r in runs_a], [r["rep"] for r in runs_b]
+        numbered = (None not in reps_a + reps_b and len(set(reps_a)) == len(reps_a) and len(set(reps_b)) == len(reps_b))
+        if numbered:
+            by_b = {r["rep"]: r for r in runs_b}
+            matched = [(r, by_b[r["rep"]]) for r in runs_a if r["rep"] in by_b]
+        else:
+            matched = list(zip(runs_a, runs_b))
+        pairs += [(task, x, y) for x, y in matched]
+        left += len(runs_a) + len(runs_b) - 2 * len(matched)
+    return pairs, left
+
+
+def _signed(value: float) -> str:
+    return f"{value * 100:+.1f}"
+
+
+def paired_difference(pairs: list[tuple[str, dict, dict]], unpaired: int = 0) -> dict:
+    """The paired pass-rate view of B against A (see the module docstring)."""
+    both = sum(1 for _, a, b in pairs if a["passed"] and b["passed"])
+    b_only = sum(1 for _, a, b in pairs if b["passed"] and not a["passed"])
+    a_only = sum(1 for _, a, b in pairs if a["passed"] and not b["passed"])
+    neither = len(pairs) - both - b_only - a_only
+    n = len(pairs)
+    diff, low, high = newcombe_paired(both, b_only, a_only, neither)
+    p = sign_test_p(a_only, b_only)
+    if n < MIN_PAIRS:
+        verdict, why = INCONCLUSIVE, f"only {n} paired runs, at least {MIN_PAIRS} are needed"
+    elif low > 0:
+        verdict, why = "better", "the interval is above zero"
+    elif high < 0:
+        verdict, why = "worse", "the interval is below zero"
+    elif -SAME_MARGIN <= low and high <= SAME_MARGIN:
+        verdict, why = "same", f"the interval is within {SAME_MARGIN * 100:.0f} points of zero"
+    else:
+        verdict, why = INCONCLUSIVE, "the interval crosses zero"
+    detail = (f"B minus A {_signed(diff)} points (95% interval {_signed(low)} to {_signed(high)}, Newcombe paired Wilson) over {n} paired runs; "
+              f"only B passed {b_only}, only A passed {a_only}, both {both}, neither {neither}; exact sign test p = {p:.3f}; {why}")
+    return {"measure": "paired", "name": "paired pass rate", "verdict": verdict, "detail": detail, "tasks": n, "pairs": n,
+            "difference": diff, "low": low, "high": high, "method": "Newcombe paired Wilson score, 95%",
+            "discordant": {"b_only": b_only, "a_only": a_only}, "both_passed": both, "both_failed": neither, "sign_test_p": p,
+            "unpaired_runs": unpaired}
+
+
+def _cost_sums(runs: list[dict]) -> tuple[float, int]:
+    """(cost, passed) over the unbroken runs that have a cost."""
+    used = [r for r in runs if not r["broken"] and r["cost"] is not None]
+    return sum(r["cost"] for r in used), sum(1 for r in used if r["passed"])
+
+
+def _percentile(sorted_values: list[float], q: float) -> float:
+    position = q * (len(sorted_values) - 1)
+    lower = int(position)
+    upper = min(lower + 1, len(sorted_values) - 1)
+    return sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * (position - lower)
+
+
+def cost_per_solved(pairs: list[tuple[str, dict, dict]], resamples: int = BOOTSTRAP, seed: int = BOOTSTRAP_SEED) -> dict:
+    """Cost per solved task for each setup over the paired runs, with percentile bootstrap intervals (tasks resampled with
+    their reps), and the interval of B minus A from the same resamples. An interval is None when too few resamples had a
+    solved task on the side(s) concerned."""
+    by_task: dict = {}
+    for task, a, b in pairs:
+        by_task.setdefault(task, ([], []))
+        by_task[task][0].append(a)
+        by_task[task][1].append(b)
+    sums = [(_cost_sums(a), _cost_sums(b)) for a, b in by_task.values()]
+
+    def totals(chosen):
+        return [(sum(s[side][0] for s in chosen), sum(s[side][1] for s in chosen)) for side in (0, 1)]
+
+    def ratio(total):
+        return total[0] / total[1] if total[1] else None
+
+    point = totals(sums)
+    out = {"unit": "task", "resamples": 0, "tasks": len(sums)}
+    for side, label in enumerate(("a", "b")):
+        out[label] = {"cost": point[side][0], "solved": point[side][1], "per_solved": ratio(point[side]), "interval": None}
+    out["difference"] = {"value": None if None in (out["a"]["per_solved"], out["b"]["per_solved"]) else out["b"]["per_solved"] - out["a"]["per_solved"],
+                         "interval": None}
+    if len(sums) < 2:
+        return out
+    rng = random.Random(seed)
+    draws = ([], [], [])
+    for _ in range(resamples):
+        total = totals([sums[rng.randrange(len(sums))] for _ in sums])
+        ra, rb = ratio(total[0]), ratio(total[1])
+        if ra is not None:
+            draws[0].append(ra)
+        if rb is not None:
+            draws[1].append(rb)
+        if ra is not None and rb is not None:
+            draws[2].append(rb - ra)
+    out["resamples"] = resamples
+    for key, draw in zip(("a", "b", "difference"), draws):
+        if len(draw) >= 0.9 * resamples:
+            draw.sort()
+            interval = [_percentile(draw, 0.025), _percentile(draw, 0.975)]
+            (out["difference"] if key == "difference" else out[key])["interval"] = interval
+    return out
+
+
 def build_card(a: dict, b: dict, suite: str | None = None) -> dict:
     """The whole card as plain data, from two `load_runs` results."""
     tasks_a, tasks_b = _by_task(a["runs"]), _by_task(b["runs"])
     both = sorted(set(tasks_a) & set(tasks_b))
     pairs = [(_task_row(tasks_a[t]), _task_row(tasks_b[t])) for t in both]
-    verdicts = [passing_verdict(pairs)] + [measure_verdict(key, name, pairs) for key, name in MEASURES]
+    matched, unpaired = pair_runs(tasks_a, tasks_b, both)
+    paired = paired_difference(matched, unpaired)
+    verdicts = [passing_verdict(pairs, paired)] + [measure_verdict(key, name, pairs) for key, name in MEASURES] + [
+        {k: paired[k] for k in ("measure", "name", "verdict", "detail", "tasks")}]
     warnings = list(a["notes"]) + list(b["notes"])
     only_a, only_b = sorted(set(tasks_a) - set(tasks_b)), sorted(set(tasks_b) - set(tasks_a))
     if only_a:
@@ -254,7 +422,9 @@ def build_card(a: dict, b: dict, suite: str | None = None) -> dict:
         if no_clean[side]:
             warnings.append(f"tasks with no unbroken run in {(a if side == 'a' else b)['label']}, left out of the cost, time, turns "
                             f"and agent call comparisons: {', '.join(no_clean[side])}")
-    return {"a": summary_a, "b": summary_b, "compared": both, "no_clean": no_clean, "only_a": only_a, "only_b": only_b, "verdicts": verdicts,
+    if unpaired:
+        warnings.append(f"{_runs(unpaired)} had no partner (a task or rep only one setup ran) and are left out of the paired view")
+    return {"a": summary_a, "b": summary_b, "paired": paired, "cost_per_solved": cost_per_solved(matched), "compared": both, "no_clean": no_clean, "only_a": only_a, "only_b": only_b, "verdicts": verdicts,
             "table": [{"task": t, "a": _task_row(tasks_a.get(t)), "b": _task_row(tasks_b.get(t)), "compared": t in both}
                       for t in sorted(set(tasks_a) | set(tasks_b))],
             "warnings": warnings, "suite": suite, "models": sorted(set(a["models"]) | set(b["models"]))}
@@ -279,6 +449,26 @@ def _cells(summary: dict) -> list[str]:
             _minutes(summary["minutes"]), _plain(summary["turns"]), _plain(summary["calls"])]
 
 
+def cost_per_solved_lines(card: dict) -> list[str]:
+    """One line a setup: the cost per solved task with its bootstrap interval, and one for B minus A."""
+    data = card["cost_per_solved"]
+
+    def money(value):
+        return "-" if value is None else f"${value:.4f}"
+
+    def span(interval):
+        return "no interval" if not interval else f"95% bootstrap interval {money(interval[0])} to {money(interval[1])}"
+
+    lines = []
+    for side, name in (("a", "A"), ("b", "B")):
+        item = data[side]
+        lines.append(f"{name} ({card[side]['label']}): {money(item['per_solved'])} per solved task ({money(item['cost'])} over {_runs(item['solved'])} solved); {span(item['interval'])}")
+    diff = data["difference"]
+    if diff["value"] is not None:
+        lines.append(f"B minus A: {diff['value']:+.4f} dollars per solved task; {span(diff['interval'])}")
+    return lines
+
+
 def render_text(card: dict) -> str:
     a, b = card["a"], card["b"]
     lines = [f"bench card: {a['label']} (A) against {b['label']} (B)" + (f", suite {card['suite']}" if card["suite"] else "")]
@@ -295,6 +485,8 @@ def render_text(card: dict) -> str:
         lines.append(f"{'broken runs':<24}{a['broken'] or '-':>{width}}{b['broken'] or '-':>{width}}")
     lines += ["", f"B compared with A, on {_tasks(len(card['compared']))} both have:"]
     lines += [f"  {v['name']:<18}{v['verdict']:<22}{v['detail']}" for v in card["verdicts"]]
+    lines += ["", f"Cost per solved task, over the {_tasks(card['cost_per_solved']['tasks'])} with paired runs (failed runs' cost included):"]
+    lines += [f"  {text}" for text in cost_per_solved_lines(card)]
     lines += ["", "How to read this:"] + [f"  {text}" for text in RULE]
     return "\n".join(lines) + "\n"
 
@@ -372,6 +564,7 @@ def render_html(card: dict) -> str:
     verdicts = "".join(
         f'<li><span class="word {_verdict_class(v["verdict"])}">{_e(v["name"])}: {_e(v["verdict"])}</span>'
         f'<span class="small muted">{_e(v["detail"])}</span></li>' for v in card["verdicts"])
+    solved = "".join(f'<li><span class="small muted">{_e(text)}</span></li>' for text in cost_per_solved_lines(card))
     rows = []
     for item in card["table"]:
         flag = "" if item["compared"] else ' <span class="small muted">(not compared)</span>'
@@ -392,6 +585,7 @@ def render_html(card: dict) -> str:
             f'<h1>{_e(a["label"])} <span class="muted">against</span> {_e(b["label"])}</h1><div class="small muted">{subtitle}</div>'
             f'<div class="setups">{_setup_block("A: " + a["label"], a)}{_setup_block("B: " + b["label"], b)}</div>'
             f'<h2>B compared with A</h2><ul class="verdicts">{verdicts}</ul>'
+            f'<h2>Cost per solved task</h2><ul class="verdicts">{solved}</ul>'
             f"<h2>Task by task</h2>{table}"
             f'<h2>How to read this</h2>{how}</body></html>\n')
 

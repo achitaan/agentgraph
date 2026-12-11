@@ -91,9 +91,18 @@ class PassingVerdictTests(CardBase):
         self.tasks(4, [1] * 4, [1] * 4)                      # no difference, but only four tasks
         self.assertEqual(self.verdicts()["passing"], benchcard.TOO_FEW)
 
-    def test_no_difference_over_five_tasks_is_same(self):
+    def test_no_difference_over_five_tasks_is_inconclusive_not_same(self):
         self.tasks(5, [1, 1, 0, 0, 1], [1, 1, 0, 0, 1])
+        self.assertEqual(self.verdicts()["passing"], benchcard.INCONCLUSIVE)
+
+    def test_no_difference_over_a_large_sample_is_same(self):
+        self.tasks(48, [1] * 24 + [0] * 24, [1] * 24 + [0] * 24)
         self.assertEqual(self.verdicts()["passing"], "same")
+        self.assertEqual(self.verdicts()["paired"], "same")
+        self.tasks(20, [1] * 10 + [0] * 10, [1] * 10 + [0] * 10)        # 20 tied pairs: the interval is within 10 points
+        self.assertEqual(self.verdicts()["passing"], "same")
+        self.tasks(14, [1] * 7 + [0] * 7, [1] * 7 + [0] * 7)            # 14 tied pairs: the interval is +-12 points
+        self.assertEqual(self.verdicts()["passing"], benchcard.INCONCLUSIVE)
 
     def test_the_larger_share_wins_a_task_when_the_run_counts_differ(self):
         self.write("A", [row("A", f"t{i}", True) for i in range(5)] + [row("A", f"t{i}", False) for i in range(5)])   # 1 of 2 each
@@ -157,7 +166,8 @@ class MeasureVerdictTests(CardBase):
     def test_zeros_do_not_divide(self):
         self.write("A", [row("A", f"t{i}", True, cost=0.0, seconds=0.0, turns=0, calls=0) for i in range(5)])
         self.write("B", [row("B", f"t{i}", True, cost=0.0, seconds=0.0, turns=0, calls=0) for i in range(5)])
-        self.assertEqual(set(self.verdicts().values()), {"same"})
+        self.assertEqual({v for k, v in self.verdicts().items() if k != "paired"}, {"same", benchcard.INCONCLUSIVE})
+        self.assertEqual(self.verdicts()["passing"], benchcard.INCONCLUSIVE)
         self.write("B", [row("B", f"t{i}", True, cost=0.5) for i in range(5)])               # A is zero, B is not
         card = self.card()
         cost = next(v for v in card["verdicts"] if v["measure"] == "cost")
@@ -227,7 +237,8 @@ class LabelProblemsTests(CardBase):
         self.assertEqual((card["only_a"], card["only_b"], card["compared"]), (["only-a"], ["only-b"], [f"t{i}" for i in range(5)]))
         self.assertTrue(any("only-a" in w and "left out" in w for w in card["warnings"]))
         self.assertTrue(any("only-b" in w for w in card["warnings"]))
-        self.assertEqual(card["verdicts"][0]["verdict"], "same")                            # the failing tasks are not in the comparison
+        self.assertEqual(card["verdicts"][0]["verdict"], benchcard.INCONCLUSIVE)            # the failing tasks are not in the comparison, and 5 tied tasks are too few to say same
+        self.assertEqual(card["paired"]["pairs"], 5)
         self.assertIn("warning: tasks only in A", benchcard.render_text(card))
 
     def test_mixed_config_hashes_in_one_label_warn(self):
@@ -243,7 +254,8 @@ class LabelProblemsTests(CardBase):
         for other in ("B", "never-written"):
             with self.subTest(other=other):
                 card = self.card(b=other)
-                self.assertEqual({v["verdict"] for v in card["verdicts"]}, {benchcard.TOO_FEW})
+                self.assertEqual({v["verdict"] for v in card["verdicts"] if v["measure"] != "paired"}, {benchcard.TOO_FEW})
+                self.assertEqual((card["paired"]["verdict"], card["paired"]["pairs"]), (benchcard.INCONCLUSIVE, 0))
                 self.assertEqual((card["b"]["runs"], card["b"]["passed"], card["compared"]), (0, 0, []))
                 self.assertTrue(any(w.startswith(other) for w in card["warnings"]))
                 text, page = benchcard.render_text(card), benchcard.render_html(card)
@@ -308,6 +320,207 @@ class LSuiteTests(CardBase):
     def test_agent_calls_are_the_sessions_beyond_the_roots(self):
         self.write("l-suite", [lrow("direct", "t0", sessions=4)])
         self.assertEqual(benchcard.load_runs("l-suite:direct", self.dir)["runs"][0]["calls"], 3)
+
+
+class WilsonAndNewcombeTests(unittest.TestCase):
+    def test_wilson_known_values(self):
+        low, high = benchcard.wilson(8, 10)
+        self.assertAlmostEqual(low, 0.4902, places=4)
+        self.assertAlmostEqual(high, 0.9433, places=4)
+        self.assertEqual(benchcard.wilson(0, 0), (0.0, 1.0))
+        low, high = benchcard.wilson(10, 10)
+        self.assertAlmostEqual(high, 1.0)
+        self.assertAlmostEqual(low, 0.7225, places=4)
+        self.assertEqual(benchcard.wilson(0, 10)[0], 0.0)
+
+    def test_newcombe_known_fixture(self):
+        diff, low, high = benchcard.newcombe_paired(30, 7, 1, 10)         # both, only B, only A, neither
+        self.assertAlmostEqual(diff, 0.125)
+        self.assertAlmostEqual(low, 0.00687, places=4)
+        self.assertAlmostEqual(high, 0.24098, places=4)
+
+    def test_newcombe_is_antisymmetric_in_the_two_setups(self):
+        diff, low, high = benchcard.newcombe_paired(30, 7, 1, 10)
+        d2, l2, h2 = benchcard.newcombe_paired(30, 1, 7, 10)
+        self.assertAlmostEqual(d2, -diff)
+        self.assertAlmostEqual(l2, -high)
+        self.assertAlmostEqual(h2, -low)
+
+    def test_newcombe_with_no_discordance_is_centred_and_narrows_with_n(self):
+        _, low10, high10 = benchcard.newcombe_paired(5, 0, 0, 5)
+        _, low48, high48 = benchcard.newcombe_paired(24, 0, 0, 24)
+        self.assertAlmostEqual(low10, -high10)
+        self.assertLess(high48, high10)
+        self.assertLess(high10, 0.30)
+        self.assertGreater(high10, 0.10)       # ten tied pairs cannot show a difference of under ten points
+
+    def test_a_margin_of_zero_means_no_correlation_term(self):
+        diff, low, high = benchcard.newcombe_paired(10, 0, 0, 0)          # everything passes: both margins degenerate
+        self.assertEqual(diff, 0.0)
+        self.assertLessEqual(low, 0.0)
+        self.assertGreaterEqual(high, 0.0)
+        self.assertEqual(benchcard.newcombe_paired(0, 0, 0, 0), (0.0, -1.0, 1.0))
+
+
+def pair(task, a, b, rep=None, **kw):
+    return {"task": task, "rep": rep, "passed": a, "broken": False, "cost": kw.get("a_cost", 1.0)}, \
+           {"task": task, "rep": rep, "passed": b, "broken": False, "cost": kw.get("b_cost", 1.0)}
+
+
+def paired_runs(counts):
+    """counts = (both, only B, only A, neither): the (task, run A, run B) triples."""
+    out, i = [], 0
+    for (a, b), n in zip(((1, 1), (0, 1), (1, 0), (0, 0)), counts):
+        for _ in range(n):
+            x, y = pair(f"t{i}", bool(a), bool(b))
+            out.append((f"t{i}", x, y))
+            i += 1
+    return out
+
+
+class PairingTests(unittest.TestCase):
+    def runs(self, reps):
+        return [{"task": "t", "rep": r, "passed": True, "broken": False, "cost": None} for r in reps]
+
+    def test_runs_pair_by_rep_number(self):
+        a, b = self.runs([1, 2, 3]), self.runs([3, 1])
+        pairs, left = benchcard.pair_runs({"t": a}, {"t": b}, ["t"])
+        self.assertEqual([(x["rep"], y["rep"]) for _, x, y in pairs], [(1, 1), (3, 3)])
+        self.assertEqual(left, 1)             # rep 2 of A: 3 + 2 - 2 * 2
+
+    def test_runs_without_unique_reps_pair_by_position(self):
+        a, b = self.runs([1, 1, 1]), self.runs([1, 1])
+        pairs, left = benchcard.pair_runs({"t": a}, {"t": b}, ["t"])
+        self.assertEqual((len(pairs), left), (2, 1))
+        a, b = self.runs([None, None]), self.runs([None, None])
+        self.assertEqual(benchcard.pair_runs({"t": a}, {"t": b}, ["t"]), ([("t", a[0], b[0]), ("t", a[1], b[1])], 0))
+
+
+class PairedVerdictTests(unittest.TestCase):
+    def test_discordant_counts_and_sign_test(self):
+        paired = benchcard.paired_difference(paired_runs((30, 7, 1, 10)))
+        self.assertEqual((paired["pairs"], paired["discordant"], paired["both_passed"], paired["both_failed"]),
+                         (48, {"b_only": 7, "a_only": 1}, 30, 10))
+        self.assertAlmostEqual(paired["sign_test_p"], 0.0703125)
+        self.assertAlmostEqual((paired["difference"], paired["low"], paired["high"])[0], 0.125)
+        self.assertEqual(paired["verdict"], "better")
+        self.assertIn("Newcombe", paired["method"])
+
+    def test_the_other_way_is_worse(self):
+        self.assertEqual(benchcard.paired_difference(paired_runs((30, 1, 7, 10)))["verdict"], "worse")
+
+    def test_an_interval_that_crosses_zero_is_inconclusive(self):
+        paired = benchcard.paired_difference(paired_runs((10, 3, 1, 10)))
+        self.assertLess(paired["low"], 0)
+        self.assertGreater(paired["high"], 0)
+        self.assertEqual(paired["verdict"], benchcard.INCONCLUSIVE)
+
+    def test_too_few_pairs_is_inconclusive_even_with_a_clear_winner(self):
+        self.assertEqual(benchcard.paired_difference(paired_runs((0, 9, 0, 0)))["verdict"], benchcard.INCONCLUSIVE)
+        self.assertEqual(benchcard.paired_difference(paired_runs((0, 10, 0, 0)))["verdict"], "better")
+
+    def test_same_needs_the_whole_interval_near_zero(self):
+        self.assertEqual(benchcard.paired_difference(paired_runs((24, 0, 0, 24)))["verdict"], "same")
+        self.assertEqual(benchcard.paired_difference(paired_runs((5, 0, 0, 5)))["verdict"], benchcard.INCONCLUSIVE)
+        self.assertEqual(benchcard.paired_difference(paired_runs((48, 0, 0, 0)))["verdict"], "same")
+
+    def test_nothing_paired(self):
+        paired = benchcard.paired_difference([])
+        self.assertEqual((paired["verdict"], paired["pairs"]), (benchcard.INCONCLUSIVE, 0))
+
+
+class CostPerSolvedTests(unittest.TestCase):
+    def triples(self):
+        out = []
+        for i in range(6):
+            a = pair(f"t{i}", i < 3, True, a_cost=2.0, b_cost=1.0)
+            out.append((f"t{i}", *a))
+        return out
+
+    def test_point_values_are_exact_and_failed_runs_count_as_cost(self):
+        data = benchcard.cost_per_solved(self.triples())
+        self.assertEqual((data["a"]["cost"], data["a"]["solved"], data["a"]["per_solved"]), (12.0, 3, 4.0))
+        self.assertEqual((data["b"]["cost"], data["b"]["solved"], data["b"]["per_solved"]), (6.0, 6, 1.0))
+        self.assertEqual(data["difference"]["value"], -3.0)
+        self.assertEqual((data["unit"], data["tasks"], data["resamples"]), ("task", 6, benchcard.BOOTSTRAP))
+
+    def test_the_bootstrap_is_deterministic_and_contains_the_estimate(self):
+        first = benchcard.cost_per_solved(self.triples())
+        self.assertEqual(first, benchcard.cost_per_solved(self.triples()))
+        low, high = first["a"]["interval"]
+        self.assertLessEqual(low, 4.0)
+        self.assertGreaterEqual(high, 4.0)
+        self.assertEqual(first["b"]["interval"], [1.0, 1.0])
+        self.assertLess(first["difference"]["interval"][0], -3.0)
+        self.assertLessEqual(first["difference"]["interval"][1], -1.0 + 1e-9)
+
+    def test_no_solved_task_or_one_task_gives_no_interval(self):
+        none = [(f"t{i}", *pair(f"t{i}", False, False)) for i in range(4)]
+        data = benchcard.cost_per_solved(none)
+        self.assertEqual((data["a"]["per_solved"], data["a"]["interval"], data["difference"]["value"]), (None, None, None))
+        one = benchcard.cost_per_solved([("t", *pair("t", True, True))])
+        self.assertEqual((one["a"]["per_solved"], one["a"]["interval"]), (1.0, None))
+        self.assertEqual(benchcard.cost_per_solved([])["a"]["per_solved"], None)
+
+    def test_broken_runs_and_runs_without_a_cost_are_left_out(self):
+        x, y = pair("t0", True, True)
+        x2, y2 = pair("t1", True, True)
+        x2["broken"] = True
+        y["cost"] = None
+        data = benchcard.cost_per_solved([("t0", x, y), ("t1", x2, y2), ("t2", *pair("t2", True, True))])
+        self.assertEqual((data["a"]["cost"], data["a"]["solved"]), (2.0, 2))
+        self.assertEqual((data["b"]["cost"], data["b"]["solved"]), (2.0, 2))
+
+
+class PairedCardTests(CardBase):
+    def test_the_card_keeps_its_old_fields_and_adds_the_new_ones(self):
+        self.tasks(12, [1] * 12, [0] * 12)
+        card = self.card()
+        for key in ("a", "b", "compared", "verdicts", "table", "warnings", "suite", "models", "only_a", "only_b"):
+            self.assertIn(key, card)
+        self.assertEqual([v["measure"] for v in card["verdicts"]][:5], ["passing", "cost", "minutes", "turns", "calls"])
+        self.assertEqual([v["measure"] for v in card["verdicts"]][5:], ["paired"])
+        self.assertEqual(card["verdicts"][0]["verdict"], "worse")
+        for key in ("paired", "cost_per_solved"):
+            self.assertIn(key, card)
+        self.assertEqual((card["paired"]["verdict"], card["paired"]["discordant"]), ("worse", {"b_only": 0, "a_only": 12}))
+        self.assertEqual(card["cost_per_solved"]["b"]["per_solved"], None)
+
+    def test_reps_are_paired_by_task_and_rep(self):
+        self.write("A", [{**row("A", f"t{i}", i < 6), "rep": r} for i in range(12) for r in (1, 2)])
+        self.write("B", [{**row("B", f"t{i}", True), "rep": r} for i in range(12) for r in (2, 1)])
+        card = self.card()
+        self.assertEqual(card["paired"]["pairs"], 24)
+        self.assertEqual(card["paired"]["discordant"], {"b_only": 12, "a_only": 0})
+        self.assertEqual(card["paired"]["unpaired_runs"], 0)
+        self.write("B", [{**row("B", f"t{i}", True), "rep": 1} for i in range(12)])
+        card = self.card()
+        self.assertEqual((card["paired"]["pairs"], card["paired"]["unpaired_runs"]), (12, 12))
+        self.assertTrue(any("no partner" in w for w in card["warnings"]))
+
+    def test_cost_per_solved_comes_from_the_rows(self):
+        self.tasks(6, [1] * 6, [1, 1, 1, 0, 0, 0], A={"cost": 0.5}, B={"cost": 0.25})
+        data = self.card()["cost_per_solved"]
+        self.assertAlmostEqual(data["a"]["per_solved"], 0.5)
+        self.assertAlmostEqual(data["b"]["per_solved"], 0.5)
+        self.assertAlmostEqual(data["difference"]["value"], 0.0)
+
+    def test_text_and_page_show_the_paired_result_and_cost_per_solved(self):
+        self.tasks(12, [0] * 12, [1] * 12, A={"cost": 0.2}, B={"cost": 0.1})
+        card = self.card()
+        text, page = benchcard.render_text(card), benchcard.render_html(card)
+        self.assertIn("paired pass rate", text)
+        self.assertIn("better", text)
+        self.assertIn("only B passed 12", text)
+        self.assertIn("Cost per solved task", text)
+        self.assertIn("$0.1000 per solved task", text)
+        self.assertIn("95% bootstrap interval", text)
+        self.assertIn("paired pass rate: better", page)
+        self.assertIn("Cost per solved task", page)
+        self.assertNotRegex(page, r"https?:|<script|/Users")
+        rule = " ".join(benchcard.RULE)
+        for words in ("Newcombe", "inconclusive", "bootstrap"):
+            self.assertIn(words, rule)
 
 
 class TextAndPageTests(CardBase):
