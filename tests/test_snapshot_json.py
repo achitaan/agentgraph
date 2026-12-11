@@ -1,5 +1,9 @@
 import io
 import json
+import os
+import shutil
+import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -7,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agentgraph import contract, snapshot_json
+from agentgraph.sources import StampCache, use_cache
 from agentgraph.contract import Agent, Event, Node, Objective, Session, Snapshot, TaskGraph
 from agentgraph.demo import demo_snapshot
 
@@ -1123,3 +1128,114 @@ class StuckStreamingTests(unittest.TestCase):
         self.db.commit()
         sessions = sources._read_sessions(self.path, now=self.NOW)
         self.assertEqual([(item.id, item.busy, hasattr(item, sources.STUCK_ATTR)) for item in sessions], [("s", True, False)])
+
+
+def aged(path, seconds=100):
+    stamp = time.time_ns() - seconds * 1_000_000_000
+    os.utime(path, ns=(stamp, stamp))
+
+
+class ReadsThroughTheCache(unittest.TestCase):
+    """The skills, the structure folder (agent files and flows) read through the server's cache give what a plain read
+    gives, with the cache cold, warm and after every kind of change."""
+
+    FLOW = "path: orchestrator -> impl-openai\nname: build-it\ncommand: on\n\nBuild it, then report.\n"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.skills = self.root / "skills"
+        self.structure = self.root / "structure"
+        shutil.copytree(Path(__file__).resolve().parent.parent / "structure", self.structure)
+        (self.structure / "flows").mkdir(exist_ok=True)
+        for name in ("alpha", "beta", "gamma"):
+            self.skill(name, f"Does {name} work.")
+        (self.structure / "flows" / "build-it.md").write_text(self.FLOW, encoding="utf-8")
+        for path in [*self.skills.rglob("*.md"), *self.structure.rglob("*.md")]:
+            aged(path)
+        self.cache = StampCache()
+        self.opened = []
+        real_open = Path.open  # `read_bytes` and `read_text` go through it
+
+        def counting_open(path, *args, **kwargs):
+            self.opened.append(path.name if path.name != "SKILL.md" else path.parent.name + "/SKILL.md")
+            return real_open(path, *args, **kwargs)
+
+        self.enterContext(patch.object(Path, "open", counting_open))
+
+    def skill(self, name, description, *, old=True):
+        folder = self.skills / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n\nBody.\n", encoding="utf-8")
+        if old:
+            aged(folder / "SKILL.md")
+
+    def read_all(self, cache):
+        with use_cache(cache):
+            return (snapshot_json.skills_document(skills_dir=self.skills), snapshot_json.load_structure(self.structure))
+
+    def assertSameAsPlain(self):
+        warm = self.read_all(self.cache)
+        self.assertEqual(warm, self.read_all(None))
+        self.assertEqual(warm, self.read_all(StampCache()))  # cold
+        disabled = StampCache()
+        disabled.enabled = False
+        self.assertEqual(warm, self.read_all(disabled))
+        return warm
+
+    def test_a_second_read_opens_none_of_the_files(self):
+        skills, shape = self.assertSameAsPlain()
+        self.assertEqual([entry["name"] for entry in skills], ["alpha", "beta", "gamma"])
+        self.assertEqual([flow["id"] for flow in shape["flows"]], ["build-it"])
+        self.opened.clear()
+        self.read_all(self.cache)
+        self.assertEqual(self.opened, [])
+        self.opened.clear()
+        self.read_all(None)
+        self.assertGreater(len(self.opened), 10)  # what the same read costs without the cache
+
+    def test_a_changed_file_is_read_again_and_only_that_file(self):
+        self.read_all(self.cache)
+        self.skill("beta", "Now does something else.")
+        self.opened.clear()
+        skills, _ = self.read_all(self.cache)
+        self.assertEqual(self.opened, ["beta/SKILL.md"])
+        self.assertEqual([entry["description"] for entry in skills], ["Does alpha work.", "Now does something else.", "Does gamma work."])
+        self.opened.clear()
+        self.read_all(self.cache)
+        self.assertEqual(self.opened, [])
+        self.assertSameAsPlain()
+
+    def test_an_agent_file_and_a_flow_change_is_seen(self):
+        self.read_all(self.cache)
+        agent = next(self.structure.glob("*/impl-openai.md"))
+        agent.write_text(agent.read_text(encoding="utf-8") + "\nAnd it now also dances.\n", encoding="utf-8")
+        aged(agent, 50)
+        flow = self.structure / "flows" / "build-it.md"
+        flow.write_text(self.FLOW.replace("Build it", "Make it"), encoding="utf-8")
+        aged(flow, 50)
+        self.opened.clear()
+        _, shape = self.read_all(self.cache)
+        self.assertEqual(sorted(self.opened), ["build-it.md", "impl-openai.md"])
+        self.assertIn("dances", shape["about"]["impl-openai"])
+        self.assertEqual(shape["flows"][0]["text"], "Make it, then report.")
+        self.assertSameAsPlain()
+
+    def test_added_removed_and_renamed_files_show_on_the_next_read(self):
+        self.read_all(self.cache)
+        self.skill("delta", "A new one.")
+        self.assertEqual([entry["name"] for entry in self.read_all(self.cache)[0]], ["alpha", "beta", "delta", "gamma"])
+        (self.skills / "alpha").rename(self.skills / "omega")
+        self.assertEqual([entry["name"] for entry in self.read_all(self.cache)[0]], ["beta", "delta", "gamma", "omega"])
+        shutil.rmtree(self.skills / "beta")
+        (self.structure / "flows" / "build-it.md").rename(self.structure / "flows" / "make-it.md")
+        skills, shape = self.read_all(self.cache)
+        self.assertEqual([entry["name"] for entry in skills], ["delta", "gamma", "omega"])
+        self.assertEqual([flow["id"] for flow in shape["flows"]], ["make-it"])
+        self.assertSameAsPlain()
+
+    def test_same_size_rewrites_are_always_seen(self):
+        self.read_all(self.cache)
+        for letter in "bcdefg":  # right after one another, with the same size and no pause
+            self.skill("alpha", f"Does {letter} work.", old=False)
+            self.assertEqual(self.read_all(self.cache)[0][0]["description"], f"Does {letter} work.")
+

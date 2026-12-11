@@ -1,8 +1,12 @@
 import http.client
 import io
 import json
+import os
+import shutil
 import signal
 import socket
+import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -11,7 +15,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from agentgraph import mode as modefile, server
+import agentgraph
+from agentgraph import demo as demo_module, mode as modefile, server, sources
 from agentgraph.demo import demo_snapshot
 from tests.shellskip import CHECK_SECOND, TRUE
 from tests.winskip import CAN_SYMLINK
@@ -853,3 +858,435 @@ class SetupPresetAddEndpointTests(unittest.TestCase):
                 self.assertEqual(status, 400, answer)
                 self.assertIn(message, answer["error"])
         self.assertEqual(self.config.read_bytes(), before)
+
+
+# --- the snapshot poll: the cache of small files, and the validator -------------------------------------------------
+
+_PACKAGE = os.path.dirname(os.path.abspath(agentgraph.__file__)) + os.sep
+_OPENS = None  # while a list: every file opened (path, names of the package's functions on the stack)
+
+
+def _watch_opens(event, args):
+    if _OPENS is None or event != "open" or not isinstance(args[0], (str, bytes, os.PathLike)):
+        return
+    names = set()
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code.co_filename.startswith(_PACKAGE):
+            names.add(frame.f_code.co_name)
+        frame = frame.f_back
+    _OPENS.append((os.fsdecode(args[0]), names))
+
+
+sys.addaudithook(_watch_opens)  # a hook cannot be removed: it does nothing unless a test is counting
+
+FROZEN_NOW = 1_900_000_000.0
+FLOW_TEXT = "path: orchestrator -> impl-openai\nname: build-it\ncommand: on\n\nBuild it, then report.\n"
+SESSION_TABLES = (
+    "CREATE TABLE session_v2 (id TEXT, parent_id TEXT, agent TEXT, model TEXT, title TEXT, directory TEXT, cost REAL, "
+    "tokens_input INT, tokens_output INT, time_created INT, time_updated INT, time_busy INT, time_idle INT, "
+    "tokens_cache_read INT, tokens_cache_write INT)",
+    "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INT, time_created INT, "
+    "time_updated INT, data TEXT)",
+)
+
+
+def settle(path, seconds=3600):
+    """A file as old as one that has been there a while (the cache keeps no file changed in the last moments)."""
+    stamp = time.time_ns() - int(seconds * 1_000_000_000)
+    os.utime(path, ns=(stamp, stamp))
+
+
+class SnapshotPollTests(unittest.TestCase):
+    """GET /api/snapshot against a real fixture (a structure folder, skills, agents, graphs, a sessions database), with
+    the build's clock held still so that two polls of the same inputs are the same bytes."""
+
+    SKILLS = 12
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = self.root / "home"
+        self.config = home / "config"
+        self.graphs, self.project, self.structure = self.root / "graphs", self.root / "project", self.root / "structure"
+        for folder in (self.config / "agents", self.config / "skills", home / "ledger" / "memory-p", self.graphs,
+                       self.project):
+            folder.mkdir(parents=True)
+        shutil.copytree(Path(__file__).resolve().parent.parent / "structure", self.structure)
+        (self.structure / "flows").mkdir(exist_ok=True)
+        (self.structure / "flows" / "build-it.md").write_text(FLOW_TEXT, encoding="utf-8")
+        names = ("orchestrator", "impl-openai", "impl-claude", "verifier", "reviewer", "explorer", "oracle", "designer")
+        self.preset = self.config / "oh-my-opencode-slim.json"
+        self.preset.write_text(json.dumps({"preset": "p", "presets": {"p": {n: {"model": "openai/gpt-6.1"} for n in names}}}))
+        self.opencode_json = self.config / "opencode.json"
+        self.opencode_json.write_text(json.dumps({"mcp": {"one": {"type": "local", "command": ["true"]}}}))
+        for number in range(self.SKILLS):
+            self.skill(f"skill-{number:02d}", f"Skill number {number}.")
+        for name in ("added-one", "added-two"):
+            self.agent(name, "openai/x")
+        for number in range(2):
+            self.graph(f"task{number}", goal="go")
+        self.db = self.root / "sessions.db"
+        conn = sqlite3.connect(self.db)
+        for statement in SESSION_TABLES:
+            conn.execute(statement)
+        conn.commit()
+        conn.close()
+        self.session("root", None, "orchestrator")
+        for number in range(4):
+            self.session(f"s{number}", "root", ("impl-openai", "verifier")[number % 2])
+        for path in self.root.rglob("*"):
+            if path.is_file():
+                settle(path)
+        real_build = server.build_snapshot
+        self.enterContext(patch.object(server, "build_snapshot",
+                                       side_effect=lambda **kwargs: real_build(**kwargs, now=FROZEN_NOW)))
+        self.httpd = server.make_server(
+            0, web_dir=Path(__file__).resolve().parent.parent / "agentgraph" / "web", graph_dir=self.graphs,
+            cwd=self.project, session="root", structure_dir=self.structure, skills_config=self.preset,
+            skills_map=self.root / "SKILLS.md", skills_backups=self.root / "backups", skills_profiles=self.root / "profiles",
+            skills_dir=self.config / "skills", agents_dir=self.config / "agents", opencode_dir=self.config,
+            ledger_root=home / "ledger", commands_dir=self.root / "commands", sessions_db=self.db,
+            setups_dir=self.root / "setups", mode_file=self.root / "mode.json",
+            toolkit_dir=Path(__file__).resolve().parent.parent)
+        self.cache = getattr(self.httpd, "read_cache", None)
+        thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.addCleanup(self.httpd.server_close)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.httpd.shutdown)
+
+    # -- the fixture's parts, each one changeable
+
+    def skill(self, name, description, *, old=True):
+        path = self.config / "skills" / name / "SKILL.md"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"---\nname: {name}\ndescription: {description}\n---\n\nBody.\n" + "text\n" * 20, encoding="utf-8")
+        if old:
+            settle(path, 3000)
+        return path
+
+    def agent(self, name, model):
+        path = self.config / "agents" / f"{name}.md"
+        path.write_text(f"---\n# agentgraph: added (test)\nmodel: {model}\n---\nAn agent.\n", encoding="utf-8")
+        settle(path, 3000)
+
+    def graph(self, task, *, goal, old=True):
+        nodes = [{"id": f"n{k}", "agent": "impl-openai", "goal": "g", "status": "passed" if k < 2 else "running",
+                  "depends_on": [f"n{k - 1}"] if k else [], "scope": ["a.py"], "done_when": "tests pass",
+                  "evidence": "ok" if k < 2 else ""} for k in range(3)]
+        events = [{"time": FROZEN_NOW - 500 + e, "node": "n0", "kind": "note", "text": f"e{e}"} for e in range(20)]
+        path = self.graphs / f"{task}.json"
+        path.write_text(json.dumps({"task": task, "goal": goal, "status": "running", "created": FROZEN_NOW - 5000,
+                                    "updated": FROZEN_NOW - 5, "session": "root", "revision": 1, "nodes": nodes,
+                                    "events": events}), encoding="utf-8")
+        if old:
+            settle(path, 3000)
+
+    def session(self, ident, parent, agent):
+        model = json.dumps({"id": "gpt-6.1", "providerID": "openai"})
+        conn = sqlite3.connect(self.db)
+        conn.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,1.0,1,1,?,?,?,?,0,0)",
+                     (ident, parent, agent, model, f"title {ident}", str(self.project), int(FROZEN_NOW * 1000) - 9000,
+                      int(FROZEN_NOW * 1000) - 10, int(FROZEN_NOW * 1000), None))
+        conn.commit()
+        conn.close()
+
+    # -- polling
+
+    def get(self, headers=None, method="GET", query=""):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=60)
+        try:
+            conn.request(method, "/api/snapshot" + query, headers=headers or {})
+            response = conn.getresponse()
+            body = response.read()
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            return response.status, response.headers, body
+        finally:
+            conn.close()
+
+    def body(self, **kwargs):
+        status, headers, body = self.get(**kwargs)
+        self.assertEqual(status, 200, body[:300])
+        return body
+
+    def counted_poll(self):
+        global _OPENS
+        _OPENS = []
+        try:
+            self.body()
+            return [(path, names) for path, names in _OPENS if path.startswith(str(self.root))]
+        finally:
+            _OPENS = None
+
+    def cached_opens(self, opens):
+        """The opens of the files the cache stands for (the skills' heads, the structure's agent files and flows, the
+        graphs, the preset and agent files of the roster)."""
+        kinds = {"skills_document", "load_structure", "load_flows", "read_graph_text", "_load_roster"}
+        return [path for path, names in opens if names & kinds]
+
+    def need_cache(self):
+        self.assertIsNotNone(self.cache, "the server keeps no read cache")
+        return self.cache
+
+    # -- the tests
+
+    def test_the_second_poll_of_unchanged_files_opens_none_of_the_cached_kinds(self):
+        self.need_cache()
+        first, second, third = self.counted_poll(), self.counted_poll(), self.counted_poll()
+        for opens in (first,):
+            self.assertGreaterEqual(len(self.cached_opens(opens)), self.SKILLS + 2 + 2, "the detector sees nothing")
+        self.assertEqual(self.cached_opens(second), [])
+        self.assertEqual(self.cached_opens(third), [])
+        skills = [path for path, _ in second if path.endswith("SKILL.md")]
+        self.assertLessEqual(len(skills), self.SKILLS)  # only the readers outside the cache are left
+        self.cache.enabled = False
+        self.assertGreaterEqual(len(self.cached_opens(self.counted_poll())), self.SKILLS + 4)  # the detector sees them again
+
+    def test_one_changed_file_is_read_again_alone(self):
+        self.need_cache()
+        self.body()
+        self.body()
+        self.skill("skill-03", "Changed.", old=False)
+        settle(self.config / "skills" / "skill-03" / "SKILL.md", 100)
+        opens = self.counted_poll()
+        self.assertEqual([Path(path).parent.name for path in self.cached_opens(opens)], ["skill-03"])
+        self.assertIn(b"Changed.", self.body())
+        self.assertEqual(self.cached_opens(self.counted_poll()), [])
+        self.graph("task1", goal="a new goal", old=False)
+        settle(self.graphs / "task1.json", 100)
+        self.assertEqual(len(self.cached_opens(self.counted_poll())), 1)  # one graph (opened by its folder and name)
+        self.assertIn(b"a new goal", self.body())
+
+    def test_added_removed_and_renamed_files_show_on_the_next_poll(self):
+        self.need_cache()
+        self.body()
+        self.body()
+        self.skill("skill-99", "Brand new skill.")
+        self.assertIn(b"Brand new skill.", self.body())
+        (self.config / "skills" / "skill-99").rename(self.config / "skills" / "skill-98")
+        body = self.body()
+        self.assertIn(b"skill-98", body)
+        self.assertNotIn(b"skill-99", body)
+        shutil.rmtree(self.config / "skills" / "skill-98")
+        self.assertNotIn(b"skill-98", self.body())
+        self.graph("task9", goal="far away goal")
+        self.assertIn(b"far away goal", self.body())
+        (self.graphs / "task9.json").unlink()
+        self.assertNotIn(b"far away goal", self.body())
+        self.agent("added-three", "openai/y")
+        self.assertIn(b"added-three", self.body())
+        (self.config / "agents" / "added-three.md").rename(self.config / "agents" / "added-four.md")
+        body = self.body()
+        self.assertIn(b"added-four", body)
+        self.assertNotIn(b"added-three", body)
+        flows = self.structure / "flows"
+        (flows / "build-it.md").rename(flows / "make-it.md")
+        self.assertIn(b"make-it", self.body())
+
+    def test_files_rewritten_with_the_same_size_at_once_are_all_seen(self):
+        self.need_cache()
+        self.body()
+        for letter in "bcdefg":  # no pause, no change of size, no backdating: the worst case for a stamp
+            self.skill("skill-00", f"Skill number {letter}.", old=False)
+            self.graph("task0", goal=f"goal {letter}", old=False)
+            body = self.body()
+            self.assertIn(f"Skill number {letter}.".encode(), body)
+            self.assertIn(f"goal {letter}".encode(), body)
+
+    def mutations(self):
+        def skill():
+            self.skill("skill-01", "A different line.")
+
+        def graph():
+            self.graph("task0", goal="a different goal")
+
+        def structure_agent():
+            agent = next(self.structure.glob("*/impl-openai.md"))
+            agent.write_text(agent.read_text(encoding="utf-8") + "\nAnd more words about it.\n", encoding="utf-8")
+            settle(agent, 500)
+
+        def flow():
+            path = self.structure / "flows" / "build-it.md"
+            path.write_text(FLOW_TEXT.replace("Build it", "Make it"), encoding="utf-8")
+            settle(path, 500)
+
+        def database():
+            self.session("s-new", "root", "explorer")
+
+        def mcp():
+            self.opencode_json.write_text(json.dumps({"mcp": {"one": {"type": "local", "command": ["true"]},
+                                                              "two": {"type": "local", "command": ["true"]}}}))
+            settle(self.opencode_json, 500)
+
+        def preset():
+            data = json.loads(self.preset.read_text())
+            data["presets"]["p"]["verifier"]["model"] = "openai/gpt-7-other"
+            self.preset.write_text(json.dumps(data))
+            settle(self.preset, 500)
+
+        def native_agent():
+            self.agent("added-one", "openai/other-model")
+
+        def new_skill():
+            self.skill("skill-50", "Another.")
+
+        return dict(skill=skill, graph=graph, structure_agent=structure_agent, flow=flow, database=database, mcp=mcp,
+                    preset=preset, native_agent=native_agent, new_skill=new_skill)
+
+    def test_the_same_bytes_cold_warm_and_without_the_cache(self):
+        cache = self.need_cache()
+
+        def three():
+            cache.enabled = True
+            cache.clear()
+            cold = self.body()
+            warm = self.body()
+            again = self.body()
+            cache.enabled = False
+            plain = self.body()
+            cache.enabled = True
+            self.assertEqual(cold, warm)
+            self.assertEqual(warm, again)
+            self.assertEqual(warm, plain)
+            return warm
+
+        seen = [three()]
+        cache.enabled = True
+        cache.clear()
+        self.body()  # the cache stays warm from here, across the changes
+        for name, change in self.mutations().items():
+            with self.subTest(change=name):
+                change()
+                cache.enabled = True
+                warm = self.body()
+                cache.enabled = False
+                plain = self.body()
+                cache.enabled = True
+                self.assertEqual(warm, plain)
+                self.assertEqual(warm, self.body())
+                self.assertNotIn(warm, seen, "the change does not reach the document")
+                seen.append(warm)
+        self.assertEqual(three(), seen[-1])
+
+    def test_polls_at_the_same_time_while_files_change(self):
+        cache = self.need_cache()
+        stop = threading.Event()
+        failures = []
+
+        def mutator():
+            number = 0
+            while not stop.is_set():
+                number += 1
+                try:
+                    self.skill(f"skill-{number % self.SKILLS:02d}", f"Round {number % 7}.", old=bool(number % 2))
+                    self.graph("task0", goal=f"goal {number % 5}", old=bool(number % 3))
+                    if number % 4 == 0:
+                        self.skill(f"extra-{number % 3}", "Extra.")
+                    if number % 4 == 1:
+                        shutil.rmtree(self.config / "skills" / f"extra-{(number - 1) % 3}", ignore_errors=True)
+                except OSError as exc:
+                    failures.append(repr(exc))
+                time.sleep(0.002)
+
+        def poller():
+            for _ in range(15):
+                try:
+                    status, headers, body = self.get()
+                    if status != 200:
+                        failures.append(f"status {status}: {body[:100]!r}")
+                    else:
+                        json.loads(body)
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(repr(exc))
+
+        writer = threading.Thread(target=mutator)
+        pollers = [threading.Thread(target=poller) for _ in range(6)]
+        writer.start()
+        for thread in pollers:
+            thread.start()
+        for thread in pollers:
+            thread.join(120)
+        stop.set()
+        writer.join(10)
+        self.assertEqual(failures, [])
+        self.assertLessEqual(len(cache), cache.max_entries)
+        for path in self.root.rglob("*"):
+            if path.is_file():
+                settle(path, 600)
+        warm = self.body()
+        cache.enabled = False
+        self.assertEqual(warm, self.body())
+
+    # -- the validator
+
+    def test_every_snapshot_carries_a_strong_tag_of_its_exact_bytes(self):
+        status, headers, body = self.get()
+        tag = headers["ETag"]
+        self.assertEqual(status, 200)
+        self.assertRegex(tag, r'^"[0-9a-f]{64}"$')
+        import hashlib
+        self.assertEqual(tag, '"' + hashlib.sha256(body).hexdigest() + '"')
+        self.assertEqual(self.get()[1]["ETag"], tag)  # the clock is held still: the same inputs, the same tag
+        _, plain_headers, _ = self.get(headers={"If-None-Match": '"0000"'})
+        self.assertEqual(plain_headers["ETag"], tag)
+
+    def test_a_matching_validator_gets_304_and_no_body(self):
+        _, headers, body = self.get()
+        tag = headers["ETag"]
+        for value in (tag, f"W/{tag}", f'"nope", {tag}', f'"nope",W/{tag} , "x"', "*"):
+            with self.subTest(if_none_match=value):
+                status, answer, empty = self.get(headers={"If-None-Match": value})
+                self.assertEqual((status, empty), (304, b""))
+                self.assertEqual(answer["ETag"], tag)
+                self.assertEqual(answer["Cache-Control"], "no-store")
+                self.assertIsNone(answer["Content-Type"])
+        for value in ('"0000"', tag[:-2] + '0"', tag.strip('"'), "", "W/"):
+            with self.subTest(if_none_match=value):
+                status, _, full = self.get(headers={"If-None-Match": value})
+                self.assertEqual((status, full), (200, body))
+        status, answer, empty = self.get(method="HEAD", headers={"If-None-Match": tag})
+        self.assertEqual((status, empty, answer["ETag"]), (304, b"", tag))
+        status, answer, empty = self.get(method="HEAD")
+        self.assertEqual((status, empty, answer["ETag"]), (200, b"", tag))
+
+    def test_the_validator_follows_the_query(self):
+        for name in ("demo_snapshot", "demo_activity", "demo_loop_reads"):  # the demo's own clock held still too
+            self.enterContext(patch.object(server, name, return_value=getattr(demo_module, name)(900)))
+        _, plain, plain_body = self.get()
+        _, demo, demo_body = self.get(query="?demo=1")
+        self.assertNotEqual(plain["ETag"], demo["ETag"])
+        self.assertEqual(self.get(headers={"If-None-Match": plain["ETag"]}, query="?demo=1")[0], 200)
+        self.assertEqual(self.get(headers={"If-None-Match": demo["ETag"]}, query="?demo=1")[0], 304)
+        self.assertEqual(self.get(headers={"If-None-Match": demo["ETag"]})[0], 200)
+        _, task, _ = self.get(query="?task=task1")
+        self.assertNotEqual(task["ETag"], plain["ETag"])
+        self.assertEqual(self.get(headers={"If-None-Match": task["ETag"]}, query="?task=task1")[0], 304)
+
+    def test_a_change_of_any_input_changes_the_tag(self):
+        self.need_cache()
+        tag = self.get()[1]["ETag"]
+        self.assertEqual(self.get()[1]["ETag"], tag)  # no change: the same tag
+        for name, change in self.mutations().items():
+            with self.subTest(change=name):
+                change()
+                status, headers, _ = self.get(headers={"If-None-Match": tag})
+                self.assertEqual(status, 200, "the old tag still matches after the change")
+                self.assertNotEqual(headers["ETag"], tag)
+                tag = headers["ETag"]
+                self.assertEqual(self.get(headers={"If-None-Match": tag})[0], 304)
+
+    def test_the_tag_of_a_live_snapshot_follows_the_clock(self):
+        # The document carries `generated`, the build's own clock: with the real one, two polls differ in that one field.
+        self.enterContext(patch.object(server, "build_snapshot", side_effect=[
+            sources.build_snapshot(graph_dir=self.graphs, cwd=self.project, root_id="root", db_path=self.db, now=1.0),
+            sources.build_snapshot(graph_dir=self.graphs, cwd=self.project, root_id="root", db_path=self.db, now=2.0)]))
+        first, second = self.get()[1]["ETag"], self.get()[1]["ETag"]
+        self.assertNotEqual(first, second)
+
+    def test_an_error_has_no_tag(self):
+        with patch.object(server, "build_snapshot", side_effect=OSError("boom")):
+            status, headers, body = self.get(headers={"If-None-Match": "*"})
+        self.assertEqual(status, 500)
+        self.assertIsNone(headers["ETag"])
+        self.assertIn(b"boom", body)
+

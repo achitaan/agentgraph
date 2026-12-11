@@ -14,7 +14,7 @@ from pathlib import Path
 from . import contract, implloops, names, paths
 from .contract import Agent, Session, Snapshot, TaskGraph
 from .demo import demo_activity, demo_loop_reads, demo_snapshot
-from .sources import CONFIG_DIR, ORCHESTRATION_GRAPH_DIR, STUCK_ATTR, build_snapshot, top_level_session
+from .sources import CONFIG_DIR, ORCHESTRATION_GRAPH_DIR, STUCK_ATTR, build_snapshot, stamped, top_level_session
 
 
 def _json_safe(value):
@@ -362,7 +362,7 @@ def load_flows(root: Path, shape: dict) -> None:
         if path.is_symlink() or not path.is_file():
             continue
         try:
-            data = path.read_bytes()
+            data = stamped(path, Path.read_bytes)
         except OSError:
             continue
         fields = flow_fields(data)
@@ -396,6 +396,14 @@ def load_flows(root: Path, shape: dict) -> None:
                                      "the command was left out")
         shape["flows"].append({"id": path.stem, "path": names, "text": text, "name": name,
                                "command": name if name is not None and fields["command"] else None, "rev": rev(data)})
+
+
+def _agent_head(path: Path) -> tuple[tuple[tuple[str, str], ...], str]:
+    """What the structure folder keeps of an agent's file: its settings and its description (at most 600
+    characters). Immutable, so `load_structure` can have it from the cache."""
+    with path.open("rb") as stream:
+        settings, lines, prose_from = read_settings(stream.read(HEAD_BYTES))
+    return tuple(settings), " ".join(" ".join(lines[prose_from:]).split())[:600]
 
 
 def load_structure(directory: Path | None = None) -> dict | None:
@@ -433,8 +441,7 @@ def load_structure(directory: Path | None = None) -> dict | None:
             shape["group_of"][name] = group
             shape["files"][name] = path
             try:
-                with path.open("rb") as stream:
-                    settings, lines, prose_from = read_settings(stream.read(HEAD_BYTES))
+                settings, about = stamped(path, _agent_head)
             except OSError:
                 continue
             for key, value in settings:
@@ -444,9 +451,8 @@ def load_structure(directory: Path | None = None) -> dict | None:
                     shape["escalation"].append((name, value))
                 elif key == "seats":
                     shape["seats"][name] = value
-            about = " ".join(" ".join(lines[prose_from:]).split())
             if about:
-                shape["about"][name] = about[:600]
+                shape["about"][name] = about
     if not shape["groups"]:
         return None
     load_flows(root, shape)
@@ -828,23 +834,29 @@ def skills_document(config_dir: Path | None = None, *, skills_dir: Path | None =
         return found
     for folder in folders:
         try:
-            with (folder / "SKILL.md").open("rb") as stream:
-                head = stream.read(4096).decode("utf-8", "replace").replace("\r", "")
+            description = stamped(folder / "SKILL.md", _skill_description)
         except OSError:
             continue
-        front = head.split("---", 2)[1] if head.startswith("---") and head.count("---") >= 2 else ""
-        match = re.search(r"^description:[ \t]*(.*)$", front, re.M)
-        description = match.group(1).strip() if match else ""
-        if match and description in ("", ">", "|", ">-", "|-"):  # folded over the following indented lines
-            rest = front[match.end():].split("\n")[1:]
-            lines = []
-            for line in rest:
-                if not line.startswith((" ", "\t")):
-                    break
-                lines.append(line.strip())
-            description = " ".join(lines)
-        found.append({"name": folder.name, "description": description.strip("'\"")[:300]})
+        found.append({"name": folder.name, "description": description})
     return found
+
+
+def _skill_description(path: Path) -> str:
+    """The one-line description in the head of a SKILL.md (at most 300 characters)."""
+    with path.open("rb") as stream:
+        head = stream.read(4096).decode("utf-8", "replace").replace("\r", "")
+    front = head.split("---", 2)[1] if head.startswith("---") and head.count("---") >= 2 else ""
+    match = re.search(r"^description:[ \t]*(.*)$", front, re.M)
+    description = match.group(1).strip() if match else ""
+    if match and description in ("", ">", "|", ">-", "|-"):  # folded over the following indented lines
+        rest = front[match.end():].split("\n")[1:]
+        lines = []
+        for line in rest:
+            if not line.startswith((" ", "\t")):
+                break
+            lines.append(line.strip())
+        description = " ".join(lines)
+    return description.strip("'\"")[:300]
 
 
 def cache_totals(sessions: list[Session], db_path=None) -> dict[str, int] | None:

@@ -4,6 +4,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +13,7 @@ from unittest.mock import patch
 from agentgraph import sources
 from tests.winskip import needs_fifo, needs_symlinks
 from agentgraph.sources import (
+    StampCache,
     build_snapshot,
     find_graph_dir,
     load_graphs,
@@ -1023,6 +1026,264 @@ class IncidentLoading(unittest.TestCase):
         document = snapshot_json._graph_document(loaded, set(), set())
         self.assertEqual(document["nodes"][0]["incident"], {"failure_mode": "external"})
         self.assertNotIn("incident", document["nodes"][1])
+
+
+OLD = 1_000_000_000  # a modification time (seconds) long enough ago for a file to be kept
+
+
+def age(path, seconds=OLD, *, extra_ns=0):
+    """Give the file an old modification time (the file systems' clocks differ, so a test sets its own)."""
+    stamp = int((time.time() - seconds) * 1_000_000_000) + extra_ns
+    os.utime(path, ns=(stamp, stamp))
+
+
+class StampCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cache = StampCache()
+        self.calls = []
+
+    def load(self, path):
+        self.calls.append(Path(path).name)
+        return Path(path).read_text(encoding="utf-8")
+
+    def make(self, name="a.txt", text="one", seconds=100):
+        path = self.dir / name
+        path.write_text(text, encoding="utf-8")
+        age(path, seconds)
+        return path
+
+    def test_an_unchanged_file_is_loaded_once(self):
+        path = self.make()
+        self.assertEqual([self.cache.read(path, self.load) for _ in range(3)], ["one"] * 3)
+        self.assertEqual((self.calls, self.cache.loads, self.cache.hits, len(self.cache)), (["a.txt"], 1, 2, 1))
+
+    def test_each_part_of_the_stamp_is_checked(self):
+        path = self.make(text="one")
+        self.cache.read(path, self.load)
+        path.write_text("two", encoding="utf-8")  # another size, a new time
+        age(path, 200)
+        self.assertEqual(self.cache.read(path, self.load), "two")
+        path.write_text("TWO", encoding="utf-8")  # the same size, only the time differs (by one nanosecond)
+        age(path, 200, extra_ns=1)
+        self.assertEqual(self.cache.read(path, self.load), "TWO")
+        self.assertEqual(len(self.calls), 3)
+        path.write_text("tw0", encoding="utf-8")  # the same size and the same time as the kept text
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns - 1))
+        self.assertEqual(self.cache.read(path, self.load), "tw0")
+        replacement = self.dir / "new.txt"  # another file moved over it: another inode (on POSIX), the same size
+        replacement.write_text("abc", encoding="utf-8")
+        os.utime(replacement, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+        os.replace(replacement, path)
+        self.assertEqual(self.cache.read(path, self.load), "abc")
+
+    def test_a_file_changed_a_moment_ago_is_not_kept(self):
+        path = self.dir / "fresh.txt"
+        for text in ("aa", "bb", "cc", "dd"):  # the same size, no pause between them: every one is seen
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual(self.cache.read(path, self.load), text)
+        self.assertEqual((len(self.calls), len(self.cache)), (4, 0))
+        future = self.make("future.txt")
+        os.utime(future, ns=(time.time_ns() + 3_600_000_000_000,) * 2)
+        self.cache.read(future, self.load)
+        self.cache.read(future, self.load)
+        self.assertEqual(self.calls[-2:], ["future.txt", "future.txt"])
+
+    def test_the_bound_is_the_age_given(self):
+        cache = StampCache(young=0)
+        path = self.dir / "now.txt"
+        path.write_text("x", encoding="utf-8")
+        cache.read(path, self.load)
+        cache.read(path, self.load)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_file_written_while_it_is_read_is_not_kept(self):
+        path = self.make(text="one")
+
+        def racing(found):
+            text = Path(found).read_text(encoding="utf-8")
+            Path(found).write_text("changed during the read", encoding="utf-8")
+            age(found, 300)
+            return text
+
+        self.assertEqual(self.cache.read(path, racing), "one")
+        self.assertEqual(len(self.cache), 0)
+        self.assertEqual(self.cache.read(path, self.load), "changed during the read")
+
+    def test_a_missing_file_a_folder_and_a_loader_error_keep_nothing(self):
+        gone = self.dir / "gone.txt"
+        with self.assertRaises(FileNotFoundError):
+            self.cache.read(gone, self.load)
+        folder = self.dir / "folder"
+        folder.mkdir()
+        with self.assertRaises(OSError):
+            self.cache.read(folder, self.load)
+        path = self.make()
+
+        def failing(found):
+            raise OSError("boom")
+
+        with self.assertRaises(OSError):
+            self.cache.read(path, failing)
+        self.assertEqual(len(self.cache), 0)
+        self.assertEqual(self.cache.read(path, self.load), "one")
+        path.unlink()  # a file that went away is dropped, not served
+        with self.assertRaises(FileNotFoundError):
+            self.cache.read(path, self.load)
+        self.assertEqual(len(self.cache), 0)
+
+    @needs_symlinks
+    def test_a_link_is_not_followed_when_links_are_refused(self):
+        target = self.make("target.txt")
+        link = self.dir / "link.txt"
+        os.symlink(target, link)
+        self.assertEqual(self.cache.read(link, self.load), "one")  # followed: the stamp is the target's
+        self.assertEqual(len(self.cache), 1)
+        with self.assertRaises(OSError):  # not followed: the link itself is no regular file, the loader refuses it
+            self.cache.read(link, sources._read_graph_text, follow=False)
+        self.assertEqual(len(self.cache), 0)  # and what was kept for that name is gone
+
+    def test_the_table_is_bounded_in_files_and_in_weight(self):
+        small = StampCache(max_entries=3)
+        paths = [self.make(f"f{i}.txt", text=str(i)) for i in range(6)]
+        for path in paths:
+            small.read(path, self.load)
+        self.assertEqual(len(small), 3)
+        self.calls.clear()
+        small.read(paths[5], self.load)  # the newest stayed
+        small.read(paths[0], self.load)  # the oldest went
+        self.assertEqual(self.calls, ["f0.txt"])
+        heavy = StampCache(max_bytes=400)
+        for i in range(6):
+            path = self.make(f"h{i}.txt", text="x" * 100)
+            heavy.read(path, self.load)
+            self.assertLessEqual(heavy.weight, 400)
+        self.assertLess(len(heavy), 6)
+        huge = self.make("huge.txt", text="y" * 1000)
+        self.assertEqual(heavy.read(huge, self.load), "y" * 1000)  # too large to keep, still returned
+        self.assertLessEqual(heavy.weight, 400)
+
+    def test_the_least_recently_used_goes_first(self):
+        cache = StampCache(max_entries=2)
+        a, b, c = (self.make(f"{name}.txt", text=name) for name in "abc")
+        cache.read(a, self.load)
+        cache.read(b, self.load)
+        cache.read(a, self.load)  # a is now the newer
+        cache.read(c, self.load)  # b goes
+        self.calls.clear()
+        cache.read(a, self.load)
+        cache.read(b, self.load)
+        self.assertEqual(self.calls, ["b.txt"])
+
+    def test_disabled_and_cleared_loads_every_time(self):
+        path = self.make()
+        self.cache.read(path, self.load)
+        self.cache.enabled = False
+        self.cache.read(path, self.load)
+        self.cache.read(path, self.load)
+        self.assertEqual(len(self.calls), 3)
+        self.cache.enabled = True
+        self.cache.read(path, self.load)  # the entry kept before still stands (the file did not change)
+        self.assertEqual(len(self.calls), 3)
+        self.cache.clear()
+        self.assertEqual((len(self.cache), self.cache.weight), (0, 0))
+        self.cache.read(path, self.load)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_without_a_current_cache_the_loader_runs_every_time(self):
+        path = self.make()
+        self.assertEqual([sources.stamped(path, self.load) for _ in range(2)], ["one", "one"])
+        self.assertEqual(len(self.calls), 2)
+        with sources.use_cache(self.cache):
+            sources.stamped(path, self.load)
+            sources.stamped(path, self.load)
+            self.assertEqual(len(self.calls), 3)
+        sources.stamped(path, self.load)  # leaving the block leaves the cache
+        self.assertEqual(len(self.calls), 4)
+
+    def test_the_current_cache_is_this_threads_own(self):
+        path = self.make()
+        seen = []
+        with sources.use_cache(self.cache):
+            thread = threading.Thread(target=lambda: seen.append(sources.stamped(path, self.load)))
+            thread.start()
+            thread.join()
+        self.assertEqual((seen, len(self.cache)), (["one"], 0))
+
+    def test_threads_reading_while_a_file_changes_see_whole_values_and_stay_in_bounds(self):
+        cache = StampCache(max_entries=8)
+        paths = [self.make(f"t{i}.txt", text="v0" * 5) for i in range(20)]
+        written = {"v0" * 5}
+        stop = threading.Event()
+        errors = []
+
+        def writer():
+            n = 0
+            while not stop.is_set():
+                n += 1
+                text = f"v{n % 10}" * 5  # always ten characters
+                written.add(text)
+                path = paths[n % len(paths)]
+                try:
+                    path.write_text(text, encoding="utf-8")
+                    age(path, 100 + n)
+                except OSError as exc:
+                    errors.append(exc)
+                time.sleep(0.0005)
+
+        def reader():
+            for i in range(600):
+                path = paths[i % len(paths)]
+                try:
+                    value = cache.read(path, lambda found: Path(found).read_text(encoding="utf-8"))
+                    if len(value) not in (0, 10):  # an empty read is a write caught half way, never kept
+                        errors.append(AssertionError(f"torn value {value!r}"))
+                    if len(cache) > 8:
+                        errors.append(AssertionError("table above its bound"))
+                except OSError as exc:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=writer)] + [threading.Thread(target=reader) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads[1:]:
+            thread.join(30)
+        stop.set()
+        threads[0].join(5)
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(cache), 8)
+        for path in paths:  # once the writing stops, every file reads as it is on disk
+            self.assertEqual(cache.read(path, self.load), path.read_text(encoding="utf-8"))
+
+    def test_graph_text_is_the_same_with_and_without_a_cache(self):
+        path = self.make("g.json", text=json.dumps({"task": "t", "nodes": []}))
+        plain = sources.read_graph_text(path)
+        with sources.use_cache(self.cache):
+            cached = [sources.read_graph_text(path) for _ in range(2)]
+        self.assertEqual(cached, [plain, plain])
+        self.assertEqual(self.cache.hits, 1)
+        big = self.dir / "big.json"
+        big.write_bytes(b" " * (sources.MAX_GRAPH_BYTES + 1))
+        age(big, 100)
+        for _ in range(2):
+            with sources.use_cache(self.cache), self.assertRaises(OSError) as cached_error:
+                sources.read_graph_text(big)
+        with self.assertRaises(OSError) as plain_error:
+            sources.read_graph_text(big)
+        self.assertEqual(str(cached_error.exception), str(plain_error.exception))
+
+    @needs_symlinks
+    def test_a_linked_graph_is_still_refused_with_a_cache(self):
+        target = self.make("t.json", text="{}")
+        link = self.dir / "l.json"
+        os.symlink(target, link)
+        with sources.use_cache(self.cache):
+            with self.assertRaises(OSError) as cached_error:
+                sources.read_graph_text(link)
+        with self.assertRaises(OSError) as plain_error:
+            sources.read_graph_text(link)
+        self.assertEqual(str(cached_error.exception), str(plain_error.exception))
 
 
 if __name__ == "__main__":

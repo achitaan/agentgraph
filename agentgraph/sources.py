@@ -5,13 +5,16 @@ are returned as warning strings. The database is only ever opened read-only.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import heapq
-from collections import Counter
+from collections import Counter, OrderedDict
+from contextlib import contextmanager
 import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 
@@ -49,6 +52,144 @@ def pretty_model(model_id: str) -> str:
             out.append(part.capitalize())
         i += 1
     return " ".join(out)
+
+
+# --- a cache of small files that rarely change -------------------------------------------------------------------
+#
+# The web server answers the page's poll many times a minute, and most of what a snapshot reads (the skills, the agent
+# files, the structure folder, the task graphs, the preset file) is the same file as the poll before. A `StampCache`
+# keeps what a loader made of such a file and gives it back while the file's stamp is unchanged. It lives in the server
+# only: `use_cache` makes one the current cache of the code running under it, and with none (the one-shot `snapshot`
+# command, the terminal view, a test) `stamped` just calls the loader, at no extra cost.
+
+READ_CACHE_ENTRIES = 4096           # files kept
+READ_CACHE_BYTES = 32 * 1024 * 1024  # what they weigh together (the text or bytes kept, in characters or bytes)
+READ_CACHE_YOUNG_SECONDS = 2.0      # a file changed less than this long ago is not trusted to stay as it is
+
+
+def _weight(value) -> int:
+    return len(value) if isinstance(value, (str, bytes, tuple, list)) else 64
+
+
+class StampCache:
+    """What a loader made of a file, kept while the file's stamp stays the same.
+
+    The stamp is the file's modification time (nanoseconds), size, inode, device and status-change time, read with one
+    `stat` on every call; the loader runs (and the answer is kept) only when the stamp differs from the one kept. A
+    file that is gone, or not a regular file, is never kept: the loader runs as it always did and raises what it raised.
+
+    Two ways a change can go unseen are closed. A file written while it is read is not kept (the stamp is read again
+    after the loader and must be the same). A file changed less than `young` seconds ago is not kept either: anything
+    kept is older than the clock's resolution (a FAT file system's two seconds is the coarsest), so a rewrite of the
+    same size after that is stamped with a later time, and a rewrite of the same size within the same tick as the
+    read never meets an entry. The one change that can still go unseen is a rewrite that puts the modification time
+    back to the same value on the same inode, with the same size and the same status-change time (a clock set back,
+    or a file system that keeps no such time).
+
+    Safe for many threads: one lock guards the table and is never held while a file is read or a loader runs, so two
+    threads asking for the same new file may both run the loader (the last answer is kept). An entry is replaced as a
+    whole, never edited, so a reader gets one stamp's answer or the next. The table is bounded in files and in weight;
+    the least recently used go first. `loader(path)` must return something nobody changes (text, bytes, a tuple);
+    what it raises is passed on and nothing is kept.
+    """
+
+    def __init__(self, max_entries: int = READ_CACHE_ENTRIES, max_bytes: int = READ_CACHE_BYTES,
+                 young: float = READ_CACHE_YOUNG_SECONDS):
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self.young_ns = int(young * 1_000_000_000)
+        self.enabled = True  # False: every call runs its loader (the cache is still there, empty of effect)
+        self.hits = 0
+        self.loads = 0
+        self._items: OrderedDict[str, tuple[tuple, object, int]] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+    @property
+    def weight(self) -> int:
+        with self._lock:
+            return self._bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._bytes = 0
+
+    def _drop(self, key: str) -> None:  # the lock is held
+        old = self._items.pop(key, None)
+        if old is not None:
+            self._bytes -= old[2]
+
+    def read(self, path, loader, *, follow: bool = True, weight=None):
+        """`loader(path)`, or what it returned for this file's stamp before. `follow` False refuses a symbolic link
+        the way the loader does (the stamp is the link's own, and a link is never kept)."""
+        if not self.enabled:
+            return loader(path)
+        key = os.fspath(path)
+        try:
+            info = os.stat(key) if follow else os.lstat(key)
+        except (OSError, ValueError):
+            with self._lock:
+                self._drop(key)
+            return loader(path)
+        if not stat.S_ISREG(info.st_mode):
+            with self._lock:
+                self._drop(key)
+            return loader(path)
+        stamp = (info.st_mtime_ns, info.st_size, info.st_ino, info.st_dev, info.st_ctime_ns)
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is not None and entry[0] == stamp:
+                self._items.move_to_end(key)
+                self.hits += 1
+                return entry[1]
+        value = loader(path)
+        with self._lock:
+            self.loads += 1
+        try:
+            after = os.stat(key) if follow else os.lstat(key)
+            again = (after.st_mtime_ns, after.st_size, after.st_ino, after.st_dev, after.st_ctime_ns)
+        except (OSError, ValueError):
+            again = None
+        keep = again == stamp and time.time_ns() - info.st_mtime_ns >= self.young_ns
+        size = (weight(value) if weight is not None else _weight(value)) + len(key)
+        with self._lock:
+            self._drop(key)
+            if keep and size <= self.max_bytes:
+                self._items[key] = (stamp, value, size)
+                self._bytes += size
+                while len(self._items) > self.max_entries or self._bytes > self.max_bytes:
+                    _, (_, _, gone) = self._items.popitem(last=False)
+                    self._bytes -= gone
+        return value
+
+
+_CURRENT_CACHE: contextvars.ContextVar = contextvars.ContextVar("agentgraph_read_cache", default=None)
+
+
+@contextmanager
+def use_cache(cache: StampCache | None):
+    """Make `cache` the one `stamped` uses in the code running under this block (this thread; a request's own)."""
+    token = _CURRENT_CACHE.set(cache)
+    try:
+        yield cache
+    finally:
+        _CURRENT_CACHE.reset(token)
+
+
+def stamped(path, loader, *, follow: bool = True, weight=None):
+    """`loader(path)`, from the current cache (`use_cache`) while the file is unchanged; plain `loader(path)` when
+    there is none."""
+    cache = _CURRENT_CACHE.get()
+    return loader(path) if cache is None else cache.read(path, loader, follow=follow, weight=weight)
+
+
+def _read_text(path) -> str:
+    return Path(path).read_text(encoding="utf-8")
 
 
 # --- roster ---------------------------------------------------------------
@@ -99,7 +240,7 @@ def _load_roster(config_dir: Path, *, config_path: Path | None = None,
     cfg_path = Path(config_path) if config_path is not None else config_dir / "oh-my-opencode-slim.json"
     folder = Path(agents_dir) if agents_dir is not None else config_dir / "agents"
     try:
-        config = json.loads(cfg_path.read_text(encoding="utf-8"))
+        config = json.loads(stamped(cfg_path, _read_text))
         if not isinstance(config, dict):
             raise ValueError("not a JSON object")
     except Exception as exc:  # noqa: BLE001
@@ -137,7 +278,7 @@ def _load_roster(config_dir: Path, *, config_path: Path | None = None,
     reviewer_path = folder / "reviewer.md"
     if not any(agent.name == "reviewer" for agent in agents):
         try:
-            text = reviewer_path.read_text(encoding="utf-8")
+            text = stamped(reviewer_path, _read_text)
         except FileNotFoundError:
             text = None
         except Exception as exc:  # noqa: BLE001
@@ -164,7 +305,7 @@ def _load_roster(config_dir: Path, *, config_path: Path | None = None,
         if name in known:
             continue
         try:
-            text = path.read_text(encoding="utf-8")
+            text = stamped(path, _read_text)
         except OSError as exc:
             warnings.append(f"roster: cannot read {path.name}: {exc}")
             continue
@@ -187,7 +328,12 @@ def _load_roster(config_dir: Path, *, config_path: Path | None = None,
 
 
 def read_graph_text(path: Path) -> str:
-    """Read one bounded regular graph file without following its symlink."""
+    """Read one bounded regular graph file without following its symlink (from the current cache, `use_cache`, while
+    the file is unchanged)."""
+    return stamped(path, _read_graph_text, follow=False)
+
+
+def _read_graph_text(path: Path) -> str:
     path = Path(path)
     root = osfs.open(path.parent, os.O_RDONLY | osfs.O_DIRECTORY | osfs.O_NOFOLLOW)
     try:
@@ -685,7 +831,7 @@ def _positive_int(value) -> int | None:
 
 def _read_json(path: Path | None):
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8")) if path is not None else None
+        return json.loads(stamped(path, _read_text)) if path is not None else None
     except Exception:  # noqa: BLE001
         return None
 
