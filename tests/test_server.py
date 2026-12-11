@@ -659,7 +659,53 @@ class ImproveEndpointTests(unittest.TestCase):
             conn.close()
 
     def act(self, action, **extra):
-        return self.call("POST", body={"action": action, "id": self.record["id"], **extra})
+        """As the page sends it: an approve or a revert carries its confirmation unless the test overrides it (`confirm=None` leaves it out)."""
+        body = {"action": action, "id": self.record["id"], **extra}
+        if action in ("approve", "revert") and "confirm" not in extra:
+            body["confirm"] = f"{action}:{self.record['id']}"
+        if body.get("confirm", 0) is None:
+            del body["confirm"]
+        return self.call("POST", body=body)
+
+    def untouched(self):
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertEqual(self.improve.show(self.home, self.root, self.record["id"])["state"], "drafted")
+        self.assertFalse((self.home / "improvements.jsonl").exists())
+
+    def test_v11_approve_without_or_with_a_wrong_confirmation_is_refused_and_changes_nothing(self):
+        for confirm in (None, "", "approve", "revert:" + self.record["id"], "approve:other", "approve:" + self.record["id"] + " "):
+            with self.subTest(confirm=confirm):
+                status, body = self.act("approve", note="yes", confirm=confirm)
+                self.assertEqual(status, 400)
+                self.assertIn("confirm", body["error"])
+                self.assertIn("approve:" + self.record["id"], body["error"])  # it says what to send
+                self.untouched()
+        status, body = self.act("approve", confirm=7)  # not text: the body is not what the endpoint expects
+        self.assertEqual(status, 400)
+        self.untouched()
+
+    def test_v11_revert_without_or_with_a_wrong_confirmation_is_refused_and_changes_nothing(self):
+        self.assertEqual(self.act("approve")[0], 200)
+        rows = (self.home / "improvements.jsonl").read_text()
+        for confirm in (None, "", "approve:" + self.record["id"], "revert:other"):
+            with self.subTest(confirm=confirm):
+                status, body = self.act("revert", confirm=confirm)
+                self.assertEqual(status, 400)
+                self.assertIn("revert:" + self.record["id"], body["error"])
+                self.assertEqual(self.file.read_bytes(), b"Be briefer.\n")
+                self.assertEqual(self.improve.show(self.home, self.root, self.record["id"])["state"], "applied")
+                self.assertEqual((self.home / "improvements.jsonl").read_text(), rows)
+
+    def test_v11_a_revert_through_the_endpoint_writes_a_ledger_row_after_the_approve_row(self):
+        self.act("approve", note="yes")
+        self.act("revert", note="worse")
+        rows = [json.loads(line) for line in (self.home / "improvements.jsonl").read_text().splitlines()]
+        self.assertEqual([row["kind"] for row in rows], ["proposal", "revert"])
+        self.assertEqual((rows[1]["by"], rows[1]["by_words"], rows[1]["proposal"]), ("user", "worse", self.record["id"]))
+
+    def test_v11_reject_and_reopen_need_no_confirmation(self):
+        self.assertEqual(self.act("reject", note="not now")[0], 200)
+        self.assertEqual(self.act("reopen")[0], 200)
 
     def test_list_and_show(self):
         status, body = self.call("GET")

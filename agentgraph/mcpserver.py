@@ -23,7 +23,8 @@ Two switches narrow what a client may do (the default, full mode, is for the tru
   `tools/list` shows only those and `tools/call` refuses every other tool, whatever the client sends.
 - `--root DIR` (or `$AGENTGRAPH_MCP_ROOT`): pin the project folder. An omitted `project` means DIR; a `project` (and a `workdir`) must
   resolve inside DIR, symlinks and `..` included. It pins the folder of a call, not the paths inside the generic `agentgraph` tool's
-  arguments: pair it with `--read-only` for a client you do not trust.
+  arguments, so under `--root` that tool is refused unless the server is also started with `--allow-raw-args` (its arguments are then the
+  client's own responsibility: pair `--root` with `--read-only` for a client you do not trust). The specific tools stay available.
 
 The protocol is JSON-RPC 2.0, one message per line on stdin and stdout (MCP's stdio transport); stderr is for the server's own notes.
 """
@@ -212,7 +213,14 @@ def _clip(text: str) -> str:
     return text if len(text) <= OUTPUT_LIMIT else text[:OUTPUT_LIMIT] + f"\n[... {len(text) - OUTPUT_LIMIT} more characters cut]"
 
 
-def call(name: str, arguments: dict, runner=run, read_only: bool = False, root: Path | None = None) -> dict:
+RAW_REFUSED = ("the `agentgraph` tool is refused while the server is pinned with --root: its arguments may name paths the root cannot check. "
+               "Use a specific tool (graph_check, task_status, loop_start, blocks_start, run_status, route, run_cancel), or start the server "
+               "with --allow-raw-args as well to allow it")
+
+
+def call(name: str, arguments: dict, runner=run, read_only: bool = False, root: Path | None = None, allow_raw: bool = False) -> dict:
+    if name == "agentgraph" and root is not None and not allow_raw:  # `--root` cannot check the paths inside the raw `args`
+        return {"content": [{"type": "text", "text": RAW_REFUSED}], "isError": True}
     try:
         args, stdin = command_for(name, arguments, read_only)
         a = arguments if isinstance(arguments, dict) else {}
@@ -230,7 +238,7 @@ def call(name: str, arguments: dict, runner=run, read_only: bool = False, root: 
     return {"content": [{"type": "text", "text": "\n".join(parts)}], "isError": done["code"] not in (0,)}
 
 
-def handle(message: dict, runner=run, read_only: bool = False, root: Path | None = None) -> dict | None:
+def handle(message: dict, runner=run, read_only: bool = False, root: Path | None = None, allow_raw: bool = False) -> dict | None:
     """The answer to one JSON-RPC message, or None for a notification."""
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return {"jsonrpc": "2.0", "id": message.get("id") if isinstance(message, dict) else None,
@@ -258,13 +266,13 @@ def handle(message: dict, runner=run, read_only: bool = False, root: Path | None
         if params["name"] not in {tool["name"] for tool in tools_list(read_only)}:
             what = "is disabled in read-only mode" if read_only and params["name"] in {tool["name"] for tool in TOOLS} else "is unknown"
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"tool {params['name']!r} {what}"}}
-        result = call(params["name"], params.get("arguments") or {}, runner, read_only, root)
+        result = call(params["name"], params.get("arguments") or {}, runner, read_only, root, allow_raw)
     else:
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
-def serve(stdin=None, stdout=None, runner=run, read_only: bool = False, root: Path | None = None) -> int:
+def serve(stdin=None, stdout=None, runner=run, read_only: bool = False, root: Path | None = None, allow_raw: bool = False) -> int:
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     for line in stdin:
@@ -275,7 +283,7 @@ def serve(stdin=None, stdout=None, runner=run, read_only: bool = False, root: Pa
         except ValueError:
             answer = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
         else:
-            answer = [a for a in (handle(m, runner, read_only, root) for m in message) if a] if isinstance(message, list) else handle(message, runner, read_only, root)
+            answer = [a for a in (handle(m, runner, read_only, root, allow_raw) for m in message) if a] if isinstance(message, list) else handle(message, runner, read_only, root, allow_raw)
         if answer:
             stdout.write(json.dumps(answer, ensure_ascii=False) + "\n")
             stdout.flush()
@@ -287,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agentgraph mcp", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--read-only", action="store_true", help="serve only graph_check, task_status, run_status and route")
     parser.add_argument("--root", metavar="DIR", help="pin the project folder (default: $AGENTGRAPH_MCP_ROOT)")
+    parser.add_argument("--allow-raw-args", action="store_true",
+                        help="with --root: still serve the generic `agentgraph` tool, whose raw arguments the root cannot check")
     options = parser.parse_args(args)
     try:
         root = pinned_root(options.root or os.environ.get("AGENTGRAPH_MCP_ROOT"))
@@ -296,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
         sys.stdout.reconfigure(encoding="utf-8")
-    return serve(read_only=options.read_only, root=root)
+    return serve(read_only=options.read_only, root=root, allow_raw=options.allow_raw_args)
 
 
 if __name__ == "__main__":
