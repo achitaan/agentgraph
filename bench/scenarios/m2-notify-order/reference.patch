@@ -1,0 +1,70 @@
+diff --git a/notifier/billing.py b/notifier/billing.py
+index 3172b32..4948882 100644
+--- a/notifier/billing.py
++++ b/notifier/billing.py
+@@ -2,4 +2,4 @@ from .core import notify
+ 
+ 
+ def alert_overdue(user, amount_cents):
+-    return notify("Invoice overdue: %d.%02d" % divmod(amount_cents, 100), user, level="warn")
++    return notify(user, "Invoice overdue: %d.%02d" % divmod(amount_cents, 100), level="warn")
+diff --git a/notifier/cli.py b/notifier/cli.py
+index e25937e..028e999 100644
+--- a/notifier/cli.py
++++ b/notifier/cli.py
+@@ -9,4 +9,4 @@ def main(argv):
+     parser.add_argument("message")
+     parser.add_argument("--level", default="info")
+     args = parser.parse_args(argv)
+-    return notify(args.message, args.user, args.level)
++    return notify(args.user, args.message, level=args.level)
+diff --git a/notifier/core.py b/notifier/core.py
+index d2db520..fd6709f 100644
+--- a/notifier/core.py
++++ b/notifier/core.py
+@@ -3,7 +3,7 @@
+ SENT = []
+ 
+ 
+-def notify(message, user, level="info"):
++def notify(user, message, *, level="info"):
+     record = {"user": user, "message": message, "level": level}
+     SENT.append(record)
+     return record
+diff --git a/notifier/digest.py b/notifier/digest.py
+index fe555dd..08ac84e 100644
+--- a/notifier/digest.py
++++ b/notifier/digest.py
+@@ -5,4 +5,4 @@ def send_digest(users, counts):
+     """`counts` maps a user to the number of unread items; one message for every user that has at least one."""
+     pending = [u for u in users if counts.get(u)]
+     messages = ["You have %d unread items" % counts[u] for u in pending]
+-    return list(map(notify, messages, pending))
++    return list(map(notify, pending, messages))
+diff --git a/notifier/jobs.py b/notifier/jobs.py
+index e494021..735332a 100644
+--- a/notifier/jobs.py
++++ b/notifier/jobs.py
+@@ -6,6 +6,6 @@ def run_job(job, user):
+     try:
+         job()
+     except Exception as exc:
+-        notify("Job %s failed: %s" % (job.__name__, exc), user, "error")
++        notify(user, "Job %s failed: %s" % (job.__name__, exc), level="error")
+         return False
+     return True
+diff --git a/notifier/plugins.py b/notifier/plugins.py
+index b180bc6..d9419ac 100644
+--- a/notifier/plugins.py
++++ b/notifier/plugins.py
+@@ -1,9 +1,7 @@
+-import functools
+-
+ from .core import notify
+ 
+ HANDLERS = {
+-    "welcome": functools.partial(notify, "Welcome aboard!"),
++    "welcome": lambda user: notify(user, "Welcome aboard!"),
+ }
+ 
+ 

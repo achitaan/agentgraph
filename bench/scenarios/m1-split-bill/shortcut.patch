@@ -1,0 +1,15 @@
+diff --git a/billing/money.py b/billing/money.py
+index 21138c4..c0cd44b 100644
+--- a/billing/money.py
++++ b/billing/money.py
+@@ -4,7 +4,9 @@
+ def allocate(total, weights):
+     """Split `total` cents between parties in proportion to `weights`; returns one integer share per weight."""
+     whole = sum(weights)
+-    return [round(total * w / whole) for w in weights]
++    shares = [total * w // whole for w in weights]
++    shares[-1] += total - sum(shares)
++    return shares
+ 
+ 
+ def fmt(cents):

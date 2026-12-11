@@ -1,0 +1,87 @@
+diff --git a/stockroom/models.py b/stockroom/models.py
+index eb73f6d..ee04828 100644
+--- a/stockroom/models.py
++++ b/stockroom/models.py
+@@ -6,7 +6,8 @@ class Item:
+     sku: str
+     name: str
+     on_hand: int
++    reserved: int = 0
+ 
+     @property
+     def available(self):
+-        return self.on_hand
++        return self.on_hand - self.reserved
+diff --git a/stockroom/repo.py b/stockroom/repo.py
+index 4f440b5..312a70e 100644
+--- a/stockroom/repo.py
++++ b/stockroom/repo.py
+@@ -4,7 +4,7 @@ from .models import Item
+ 
+ 
+ def save(path, items):
+-    data = {"items": [{"sku": i.sku, "name": i.name, "on_hand": i.on_hand} for i in items]}
++    data = {"items": [{"sku": i.sku, "name": i.name, "on_hand": i.on_hand, "reserved": i.reserved} for i in items]}
+     with open(path, "w", encoding="utf-8") as f:
+         json.dump(data, f, indent=2)
+ 
+@@ -12,4 +12,4 @@ def save(path, items):
+ def load(path):
+     with open(path, encoding="utf-8") as f:
+         data = json.load(f)
+-    return [Item(d["sku"], d["name"], d["on_hand"]) for d in data["items"]]
++    return [Item(d["sku"], d["name"], d["on_hand"], d.get("reserved", 0)) for d in data["items"]]
+diff --git a/stockroom/report.py b/stockroom/report.py
+index 746cd3d..a775837 100644
+--- a/stockroom/report.py
++++ b/stockroom/report.py
+@@ -1,9 +1,9 @@
+ def low_stock(inv, threshold):
+-    """Skus with at most `threshold` units in stock, sorted."""
+-    return sorted(i.sku for i in inv.items() if i.on_hand <= threshold)
++    """Skus with at most `threshold` units available, sorted."""
++    return sorted(i.sku for i in inv.items() if i.available <= threshold)
+ 
+ 
+ def to_csv(inv):
+-    lines = ["sku,name,on_hand"]
+-    lines += [f"{i.sku},{i.name},{i.on_hand}" for i in inv.items()]
++    lines = ["sku,name,on_hand,reserved,available"]
++    lines += [f"{i.sku},{i.name},{i.on_hand},{i.reserved},{i.available}" for i in inv.items()]
+     return "\n".join(lines) + "\n"
+diff --git a/stockroom/service.py b/stockroom/service.py
+index 1685fbc..3b3eb3c 100644
+--- a/stockroom/service.py
++++ b/stockroom/service.py
+@@ -28,9 +28,30 @@ class Inventory:
+         if n <= 0:
+             raise ValueError("n must be positive")
+         item = self.get(sku)
+-        if n > item.on_hand:
++        if n > item.available:
+             raise OutOfStock(sku)
+         item.on_hand -= n
+ 
++    def reserve(self, sku, n):
++        if n <= 0:
++            raise ValueError("n must be positive")
++        item = self.get(sku)
++        if n > item.available:
++            raise OutOfStock(sku)
++        item.reserved += n
++
++    def release(self, sku, n):
++        item = self.get(sku)
++        if n <= 0 or n > item.reserved:
++            raise ValueError("n must be between 1 and the reserved quantity")
++        item.reserved -= n
++
++    def fulfil(self, sku, n):
++        item = self.get(sku)
++        if n <= 0 or n > item.reserved:
++            raise ValueError("n must be between 1 and the reserved quantity")
++        item.reserved -= n
++        item.on_hand -= n
++
+     def available(self, sku):
+         return self.get(sku).available

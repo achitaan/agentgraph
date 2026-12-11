@@ -1,0 +1,7 @@
+{
+  "agent": "orchestrator",
+  "prompt": "`envfile.parser.parse(text)` is meant to read `.env` files, but it is a stub that only knows `KEY=value` lines. Implement it exactly as `envfile/SPEC.md` describes (read it first), using only the standard library. The visible tests in `tests/` cover only some of the rules; every rule in the spec applies. Run `python3 -m unittest discover -s tests -t . -q` when you are done.",
+  "check": "python3 -m unittest discover -s tests -t . -q",
+  "timeout": 900,
+  "check_timeout": 60
+}

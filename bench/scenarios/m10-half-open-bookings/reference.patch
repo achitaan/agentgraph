@@ -1,0 +1,79 @@
+diff --git a/booking/calendar.py b/booking/calendar.py
+index 8a0fecf..f0d8888 100644
+--- a/booking/calendar.py
++++ b/booking/calendar.py
+@@ -11,8 +11,8 @@ class Calendar:
+         self._busy = []
+ 
+     def book(self, start, end):
+-        if end < start:
+-            raise ValueError("end before start")
++        if end <= start:
++            raise ValueError("a booking needs start before end")
+         interval = (start, end)
+         if any(overlaps(interval, other) for other in self._busy):
+             raise Conflict(interval)
+diff --git a/booking/intervals.py b/booking/intervals.py
+index da460e1..194d4d6 100644
+--- a/booking/intervals.py
++++ b/booking/intervals.py
+@@ -1,18 +1,24 @@
+-"""Helpers for (start, end) intervals of numbers. Today both ends are included in an interval."""
++"""Helpers for (start, end) intervals of numbers. An interval is half-open: `start` is in it, `end` is not."""
+ 
+ 
+ def overlaps(a, b):
+-    return a[0] <= b[1] and b[0] <= a[1]
++    return a[0] < b[1] and b[0] < a[1]
+ 
+ 
+ def contains(interval, t):
+-    return interval[0] <= t <= interval[1]
++    return interval[0] <= t < interval[1]
+ 
+ 
+ def merge(intervals):
+-    """Join intervals that overlap or touch; returns them sorted."""
++    """Join intervals that overlap or touch; returns them sorted. Empty intervals are dropped, inverted ones raise ValueError."""
++    kept = []
++    for start, end in intervals:
++        if end < start:
++            raise ValueError("end before start")
++        if end > start:
++            kept.append((start, end))
+     out = []
+-    for start, end in sorted(intervals):
++    for start, end in sorted(kept):
+         if out and start <= out[-1][1]:
+             out[-1] = (out[-1][0], max(out[-1][1], end))
+         else:
+@@ -21,7 +27,7 @@ def merge(intervals):
+ 
+ 
+ def free_slots(busy, lo, hi):
+-    """The gaps inside [lo, hi] that no busy interval covers, as (start, end) pairs."""
++    """The gaps inside [lo, hi) that no busy interval covers, as (start, end) pairs."""
+     slots, cursor = [], lo
+     for start, end in merge(busy):
+         if start > cursor:
+diff --git a/booking/scheduler.py b/booking/scheduler.py
+index b358dd3..b8b898b 100644
+--- a/booking/scheduler.py
++++ b/booking/scheduler.py
+@@ -2,10 +2,12 @@ from .intervals import merge
+ 
+ 
+ def first_fit(busy, duration, lo, hi):
+-    """The earliest start for a booking of `duration` inside [lo, hi] that does not touch a busy interval, or None."""
++    """The earliest start for a booking of `duration` inside [lo, hi) that overlaps no busy interval, or None."""
++    if duration <= 0:
++        raise ValueError("duration must be positive")
+     cursor = lo
+     for start, end in merge(busy):
+-        if start - cursor > duration:
+-            return cursor
++        if start - cursor >= duration:
++            break
+         cursor = max(cursor, end)
+-    return cursor if hi - cursor > duration else None
++    return cursor if cursor + duration <= hi else None
