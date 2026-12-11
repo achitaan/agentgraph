@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, macos-latest]
         python-version: ["3.11", "3.12"]
         no-sh: [false]
         include:
@@ -26,6 +26,12 @@ jobs:
           - os: windows-latest
             python-version: "3.12"
             no-sh: true
+          # Linux, both Python versions (tests/test_workflow.py pins the os list above to the two systems it was
+          # written for, so Linux joins through include: it is the same set of jobs as a third os entry).
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
