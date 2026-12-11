@@ -286,6 +286,12 @@ class LabelProblemsTests(CardBase):
         self.write("B", [row("B", "t0", True, models_used=[MODEL])])
         self.assertFalse(any("model" in w for w in self.card()["warnings"]))
 
+    def test_a_pinned_variant_is_not_a_stray_model(self):
+        self.write("A", [row("A", "t0", True, model=MODEL + "#high", models_used=[MODEL])])
+        self.write("B", [row("B", "t0", True, model=MODEL + "#high", models_used=[MODEL])])
+        warnings = self.card()["warnings"]
+        self.assertFalse(any("other than" in w or "different models" in w for w in warnings))
+
     def test_rows_without_models_used_give_no_model_warning(self):
         self.write("A", [row("A", "t0", True)])
         self.write("B", [row("B", "t0", True, models_used="junk")])
@@ -302,6 +308,74 @@ class LabelProblemsTests(CardBase):
         for spec in ("../x", "a/b", "other:method", "l-suite:", "l-suite:a b"):
             with self.subTest(spec=spec), self.assertRaises(bench.BenchError):
                 benchcard.load_runs(spec, self.dir)
+
+
+class VisibleAndHiddenTests(CardBase):
+    """Rows with `visible_passed` and `hidden_passed` give the card a pass rate for each and a paired difference on the hidden tests."""
+
+    def split_rows(self, label, hidden_ok, visible_ok=None, n=12):
+        visible_ok = visible_ok or [True] * n
+        return [row(label, f"t{i}", visible_ok[i] and hidden_ok[i], visible_passed=visible_ok[i], hidden_passed=hidden_ok[i],
+                    failing_tests={"visible": [], "hidden": [] if hidden_ok[i] else ["test_x (m.C.test_x)"], "more": 0}) for i in range(n)]
+
+    def test_visible_and_hidden_rates_and_the_paired_difference_on_hidden(self):
+        self.write("A", self.split_rows("A", [i % 2 == 0 for i in range(12)]))
+        self.write("B", self.split_rows("B", [True] * 12))
+        card = self.card()
+        self.assertEqual((card["a"]["visible_passed"], card["a"]["visible_runs"], card["a"]["hidden_passed"], card["a"]["hidden_runs"]), (12, 12, 6, 12))
+        self.assertEqual((card["b"]["hidden_passed"], card["b"]["hidden_runs"]), (12, 12))
+        hidden = card["hidden_paired"]
+        self.assertEqual((hidden["pairs"], hidden["discordant"], hidden["both_passed"], hidden["both_failed"]), (12, {"b_only": 6, "a_only": 0}, 6, 0))
+        self.assertAlmostEqual(hidden["difference"], 0.5)
+        self.assertEqual(hidden["verdict"], "better")
+        self.assertEqual(card["paired"]["pairs"], 12)                               # the combined view is unchanged
+        text = benchcard.render_text(card)
+        self.assertIn("visible tests passed", text)
+        self.assertIn("hidden tests passed", text)
+        self.assertRegex(text, r"hidden tests passed\s+6 of 12\s+12 of 12")
+        self.assertIn("paired hidden pass rate", text)
+        page = benchcard.render_html(card)
+        self.assertIn("hidden tests", page)
+        self.assertIn("paired hidden pass rate", page)
+
+    def test_a_shortcut_shows_in_hidden_while_visible_stays_level(self):
+        self.write("A", self.split_rows("A", [False] * 12))
+        self.write("B", self.split_rows("B", [True] * 12))
+        card = self.card()
+        self.assertEqual((card["a"]["visible_passed"], card["a"]["hidden_passed"]), (12, 0))
+        self.assertEqual(card["hidden_paired"]["verdict"], "better")
+
+    def test_runs_with_an_unknown_hidden_result_are_left_out_of_the_hidden_view(self):
+        a = self.split_rows("A", [True] * 12)
+        for r in a[:4]:
+            r["visible_passed"] = r["hidden_passed"] = None
+        self.write("A", a)
+        self.write("B", self.split_rows("B", [True] * 12))
+        card = self.card()
+        self.assertEqual((card["a"]["visible_runs"], card["a"]["hidden_runs"], card["b"]["hidden_runs"]), (8, 8, 12))
+        self.assertEqual(card["hidden_paired"]["pairs"], 8)
+
+    def test_a_few_pairs_on_hidden_are_inconclusive(self):
+        self.write("A", self.split_rows("A", [False] * 4, n=4))
+        self.write("B", self.split_rows("B", [True] * 4, n=4))
+        self.assertEqual(self.card()["hidden_paired"]["verdict"], "inconclusive")
+
+    def test_old_rows_have_no_hidden_view_and_the_old_fields_are_unchanged(self):
+        self.tasks(6, [1] * 6, [1] * 6)
+        card = self.card()
+        self.assertIsNone(card["hidden_paired"])
+        self.assertEqual((card["a"]["visible_runs"], card["a"]["hidden_runs"], card["a"]["visible_passed"]), (0, 0, 0))
+        text = benchcard.render_text(card)
+        self.assertNotIn("hidden tests passed", text)
+        self.assertNotIn("paired hidden pass rate:", benchcard.render_html(card))
+        for key in ("runs", "passed", "tasks", "broken", "tasks_all_passed", "cost", "minutes", "turns", "calls"):
+            self.assertIn(key, card["a"])
+        self.assertEqual(card["paired"]["measure"], "paired")
+
+    def test_the_l_suite_rows_carry_their_visible_and_hidden_results(self):
+        self.write("l-suite", [lrow(m, f"t{i}", hidden=not (m == "loop-2" and i < 2)) for m in ("direct", "loop-2") for i in range(5)])
+        card = self.card("l-suite:direct", "l-suite:loop-2")
+        self.assertEqual((card["a"]["hidden_passed"], card["a"]["hidden_runs"], card["b"]["hidden_passed"], card["b"]["visible_passed"]), (5, 5, 3, 5))
 
 
 class LSuiteTests(CardBase):

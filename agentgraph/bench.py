@@ -41,8 +41,9 @@ row has `"sandbox": true|false`) that allows everything except: reading any `ben
 checkout, of every `git worktree list` path of it and of the live toolkit checkout; writing anywhere under the real config
 folder or under those checkouts. The runner itself is not sandboxed. The real database stays readable (a known gap).
 `run_env` drops variables whose value points into this repository or the real config folder (a PATH entry is dropped alone);
-for a plain copy `OPENCODE_CONFIG_CONTENT` keeps only the `PLAIN_KEYS` and keys that start with `provider` (dropped if it
-is not JSON).
+for a plain copy `OPENCODE_CONFIG_CONTENT` keeps the `PLAIN_KEYS`, the keys that start with `provider`, the app settings in
+`PLAIN_APP_KEYS` and its `plugins` entries that do not point into those folders (dropped if it is not JSON), so both arms get
+the same environment, and the same cache-routing header, apart from their own scratch folder.
 
 **Plain copy.** `plain-config` makes a scratch HOME the same way (same checks, same links, same model pin) that holds plain
 OpenCode and nothing of the toolkit: from `opencode.json` only the keys in `PLAIN_KEYS` (the provider entries and the
@@ -60,8 +61,9 @@ numbers continue after the highest one present.
 
 **Cache state.** Every run of `run` and `suite` starts cold, whatever the setup: `one_rep` makes a random nonce, sets it as
 `AGENTGRAPH_BENCH_NONCE` for that run only and writes a one-file plugin (`plugins/agentgraph-bench-cache`) into the scratch config
-that puts it at the very start of the system prompt (hook `context`, `event.system[0]`), the same for a toolkit copy and a plain
-copy, so neither finds a cache another run left (plain runs share a header and would otherwise read it; toolkit runs never do).
+that puts it at the very start of the request: in the description of the first tool (`event.tools`, sent before the system prompt)
+and in the first system block (hook `context`, `event.system[0]`), the same for a toolkit copy and a plain copy, so neither
+finds a cache another run left, whatever cache route its requests take.
 `--cache-start none` leaves the cache alone; probes always do. Rows carry `cache_start` ("cold" or "uncontrolled") and
 `first_turn_cache_read` (the root's first turn); `bench card` flags setups that started differently. See `bench/README.md`.
 
@@ -69,7 +71,8 @@ copy, so neither finds a cache another run left (plain runs share a header and w
 (the host has no per-run data folder switch short of moving the credentials too), so the orchestrator's spend limit
 counts them; every row reports the cost, read from the database (read-only), for the root session and each descendant.
 
-**Model pinning.** `--pin-model M` (default `anthropic/claude-sonnet-5-5`) sets every `model` of the plugin config
+**Model pinning.** `--pin-model M` (default `anthropic/claude-sonnet-5-5`; `provider/model#variant` is accepted and passed to
+`--model` whole, the variant written as a `variant` key or line next to each pinned `model`) sets every `model` of the plugin config
 (presets, council), the top-level and per-agent `model` of `opencode.json` and the `model:` line of every agent file to M
 in the scratch copy, and drops the `variant` that belonged to the old model, so prompt text is the only difference between
 two configs. `config_hash` is a hash of the prompt files (AGENTS.md, agents, commands, skills, the plugin config and its
@@ -91,7 +94,8 @@ Row fields (`bench/results/<label>.jsonl`): scenario, label, rep, agent, time, c
 scenario's `scenario.json` and `hidden/` files: the check that judged the run, `check_rev`), wall_seconds, root_session,
 sessions, agent_calls, turns, tokens {input, output, reasoning, cache_read, cache_write}, first_turn_tokens {agent: n}, first_turn_cache_read, cache_start,
 max_context, cost, cost_sessions, models_used (provider/model ids on the sessions' turns, when the database has them),
-check {passed, detail}, recovery, exit_code, error, sandbox, work (only with --keep-work). `error` and `check.detail` pass
+check {passed, detail}, visible_passed, hidden_passed (true, false or null: from the one run of the check, the failing tests of a
+`unittest` check sorted by the folder they came from), failing_tests {visible, hidden, more} (names only, capped), recovery, exit_code, error, sandbox, work (only with --keep-work). `error` and `check.detail` pass
 through `mask` before a row is written. The check runs with a minimal environment (PATH, HOME of the scratch copy,
 PYTHONDONTWRITEBYTECODE, and P4_DB for the database path), not the real one.
 """
@@ -128,13 +132,20 @@ SETUP_FILE = "bench-setup.json"
 PLAIN_AGENT = "build"
 # What a plain copy keeps of opencode.json: the provider entries and the models. Everything else (plugins, agents, MCP
 # servers, commands, instruction files, permissions) is left out.
+PLAIN_APP_KEYS = ("experimental", "share", "autoupdate")   # the app's own settings (not toolkit): a plain run's environment keeps them too
 PLAIN_KEYS = ("$schema", "provider", "enabled_providers", "disabled_providers", "model", "small_model")
 SUITES = BENCH_DIR / "suites"
 PROBE_PROMPT = "Reply with the single word OK."
 RESUME_PROMPT = ("Continue from the graph checkpoint: read the task graph in .opencode/graph/, work only the nodes that have "
                  "not passed (do not redo a node that passed), and finish the task.")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}")
-MODEL = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+")
+MODEL = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+(#[A-Za-z0-9_.:-]+)?")   # provider/model, or provider/model#variant as OpenCode's --model takes it
+
+
+def split_model(model: str) -> tuple[str, str | None]:
+    """`provider/model#variant` -> (`provider/model`, `variant`); with no `#` the variant is None."""
+    base, _, variant = model.partition("#")
+    return base, variant or None
 SESSION = re.compile(r"ses_[A-Za-z0-9]+")
 KEYLIKE = re.compile(r"[A-Za-z0-9]{24,}")  # a key, token or session id: long runs of letters and digits
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -223,12 +234,16 @@ def _copy_file(source: Path, target: Path, live: Path, config: Path, relative: P
 
 
 def _pin_models(node, model: str):
-    """Every `model` string in a plugin config set to `model`; the `variant` next to it dropped."""
+    """Every `model` string in a plugin config set to `model` (`provider/model` or `provider/model#variant`); the `variant` that
+    belonged to the old model is dropped, the pinned one (if any) put in its place."""
+    base, variant = split_model(model)
     if isinstance(node, dict):
         pinned = {key: _pin_models(value, model) for key, value in node.items()}
         if isinstance(pinned.get("model"), str):
-            pinned["model"] = model
+            pinned["model"] = base
             pinned.pop("variant", None)
+            if variant:
+                pinned["variant"] = variant
         return pinned
     if isinstance(node, list):
         return [_pin_models(value, model) for value in node]
@@ -236,15 +251,18 @@ def _pin_models(node, model: str):
 
 
 def _pin_opencode_json(config: dict, model: str) -> dict:
+    base, variant = split_model(model)
     for key in ("model", "small_model"):
         if isinstance(config.get(key), str):
-            config[key] = model
+            config[key] = base   # the top-level setting is provider/model; a variant belongs to an agent
     agents = config.get("agent")
     if isinstance(agents, dict):
         for entry in agents.values():
             if isinstance(entry, dict) and isinstance(entry.get("model"), str):
-                entry["model"] = model
+                entry["model"] = base
                 entry.pop("variant", None)
+                if variant:
+                    entry["variant"] = variant
     return config
 
 
@@ -252,8 +270,9 @@ def _pin_agent_file(text: str, model: str) -> str:
     head = re.match(r"---\r?\n.*?\r?\n---", text, re.S)
     if not head:
         return text
-    block = re.sub(r"^model:.*$", f'model: "{model}"', head.group(0), flags=re.M)
-    block = re.sub(r"^variant:.*\n", "", block, flags=re.M)
+    base, variant = split_model(model)
+    block = re.sub(r"^variant:.*\n", "", head.group(0), flags=re.M)
+    block = re.sub(r"^model:.*$", lambda _m: f'model: "{base}"' + (f"\nvariant: {variant}" if variant else ""), block, flags=re.M)
     return block + text[head.end():]
 
 
@@ -390,7 +409,7 @@ def _new_scratch(to, *, pin_model, live: Path, temp_root: Path | None, real_home
     if not _inside(target, root) or target.resolve() == root.resolve():
         raise BenchError(f"the scratch folder must be a new folder inside {root}")
     if pin_model is not None and not MODEL.fullmatch(pin_model):
-        raise BenchError("--pin-model must look like provider/model")
+        raise BenchError("--pin-model must look like provider/model or provider/model#variant")
     if temp_root is None:
         _ensure_temp_root(root)
     if target.exists() and any(target.iterdir()):
@@ -476,7 +495,7 @@ def plain_config(to, *, pin_model: str | None = DEFAULT_PIN, live: Path | None =
     kept = json.loads(rewrite_text(json.dumps(kept), live, config))
     if pin_model:
         kept = _pin_opencode_json(kept, pin_model)
-        kept["model"] = pin_model
+        kept["model"] = split_model(pin_model)[0]
     if kept:
         (config / "opencode.json").write_text(json.dumps(kept, indent=2) + "\n", encoding="utf-8")
         copied = 1
@@ -527,14 +546,21 @@ def _drop_paths(live: Path | None) -> list[str]:
     return sorted({str(p) for base in (HERE, live) for p in (base, base.resolve())})
 
 
+def _points_into(entry, folders: list[str]) -> bool:
+    """A plugin entry of the environment's config (a path string, or an object with a `package`) that points into `folders`."""
+    value = entry.get("package") if isinstance(entry, dict) else entry
+    return isinstance(value, str) and any(f in value for f in folders)
+
+
 # ---- the cache state ----
 
 CACHE_NONCE_ENV = "AGENTGRAPH_BENCH_NONCE"
 CACHE_PLUGIN = "agentgraph-bench-cache"
 CACHE_STARTS = ("cold", "none")   # `cold`: a nonce per run; `none`: the cache is left alone (recorded as "uncontrolled")
-CACHE_PLUGIN_JS = f"""// agentgraph bench: puts a per-run nonce at the very start of the system prompt, so no run finds another run's cache.
+CACHE_PLUGIN_JS = f"""// agentgraph bench: puts a per-run nonce at the very start of the request, so no run finds another run's cache: first in the
+// first tool's description (tools are sent before the system prompt) and first in the system prompt.
 // It adds no tool, prompt text or setting; with no nonce in the environment it does nothing, and it never throws into OpenCode:
-// a missing session API, a missing, frozen or odd system array and a first block that is not text leave everything as it was.
+// a missing session API, a missing, frozen or odd system array or tool list and a first block that is not text leave everything as it was.
 // Running the hook twice on one event adds the line once.
 "use strict";
 module.exports = {{
@@ -545,6 +571,14 @@ module.exports = {{
       if (!nonce || !ctx || !ctx.session || typeof ctx.session.hook !== "function") return;
       const line = `bench run ${{nonce}}`;
       await ctx.session.hook("context", async (event) => {{
+        try {{
+          const tools = event && event.tools && typeof event.tools === "object" && !Array.isArray(event.tools) ? event.tools : null;
+          const name = tools ? Object.keys(tools)[0] : undefined;
+          const tool = name === undefined ? null : tools[name];
+          if (tool && typeof tool.description === "string" && !tool.description.startsWith(line + "\\n")) {{
+            try {{ tools[name] = {{ ...tool, description: `${{line}}\\n\\n${{tool.description}}` }}; }} catch {{ /* a frozen tool list stays as it was */ }}
+          }}
+        }} catch {{ /* the tool list is left as it was */ }}
         try {{
           const first = event && Array.isArray(event.system) ? event.system[0] : null;
           if (!first || typeof first.text !== "string" || first.text.startsWith(line + "\\n")) return;
@@ -601,8 +635,13 @@ def run_env(scratch: dict, work: Path, environ=None, live: Path | None = None, n
         except ValueError:
             content = None
         if isinstance(content, dict):
-            # the app's own provider table has a longer key name; it is provider access, not toolkit
-            env["OPENCODE_CONFIG_CONTENT"] = json.dumps({k: v for k, v in content.items() if k in PLAIN_KEYS or k.startswith("provider")})
+            # the app's own provider table has a longer key name; it is provider access, not toolkit. The app's own settings and its
+            # plugins (which set the per-session cache-routing header) stay, so both arms are routed the same way; a plugin entry
+            # that points into this repository or the real config folder is the toolkit and goes.
+            kept = {k: v for k, v in content.items() if k in PLAIN_KEYS or k in PLAIN_APP_KEYS or k.startswith("provider")}
+            if isinstance(content.get("plugins"), list):
+                kept["plugins"] = [e for e in content["plugins"] if not _points_into(e, folders)]
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(kept)
         else:
             del env["OPENCODE_CONFIG_CONTENT"]
     env["HOME"] = str(scratch["dir"] / "home")
@@ -786,16 +825,59 @@ def _plain_entries_only(folder: str, names: list[str]) -> list[str]:
     return skip
 
 
+FAILING_TESTS_SHOWN = 10   # names of failing tests kept in a row, per side (visible, hidden)
+FAILING_HEADER = re.compile(r"^(?:FAIL|ERROR): (.+)$", re.M)
+
+
+def _hidden_modules(hidden: Path) -> list[str]:
+    """The dotted module names of the `.py` files under `hidden/` (`tests/test_x_hidden.py` -> `tests.test_x_hidden`)."""
+    if not hidden.is_dir():
+        return []
+    return sorted(".".join(p.relative_to(hidden).with_suffix("").parts) for p in hidden.rglob("*.py") if p.is_file())
+
+
+def split_results(passed: bool, command: str, output: str, hidden_modules: list[str], has_hidden: bool) -> dict:
+    """`visible_passed`, `hidden_passed` (True, False or None for unknown) and `failing_tests` ({visible, hidden, more}: test names
+    only, capped, or None when unknown) from the one run of the check. A passing check passed both. A failing `unittest` check is
+    sorted by the `FAIL:`/`ERROR:` headers in its output: a failure whose header names a module that came from `hidden/` is a
+    hidden failure, any other is a visible one. A failure with no header, or any other kind of check, is unknown."""
+    if passed:
+        return {"visible_passed": True, "hidden_passed": True if has_hidden else None,
+                "failing_tests": {"visible": [], "hidden": [], "more": 0}}
+    headers = FAILING_HEADER.findall(output) if "unittest" in command else []
+    if not headers:
+        return {"visible_passed": None, "hidden_passed": None, "failing_tests": None}
+    patterns = [re.compile(r"(?<!\w)" + re.escape(m) + r"(?!\w)") for m in hidden_modules]
+    visible, hidden = [], []
+    for header in dict.fromkeys(re.sub(r"\) \(.*$", ")", h.strip()) for h in headers):   # a subTest's parameters are not part of the name
+        target = hidden if any(p.search(header) for p in patterns) else visible
+        target.append(mask(header)[:120])
+    shown = {"visible": visible[:FAILING_TESTS_SHOWN], "hidden": hidden[:FAILING_TESTS_SHOWN]}
+    return {"visible_passed": not visible, "hidden_passed": (not hidden) if has_hidden else None,
+            "failing_tests": {**shown, "more": len(visible) + len(hidden) - len(shown["visible"]) - len(shown["hidden"])}}
+
+
 def run_check(scenario: dict, work: Path, env: dict, db_path: Path | None = None) -> dict:
+    """`run_check_split` without the split: `{passed, detail}`, the combined result."""
+    got = run_check_split(scenario, work, env, db_path)
+    return {"passed": got["passed"], "detail": got["detail"]}
+
+
+def run_check_split(scenario: dict, work: Path, env: dict, db_path: Path | None = None) -> dict:
     """Run the scenario's check on a throwaway copy of `work` with `hidden/` copied into it; `work` itself never holds
     `hidden/` and comes back as it was. The copy sits at the same path (the p4 checks find the run's sessions by the folder
     they run in): the model's folder is moved aside for the length of the check, symlinks are not copied (a link must not let
     a hidden file land elsewhere). The check gets a minimal environment, not the real one: PATH, HOME (the scratch home),
-    PYTHONDONTWRITEBYTECODE and, for the p4 checks that read the OpenCode database (read-only), `P4_DB`."""
+    PYTHONDONTWRITEBYTECODE and, for the p4 checks that read the OpenCode database (read-only), `P4_DB`.
+    Returns `passed` and `detail` (the combined result) and, from the same single run, `visible_passed`, `hidden_passed` and
+    `failing_tests` (see `split_results`)."""
     work = Path(work)
     check_env = {"PYTHONDONTWRITEBYTECODE": "1", **{k: env[k] for k in ("PATH", "HOME", *osproc.base_env_names()) if k in env},
                  **({"P4_DB": str(db_path)} if db_path is not None else {})}
     hidden = scenario["dir"] / "hidden"
+    hidden_modules = _hidden_modules(hidden)
+    has_hidden = hidden.is_dir() and any(p.is_file() for p in hidden.rglob("*"))
+    unknown = {"visible_passed": None, "hidden_passed": None, "failing_tests": None}
     aside = Path(tempfile.mkdtemp(prefix=WORK_PREFIX + "aside-", dir=work.parent))
     saved = aside / "model"
     osfs.rename(work, saved)
@@ -807,17 +889,18 @@ def run_check(scenario: dict, work: Path, env: dict, db_path: Path | None = None
             try:
                 check_args, check_shell = osproc.shell_arguments(scenario["check"])  # POSIX: the string and shell=True, as ever
             except osproc.ShellRefused as exc:  # Windows without an sh and a check of several lines: failed, with the reason
-                return {"passed": False, "detail": str(exc)[:160]}
+                return {"passed": False, "detail": str(exc)[:160], **unknown}
             done = subprocess.run(check_args, shell=check_shell, cwd=work, capture_output=True, text=True, errors="replace",
                                   timeout=scenario["check_timeout"], env=check_env, **osproc.text_kwargs())
         except subprocess.TimeoutExpired:
-            return {"passed": False, "detail": "check timed out"}
+            return {"passed": False, "detail": "check timed out", **unknown}
     finally:
         _rmtree(work)
         osfs.rename(saved, work)
         _rmtree(aside)
     lines = [ln.strip() for ln in (done.stdout + "\n" + done.stderr).splitlines() if ln.strip()]
-    return {"passed": done.returncode == 0, "detail": (lines[-1] if lines else f"exit {done.returncode}")[:160]}
+    return {"passed": done.returncode == 0, "detail": (lines[-1] if lines else f"exit {done.returncode}")[:160],
+            **split_results(done.returncode == 0, str(scenario["check"]), done.stdout + "\n" + done.stderr, hidden_modules, has_hidden)}
 
 
 def _rmtree(path) -> None:
@@ -858,7 +941,7 @@ def build_command(exe: str, *, agent: str, model: str | None, title: str | None,
     cmd = [exe, "run", "--standalone", "--format", "json", "--agent", agent]
     if model:
         if not MODEL.fullmatch(model):
-            raise BenchError("the model must be provider/model")
+            raise BenchError("the model must be provider/model or provider/model#variant")
         cmd += ["--model", model]
     if session:
         if not SESSION.fullmatch(session):
@@ -1060,14 +1143,16 @@ def one_rep(*, scenario: dict | None, agent: str, prompt: str, label: str, rep: 
                 ev2 = sidechat._events(last["stdout"])
                 error = ev2["error"] or ("timed out" if last["timed_out"] else "") or (_first_line(last["stderr"]) if last["code"] else "")
                 recovery = {"_before": before, "_at": at}
-        check = run_check(scenario, work, env, db_path) if scenario else {"passed": None, "detail": "no check"}
+        got = run_check_split(scenario, work, env, db_path) if scenario else {"passed": None, "detail": "no check"}
+        check = {"passed": got["passed"], "detail": got["detail"]}
+        split = {key: got[key] for key in ("visible_passed", "hidden_passed", "failing_tests") if key in got}
         if recovery is not None:
             after = graph_state(work)
             recovery = recovery_row(recovery["_before"], after, recovery["_at"],
                                     check["passed"] is True and after["status"] == "passed")
         root, tree = tree_for(db_path, root, title)
         row.update({"wall_seconds": round(wall, 1), "root_session": root, "exit_code": last["code"], "error": error,
-                    "check": check, "recovery": recovery})
+                    "check": check, **split, "recovery": recovery})
         if tree is None:
             row.update({"sessions": 0, "agent_calls": {}, "turns": 0, "tokens": {}, "first_turn_tokens": {}, "first_turn_cache_read": None, "max_context": 0,
                         "cost": 0.0, "cost_sessions": 0.0})
