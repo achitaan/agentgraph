@@ -87,7 +87,7 @@ jobs:
         run: |
           mkdir -p ci-logs
           status=0
-          run1() { PROBE=1 PROBE_FLAGS="$2" AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_ONLY="$1" sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^PASS|^FAIL" | cut -c1-${3:-90} | sed "s/^/[$2] /"; }
+          run1() { PROBE=1 PROBE_FLAGS="$2" AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_ONLY="$1" sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^PASS|^FAIL" | cut -c1-${3:-90} | sed "s/^/[$2] /" || true; }
           if [ "$RUNNER_OS" = Linux ]; then
             for name in 'n89 item 5' 'rule A: a full' 'n103 item 1' 'view gaps 6'; do
               run1 "$name" "" 200
