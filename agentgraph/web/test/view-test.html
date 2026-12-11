@@ -2717,7 +2717,7 @@
           // Typing replaces the selected text; leaving the box saves it through actions.flow.
           box.setRangeText('Check the tests first.', box.selectionStart, box.selectionEnd, 'end'); leave(box); await settled();
           assert(JSON.stringify(host.calls.at(-1)) === JSON.stringify({ op: 'text', id: flow.id, text: 'Check the tests first.' }) && flow.text === 'Check the tests first.', 'typing then leaving did not save the new text: ' + calls(host));
-          root.querySelector('.ag-close').click(); await resizeTo(root, 1100, 760);
+          root.querySelector('.ag-close').click(); await resizeTo(root, 1100, 760); await settled(); await settle(); // (the figure is laid out again before it is clicked)
           // A double-click makes a loop on itself the same way; Escape keeps the made-up text.
           dbl(root, 'impl-hard'); await settled(); await settle();
           flow = data.structure.flows.find(item => item.path.join() === 'impl-hard,impl-hard'); box = ready();
@@ -2725,7 +2725,7 @@
           const count = host.calls.length, text = flow.text;
           press(box, 'Escape'); leave(box); await settled();
           assert(!detailOpen(root) && host.calls.length === count && flow.text === text, 'Escape did not keep the made-up text');
-          await resizeTo(root, 1100, 760);
+          await resizeTo(root, 1100, 760); await settled();
           // A click away keeps it too.
           tap(root, 'impl-openai'); tap(root, 'impl-hard'); tap(root, 'impl-hard'); await settled(); await settle();
           box = ready(); assert(box, 'the third flow did not open focused');
@@ -7129,7 +7129,8 @@
               const travel = Math.hypot(last[n].x - first[n].x, last[n].y - first[n].y);
               if (travel < 30) return;
               const step = Math.max(...track.slice(1).map((s, i) => Math.hypot(s.at[n].x - track[i].at[n].x, s.at[n].y - track[i].at[n].y)));
-              if (step > travel * .35 + 2) problems.push(name + ' jumped ' + Math.round(step) + ' of ' + Math.round(travel) + ' px in one frame');
+              // (a CI runner draws fewer frames of the morph, so each step is larger: the allowance grows with the shortfall from 12 frames, there only)
+              if (step > travel * .35 * (CI ? Math.max(1, 12 / track.length) : 1) + 2) problems.push(name + ' jumped ' + Math.round(step) + ' of ' + Math.round(travel) + ' px in one frame');
               const fromStart = Math.hypot(mid.at[n].x - first[n].x, mid.at[n].y - first[n].y), fromEnd = Math.hypot(mid.at[n].x - last[n].x, mid.at[n].y - last[n].y);
               if (fromStart < travel * .1 || fromEnd < travel * .1) problems.push(name + ' was not on its way half way through');
             });
