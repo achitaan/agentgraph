@@ -1,0 +1,49 @@
+name: probe
+on:
+  push:
+    branches: [v1-ci]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: fonts before
+        run: |
+          for f in Georgia "Times New Roman" sans-serif "Segoe UI" serif monospace; do echo "PROBE fc-match $f -> $(fc-match "$f")"; done
+          apt-cache search gelasio | sed 's/^/PROBE apt /'
+          apt-cache policy fonts-liberation fonts-croscore fonts-liberation2 | grep -E "^fonts|Candidate" | sed 's/^/PROBE apt /'
+      - name: five checks as the runner is
+        run: |
+          export AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_TIMEOUT=600
+          for only in 'n89 item 5' 'n103 item 1:' 'rule A: a full loop' 'view gaps 6' 'view gaps 8'; do
+            AGENTGRAPH_VIEW_ONLY="$only" sh agentgraph/web/test/run.sh 2>&1 | grep -E "^(PASS|FAIL|RESULT)" | cut -c1-150 | sed "s/^/PROBE before /"
+          done
+      - name: install free fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-liberation fonts-croscore >/dev/null 2>&1 || echo "PROBE apt install failed"
+          sudo apt-get install -y -qq fonts-gelasio >/dev/null 2>&1 && echo "PROBE gelasio installed" || echo "PROBE no gelasio package"
+          mkdir -p ~/.config/fontconfig
+          cat > ~/.config/fontconfig/fonts.conf <<'XML'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+          <fontconfig>
+            <alias binding="same"><family>sans-serif</family><prefer><family>Liberation Sans</family></prefer></alias>
+            <alias binding="same"><family>Segoe UI</family><prefer><family>Liberation Sans</family></prefer></alias>
+            <alias binding="same"><family>Georgia</family><prefer><family>Gelasio</family><family>Liberation Serif</family></prefer></alias>
+          </fontconfig>
+          XML
+          fc-cache -f >/dev/null 2>&1
+          for f in Georgia "Times New Roman" sans-serif "Segoe UI"; do echo "PROBE fc-match $f -> $(fc-match "$f")"; done
+      - name: five checks with the fonts
+        run: |
+          export AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_TIMEOUT=600
+          for only in 'n89 item 5' 'n103 item 1:' 'rule A: a full loop' 'view gaps 6' 'view gaps 8'; do
+            AGENTGRAPH_VIEW_ONLY="$only" sh agentgraph/web/test/run.sh 2>&1 | grep -E "^(PASS|FAIL|RESULT)" | cut -c1-300 | sed "s/^/PROBE after /"
+          done
