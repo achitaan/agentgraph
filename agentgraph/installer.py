@@ -817,6 +817,7 @@ class Installer:
         self.backup: Path | None = None
         self.changed = 0
         self.removed = 0  # stale `.toolkit-new` copies removed (or, dry, that would be)
+        self.recorded = False  # the manifest is written (or, dry, would be)
         self.beside: list[Path] = []
         self.added: set[str] = set()
         self.manifest = self._read_manifest()
@@ -850,6 +851,7 @@ class Installer:
         path = self.target / MANIFEST
         no_links(path, self.target)
         self.out(f"record  {path}")
+        self.recorded = True
         self._write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
     # -- writing
@@ -1228,7 +1230,10 @@ class Installer:
         wired = self.changed > before_plugins
         if self.fresh:
             self.personal_folder()
-        total = self.changed + self.removed
+        if not self.dry:
+            self.target.mkdir(parents=True, exist_ok=True)
+        self._write_manifest(base)  # the last write of a run; a dry run only lists it
+        total = self.changed + self.removed + self.recorded  # so "Nothing to change." means nothing is written
         if total == 0:
             self.out("Nothing to change.")
         elif self.dry:
@@ -1240,9 +1245,6 @@ class Installer:
             self.out("merge what you want, then delete the .toolkit-new file:")
             for path in self.beside:
                 self.out(f"  {path}")
-        if not self.dry:
-            self.target.mkdir(parents=True, exist_ok=True)
-        self._write_manifest(base)  # a dry run only lists it
         if not self.dry:
             if self.backup is not None:
                 self.out(f"Replaced files are in {self.backup}. Undo with: {_front_door()} --restore {self.backup.name}")
