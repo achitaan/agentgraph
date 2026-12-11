@@ -27,6 +27,8 @@ trusted MCP client (Codex, a shared setup), start `agentgraph mcp --read-only --
   `tools/list` shows only those and `tools/call` refuses `agentgraph`, `loop_start`, `blocks_start` and `run_cancel` with error -32602.
 - `--root DIR` (or `AGENTGRAPH_MCP_ROOT`) pins the project folder: an omitted `project` means DIR, and a `project` or `workdir` that resolves
   outside DIR (by `..`, a sibling folder or a symlink) is refused. A missing DIR ends the server with exit 2.
+  The root is the project folder the server is pinned to: `--root DIR`, else `$AGENTGRAPH_MCP_ROOT`, with `~` expanded and links
+  resolved; with neither, nothing is pinned and the project folder is a call's `project`, else `$CLAUDE_PROJECT_DIR`, else the working folder.
 
 Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`) so a client can ask before the mutating ones.
 
