@@ -330,6 +330,23 @@
     // The suite runs as several pages in parallel (run.mjs): page k of n runs every n-th test from the k-th, and
     // skips the rest without running them (the code between tests still runs, so every helper is defined).
     const shardOf = new URLSearchParams(location.search), SHARD = Number(shardOf.get('shard')) || 0, SHARDS = Number(shardOf.get('shards')) || 1;
+    // `ci=1` (AGENTGRAPH_VIEW_CI=1, set by the CI workflow): the page is run on a machine with none of the fonts the checks were
+    // written for (a Linux runner has neither Georgia nor the Apple/Segoe system font, only narrower look-alikes), so the missing
+    // families are stood in for by free fonts the machine has, scaled to the width of the real ones (CSS size-adjust). Nothing of
+    // the product changes and no check is loosened: the same numbers are asked of text that is as wide as it is on a real machine.
+    // A family that is installed is never replaced (on a Mac or Windows run the page is untouched).
+    const CI = shardOf.get('ci') === '1';
+    if (CI) {
+      const probe = document.createElement('canvas').getContext('2d'), widthOf = font => (probe.font = font, probe.measureText('mmmmmmmmmmlliWW').width);
+      const missing = family => widthOf('18px "' + family + '", monospace') === widthOf('18px monospace') && widthOf('18px "' + family + '", serif') === widthOf('18px serif');
+      const stand = [['Segoe UI', 'Liberation Sans, Arimo, Helvetica, Arial', 109], ['Georgia', 'Liberation Serif, Tinos, Times New Roman', 114]];
+      const rules = stand.filter(([family]) => missing(family) && (family !== 'Segoe UI' || missing('-apple-system'))).map(([family, local, size]) =>
+        '@font-face { font-family: "' + family + '"; src: ' + local.split(', ').map(name => 'local("' + name + '")').join(', ') + '; size-adjust: ' + size + '%; }');
+      if (rules.length) {
+        const style = document.createElement('style'); style.textContent = rules.join('\n'); document.head.append(style);
+        await Promise.all(stand.map(([family]) => document.fonts.load('12px "' + family + '"', 'orchestrator').catch(() => null)));
+      }
+    }
     let testIndex = 0;
     // What run.mjs checks the pages against: every check declared, and the ones this page ran.
     const checks = window.agentgraphChecks = { declared: [], ran: [] };

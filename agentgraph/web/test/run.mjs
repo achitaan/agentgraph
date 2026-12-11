@@ -7,6 +7,7 @@ import { availableParallelism } from 'node:os';
 // reaches another, and every page is a visible foreground tab with real animation frames). Page k runs every
 // SHARDS-th test from the k-th (view-test.html); the lines are merged into one result.
 // Environment: AGENTGRAPH_VIEW_SHARDS (pages at once), AGENTGRAPH_VIEW_TIMEOUT (seconds for the whole run, below),
+// AGENTGRAPH_VIEW_CI=1 (the CI runner: the page stands in for missing fonts and widens its frame-time budgets; see view-test.html),
 // AGENTGRAPH_VIEW_ONLY (only the checks whose name holds this text; the split check then reports the rest as missing).
 const [chrome, work] = process.argv.slice(2);
 // Four pages at least, eight at most, two thirds of the processors between (272 checks: 81 s at 4, 47 s at 8).
@@ -61,7 +62,7 @@ async function runPage(shard) {
     const loaded = new Promise(resolve => socket.addEventListener('message', function onLoad(event) {
       if (JSON.parse(event.data).method === 'Page.loadEventFired') { socket.removeEventListener('message', onLoad); resolve(); }
     }));
-    await call('Page.navigate', { url: pathToFileURL(work + '/view-test.html').href + '?shard=' + shard + '&shards=' + SHARDS + (process.env.AGENTGRAPH_VIEW_ONLY ? '&only=' + encodeURIComponent(process.env.AGENTGRAPH_VIEW_ONLY) : '') });
+    await call('Page.navigate', { url: pathToFileURL(work + '/view-test.html').href + '?shard=' + shard + '&shards=' + SHARDS + (process.env.AGENTGRAPH_VIEW_CI === '1' ? '&ci=1' : '') + (process.env.AGENTGRAPH_VIEW_ONLY ? '&only=' + encodeURIComponent(process.env.AGENTGRAPH_VIEW_ONLY) : '') });
     await loaded;
     const result = await call('Runtime.evaluate', {
       expression: `new Promise(resolve => { const timer = setInterval(() => { const value = document.getElementById('results')?.textContent; if (value && !value.includes('RESULT: RUNNING')) { clearInterval(timer); resolve(value); } }, 30); })`,

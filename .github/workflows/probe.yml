@@ -7,15 +7,15 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: measure
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: five checks with the font stand-ins
         run: |
-          measure() { google-chrome --headless=new --no-sandbox --disable-gpu --virtual-time-budget=3000 --dump-dom "file://$GITHUB_WORKSPACE/.github/fm-probe.html" 2>/dev/null | sed -n '/<pre/,/<\/pre/p' | sed 's/<[^>]*>//g' | sed "s/^/PROBE $1 /"; }
-          measure plain
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-inter fonts-roboto fonts-open-sans fonts-noto-core fonts-lato fonts-ubuntu fonts-cantarell fonts-liberation fonts-croscore fonts-crosextra-caladea fonts-crosextra-carlito fonts-gfs-artemisia fonts-urw-base35 fonts-linuxlibertine fonts-sil-gentium fonts-stix fonts-ebgaramond fonts-lora fonts-merriweather fonts-pt-serif fonts-libre-baskerville fonts-crimson-text fonts-cardo fonts-vollkorn fonts-playfair-display fonts-liberation2 >/dev/null 2>&1 || echo "PROBE some packages missing"
-          for p in fonts-inter fonts-roboto fonts-open-sans fonts-noto-core fonts-lato fonts-ubuntu fonts-crosextra-carlito fonts-urw-base35 fonts-linuxlibertine fonts-ebgaramond fonts-lora fonts-merriweather fonts-pt-serif fonts-crimson-text fonts-cardo fonts-vollkorn fonts-playfair-display fonts-libre-baskerville fonts-gfs-artemisia; do dpkg -s $p >/dev/null 2>&1 && echo "PROBE have $p" || echo "PROBE missing $p"; done
-          fc-cache -f
-          measure fonts
+          export AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_TIMEOUT=600 AGENTGRAPH_VIEW_CI=1
+          for only in 'n89 item 5' 'n103 item 1:' 'rule A: a full loop' 'view gaps 6' 'view gaps 8'; do
+            AGENTGRAPH_VIEW_ONLY="$only" sh agentgraph/web/test/run.sh 2>&1 | grep -E "^(PASS|FAIL|RESULT)" | cut -c1-700 | sed "s/^/PROBE /"
+          done
