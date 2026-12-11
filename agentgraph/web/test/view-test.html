@@ -14534,9 +14534,12 @@
         await sleep(1800);
         // (a CI runner draws few frames and the coast runs on frames, each counting for at most 100 ms: there it gets up to 8 s more to stop,
         // judged over whole frames, not over time; a coast that never stops still fails)
-        if (CI) for (let end = performance.now() + 8000; performance.now() < end;) { const before = cvTurnOf(root); await cvFrame(); await cvFrame(); await cvFrame(); if (cvTurnOf(root) === before) break; }
+        // (one frame at a time: a self-turn that begins 3 s after the coast ends must not be taken for the coast)
+        let waited = 0, frames = 0; const began = performance.now();
+        if (CI) for (let end = began + 8000; performance.now() < end;) { const before = cvTurnOf(root); await cvFrame(); frames++; if (cvTurnOf(root) === before) break; }
+        waited = Math.round(performance.now() - began);
         const still = cvTurnOf(root); await cvFrame(); await cvFrame(); await sleep(100);
-        assert(Math.abs(cvTurnOf(root) - still) < 1e-9, 'the coast does not stop');
+        assert(Math.abs(cvTurnOf(root) - still) < 1e-9, 'the coast does not stop: ' + still + ' -> ' + cvTurnOf(root) + ' (waited ' + waited + ' ms over ' + frames + ' frames)');
         // a new press stops it
         await drag(root, { step: 22, count: 8 }); await cvFrame(); const mid = cvTurnOf(root); await cvFrame(); assert(cvTurnOf(root) !== mid, 'the quick drag did not coast, so there was nothing to stop');
         pointer('pointerdown', emptySpotAt(root)); const held = cvTurnOf(root); await cvFrame(); await cvFrame(); await cvFrame(); assert(Math.abs(cvTurnOf(root) - held) < 1e-9, 'a new press does not stop the coast'); pointer('pointerup', emptySpotAt(root));
