@@ -17,7 +17,7 @@ from unittest import mock
 
 from tests.detached import reap_detached
 from agentgraph import __main__ as entry
-from agentgraph import check, looprun, noderun, osproc
+from agentgraph import check, looprun, noderun, osproc, sources
 from tests.shellskip import FALSE, HAS_SH, TRUE, needs_sh, sh_or, sleep_command
 from tests.winskip import posix_only
 
@@ -1713,7 +1713,7 @@ class ReadingAReplacedGraph(Base):
             with self.assertRaises(noderun.NodeRefused) as caught:
                 noderun._read(self.path)
         self.assertIn(f"cannot read {self.path.name}", str(caught.exception))
-        self.assertEqual(len(calls), noderun.READ_TRIES)
+        self.assertEqual(len(calls), sources.READ_TRIES)
         self.assertLessEqual(sum(slept), 1.0)  # the whole wait is about half a second
         patch, _ = self.refused_open(10 ** 6)
         started = time.monotonic()

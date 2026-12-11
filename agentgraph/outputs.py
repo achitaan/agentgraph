@@ -55,7 +55,7 @@ import unicodedata
 from . import agentfiles, osfs, skillset
 from .handedits import AGENT_NAME, OUTPUT_NAME
 from .contract import _contains, _path_parts
-from .sources import MAX_GRAPH_BYTES, ORCHESTRATION_GRAPH_DIR, find_graph_dir, graph_files, read_graph_text
+from .sources import MAX_GRAPH_BYTES, ORCHESTRATION_GRAPH_DIR, find_graph_dir, graph_files, read_graph_text, retry_refused
 
 TEXT_LIMIT = 256 * 1024  # bytes of UTF-8: the largest output read or written here
 TEXT_LIMIT_WORDS = "256 KiB"
@@ -498,7 +498,7 @@ class _GraphFolder:
 
 def _read_graph(folder: int, name: str) -> bytes:
     try:
-        fd = osfs.open(name, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK, dir_fd=folder)
+        fd = retry_refused(lambda: osfs.open(name, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK, dir_fd=folder))  # Windows refuses an open for a moment while the file is replaced
     except FileNotFoundError:
         raise OutputError(f"the graph file {name} is gone; nothing was changed") from None
     except OSError as exc:
@@ -703,7 +703,7 @@ def _rewrite_log(home: Path, edit_id: str, change) -> bool:
     path = Path(home) / EDIT_LOG
     with _Ledger(home):
         try:
-            lines = path.read_bytes().splitlines(keepends=True)
+            lines = retry_refused(path.read_bytes).splitlines(keepends=True)
         except FileNotFoundError:
             return False
         changed = False

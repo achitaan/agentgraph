@@ -1040,6 +1040,86 @@ def age(path, seconds=OLD, *, extra_ns=0):
     os.utime(path, ns=(stamp, stamp))
 
 
+class ReadingAReplacedGraph(unittest.TestCase):
+    """On Windows a graph that is being replaced cannot be opened for a moment (PermissionError): the read tries again, a few
+    times over a short bounded time, on that error only, and with every check of the read on every try."""
+
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = self.directory / "g.json"
+        self.path.write_text('{"task":"g"}', encoding="utf-8")
+        self.slept = []
+        self.enterContext(patch.object(sources.time, "sleep", self.slept.append))
+
+    def refuse(self, failures, error=PermissionError("denied")):
+        """Patch the open of the graph file (not of its folder) to raise `error` the first `failures` times."""
+        real, calls = sources.osfs.open, []
+
+        def open_(name, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None and name == self.path.name:
+                calls.append(name)
+                if len(calls) <= failures:
+                    raise error
+            return real(name, *args, **kwargs)
+        self.enterContext(patch.object(sources.osfs, "open", open_))
+        return calls
+
+    def test_a_read_refused_twice_gets_the_graph_the_third_time(self):
+        calls = self.refuse(2)
+        self.assertEqual(sources.read_graph_text(self.path), '{"task":"g"}')
+        self.assertEqual((len(calls), len(self.slept)), (3, 2))
+
+    def test_a_read_through_the_cache_is_tried_again_and_the_answer_is_kept_as_before(self):
+        calls = self.refuse(2)
+        age(self.path, 100)  # old enough to be kept
+        cache = StampCache()
+        with sources.use_cache(cache):
+            self.assertEqual(sources.read_graph_text(self.path), '{"task":"g"}')
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(sources.read_graph_text(self.path), '{"task":"g"}')
+            self.assertEqual(len(calls), 3, "the second look is a hit: no open")
+            self.path.write_text('{"task":"h!"}', encoding="utf-8")  # another size: another stamp
+            self.assertEqual(sources.read_graph_text(self.path), '{"task":"h!"}')
+        self.assertEqual(len(calls), 4)
+
+    def test_the_checks_are_made_after_a_retry(self):
+        self.path.write_text(" " * (sources.MAX_GRAPH_BYTES + 1), encoding="utf-8")
+        self.refuse(1)
+        with sources.use_cache(StampCache()):
+            with self.assertRaises(OSError) as caught:
+                sources.read_graph_text(self.path)
+        self.assertNotIsInstance(caught.exception, PermissionError)
+        self.assertIn("exceeds", str(caught.exception))
+
+    def test_a_read_that_is_always_refused_raises_as_before_within_a_bounded_time(self):
+        calls = self.refuse(10 ** 6)
+        for cache in (None, StampCache()):
+            calls.clear()
+            self.slept.clear()
+            with sources.use_cache(cache), self.assertRaises(PermissionError):
+                sources.read_graph_text(self.path)
+            self.assertEqual(len(calls), sources.READ_TRIES)
+            self.assertLessEqual(sum(self.slept), 1.0)  # about half a second in all
+
+    def test_another_error_is_not_tried_again(self):
+        calls = self.refuse(10 ** 6, error=FileNotFoundError("gone"))
+        with self.assertRaises(FileNotFoundError):
+            sources.read_graph_text(self.path)
+        self.assertEqual((len(calls), self.slept), (1, []))
+
+    def test_the_helper_alone(self):
+        tries = []
+
+        def refused_twice():
+            tries.append(1)
+            if len(tries) <= 2:
+                raise PermissionError("denied")
+            return "ok"
+        self.assertEqual(sources.retry_refused(refused_twice), "ok")
+        self.assertEqual(len(self.slept), 2)
+        self.assertLessEqual(sources.READ_TRIES * sources.READ_PAUSE, 1.0)
+
+
 class StampCacheTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
