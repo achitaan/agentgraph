@@ -135,7 +135,8 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
   `.opencode/` are listed.)
 - **Everything else** (per-session state `state/<session id>.json`, and the decision log `rollover.log`): one folder outside every
   project, `<data home>/agentgraph/rollover/`, where the data home is `$XDG_DATA_HOME` or `~/.local/share`
-  (`AGENTGRAPH_ROLLOVER_HOME` or the `state_dir` setting replaces the whole folder). State files older than 30 days are deleted when
+  (`AGENTGRAPH_ROLLOVER_HOME` or the `state_dir` setting replaces the whole folder; `state_dir` does not move the task-close markers, see
+  [Task close](#task-close-chat_task_min)). State files older than 30 days are deleted when
   the plugin starts, and a `rollover.log` over 5 MB is cut to its last 1 MB (from a whole line; one `log_cut` line says so); a session's file goes when OpenCode reports the session deleted.
 - **Nothing at all is written for a session the plugin does not act on** (a root session, a skipped agent, an unknown session): no
   state, no log line, no folder, no `.gitignore`.
@@ -169,11 +170,13 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 | `structure_dir` | found | absolute path of the structure folder the lead names are read from |
 | `build_timeout_ms` | 15000 | how long `handoff build` may take |
 | `agentgraph_bin` | found | path of `bin/agentgraph`; found beside the plugin or in `<config>/orchestration/bin` |
-| `state_dir` | `<data home>/agentgraph/rollover` | where the state and the log live |
+| `state_dir` | `<data home>/agentgraph/rollover` | where the state and the log live (not the task-close markers) |
 
 **A bad value never breaks it.** A key that is not a number in its range (a string, null, too small), a malformed `rollover.json`, a
 bad family override, or thresholds that are not in order give the defaults (both thresholds, `ask_at` and `hard_at`, when the order is wrong) and one
-`settings_invalid` line in the log that names the keys.
+`settings_invalid` line in the log that names the keys. One setting that is valid but cannot work as meant gets a warning on the same line and is kept as
+written: `chat_task_min` above 0 and at or above the chat's ask threshold (`chat_ask_at` when it is below `hard_at`, else `ask_at`) while `chat_agents`
+is not empty, since every task close would then be dropped.
 
 ## Install and turn off
 
@@ -198,7 +201,7 @@ left alone (the context right after a rollover was about 9,000 tokens, most of i
 files are not deleted; delete `.opencode/handoff/` when you want them gone.
 
 **Audit a rollover.** `agentgraph handoff log` prints the decision log as a table (`--session ID` for one session, `--last N`):
-asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, compaction_skipped, gave_up, task_closed, task_close_dropped, task_close_skipped, settings_invalid, state_reloaded, instance_replaced, leads_unreadable, log_cut, error; each with the
+asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, compaction_skipped, gave_up, task_closed, task_close_renewed, task_close_dropped, settings_invalid, state_reloaded, instance_replaced, leads_unreadable, log_cut, error; each with the
 session, the context size, the time and a reason, never message text. `agentgraph handoff check --session ID` says whether a lane's
 notes are fresh; `handoff path` and `handoff build` are what the plugin calls. To see exactly what a rollover put into the lane,
 read `<project>/.opencode/handoff/<session id>.md` (the lane's own words) and run `handoff build` by hand for the same session
@@ -279,50 +282,63 @@ what it removes is the model summary and the dependence on what that summary kee
 
 ### Task close (`chat_task_min`)
 
-A listed chat would otherwise carry every finished task until `chat_ask_at`. When the chat itself runs `agentgraph record` (the ledger command the
-orchestrator runs when it closes a task graph) and the command's output says it recorded the task, the plugin notes the time of that close (`taskClosedAt` in the state file;
-`task_closed` in the log, with the session and nothing of the command). At the next step end where the context is at or above `chat_task_min`
-(default 100,000) and still below `ask_at`, the chat gets the usual chat ask with one sentence in front saying a task was just recorded as closed,
-under the usual limits (`max_asks`, `reask_steps`, `reask_growth`, the notes floor); at the first step end where its notes cover the context the
-compaction is requested (reason `task closed <context>`) through the same path, guards and `handoff build --chat` summary as any chat rollover. The
-chat keeps its session. Below `chat_task_min` the close is dropped at that step end (`task_close_dropped`), so a small chat is never asked for it;
-at or above `ask_at` the chat is asked and rolled exactly as before.
+A listed chat would otherwise carry every finished task until `chat_ask_at`. When `agentgraph record` (the ledger command the orchestrator runs
+when it closes a task graph), run in the chat's own shell, stores a passed run, it leaves a marker file; at the chat's next step end the plugin
+reads it and notes the time of that close (`taskClosedAt` in the state file; `task_closed` in the log, with the session and nothing else). At the
+first step end where the context is at or above `chat_task_min` (default 100,000) and still below `ask_at`, the chat gets the usual chat ask with
+one sentence in front saying a task was just recorded as closed; at the first step end where its notes cover the context the compaction is
+requested (reason `task closed <context>`) through the same path, guards and `handoff build --chat` summary as any chat rollover. The chat keeps
+its session. Below `chat_task_min` the close is dropped at that step end (`task_close_dropped`), so a small chat is never asked for it; at or above
+`ask_at` a pending close is ignored and the chat is asked and rolled exactly as before.
 
-- **Seen through OpenCode's tool hook** (`ctx.tool.hook("execute.after")`, OpenCode 2.5): the tool is `shell`, the command is in `input.command`,
-  success is status `completed` with `result.output.exitCode` 0 (a non-zero exit is also `completed`), the session is `sessionID`, and the command's
-  text output is `result.output.output` (the combined stdout and stderr as one string; when that is not a string, the `text` parts of `result.content`,
-  whose first part is the same output). A host with no
-  `tool.hook` (older OpenCode) or one that refuses it turns this off and nothing else changes (one `error` line when registering fails). Setup
-  does not wait for the registration: the events are subscribed first, so a registration that never settles cannot stall the plugin; one that
-  settles late works from then on, and one that settles after the plugin was stopped is ended at once.
-- **What counts.** A simple command of the shell line (split at `;`, `&&`, `||`, `|`, new lines) whose program is named `agentgraph` (any folder;
-  `agentgraph.cmd` on Windows) or is `python -m agentgraph.ledger`, with `record` as its first word that is not an option (`--home DIR` may come
-  first), **and** a line in the run's output that starts with `recorded ` (after optional spaces or tabs): the line `agentgraph record` prints for
-  each task it recorded (`recorded <task>: N/N nodes passed (...)`). The exit code alone is not enough: `agentgraph record` also exits 0 when it
-  records nothing (`skipped <task>: unfinished (running)`), and such a run must never roll the chat over in the middle of its task. No such line, no
-  output, or output that is not text is no close; so is a huge output whose preview was cut before the line (the safe side). The line is looked for
-  in the output of the whole shell line, so another command of the same line that prints a line starting `recorded ` counts too. Not counted
-  either: a failed or backgrounded run, `--help` / `-h`, `--abandoned` (a task given up, not finished: the chat may well go on with the same work),
-  the words inside quotes (`echo "agentgraph record"`, `grep 'agentgraph record'`), a comment or a here-document body. The command text and the
-  output are matched in memory only: neither is ever logged, saved or sent.
-- **A record run that is not counted is logged** (`task_close_skipped`), so a feature that a host change has quietly turned off shows in the log.
-  It is written when a listed chat with the feature on (the same rules as `task_closed`: chats only, `chat_task_min` above 0, in this location)
-  runs a shell line that the command rule above accepts but the run is not a close. Its `reason` is one fixed code word and nothing else; nothing of
-  the command or the output is kept:
-
-  | code word | the run |
-  |---|---|
-  | `not_completed` | the tool event's status is not `completed` (an error) |
-  | `exit_not_zero` | `result.output.exitCode` is a number other than 0, or `null` (killed or timed out) |
-  | `backgrounded` | the command went to the background (`shellID`): its exit is not known yet |
-  | `no_recorded_line` | the output is text but has no line starting `recorded ` (a skipped record, no output) |
-  | `unexpected_shape` | the exit code or the output is not where OpenCode 2.5 puts it: no `result`, `result.output` not an object (a plain string), the exit code missing or not a number, or no output as text |
-
-  Rows of `unexpected_shape` after an OpenCode update mean the event changed and the task close is off until the plugin reads the new shape. A lane,
-  an unlisted root chat, or `chat_task_min: 0` writes no such row.
-- **How long a close stays pending.** Until the rollover (which clears it) or a step end below `chat_task_min` (which drops it). A chat that never
-  writes notes is not asked forever: the task-close asks count toward `max_asks` like any other ask in the cycle, and after that no more asks go out
-  until a rollover (OpenCode's own compaction remains the backstop). A second close while one is pending only moves its time.
+- **What counts.** One `agentgraph record` call that stores at least one run with the outcome `passed`. Nothing stored (`skipped <task>:
+  unfinished`, `not recorded <task>: unchanged`, a graph `check` rejects, no graph found), a run stored with `--abandoned`, `--help` or a failed
+  call writes no marker. A call that stores one passed graph and rejects another (exit code 1) writes one: a task did close. The plugin never sees
+  a command or its output.
+- **The marker.** `<rollover home>/closed/<session>.json`, holding `{"t": <time in ms>}` and nothing else, written atomically. The session is the
+  shell's `OPENCODE_SESSION_ID` (OpenCode sets it for its shell tool); a missing one, or one that is not `ses_` followed by letters, digits, `_` or
+  `-` (at most 100 characters in all), writes nothing. Writing it is best effort: it never changes what `agentgraph record` prints or its exit
+  code. The folder is fixed by one rule on both sides: `AGENTGRAPH_ROLLOVER_HOME` when it is set to an absolute path, else
+  `<data home>/agentgraph/rollover` (the data home is `$XDG_DATA_HOME` when absolute, else `~/.local/share`), then `closed/`. Absolute means a
+  leading `/`; on Windows exactly two forms: a drive letter followed by `\` or `/` (`C:\x`, `C:/x`), or two separators (`\` or `/`, mixed or not)
+  followed by any character that is not one (`\\server\share`, `//server/share`, and so also `\\server` alone, `\\?\C:\x` and `\\.\x`). Anything
+  else counts as not set on both sides, whatever the Python version: a path rooted without a drive (`\x`, `/x`), a drive without a separator
+  (`C:x`), three separators (`\\\x`). The same rule picks the folder of the state files and
+  the log when `state_dir` is not set. The plugin's
+  `state_dir` setting moves the state files and the log only and has no effect on where markers are written or looked for. Each write removes markers older than a day (for chats that never had another step end). The test suites clear `OPENCODE_SESSION_ID`, so a
+  test run from a chat's shell marks nothing.
+- **Reading it.** At every step end of a listed chat with `chat_task_min` above 0 (and only by the plugin instance whose location owns the session)
+  the plugin opens the file: one failed open, nothing more, when there is none. A lane, an unlisted chat or `chat_task_min: 0` never looks, and its
+  marker stays until the next write sweeps it. A marker whose time is within 10 minutes of now arms the close; the state is saved before the file is
+  removed. The ten minutes run from the `record` to the end of the step it ran in: a step that runs on for more than ten minutes after the
+  `record` drops the close with `marker_stale`. Everything is decided on that one handle, and no path is checked
+  first: the open does not wait for a pipe and, on POSIX, refuses a link (Windows has neither flag; a link is followed there, and only a time is
+  ever taken from the file); the handle must be a plain file of at most 4 KB, and at most 4 KB and one byte is read from it. A marker that is
+  stale (its time more than 10 minutes from now, either way), unreadable (its content is not a marker: not a plain file, a link on POSIX, over
+  4 KB from the start or grown past it, not JSON, no positive `t`) or no newer than the last rollover (that rollover already covered the task) is
+  removed with one `task_close_dropped` row whose reason is `marker_stale`, `marker_unreadable` or `marker_before_rollover`. An I/O error while
+  opening, checking or reading it (`EMFILE`, `EIO`, `EACCES` and anything else that is not about its content) is not `marker_unreadable`: the
+  file is left, nothing is armed, and it is tried again at the next step end; the first such error writes one `error` row per plugin instance,
+  later ones none. So that a marker that can never be read does not stay, one whose modification time is more than 10 minutes from now is then
+  removed as `marker_stale`. A drop row is written only once the marker is gone (one already gone when it is removed counts): a
+  marker that cannot be removed writes none. On the content paths such a marker is acted on once per process; on the I/O path its removal is
+  tried again, silently, at each step end. Expected failures are handled where they happen;
+  an unexpected throw anywhere in the marker check (for example the home folder cannot be found) writes one `error` row, and the step end goes
+  on as if there were no marker.
+- **What the host needs.** The shell that runs `agentgraph record` must carry `OPENCODE_SESSION_ID`, and it must have the same
+  `AGENTGRAPH_ROLLOVER_HOME` and `XDG_DATA_HOME` as the OpenCode server (both unset is the same), since those two decide the marker folder on
+  each side.
+  **How to tell it is not working:** an `agentgraph record` that recorded a task in a listed chat, and no `task_closed` row for that chat at its next
+  step end (`agentgraph handoff log --session ID`); then check the two points above and `ls <rollover home>/closed/`. With `state_dir` set (and
+  `AGENTGRAPH_ROLLOVER_HOME` not), the log is `<state_dir>/rollover.log`, which `handoff log` does not find by itself: add `--home <state_dir>`.
+- **Rows.** `task_closed` (a close armed), `task_close_renewed` (a marker while a close was pending: only its time moved), `task_close_dropped`
+  (reason `marker_stale`, `marker_unreadable`, `marker_before_rollover`, `window_passed`, or the `chat_task_min` / off text). Each has the usual
+  fields; the reason is a fixed text.
+- **Its own budget, and the close expires.** Task-close asks have their own budget and do not count toward `max_asks`: one ask with the lead
+  sentence, then one more (the thin-notes text, without the lead) only if the notes that come back are thin. If the notes do not cover the
+  context within 4 step ends after the last task-close ask, the close is dropped (`task_close_dropped`, reason `window_passed`) and all its state is
+  cleared; it is also cleared by a rollover and dropped at a step end below `chat_task_min`. A second close while one is pending only moves its time;
+  a close after a drop is a new one with a fresh budget.
 - Lanes are never affected (a lane that runs the same command is left as it is); with `chat_agents` empty nothing changes. Several processes share the
   pending close through the state file, and the existing rules (an ask and a request are saved before they are sent) keep it from being acted on twice.
 
