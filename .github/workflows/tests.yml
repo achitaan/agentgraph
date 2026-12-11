@@ -87,14 +87,17 @@ jobs:
         run: |
           mkdir -p ci-logs
           status=0
+          run1() { PROBE=1 PROBE_FLAGS="$2" AGENTGRAPH_VIEW_SHARDS=1 AGENTGRAPH_VIEW_ONLY="$1" sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^PASS|^FAIL" | cut -c1-${3:-90} | sed "s/^/[$2] /"; }
           if [ "$RUNNER_OS" = Linux ]; then
-            apt-cache search gelasio | head -3
-            sudo apt-get update -qq >/dev/null 2>&1 || true
-            sudo apt-get install -y -qq fonts-gelasio >/dev/null 2>&1 || echo no-gelasio
-            fc-match Georgia
-            PROBE=1 AGENTGRAPH_VIEW_SHARDS=2 sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^FAIL|^RESULT" | cut -c1-110
+            for name in 'n89 item 5' 'rule A: a full' 'n103 item 1' 'view gaps 6'; do
+              run1 "$name" "" 200
+              run1 "$name" "--force-device-scale-factor=1 --font-render-hinting=none" 90
+              run1 "$name" "--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader" 90
+            done
           else
-            PROBE=1 AGENTGRAPH_VIEW_ONLY='n105 item 3' sh agentgraph/web/test/run.sh 2>&1 | grep -E "PROBE|^FAIL|^RESULT" | cut -c1-400
+            for f in "" "--disable-gpu-vsync --disable-frame-rate-limit" "--enable-unsafe-swiftshader --use-angle=swiftshader --use-gl=angle"; do
+              run1 'n105 item 3' "$f" 400
+            done
           fi
           exit 0
           sh agentgraph/web/test/run.sh > ci-logs/web-checks.log 2>&1 || status=$?

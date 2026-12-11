@@ -16,7 +16,7 @@ const LIMIT = (Number(process.env.AGENTGRAPH_VIEW_TIMEOUT) || 900) * 1000;
 const timeout = setTimeout(() => { console.error('View checks timed out after ' + LIMIT / 1000 + ' s'); browsers.forEach(b => b.kill()); process.exit(1); }, LIMIT);
 
 async function runPage(shard) {
-  const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--window-size=1400,900', '--remote-debugging-port=0', '--user-data-dir=' + work + '/profile-' + shard, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--window-size=1400,900', ...(process.env.PROBE_FLAGS ? process.env.PROBE_FLAGS.split(' ') : []), '--remote-debugging-port=0', '--user-data-dir=' + work + '/profile-' + shard, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   browsers.push(browser);
   let socket;
   try {
