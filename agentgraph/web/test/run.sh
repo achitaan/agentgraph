@@ -18,7 +18,9 @@ if [ -z "${CHROME:-}" ]; then
 fi
 BASE=${TMPDIR:-/tmp}
 WORK=$(mktemp -d "$BASE/agentgraph-view.XXXXXX")
-trap 'rm -rf "$WORK" 2>/dev/null || true' EXIT HUP INT TERM
+# A browser that was just stopped may still be writing into its profile for a moment: try the removal again.
+cleanup() { for _ in 1 2 3 4 5; do rm -rf "$WORK" 2>/dev/null && return 0; sleep 1; done; return 0; }
+trap cleanup EXIT HUP INT TERM
 python3 - "$HERE" "$WORK" <<'PY'
 import json, pathlib, sys
 from html.parser import HTMLParser
