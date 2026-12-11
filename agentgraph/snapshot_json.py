@@ -294,11 +294,13 @@ def flow_fields(data: bytes) -> dict | None:
     `command: on` (settings lines at the top), a blank line, then the
     instruction, verbatim (one final newline dropped). {"path", "text", "name"
     (the line's value, "" without one), "command" (True for `command: on`)}, or
-    None when the file has no path line, is not UTF-8 or is too large."""
+    None when the file has no path line, is not UTF-8 or is too large. Line
+    endings are read as LF (CRLF and a lone CR both)."""
     if len(data) > 4 * FLOW_TEXT_LIMIT + 4096:
         return None
     try:
-        text = data.decode("utf-8")
+        # A file saved with CRLF (Windows) or a lone CR reads as the same flow as one with LF.
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
         return None
     head, sep, body = text.partition("\n\n")

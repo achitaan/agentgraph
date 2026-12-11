@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -15,9 +16,39 @@ from pathlib import Path
 from unittest import mock
 
 from tests.detached import reap_detached
-from agentgraph import looprun, osfs
+from agentgraph import looprun, osfs, osproc
 from tests.shellskip import CHECK_SECOND, HAS_SH, sh_or, sleep_command
 from tests.test_looprun3 import LockHolder
+
+
+def reap_controllers(case) -> list:
+    """Wait, before the test's temporary folder is removed, for the controllers the test started (`looprun.start` without `wait=True`
+    runs a real one, detached). One that is still running keeps writing into the run folder (its log, its events), so the folder's removal
+    can meet a file made a moment before ("Directory not empty"). `reap_detached` does this on Windows; this does it elsewhere: the
+    controllers are stopped if they are still running, and waited for. Call it right after the folder is made (cleanups run last in, first out)."""
+    started: list = []
+    if osproc.is_windows():
+        return started
+    real = subprocess.Popen
+
+    class Recording(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    patch = mock.patch.object(subprocess, "Popen", Recording)
+    patch.start()
+
+    def reap():
+        patch.stop()
+        for proc in started:
+            if proc.poll() is None:
+                osproc.stop_family(proc)
+        for proc in started:
+            proc.wait(15)  # a controller that does not end is a leak: the test fails here, it is not retried
+
+    case.addCleanup(reap)
+    return started
 
 
 def tree_hash(root: Path) -> dict:
@@ -28,6 +59,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         reap_detached(self)
+        reap_controllers(self)
         self.structure = self.tmp / "structure"
         (self.structure / "30-build").mkdir(parents=True)
         (self.structure / "30-build" / "worker.md").write_text("Does the work.\n")

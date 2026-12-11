@@ -338,7 +338,8 @@ class RoutedVerbTests(unittest.TestCase):
         for launcher in launchers():
             with self.subTest(launcher=launcher), tempfile.TemporaryDirectory() as base:
                 env = scratch_env(Path(base))
-                target = Path(base) / "cfg"
+                # (the folder's resolved name: on Windows the temp folder may be given by its 8.3 short name, and the program says the long one)
+                target = Path(os.path.realpath(base)) / "cfg"
                 code, out, err = run(["install", "--dry-run"], launcher, env=env)
                 self.assertEqual(code, 0, err)
                 self.assertIn(str(target), out)

@@ -7014,7 +7014,8 @@ test("side chat panel: the question goes to `agentgraph sidechat ask --main <roo
     await waitFor(() => sideCmds(c).length === 1, 3000, "the ask command");
     const argv = sideCmds(c)[0];
     assert.deepEqual(argv.slice(1), ["-P", "-m", "agentgraph.sidechat", "ask", "--main", "ses_root", "--text-file", "-", "--json"]);
-    assert.ok(!argv.some((a) => a.includes("n6") || a.includes("$(id)")), "never in the arguments");
+    // (the interpreter's own path, argv[0], is in a random temp folder that may contain anything)
+    assert.ok(!argv.slice(1).some((a) => a.includes("n6") || a.includes("$(id)")), "never in the arguments");
     // waiting: the row is working, the key is off, a second question is not asked
     await waitFor(() => c.lines().some((l) => /side chat/.test(l) && /answering/.test(l)), 2000, "the row working\n" + c.lines().join("\n"));
     assert.equal(c.key("a").enabled(), false);

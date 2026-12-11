@@ -1155,8 +1155,7 @@ class ReadsThroughTheCache(unittest.TestCase):
         (self.structure / "flows").mkdir(exist_ok=True)
         for name in ("alpha", "beta", "gamma"):
             self.skill(name, f"Does {name} work.")
-        # newline="\n": a flow file is read with its blank line as "\n\n" (a file saved with CRLF shows no text; see flow_fields)
-        (self.structure / "flows" / "build-it.md").write_text(self.FLOW, encoding="utf-8", newline="\n")
+        (self.structure / "flows" / "build-it.md").write_text(self.FLOW, encoding="utf-8")
         for path in [*self.skills.rglob("*.md"), *self.structure.rglob("*.md")]:
             aged(path)
         self.cache = StampCache()
@@ -1218,7 +1217,7 @@ class ReadsThroughTheCache(unittest.TestCase):
         agent.write_text(agent.read_text(encoding="utf-8") + "\nAnd it now also dances.\n", encoding="utf-8")
         aged(agent, 50)
         flow = self.structure / "flows" / "build-it.md"
-        flow.write_text(self.FLOW.replace("Build it", "Make it"), encoding="utf-8", newline="\n")
+        flow.write_text(self.FLOW.replace("Build it", "Make it"), encoding="utf-8")
         aged(flow, 50)
         self.opened.clear()
         _, shape = self.read_all(self.cache)
@@ -1345,3 +1344,31 @@ class ClockFieldsTests(unittest.TestCase):
         self.assertNotIn("\n", header)
         self.assertEqual(json.loads(header)["loop_health"]["summary"], "Stalled · é\n quiet")
         self.assertLess(len(server._clock_header(self.document(1.0))), 200)
+
+
+class FlowFileLineEndingsTests(unittest.TestCase):
+    """A flow file saved on Windows (CRLF), or by an old Mac editor (CR), reads as the same flow."""
+
+    LF = b"path: a -> b\nname: Ship\ncommand: on\n\nFirst line.\nSecond line.\n"
+
+    def test_crlf_and_cr_read_as_lf(self):
+        want = snapshot_json.flow_fields(self.LF)
+        self.assertEqual(want, {"path": ["a", "b"], "text": "First line.\nSecond line.", "name": "Ship", "command": True})
+        for ending in (b"\r\n", b"\r"):
+            with self.subTest(ending=ending):
+                self.assertEqual(snapshot_json.flow_fields(self.LF.replace(b"\n", ending)), want)
+
+    def test_a_mixed_file_and_a_file_without_a_final_newline(self):
+        data = b"path: a -> b\r\nname: Ship\n\r\nText\rmore"
+        self.assertEqual(snapshot_json.flow_fields(data)["text"], "Text\nmore")
+        self.assertEqual(snapshot_json.read_flow(b"path: a -> b\r\n\r\nText\r\n"), (["a", "b"], "Text"))
+
+    def test_a_crlf_flow_file_loads_with_its_text(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            (root / "flows").mkdir()
+            (root / "flows" / "ship.md").write_bytes(self.LF.replace(b"\n", b"\r\n"))
+            shape = {"seats": {}, "group_of": {"a": "g", "b": "g"}, "warnings": [], "about": {}, "titles": {}}
+            snapshot_json.load_flows(root, shape)
+            self.assertEqual([(flow["id"], flow["path"], flow["text"]) for flow in shape["flows"]],
+                             [("ship", ["a", "b"], "First line.\nSecond line.")])

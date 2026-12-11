@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 from tests.detached import reap_detached
+from tests.test_looprun import reap_controllers
 from agentgraph import looprun
 from tests.shellskip import sh_or
 from tests.winskip import needs_symlinks
@@ -26,6 +27,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         reap_detached(self)
+        reap_controllers(self)
         self.structure = self.tmp / "structure"
         (self.structure / "30-build").mkdir(parents=True)
         for name in ("worker", "reviewer", "verifier", "hard"):
