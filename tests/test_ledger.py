@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agentgraph import ledger, osfs
+from agentgraph import handoff, ledger, osfs
 from tests.winskip import needs_symlinks
 
 
@@ -215,15 +215,15 @@ class Ledger(unittest.TestCase):
     def test_record_that_stores_a_passed_run_writes_the_chat_session_marker_with_a_time_only(self):
         self.write_graph("finished")
         with self.chat():
-            code, output, errors = self.record(now=1_800_000_000.25)
+            code, output, errors = self.record(now=1_800_000_000.2507)
         self.assertEqual(code, 0, errors)
         self.assertEqual(self.markers(), ["ses_chatABC123.json"])
         marker = self.project / "rollover" / "closed" / "ses_chatABC123.json"
-        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), {"t": 1_800_000_000_250})
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), {"t": 1_800_000_000_251}, "the time in whole milliseconds, rounded")
         self.assertNotIn("finished", marker.read_text(encoding="utf-8"), "no task name in the marker")
         # the output is the same as a run with no session id (in a fresh ledger home, so the same task is recorded again)
         self.home = self.project / "ledger-plain"
-        plain = self.record(now=1_800_000_000.25)
+        plain = self.record(now=1_800_000_000.2507)
         self.assertEqual((code, output, errors), plain)
 
     def test_record_writes_no_marker_when_nothing_passed_is_stored_or_the_session_id_is_missing_or_malformed(self):
@@ -255,6 +255,11 @@ class Ledger(unittest.TestCase):
             self.write_graph("finished", updated=500)
             self.assertEqual(self.record("--task", "finished")[0], 0)
         self.assertEqual(self.markers(), [], "no session id: nothing")
+        for updated, session in enumerate(("ses_a", "ses_" + "a" * 96), start=600):     # the shortest and the longest that count (5 and 100 characters)
+            with self.subTest(session=session), self.chat(session):
+                self.write_graph("finished", updated=updated)
+                self.assertEqual(self.record("--task", "finished")[0], 0)
+                self.assertIn(f"{session}.json", self.markers())
 
     def test_a_graph_check_rejects_writes_no_marker_and_a_call_that_also_records_a_passed_graph_writes_one(self):
         self.write_graph("rejected", nodes=[node(status="failed", evidence="Tests failed")])
@@ -293,13 +298,36 @@ class Ledger(unittest.TestCase):
         folder = self.project / "rollover" / "closed"
         folder.mkdir(parents=True)
         now = 1_800_000_000.0
-        for name, age in (("ses_old.json", 86_401), ("tmpleftover", 90_000), ("ses_young.json", 86_000)):
+        for name, age in (("ses_old.json", 86_401), ("tmpleftover", 90_000), ("ses_young.json", 86_000), ("ses_day.json", 86_400)):
             (folder / name).write_text('{"t": 1}', encoding="utf-8")
             os.utime(folder / name, (now - age, now - age))
+        (folder / "ses_folder").mkdir()                     # an old entry that cannot be unlinked is passed over
+        os.utime(folder / "ses_folder", (now - 90_000, now - 90_000))
         self.write_graph("finished")
         with self.chat():
             self.assertEqual(self.record(now=now)[0], 0)
-        self.assertEqual(self.markers(), ["ses_chatABC123.json", "ses_young.json"])
+        self.assertEqual(self.markers(), ["ses_chatABC123.json", "ses_day.json", "ses_folder", "ses_young.json"], "exactly a day old stays")
+
+    # [value, absolute on Windows, absolute elsewhere]; rollover-plugin/test.js holds the same table and checks this module against it
+    ABS_HOME_TABLE = [["C:\\x", True, False], ["C:/x", True, False], ["c:\\", True, False], ["C:x", False, False], ["C:", False, False], ["\\x", False, False],
+                      ["/x", False, True], ["\\\\srv\\s", True, False], ["//srv/s", True, True], ["\\\\\\x", False, False], ["///x", False, True], ["x/y", False, False],
+                      ["~/x", False, False], ["", False, False], [None, False, False]]
+
+    def test_the_home_variables_count_as_absolute_by_one_rule_on_both_platforms_forms(self):
+        for value, on_windows, elsewhere in self.ABS_HOME_TABLE:
+            with self.subTest(value=value):
+                self.assertEqual((handoff.absolute_home(value, True), handoff.absolute_home(value, False)), (on_windows, elsewhere))
+        self.assertTrue(handoff.absolute_home(str(self.project)), "this platform's temp folder, by the default rule")
+
+    def test_the_marker_folder_passes_over_a_relative_rollover_home_and_a_relative_data_home(self):
+        fake_home = self.project / "user"
+        with patch.object(handoff.Path, "home", return_value=fake_home):
+            with patch.dict(os.environ, {"AGENTGRAPH_ROLLOVER_HOME": "relative-rollover", "XDG_DATA_HOME": str(self.project / "xdg")}):
+                self.assertEqual(handoff.rollover_home(), self.project / "xdg" / "agentgraph" / "rollover")
+            with patch.dict(os.environ, {"AGENTGRAPH_ROLLOVER_HOME": "relative-rollover", "XDG_DATA_HOME": "relative-data"}):
+                self.assertEqual(handoff.rollover_home(), fake_home / ".local" / "share" / "agentgraph" / "rollover")
+            with patch.dict(os.environ, {"AGENTGRAPH_ROLLOVER_HOME": str(self.project / "own"), "XDG_DATA_HOME": "relative-data"}):
+                self.assertEqual(handoff.rollover_home(), self.project / "own")
 
     def test_the_test_package_clears_opencode_session_id(self):
         # a test run from a chat's shell has the chat's session id: a record in a test must never write a marker for it

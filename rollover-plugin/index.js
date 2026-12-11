@@ -79,6 +79,9 @@ const MARKER_MAX = 4096;                  // a task-close marker is {"t": <ms>}:
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const num = (v) => (isNum(v) ? v : 0);
+// whether AGENTGRAPH_ROLLOVER_HOME or XDG_DATA_HOME names an absolute folder, by the rule agentgraph uses too (handoff.absolute_home): on Windows
+// a drive letter with a separator or a UNC prefix (a path rooted without a drive is not; Node and Python 3.13 differ on it), elsewhere a leading /
+const absHome = (v, win = path.sep === "\\") => typeof v === "string" && (win ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(v) : v.startsWith("/"));
 const family = (modelID) => { const m = String(modelID || "").toLowerCase(); return m.includes("opus") ? "opus" : m.includes("sonnet") ? "sonnet" : "other"; };
 const contextOf = (t) => (isObj(t) ? num(t.input) + (isObj(t.cache) ? num(t.cache.read) + num(t.cache.write) : 0) : 0);
 // the text of a thrown value for a log line; it never throws (a value with no prototype, a throwing toString or message getter, a revoked Proxy: a fixed word)
@@ -239,13 +242,13 @@ module.exports = {
     // ruleHome is the rollover home as `agentgraph record` finds it (handoff.rollover_home): the task-close markers live under it whatever state_dir says
     const ruleHome = () => {
       const own = process.env.AGENTGRAPH_ROLLOVER_HOME;
-      if (own && path.isAbsolute(own)) return own;
+      if (absHome(own)) return own;
       const xdg = process.env.XDG_DATA_HOME;
-      return path.join(xdg && path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), ".local", "share"), "agentgraph", "rollover");
+      return path.join(absHome(xdg) ? xdg : path.join(os.homedir(), ".local", "share"), "agentgraph", "rollover");
     };
     const homeDir = () => {
       const own = process.env.AGENTGRAPH_ROLLOVER_HOME;
-      return (own && path.isAbsolute(own) ? own : settings().state_dir) || ruleHome();
+      return (absHome(own) ? own : settings().state_dir) || ruleHome();
     };
     const stateFile = (sid) => path.join(homeDir(), "state", `${sid}.json`);
     const log = (s, event, extra) => {
@@ -628,21 +631,20 @@ module.exports = {
     // unlisted chat or chat_task_min 0 never looks. Only the time is used. A fresh marker arms the close (saved before the file is removed); a stale,
     // unreadable or pre-rollover one is removed with one task_close_dropped row. A marker that cannot be removed is not acted on twice (markerSeen).
     const markerFile = (sid) => path.join(ruleHome(), "closed", `${sid}.json`);
-    // the marker's time, or 0: read from the open file only when it is a plain file and the one the lstat saw (same device and file id; where a
-    // file system gives no ids, same size and modification time), so a file or link swapped in since is never read through
+    // the marker's time, or 0: read from the open file only when it is a plain file and still the one the lstat saw (same device, file id, size
+    // and modification time; a file system without file ids gives 0 for both), so a file or link swapped in, or a file changed, since is never read
     const markerTime = (file, st) => {
       if (!st.isFile() || st.size > MARKER_MAX) return 0;
       let fd = null;
       try {
         fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));   // a pipe swapped in does not block the open (no such flag on Windows)
         const ft = fs.fstatSync(fd);
-        const same = st.ino || ft.ino ? ft.dev === st.dev && ft.ino === st.ino : ft.size === st.size && ft.mtimeMs === st.mtimeMs;
-        if (!ft.isFile() || !same) return 0;
+        if (!ft.isFile() || ft.dev !== st.dev || ft.ino !== st.ino || ft.size !== st.size || ft.mtimeMs !== st.mtimeMs) return 0;
         const buf = Buffer.alloc(MARKER_MAX + 1); let n = 0, r;
         while (n < buf.length && (r = fs.readSync(fd, buf, n, buf.length - n, null)) > 0) n += r;
         if (n > MARKER_MAX) return 0;
-        const v = JSON.parse(buf.toString("utf8", 0, n));
-        return isObj(v) && isNum(v.t) && v.t > 0 ? v.t : 0;
+        const t = JSON.parse(buf.toString("utf8", 0, n)).t;   // null or a number throws or gives undefined: 0
+        return isNum(t) && t > 0 ? t : 0;
       } catch { return 0; } finally { if (fd !== null) try { fs.closeSync(fd); } catch { /* closed */ } }
     };
     const takeMarker = (s) => {
@@ -667,7 +669,8 @@ module.exports = {
 
     const onStepEnded = async (s, d) => {
       if (!(await inScope(s))) return;                       // loads the saved state the first time
-      takeMarker(s);                                         // before every early return: a close during a compaction is cleared by its rollover
+      try { takeMarker(s); }                                 // before every early return: a close during a compaction is cleared by its rollover
+      catch (e) { log(s, "error", { reason: "task close: " + shortError(e) }); }   // a marker check that fails leaves the step end as if there were none
       if (s.ownRoll) {
         // OpenCode's compaction was answered by the hook before this step's end reached the plugin: that step belongs to the context that was
         // replaced (its size is at least the last one seen). Counting it would ask for notes on a context that is already small.
@@ -823,6 +826,7 @@ module.exports = {
       try { for await (const ev of ctx.event.subscribe({ signal: stop.signal })) { if (disposed) break; dispatch(ev); } } catch { /* the subscription ended */ }
     })();
     dispose.sweep = sweep;     // the hourly memory sweep, so a test can run it
+    dispose.absHome = absHome; // the absolute-path rule for the home variables, so a test can run it on both platforms' forms
     // resolves when the leads are read and every queued event has been handled (a test waits for this instead of a fixed time)
     dispose.idle = async () => { await leadsRead; while (chains.size) await Promise.all([...chains.values()]); await new Promise((r) => setImmediate(r)); };
     return dispose;
