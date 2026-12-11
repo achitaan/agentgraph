@@ -71,8 +71,10 @@
       const root = document.createElement('div'); root.style.cssText = 'position:relative;width:1100px;height:760px';
       document.getElementById('fixtures').append(root); return root;
     }
-    // Moved positions are remembered in localStorage; every check starts from the automatic layout.
-    const clearPositions = () => { try { localStorage.clear(); } catch (_) { /* no storage */ } };
+    // Moved positions are remembered in localStorage; every check starts from the automatic layout. The demo tour is dismissed
+    // here too (its line sits above the graph and would change every layout check of the demo data); the tour's own checks bring it back.
+    const TOUR_KEY = 'agentgraph.tour.v1';
+    const clearPositions = () => { try { localStorage.clear(); localStorage.setItem(TOUR_KEY, 'dismissed'); } catch (_) { /* no storage */ } };
     // ---- Stale writes (contract n8 r4): the suite's back ends report `rev` and check `expect` ----
     // A host made for a fixture turns revs on (an older back end: { revs: false }). A rev is a hash of what the thing is
     // stored as, so a fixture changed by a check (as if elsewhere) gets a new one; the snapshot carries the rev as it was
@@ -1389,8 +1391,9 @@
       }
       const data = wearFixture();
       await using(data, async (root, app) => {
-        await resizeTo(root, 320, 600);
-        assert(getComputedStyle(root.querySelector('.ag-usage-tokens')).display === 'none' && root.querySelector('.ag-wear-bar').getClientRects().length, 'at 320 the tokens should go and the bar stay');
+        // (340, not 320: the top bar now also holds the host tag and the Commands and ? buttons, so the bar goes a little sooner.)
+        await resizeTo(root, 340, 600);
+        assert(getComputedStyle(root.querySelector('.ag-usage-tokens')).display === 'none' && root.querySelector('.ag-wear-bar').getClientRects().length, 'at 340 the tokens should go and the bar stay');
         await resizeTo(root, 280, 600);
         assert(!root.querySelector('.ag-wear-bar').getClientRects().length && root.querySelector('.ag-usage-cost').getClientRects().length && root.querySelector('.ag-wear-number').getClientRects().length, 'at 280 the bar should go and the dollars stay');
         delete data.root.wear; await app.refresh();
@@ -4455,6 +4458,294 @@
       }
       assert(!problems.length, problems.slice(0, 6).join('; '));
     });
+    // ==== Top bar, right side and the demo tour (d_head): start ====
+    // The demo tour line under the top bar, the host tag, and the Commands and ? buttons. The tour is dismissed by clearPositions for
+    // every other check (see TOUR_KEY above); these mount without that, so the tour's own checks see it as a first visit does.
+    function tourFixture(extra = {}) {
+      const data = sideFixture();
+      data.source = 'demo';
+      data.graph.nodes.push(step('n6', 'impl-openai', { status: 'running' }), step('n9', 'reviewer', { status: 'failed', type: 'gate' }));
+      return Object.assign(data, extra);
+    }
+    async function tourUsing(data, run, options = {}) {
+      clearPositions(); try { localStorage.removeItem(TOUR_KEY); } catch (_) { /* no storage */ }
+      const root = host(), app = AgentGraph.mount(root, { fetchSnapshot: async () => stampRevs(data), intervalMs: 60000, motion: 'none', ...options });
+      try { await app.refresh(); await settle(); await run(root, app); } finally { app.destroy(); root.remove(); clearPositions(); }
+    }
+    const shows = item => !!item && !item.hidden && item.getClientRects().length > 0;
+    const tourOf = root => root.querySelector('.ag-tour');
+    const tourGo = root => [...root.querySelectorAll('.ag-tour .ag-tour-go')];
+    // What a button shows right now (the parts that are not display: none), as one string.
+    const tourSeen = button => [...button.children].filter(part => getComputedStyle(part).display !== 'none').map(part => part.textContent).filter(Boolean).join(' ');
+    const tourBoxes = root => [...root.querySelectorAll('.ag-tools > *, .ag-network > .ag-status > *')].filter(shows).map(item => ({ item, b: item.getBoundingClientRect() }));
+    // Nothing in the top bar overlaps anything else, and the right side stays inside the pane.
+    function barProblems(root, label) {
+      const problems = [], pane = root.querySelector('.ag-network').getBoundingClientRect(), boxes = tourBoxes(root);
+      boxes.forEach(({ item, b }) => { if (b.right > pane.right + .5 || b.left < pane.left - .5) problems.push(label + ': ' + item.className.slice(0, 24) + ' is outside the pane'); });
+      for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i].b, b = boxes[j].b;
+        if (a.left < b.right - .5 && b.left < a.right - .5 && a.top < b.bottom - .5 && b.top < a.bottom - .5) problems.push(label + ': ' + boxes[i].item.className.slice(0, 20) + ' overlaps ' + boxes[j].item.className.slice(0, 20));
+      }
+      return problems;
+    }
+    await test('tour: the strip shows only on the staged run: Demo, the sentence, three actions and a dismiss button, one line of about 28 px directly under the top bar, full width, all real buttons', async () => {
+      await tourUsing(tourFixture(), async root => {
+        const strip = tourOf(root), pane = root.querySelector('.ag-network').getBoundingClientRect(), tools = root.querySelector('.ag-tools').getBoundingClientRect();
+        assert(shows(strip), 'the tour strip is not shown for the demo');
+        const b = strip.getBoundingClientRect();
+        assert(Math.abs(b.height - 28) <= 1 && Math.abs(b.left - pane.left) < 1 && Math.abs(b.right - pane.right) < 1, 'the strip is not 28 px tall and full width: ' + Math.round(b.height) + ' ' + Math.round(b.width) + ' of ' + Math.round(pane.width));
+        assert(b.top >= tools.bottom - .5 && b.top - pane.top <= 32, 'the strip is not directly under the top bar: ' + Math.round(b.top - pane.top) + ' vs the bar ending at ' + Math.round(tools.bottom - pane.top));
+        assert(root.querySelector('.ag-viewport').getBoundingClientRect().top >= b.bottom - .5, 'the graph starts under the strip');
+        assert(strip.querySelector('.ag-tour-tag').textContent === 'Demo' && strip.querySelector('.ag-tour-say').textContent === 'A staged run. Start here:', 'tag or sentence is wrong: ' + strip.textContent);
+        assert(JSON.stringify(tourGo(root).map(tourSeen)) === JSON.stringify(['1 Stalled lane', '2 Refuted review', '3 Side chat']), 'actions: ' + JSON.stringify(tourGo(root).map(tourSeen)));
+        const x = strip.querySelector('.ag-tour-x');
+        assert(x.tagName === 'BUTTON' && x.textContent === '\u00d7' && x.getAttribute('aria-label') === 'Dismiss tour' && x.getBoundingClientRect().right > b.right - 12, 'the dismiss button is wrong');
+        assert([...strip.children].filter(shows).every(item => item.matches('button') || !item.matches('a, [tabindex], [role=button]')), 'something not a button is interactive');
+        assert(tourGo(root).every(button => getComputedStyle(button).fontSize === '12px') && getComputedStyle(strip).fontSize === '12px', 'the strip text is not 12 px');
+        assert(strip.scrollWidth <= strip.clientWidth, 'the strip is more than one line');
+        assert(!root.querySelector('.ag-tour-tag').matches('button, [tabindex]') && getComputedStyle(root.querySelector('.ag-tour-tag')).cursor !== 'pointer', 'the Demo tag looks or acts like a button');
+      });
+    });
+    await test('tour: each action does what a click on that thing does: 1 opens the stalled lane n6 with its agent, 2 the refuted review n9, 3 the side chat; a visited one shows a check mark; all three change the sentence; the strip stays', async () => {
+      await tourUsing(tourFixture(), async root => {
+        const go = () => tourGo(root), marks = () => go().map(button => button.querySelector('.ag-tour-mark').textContent).join('');
+        go()[0].click(); await settled();
+        const six = root.querySelector('.ag-detail [data-step="n6"]');
+        assert(detailOpen(root) && six && six.open && /impl-openai/.test(root.querySelector('.ag-detail').textContent), 'action 1 did not open n6 with its agent');
+        assert(marks() === '\u271323', 'action 1 did not swap its number for a check mark: ' + marks());
+        assert(go()[0].getAttribute('aria-label') === 'Stalled lane, n6, visited' && go()[1].getAttribute('aria-label') === 'Refuted review, n9', 'the action names are wrong: ' + go().map(b => b.getAttribute('aria-label')));
+        go()[1].click(); await settled();
+        const nine = root.querySelector('.ag-detail [data-step="n9"]');
+        assert(detailOpen(root) && nine && nine.open && /reviewer/.test(root.querySelector('.ag-detail').textContent), 'action 2 did not open n9 with its agent');
+        assert(marks() === '\u2713\u27133', 'action 2: ' + marks());
+        assert(tourOf(root).querySelector('.ag-tour-say').textContent === 'A staged run. Start here:', 'the sentence changed too early');
+        go()[2].click(); await settled();
+        assert(detailOpen(root) && !!root.querySelector('.ag-detail .ag-side-about') && root.querySelector('[data-sidechat]').dataset.selected === 'true', 'action 3 did not open the side chat');
+        assert(marks() === '\u2713\u2713\u2713' && tourOf(root).querySelector('.ag-tour-say').textContent === 'That is the tour. Press ? for shortcuts.', 'all visited: ' + marks() + ' / ' + tourOf(root).querySelector('.ag-tour-say').textContent);
+        assert(shows(tourOf(root)), 'the strip went away on its own');
+        await settle(); await settle();
+        assert(shows(tourOf(root)) && marks() === '\u2713\u2713\u2713', 'a refresh took the marks or the strip away');
+      });
+    });
+    await test('tour: an action whose target is not in the data is not drawn (and the rest are numbered again); with none left there is no strip; a real project never gets the strip', async () => {
+      const noNine = tourFixture(); noNine.graph.nodes = noNine.graph.nodes.filter(node => node.id !== 'n9');
+      await tourUsing(noNine, root => assert(JSON.stringify(tourGo(root).map(tourSeen)) === JSON.stringify(['1 Stalled lane', '2 Side chat']), 'without n9: ' + JSON.stringify(tourGo(root).map(tourSeen))));
+      const noChat = tourFixture(); delete noChat.sidechat;
+      await tourUsing(noChat, root => assert(JSON.stringify(tourGo(root).map(tourSeen)) === JSON.stringify(['1 Stalled lane', '2 Refuted review']), 'without the side chat: ' + JSON.stringify(tourGo(root).map(tourSeen))));
+      const none = tourFixture(); delete none.sidechat; none.graph.nodes = none.graph.nodes.filter(node => !['n6', 'n9'].includes(node.id));
+      await tourUsing(none, root => assert(!shows(tourOf(root)) && !root.querySelector('.ag-network[data-tour]'), 'a strip with nothing to show'));
+      for (const source of ['live', 'folder', undefined]) {
+        const real = tourFixture(); if (source === undefined) delete real.source; else real.source = source;
+        await tourUsing(real, root => assert(!shows(tourOf(root)) && !tourOf(root).querySelector('button') && root.querySelector('.ag-viewport').getBoundingClientRect().top - root.querySelector('.ag-network').getBoundingClientRect().top < 2, 'the tour shows for source ' + source));
+      }
+    });
+    await test('tour: dismissing hides it, is kept in localStorage for this browser, returns the focus to the graph; ?tour=1 shows it again; with no usable localStorage it is dismissed for the session only and nothing throws', async () => {
+      const errors = []; const note = event => errors.push(event.message); window.addEventListener('error', note);
+      try {
+        await tourUsing(tourFixture(), async root => {
+          tourOf(root).querySelector('.ag-tour-x').focus(); tourOf(root).querySelector('.ag-tour-x').click(); await settle();
+          assert(!shows(tourOf(root)) && !root.querySelector('.ag-network[data-tour]'), 'the strip is still shown after the dismissal');
+          assert(localStorage.getItem(TOUR_KEY) === 'dismissed', 'the dismissal is not kept');
+          assert(document.activeElement === root.querySelector('.ag-viewport'), 'the focus did not return to the graph: ' + (document.activeElement?.className || document.activeElement?.tagName));
+          assert(root.querySelector('.ag-viewport').getBoundingClientRect().top - root.querySelector('.ag-network').getBoundingClientRect().top < 2, 'the graph keeps the strip\'s room');
+        });
+        // A later visit: still dismissed; with ?tour=1 in the address it is back.
+        const keep = tourFixture(), before = location.href;
+        clearPositions();
+        const visit = async check => { const root = host(), app = AgentGraph.mount(root, { fetchSnapshot: async () => stampRevs(keep), intervalMs: 60000, motion: 'none' }); try { await app.refresh(); await settle(); await check(root); } finally { app.destroy(); root.remove(); } };
+        await visit(root => assert(!shows(tourOf(root)), 'a dismissed tour came back on a later visit'));
+        history.replaceState(null, '', location.pathname + location.search + (location.search ? '&' : '?') + 'tour=1');
+        try { await visit(root => assert(shows(tourOf(root)) && tourGo(root).length === 3, '?tour=1 did not show the tour again')); } finally { history.replaceState(null, '', before); }
+        // No usable storage: reading and writing throw.
+        const described = Object.getOwnPropertyDescriptor(window, 'localStorage');
+        Object.defineProperty(window, 'localStorage', { configurable: true, get() { throw new DOMException('denied', 'SecurityError'); } });
+        try {
+          await visit(async root => {
+            assert(shows(tourOf(root)), 'the tour does not show without storage');
+            tourOf(root).querySelector('.ag-tour-x').click(); await settle();
+            assert(!shows(tourOf(root)), 'the dismissal did not hold for the session without storage');
+            await sleep(60); assert(!shows(tourOf(root)), 'the dismissal did not survive a refresh without storage');
+          });
+        } finally { if (described) Object.defineProperty(window, 'localStorage', described); else delete window.localStorage; }
+      } finally { window.removeEventListener('error', note); clearPositions(); }
+      assert(!errors.length, 'errors were thrown: ' + errors.join('; '));
+    });
+    await test('tour: at 440, 360 and 300 px the sentence goes and the labels are "1 n6", "2 n9", "3 Chat": one line, nothing wider than the pane, the whole row reachable; above 440 the full words and the sentence stay (a little room less just cuts the sentence short)', async () => {
+      const problems = [];
+      await tourUsing(tourFixture(), async root => {
+        for (const width of [300, 360, 440]) {
+          await resizeTo(root, width, 640);
+          const strip = tourOf(root), label = width + ': ', seen = tourGo(root).map(tourSeen);
+          if (JSON.stringify(seen) !== JSON.stringify(['1 n6', '2 n9', '3 Chat'])) problems.push(label + 'labels ' + JSON.stringify(seen));
+          if (shows(strip.querySelector('.ag-tour-say'))) problems.push(label + 'the sentence is still shown');
+          if (strip.getBoundingClientRect().height > 29 || strip.scrollWidth > strip.clientWidth + .5) problems.push(label + 'the strip wraps or scrolls: ' + strip.scrollWidth + ' of ' + strip.clientWidth + ', ' + strip.getBoundingClientRect().height + ' high');
+          if (root.scrollWidth > root.clientWidth + .5 || document.documentElement.scrollWidth > document.documentElement.clientWidth + .5) problems.push(label + 'the page scrolls sideways');
+          const tops = [...strip.children].filter(shows).map(item => Math.round(item.getBoundingClientRect().top + item.getBoundingClientRect().height / 2));
+          if (Math.max(...tops) - Math.min(...tops) > 2) problems.push(label + 'the items are not on one line: ' + tops);
+          const last = [...strip.children].filter(shows).pop(), pane = root.querySelector('.ag-network').getBoundingClientRect();
+          if (last.getBoundingClientRect().right > pane.right + .5) problems.push(label + 'the dismiss button is past the pane');
+          if (tourGo(root).some(button => button.getBoundingClientRect().height < 18)) problems.push(label + 'an action is too small to press');
+          problems.push(...barProblems(root, label + 'bar'));
+        }
+        await resizeTo(root, 441, 640);
+        if (!shows(tourOf(root).querySelector('.ag-tour-say')) || JSON.stringify(tourGo(root).map(tourSeen)) !== JSON.stringify(['1 Stalled lane', '2 Refuted review', '3 Side chat'])) problems.push('441: the full strip is not back');
+        if (tourOf(root).scrollWidth > tourOf(root).clientWidth + .5) problems.push('441: the strip scrolls sideways');
+        await resizeTo(root, 520, 640);
+        if (tourOf(root).scrollWidth > tourOf(root).clientWidth + .5 || tourOf(root).getBoundingClientRect().height > 29) problems.push('520: the strip wraps or scrolls');
+      });
+      assert(!problems.length, problems.slice(0, 6).join('; '));
+    });
+    await test('tour: it works the same in the look-only 3D view (shown, same place, actions still open the details), and the top bar is unchanged there', async () => {
+      await tourUsing(tourFixture(), async root => {
+        const strip = tourOf(root), plain = strip.getBoundingClientRect(), bar = root.querySelector('.ag-tools').getBoundingClientRect();
+        root.querySelector('.ag-orbit-toggle').click(); await settled(); await sleep(200);
+        const again = strip.getBoundingClientRect(), barAgain = root.querySelector('.ag-tools').getBoundingClientRect();
+        assert(shows(strip) && Math.abs(again.top - plain.top) < 1 && Math.abs(again.height - plain.height) < 1 && Math.abs(again.width - plain.width) < 1, 'the strip moved or went in 3D');
+        assert(Math.abs(barAgain.right - bar.right) < 1 && Math.abs(barAgain.left - bar.left) < 1 && shows(root.querySelector('.ag-commands')) && shows(root.querySelector('.ag-help')) && shows(root.querySelector('.ag-host')), 'the top bar changed in 3D');
+        tourGo(root)[0].click(); await settled();
+        assert(detailOpen(root) && !!root.querySelector('.ag-detail [data-step="n6"]'), 'action 1 did not open the details in 3D');
+        root.querySelector('.ag-orbit-toggle').click(); await settled(); await sleep(200);
+        assert(shows(strip), 'the strip is gone after 3D');
+      });
+    });
+    await test('host tag: on the plain web page a text tag with a dot and a dotted underline sits before the spend chip: "Web · monitor & config" (just "Web" at 440 and under), not a button to look at; with the host\'s actions (Run, or the session opener) there is none', async () => {
+      await using(fixture(), async root => {
+        const tag = root.querySelector('.ag-host'), usage = root.querySelector('.ag-usage'), tools = root.querySelector('.ag-tools');
+        assert(shows(tag) && tag.parentElement === tools && tag.compareDocumentPosition(usage) & Node.DOCUMENT_POSITION_FOLLOWING && tag.getBoundingClientRect().right <= usage.getBoundingClientRect().left, 'the tag is not before the spend chip');
+        assert(tag.textContent === 'Web \u00b7 monitor & configWeb' && tourSeen(tag) === 'Web \u00b7 monitor & config', 'the tag shows ' + JSON.stringify(tourSeen(tag)));
+        const style = getComputedStyle(tag), words = getComputedStyle(tag.querySelector('.ag-host-long')), dot = getComputedStyle(tag.querySelector('.ag-host-dot'));
+        assert(style.borderTopWidth === '0px' && style.backgroundColor === 'rgba(0, 0, 0, 0)' && style.boxShadow === 'none' && style.cursor === 'help', 'the tag looks like a button: ' + style.borderTopWidth + ' ' + style.backgroundColor + ' ' + style.boxShadow + ' ' + style.cursor);
+        assert(words.textDecorationLine === 'underline' && words.textDecorationStyle === 'dotted', 'no dotted underline: ' + words.textDecorationLine + ' ' + words.textDecorationStyle);
+        assert(parseFloat(dot.width) <= 7 && dot.borderRadius !== '0px', 'the dot is wrong');
+        assert(tag.tagName === 'BUTTON' && tag.tabIndex === 0 && tag.getAttribute('aria-label') === 'Web \u00b7 monitor & config', 'the tag is not focusable or not named');
+        for (const width of [440, 360, 300]) { await resizeTo(root, width, 640); assert(tourSeen(tag) === 'Web' && tag.getAttribute('aria-label') === 'Web \u00b7 monitor & config', width + ': the short tag shows ' + JSON.stringify(tourSeen(tag))); }
+        await resizeTo(root, 441, 640); assert(tourSeen(tag) === 'Web \u00b7 monitor & config' || !shows(tag.querySelector('.ag-host-long')) /* dropped to its dot when tight */, '441: the long tag is not back');
+      });
+      await using(fixture(), root => assert(!shows(root.querySelector('.ag-host')), 'a host with Run shows the web tag'), { actions: { run: async () => ({ ok: true }) } });
+      await using(fixture(), root => assert(!shows(root.querySelector('.ag-host')), 'a host with an opener for sessions shows the web tag'), { onOpenSession: () => {} });
+    });
+    await test('host tag: the note shows on hover and on keyboard focus as a real tooltip the tag points at (aria-describedby), says what the web page cannot do, stays inside the pane at 300, 360, 440 and 1100 px, and Escape, leaving or a click elsewhere close it', async () => {
+      const SAID = 'Steering, stopping and side-chat input need OpenCode Desktop. Here, Run copies the run message.';
+      // A page without the system's focus (a hidden or background tab) moves document.activeElement but sends no focus events: send them.
+      const focusIt = node => { node.focus(); if (!document.hasFocus()) node.dispatchEvent(new FocusEvent('focus')); };
+      const blurIt = node => { node.blur(); if (!document.hasFocus()) node.dispatchEvent(new FocusEvent('blur')); };
+      await using(fixture(), async root => {
+        const tag = root.querySelector('.ag-host'), tip = root.querySelector('.ag-tip');
+        assert(tip.getAttribute('role') === 'tooltip' && tag.getAttribute('aria-describedby') === tip.id && root.contains(tip) && tip.hidden, 'the tooltip is not wired to the tag');
+        assert(tip.textContent === SAID, 'the note says: ' + tip.textContent);
+        for (const width of [1100, 440, 360, 300]) {
+          await resizeTo(root, width, 640);
+          focusIt(tag); await settle();
+          const box = tip.getBoundingClientRect(), pane = root.querySelector('.ag-network').getBoundingClientRect(), anchor = tag.getBoundingClientRect();
+          assert(shows(tip) && box.left >= pane.left - .5 && box.right <= pane.right + .5 && box.top >= anchor.bottom - .5, width + ': the note is not shown under the tag inside the pane');
+          assert(getComputedStyle(tip).fontSize === '12px', width + ': the note is not 12 px');
+          blurIt(tag); await settle(); assert(!shows(tip), width + ': the note stays after the focus leaves');
+        }
+        await resizeTo(root, 1100, 640);
+        tag.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse', bubbles: false })); await settle(); assert(shows(tip), 'hover does not show the note');
+        tag.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse', bubbles: false })); await sleep(320); assert(!shows(tip), 'the note stays after the pointer left');
+        focusIt(tag); await settle(); assert(shows(tip), 'focus does not show the note');
+        press(tag, 'Escape'); await settle(); assert(!shows(tip), 'Escape does not close the note');
+        tag.click(); await settle(); assert(shows(tip), 'Enter or a tap does not keep the note open');
+        blurIt(tag); tag.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }));
+        tag.click(); await settle(); document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); await settle(); assert(!shows(tip), 'a click elsewhere does not close the note');
+      });
+    });
+    await test('commands and ?: two real buttons in the top bar: Commands with its key hint opens the palette, ? opens the shortcuts card under it; at 440 px and under both are 24 px icons with an accessible name', async () => {
+      await using(fixture(), async root => {
+        const commands = root.querySelector('.ag-commands'), help = root.querySelector('.ag-help'), tools = root.querySelector('.ag-tools');
+        assert(commands?.tagName === 'BUTTON' && help?.tagName === 'BUTTON' && commands.parentElement === tools && help.parentElement === tools, 'the buttons are missing');
+        const hint = /Mac|iPhone|iPad/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent) ? '\u2318K' : 'Ctrl K';
+        assert(tourSeen(commands) === 'Commands ' + hint && help.textContent === '?', 'the labels are ' + JSON.stringify([tourSeen(commands), help.textContent]));
+        assert(commands.getAttribute('aria-label') === 'Commands' && help.getAttribute('aria-label') === 'Keyboard shortcuts', 'the names are wrong');
+        assert(commands.tabIndex === 0 && help.tabIndex === 0 && getComputedStyle(commands).cursor === 'pointer' && getComputedStyle(help).cursor === 'pointer', 'the buttons are not reachable or not marked');
+        assert(commands.getBoundingClientRect().right <= help.getBoundingClientRect().left && help.getBoundingClientRect().right <= root.querySelector('.ag-usage').getBoundingClientRect().left, 'the order is not Commands, ?, spend');
+        commands.click(); await settled();
+        const scrim = root.querySelector('.ag-palette-scrim');
+        assert(!scrim.hidden, 'Commands did not open the palette');
+        press(root.querySelector('.ag-palette-input'), 'Escape'); await settled(); assert(scrim.hidden, 'Escape did not close the palette');
+        help.click(); await settled();
+        const sheet = root.querySelector('.ag-keys-sheet');
+        assert(!sheet.hidden && sheet.getAttribute('role') === 'dialog' && help.getAttribute('aria-expanded') === 'true' && help.getAttribute('aria-controls') === sheet.id, 'the ? button did not open the list');
+        assert(sheet.getBoundingClientRect().top >= help.getBoundingClientRect().bottom - .5 && sheet.getBoundingClientRect().right <= root.querySelector('.ag-network').getBoundingClientRect().right + .5, 'the list is not under the button');
+        press(sheet, 'Escape'); await settled();
+        assert(sheet.hidden && document.activeElement === help && help.getAttribute('aria-expanded') === 'false', 'Escape did not close the list and give the focus back to the button: ' + document.activeElement?.className);
+        help.click(); await settled(); help.click(); await settled(); assert(sheet.hidden, 'a second click on ? did not close the list');
+        for (const width of [440, 360, 300]) {
+          await resizeTo(root, width, 640);
+          for (const button of [commands, help]) { const b = button.getBoundingClientRect(); assert(Math.abs(b.width - 24) < .6 && Math.abs(b.height - 24) < .6, width + ': ' + button.getAttribute('aria-label') + ' is ' + b.width + ' x ' + b.height); }
+          assert(tourSeen(commands) === (hint === '\u2318K' ? '\u2318K' : 'K') && help.textContent === '?', width + ': the icons say ' + JSON.stringify([tourSeen(commands), tourSeen(help)]));
+          assert(commands.getAttribute('aria-label') === 'Commands' && help.getAttribute('aria-label') === 'Keyboard shortcuts', width + ': names lost');
+          assert(!barProblems(root, 'x').length, barProblems(root, width + '').join('; '));
+        }
+      });
+    });
+    await test('shortcuts card: at most three short headings, key and meaning in two columns, only keys that exist here (no editing keys on a read-only view, 3D keys only in 3D), inside the pane at 300 to 1100 px', async () => {
+      const pairs = root => [...root.querySelectorAll('.ag-keys-sheet .ag-keys-row')].map(row => row.querySelector('kbd').textContent + '=' + row.querySelector('span').textContent);
+      await using(fixture(), async root => {
+        const help = root.querySelector('.ag-help'), sheet = root.querySelector('.ag-keys-sheet');
+        for (const width of [1100, 440, 360, 300]) {
+          await resizeTo(root, width, 600); help.click(); await settled();
+          const heads = [...sheet.querySelectorAll('.ag-keys-head')], pane = root.querySelector('.ag-network').getBoundingClientRect(), b = sheet.getBoundingClientRect();
+          assert(heads.length >= 1 && heads.length <= 3 && heads.every(head => head.textContent.length <= 14), width + ': headings ' + heads.map(head => head.textContent));
+          assert(b.left >= pane.left - .5 && b.right <= pane.right + .5 && b.top >= pane.top - .5 && b.bottom <= pane.bottom + .5, width + ': the card is outside the pane');
+          assert([...sheet.querySelectorAll('.ag-keys-row')].every(row => row.textContent.length < 30 && row.firstElementChild.tagName === 'KBD' && row.getBoundingClientRect().height < 24), width + ': a row is long or wraps');
+          assert(sheet.querySelectorAll('[role="group"]').length === heads.length, 'the groups are not marked');
+          help.click(); await settled();
+        }
+        help.click(); await settled();
+        const list = pairs(root).join('|');
+        assert(/!=Next issue/.test(list) && /\?=This list/.test(list) && /Esc=Close/.test(list) && /f=Spotlight/.test(list) && /d=2D \/ 3D/.test(list) && /\+ -=Zoom/.test(list), 'keys are missing: ' + list);
+        assert(!/Remove|Start a path|Add an agent|Undo|Turn|Reset angle/.test(list), 'a read-only 2D view lists keys that do nothing: ' + list);
+        help.click(); await settled();
+      });
+      const editing = fixture();
+      await using(editing, async root => {
+        const help = root.querySelector('.ag-help'); help.click(); await settled();
+        const list = pairs(root).join('|');
+        assert(/Start a path/.test(list) && /Remove/.test(list) && /Undo/.test(list), 'editing keys are missing where the host can edit: ' + list);
+        assert([...root.querySelectorAll('.ag-keys-head')].length <= 3, 'more than three headings with editing');
+        help.click(); await settled();
+        root.querySelector('.ag-orbit-toggle').click(); await settled(); await sleep(200);
+        help.click(); await settled();
+        assert(/Arrows=Turn/.test(pairs(root).join('|')) && /r=Reset angle/.test(pairs(root).join('|')), '3D keys are not listed in 3D: ' + pairs(root).join('|'));
+      }, { actions: { flow: async () => ({ ok: true }) } });
+    });
+    await test('commands and ?: the keys Ctrl or Cmd+K and ? open the same things, and never from a text field, an editor or the side chat box', async () => {
+      await using(sideFixture(), async root => {
+        const field = (tag, extra) => { const node = document.createElement(tag); Object.assign(node, extra); root.append(node); return node; };
+        const area = field('textarea'), box = field('input'), editor = field('div', { contentEditable: 'true' });
+        const scrim = root.querySelector('.ag-palette-scrim'), sheet = root.querySelector('.ag-keys-sheet');
+        for (const node of [area, box, editor]) {
+          node.focus();
+          press(node, 'k', { ctrlKey: true }); press(node, 'k', { metaKey: true }); press(node, '?', { shiftKey: true }); await settle();
+          assert(scrim.hidden && sheet.hidden, 'a key acted inside a ' + node.tagName + (node.isContentEditable ? ' (editor)' : ''));
+        }
+        // The side chat's own box.
+        root.querySelector('.ag-sidemoon').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); await settle(); const side = root.querySelector('.ag-detail .ag-side textarea');
+        if (side) { side.focus(); press(side, 'k', { ctrlKey: true }); press(side, 'k', { metaKey: true }); press(side, '?', { shiftKey: true }); await settle(); assert(scrim.hidden && sheet.hidden, 'a key acted inside the side chat box'); }
+        const view = root.querySelector('.ag-viewport'); view.focus();
+        press(view, 'k', { ctrlKey: true }); await settle(); assert(!scrim.hidden, 'Ctrl+K did not open the palette from the graph');
+        press(root.querySelector('.ag-palette-input'), 'k', { ctrlKey: true }); await settle(); assert(scrim.hidden, 'Ctrl+K in the palette did not close it');
+        press(view, '?', { shiftKey: true }); await settle(); assert(!sheet.hidden, 'the ? key did not open the list');
+        press(sheet, '?', { shiftKey: true }); await settle();
+      });
+    });
+    await test('top bar: at 300, 360, 440, 700 and 1100 px (with the tour, with and without details) nothing in it overlaps and the right side stays inside the pane', async () => {
+      const problems = [];
+      for (const demo of [true, false]) {
+        const data = demo ? tourFixture() : fixture();
+        await tourUsing(data, async root => {
+          for (const width of [1100, 700, 440, 360, 300]) {
+            await resizeTo(root, width, 640);
+            problems.push(...barProblems(root, (demo ? 'demo ' : 'plain ') + width));
+            if (demo) { tourGo(root)[0].click(); await settled(); await resizeTo(root, width, 640); problems.push(...barProblems(root, 'demo open ' + width)); root.querySelector('.ag-close').click(); await settled(); }
+          }
+        });
+      }
+      assert(!problems.length, problems.slice(0, 6).join('; '));
+    });
+    // ==== Top bar, right side and the demo tour (d_head): end ====
     // Every agent's circle and name inside the canvas left visible (not under the sheet, the figures or the controls).
     function outsideVisible(root) {
       const view = root.querySelector('.ag-viewport').getBoundingClientRect(), out = [];

@@ -686,12 +686,10 @@
     const freshness = el('span', 'ag-freshness');
     freshness.hidden = true; freshness.setAttribute('role', 'status');
     status.append(activity, attention, modePill, freshness, statusNote);
-    // The shortcut list (the ? key): keys and two-word labels, no prose. Built once, shown and hidden in place.
+    // The shortcut list (the ? key and the ? button): a small popover under the button, drawn each time it opens (keysFill), so it lists
+    // only the keys that act in this host. Keys and short labels, no prose.
     const keysSheet = el('div', 'ag-keys-sheet');
-    keysSheet.hidden = true; keysSheet.tabIndex = -1; keysSheet.setAttribute('role', 'dialog'); keysSheet.setAttribute('aria-label', 'Keyboard shortcuts');
-    [['!', 'Next issue'], ['[ ]', 'Previous / next'], ['d', '2D / 3D'], ['f', 'Spotlight'], ['Ctrl K', 'Commands'], ['r', 'Reset 3D'], ['Ctrl Z', 'Undo'], ['Esc', 'Close'], ['?', 'This list']].forEach(([key, label]) => {
-      const row = el('div', 'ag-keys-row'); row.append(el('kbd', '', key), el('span', '', label)); keysSheet.append(row);
-    });
+    keysSheet.hidden = true; keysSheet.tabIndex = -1; keysSheet.id = 'ag-keys-' + uid; keysSheet.setAttribute('role', 'dialog'); keysSheet.setAttribute('aria-label', 'Keyboard shortcuts');
     const USAGE_OPEN = 'Open usage & telemetry', usage = el('button', 'ag-usage');
     // The usage figures are a control: one press opens the Usage view (even where the dock's own button is hidden).
     usage.type = 'button'; usage.hidden = true; usage.tabIndex = 0; usage.setAttribute('role', 'button'); usage.setAttribute('aria-label', USAGE_OPEN);
@@ -716,7 +714,136 @@
     // The pending path, for assistive technology only: nothing is written in the graph area.
     const trailStatus = el('div', 'ag-sr-only');
     trailStatus.setAttribute('role', 'status'); trailStatus.setAttribute('aria-live', 'polite');
-    network.append(status, usage, viewport, controls, addMenu, mcpPanel, keysSheet, trailStatus);
+    // ---- The top bar's right side: which host this is, Commands, ?, then the figures ----
+    // The host is known from what the view is given, the same thing it checks before it falls back to "Copy run message": the OpenCode
+    // Desktop panel passes actions.run (and onOpenSession); the plain page passes neither. Claude Code opens the same page and sends
+    // nothing that tells it apart, so it has no tag of its own here.
+    const hostDesktop = !!runAction || typeof options.onOpenSession === 'function';
+    const HOST_WEB = { long: 'Web \u00b7 monitor & config', short: 'Web', why: 'Steering, stopping and side-chat input need OpenCode Desktop. Here, Run copies the run message.' };
+    const tools = el('div', 'ag-tools'); tools.hidden = true;
+    // A plain text tag with a dot, not a button to look at: only a dotted underline says there is more to read. It is a real button underneath
+    // so the keyboard and a touch reach the note (Enter or a tap keeps it open, Escape closes it).
+    const hostTag = el('button', 'ag-host');
+    hostTag.type = 'button'; hostTag.hidden = hostDesktop; hostTag.setAttribute('aria-label', HOST_WEB.long);
+    const hostDot = el('i', 'ag-host-dot'); hostDot.setAttribute('aria-hidden', 'true');
+    hostTag.append(hostDot, el('span', 'ag-host-long', HOST_WEB.long), el('span', 'ag-host-short', HOST_WEB.short));
+    const hostTip = el('div', 'ag-tip', HOST_WEB.why);
+    hostTip.hidden = true; hostTip.id = 'ag-host-tip-' + uid; hostTip.setAttribute('role', 'tooltip'); hostTag.setAttribute('aria-describedby', hostTip.id);
+    const macKeys = /Mac|iPhone|iPad|iPod/i.test(String((typeof navigator === 'object' && navigator && (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent)) || ''));
+    const cmdKey = macKeys ? '\u2318K' : 'Ctrl K', undoKey = macKeys ? '\u2318Z' : 'Ctrl Z';
+    const commandsButton = el('button', 'ag-tool ag-commands');
+    commandsButton.type = 'button'; commandsButton.setAttribute('aria-label', 'Commands'); commandsButton.title = 'Commands \u00b7 ' + cmdKey;
+    commandsButton.setAttribute('aria-haspopup', 'dialog'); commandsButton.setAttribute('aria-keyshortcuts', macKeys ? 'Meta+K' : 'Control+K');
+    commandsButton.append(el('span', 'ag-tool-word', 'Commands'), el('span', 'ag-tool-key ag-key-long', cmdKey), el('span', 'ag-tool-key ag-key-short', macKeys ? '\u2318K' : 'K'));
+    const helpButton = el('button', 'ag-tool ag-help', '?');
+    helpButton.type = 'button'; helpButton.setAttribute('aria-label', 'Keyboard shortcuts'); helpButton.title = 'Keyboard shortcuts \u00b7 ?';
+    helpButton.setAttribute('aria-haspopup', 'dialog'); helpButton.setAttribute('aria-expanded', 'false'); helpButton.setAttribute('aria-controls', keysSheet.id); helpButton.setAttribute('aria-keyshortcuts', '?');
+    tools.append(hostTag, commandsButton, helpButton, usage);
+    // The demo tour (see renderTour): one line under the top bar, only while the data is the staged demo run.
+    const tourStrip = el('div', 'ag-tour');
+    tourStrip.hidden = true; tourStrip.setAttribute('role', 'region'); tourStrip.setAttribute('aria-label', 'Demo tour');
+    network.append(status, tools, tourStrip, viewport, controls, addMenu, mcpPanel, keysSheet, hostTip, trailStatus);
+    // ---- The host tag's note: shown on hover and on focus, kept open by Enter or a tap, closed by Escape ----
+    const hostNote = { pinned: false, timer: null };
+    function tipPlace() {
+      const pane = network.getBoundingClientRect(), anchor = hostTag.getBoundingClientRect();
+      if (pane.width <= 0) return;
+      const width = Math.max(120, Math.min(250, pane.width - 16));
+      hostTip.style.width = width + 'px';
+      hostTip.style.left = clamp(anchor.left - pane.left, 8, Math.max(8, pane.width - width - 8)) + 'px';
+      hostTip.style.top = Math.max(8, anchor.bottom - pane.top + 6) + 'px';
+    }
+    function tipShow() {
+      clearTimeout(hostNote.timer);
+      if (!hostTag.getClientRects().length || !keysSheet.hidden) return;
+      hostTip.hidden = false; tipPlace();
+    }
+    function tipHide(force) {
+      clearTimeout(hostNote.timer);
+      if (!force && hostNote.pinned) return;
+      hostNote.pinned = false; hostTip.hidden = true;
+    }
+    // A short wait before it goes, so the pointer can cross the gap into the note and read it.
+    function tipLater() { clearTimeout(hostNote.timer); hostNote.timer = later(() => { if (!hostTip.matches(':hover') && !(document.activeElement === hostTag && hostTag.matches(':focus-visible'))) tipHide(); }, 200); }
+    listen(hostTag, 'pointerenter', event => { if (event.pointerType !== 'touch') tipShow(); });
+    listen(hostTag, 'pointerleave', tipLater);
+    listen(hostTip, 'pointerleave', tipLater);
+    listen(hostTag, 'focus', tipShow);
+    listen(hostTag, 'blur', () => tipHide(true));
+    listen(hostTag, 'click', () => { if (hostNote.pinned && !hostTip.hidden) tipHide(true); else { tipShow(); hostNote.pinned = !hostTip.hidden; } });
+    listen(document, 'pointerdown', event => { if (!hostTip.hidden && !hostTag.contains(event.target) && !hostTip.contains(event.target)) tipHide(true); }, true);
+    listen(document, 'keydown', event => {
+      if (event.key !== 'Escape' || hostTip.hidden) return;
+      tipHide(true);
+      if (document.activeElement === hostTag) { event.preventDefault(); event.stopPropagation(); }
+    }, true);
+    cleanups.push(() => clearTimeout(hostNote.timer));
+    // ---- The demo tour ----
+    // Only for the staged run (snapshot.source "demo"), and only for the stops that exist in the data. Each action is the same call a click on
+    // that thing makes (focusStep, select): there is no second way in. Dismissed for good where the browser keeps it, for the session where not.
+    const TOUR_KEY = 'agentgraph.tour.v1';
+    const tour = { gone: false, visited: new Set(), sig: '', items: new Map(), sentence: null };
+    function tourStore() { try { return typeof localStorage === 'undefined' ? null : localStorage; } catch (_) { return null; } }
+    function tourDismissed() {
+      if (tour.gone) return true;
+      try { if (new URLSearchParams(location.search).get('tour') === '1') return false; } catch (_) { /* no address to read */ }
+      try { return tourStore()?.getItem(TOUR_KEY) === 'dismissed'; } catch (_) { return false; }
+    }
+    function tourTargets() {
+      if (!snapshot || snapshot.source !== 'demo') return [];
+      const list = [];
+      if (stepsById.has('n6')) list.push({ id: 'n6', long: 'Stalled lane', short: 'n6', name: 'Stalled lane, n6', go: () => focusStep('n6') });
+      if (stepsById.has('n9')) list.push({ id: 'n9', long: 'Refuted review', short: 'n9', name: 'Refuted review, n9', go: () => focusStep('n9') });
+      if (sideInfo()) list.push({ id: 'chat', long: 'Side chat', short: 'Chat', name: 'Side chat', go: button => select('sidechat', '', button) });
+      return list;
+    }
+    function tourDismiss() {
+      tour.gone = true;
+      try { tourStore()?.setItem(TOUR_KEY, 'dismissed'); } catch (_) { /* kept for this session only */ }
+      const had = tourStrip.contains(document.activeElement);
+      renderTour();
+      if (had) viewport.focus({ preventScroll: true });
+    }
+    function tourBuild(targets) {
+      tourStrip.textContent = ''; tour.items = new Map();
+      tour.sentence = el('span', 'ag-tour-say'); tour.sentence.setAttribute('aria-live', 'polite');
+      const dismiss = el('button', 'ag-close ag-tour-x', '\u00d7'); dismiss.type = 'button'; dismiss.setAttribute('aria-label', 'Dismiss tour'); dismiss.title = 'Dismiss tour';
+      listen(dismiss, 'click', tourDismiss);
+      tourStrip.append(el('span', 'ag-flag ag-tour-tag', 'Demo'), tour.sentence);
+      targets.forEach(target => {
+        const button = el('button', 'ag-text-button ag-tour-go'); button.type = 'button';
+        const mark = el('span', 'ag-tour-mark'); mark.setAttribute('aria-hidden', 'true');
+        button.append(mark, el('span', 'ag-tour-long', target.long), el('span', 'ag-tour-short', target.short));
+        listen(button, 'click', () => { tour.visited.add(target.id); tourMarks(); target.go(button); });
+        tour.items.set(target.id, { button, mark, target });
+        tourStrip.append(button);
+      });
+      tourStrip.append(dismiss);
+    }
+    function tourMarks() {
+      let n = 0, all = tour.items.size > 0;
+      tour.items.forEach(({ button, mark, target }) => {
+        const seen = tour.visited.has(target.id); n++;
+        mark.textContent = seen ? '\u2713' : String(n); all = all && seen;
+        button.setAttribute('aria-label', target.name + (seen ? ', visited' : '')); button.dataset.visited = String(seen);
+      });
+      const text = all ? 'That is the tour. Press ? for shortcuts.' : 'A staged run. Start here:';
+      if (tour.sentence.textContent !== text) tour.sentence.textContent = text;
+      tourStrip.dataset.done = String(all);
+    }
+    function tourSizing() { network.dataset.tour = tourStrip.hidden ? '' : 'on'; if (tourStrip.hidden) delete network.dataset.tour; }
+    function renderTour() {
+      const targets = tourDismissed() ? [] : tourTargets();
+      const was = tourStrip.hidden;
+      tourStrip.hidden = !targets.length;
+      if (targets.length) {
+        const sig = targets.map(target => target.id).join('|');
+        if (sig !== tour.sig) { tour.sig = sig; tourBuild(targets); }
+        tourMarks();
+      }
+      tourSizing();
+      if (was !== tourStrip.hidden) scheduleResize();
+    }
     const detail = el('aside', 'ag-detail');
     detail.hidden = true; detail.setAttribute('aria-label', 'Details');
     const detailHeader = el('div', 'ag-detail-header');
@@ -745,6 +872,7 @@
       const said = alerts === 1 ? '1 agent needs attention' : alerts + ' agents need attention';
       attention.setAttribute('aria-label', alerts ? said + ': show only what is blocked' : 'Needs attention'); attention.title = alerts ? said : '';
       renderModePill();
+      tools.hidden = !snapshot; renderTour();
       usage.hidden = !snapshot;
       if (!snapshot) return;
       usageCost.textContent = cost(snapshot.totals?.cost);
@@ -762,18 +890,21 @@
       fitFigures();
     }
     // The figures keep one row in the pane the details leave (beside or above them), never overlapping: what does not
-    // fit goes, least important first: the summary dots, the token figure, the context bar, the working count. The
+    // fit goes, least important first: the summary dots, the token figure, the host tag's words (its dot stays, the note stays), the context bar, the working count. The
     // cost and the red "! N" always stay. Measured, because the pane (not the whole view) is what has to hold them.
-    const FIGURE_DROPS = ['ag-drop-dots', 'ag-drop-tokens', 'ag-drop-context', 'ag-drop-counts'];
+    const FIGURE_DROPS = ['ag-drop-dots', 'ag-drop-tokens', 'ag-drop-host', 'ag-drop-context', 'ag-drop-counts'];
     function figuresFit() {
       const pane = network.getBoundingClientRect();
-      if (pane.width <= 0 || usage.hidden || !usage.getClientRects().length) return true;
-      const box = usage.getBoundingClientRect();
+      if (pane.width <= 0 || tools.hidden || !tools.getClientRects().length) return true;
+      const box = tools.getBoundingClientRect();
       const left = [...status.children].filter(item => !item.hidden && item.getClientRects().length).map(item => item.getBoundingClientRect().right);
       return box.left >= pane.left + 4 && (!left.length || Math.max(...left) + 8 <= box.left);
     }
     function fitFigures() {
       if (!alive) return;
+      // In a pane of 440 px or less the top bar's Commands and ? buttons are icon-sized, the host tag and the demo tour use their short words.
+      const bar = network.clientWidth > 0 && network.clientWidth <= 440 ? 'short' : 'full';
+      if (network.dataset.bar !== bar) network.dataset.bar = bar;
       network.classList.remove(...FIGURE_DROPS);
       for (const drop of FIGURE_DROPS) { if (figuresFit()) return; network.classList.add(drop); }
     }
@@ -919,6 +1050,7 @@
     }
     // The cost and context figures and the status line float over the top of the canvas, the controls over its
     // lower corner (canvas coordinates, with a 2 px margin). The graph is placed clear of them wherever panning can.
+    // (The top bar's tag and buttons share the band above the figures, which every graph keeps clear: the figures stand for the whole row.)
     function coverRects() {
       const view = viewport.getBoundingClientRect();
       return [usage, status, controls, orbitDock].filter(item => !item.hidden && item.getClientRects().length).map(item => {
@@ -10736,11 +10868,13 @@
     const paletteKey = event => (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (event.key === 'k' || event.key === 'K');
     listen(root, 'keydown', event => {
       if (!alive || !snapshot || !paletteKey(event) || event.defaultPrevented) return;
+      // Not from a text field (a side chat box, an instruction editor): the keys there are the field's own. The palette's own box still closes it.
+      if (!palette.open && event.target.closest?.(FIELD)) return;
       event.preventDefault(); event.stopPropagation();
       if (palette.open) paletteClose(true); else paletteOpen();
     });
     if (options.autofocus === true) listen(document, 'keydown', event => {
-      if (!alive || !snapshot || !paletteKey(event) || event.defaultPrevented || root.contains(event.target)) return;
+      if (!alive || !snapshot || !paletteKey(event) || event.defaultPrevented || root.contains(event.target) || event.target.closest?.(FIELD)) return;
       event.preventDefault(); paletteOpen();
     });
 
@@ -11107,16 +11241,52 @@
       block.title = 'A soft tone for a stall, a failure or a gate that needs you. Off until you turn it on.'; block.append(seg);
     }
     // ==== end Desktop UI Pack v4 ================================================================================================
+    // The list is drawn each time it opens, so it names only the keys that act here (no 3D keys in 2D, no editing keys where nothing can be edited).
+    function keysFill() {
+      keysSheet.textContent = '';
+      const editing = !!(flowAction || skillAction || rosterAction || teamAction || skillfileAction), looking = orbit.shown;
+      const groups = [
+        ['Anywhere', [[cmdKey, 'Commands'], ['d', '2D / 3D'], ['f', 'Spotlight'], ['!', 'Next issue'], ['[ ]', 'Previous / next'], ['?', 'This list'], ['Esc', 'Close']]],
+        ['On the canvas', [['+ -', 'Zoom'], ['Arrows', looking ? 'Turn' : 'Pan'], ['r', looking ? 'Reset angle' : 'Reset layout'], ['i', 'Open details']]]
+      ];
+      if (editing) groups.push(['Editing', [...(canAddAgent() ? [['n', 'Add an agent']] : []), ['c', 'Start a path'], ['Del', 'Remove'], [undoKey, 'Undo']]]);
+      groups.forEach(([heading, rows]) => {
+        const group = el('div', 'ag-keys-group'); group.setAttribute('role', 'group'); group.setAttribute('aria-label', heading);
+        group.append(el('div', 'ag-keys-head', heading));
+        rows.forEach(([key, label]) => { const row = el('div', 'ag-keys-row'); row.append(el('kbd', '', key), el('span', '', label)); group.append(row); });
+        keysSheet.append(group);
+      });
+    }
+    // Under the ? button, inside the pane (the button's right edge is the sheet's right edge when there is room).
+    function keysPlace() {
+      const pane = network.getBoundingClientRect(), anchor = helpButton.getBoundingClientRect();
+      if (pane.width <= 0) return;
+      const width = Math.max(120, Math.min(264, pane.width - 16));
+      const left = clamp(anchor.right - pane.left - width, 8, Math.max(8, pane.width - width - 8));
+      const top = Math.max(8, anchor.bottom - pane.top + 6);
+      keysSheet.style.width = width + 'px'; keysSheet.style.left = left + 'px'; keysSheet.style.top = top + 'px';
+      keysSheet.style.maxHeight = Math.max(80, pane.height - top - 8) + 'px';
+    }
     function keysClose(refocus) {
       if (keysSheet.hidden) return;
-      keysSheet.hidden = true;
+      keysSheet.hidden = true; helpButton.setAttribute('aria-expanded', 'false');
       if (refocus) (lastKeysOrigin?.isConnected ? lastKeysOrigin : viewport).focus({ preventScroll: true });
     }
-    function keysOpen() { lastKeysOrigin = document.activeElement; keysSheet.hidden = false; keysSheet.focus({ preventScroll: true }); }
+    function keysOpen(origin) {
+      // From a key the focus goes back to where it was; from the button, to the button.
+      lastKeysOrigin = origin || document.activeElement;
+      tipHide(true); keysFill(); keysSheet.hidden = false; keysPlace(); helpButton.setAttribute('aria-expanded', 'true');
+      keysSheet.focus({ preventScroll: true });
+    }
+    listen(helpButton, 'click', () => { if (keysSheet.hidden) keysOpen(helpButton); else keysClose(true); });
+    listen(commandsButton, 'click', () => { if (typeof paletteOpen === 'function') paletteOpen(); });
+    listen(keysSheet, 'focusout', event => { if (!keysSheet.hidden && event.relatedTarget && !keysSheet.contains(event.relatedTarget) && event.relatedTarget !== helpButton) keysClose(false); });
+    // A text field, in this page or in the view (a side chat box, an instruction editor), keeps every key to itself.
+    const FIELD = 'textarea, input, select, [contenteditable]:not([contenteditable="false"])';
     // The keys only act outside a field, never with Ctrl, Cmd or Alt, and never over another key's own handling.
     listen(root, 'keydown', event => {
       if (!alive || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !snapshot) return;
-      if (event.target.closest?.('textarea, input, select, [contenteditable="true"]')) return;
+      if (event.target.closest?.(FIELD)) return;
       if (event.key === '?') { event.preventDefault(); if (keysSheet.hidden) keysOpen(); else keysClose(true); return; }
       if (event.key === 'f' || event.key === 'F') { event.preventDefault(); toggleSpotlight(); return; }
       if (event.key === '!') { if (nextAttention(1)) event.preventDefault(); return; }
@@ -11126,7 +11296,7 @@
       if (event.key !== 'Escape' || keysSheet.hidden) return;
       event.preventDefault(); event.stopPropagation(); keysClose(true);
     }, true);
-    listen(document, 'pointerdown', event => { if (!keysSheet.hidden && !keysSheet.contains(event.target)) keysClose(false); }, true);
+    listen(document, 'pointerdown', event => { if (!keysSheet.hidden && !keysSheet.contains(event.target) && !helpButton.contains(event.target)) keysClose(false); }, true);
     listen(detailScroll, 'change', event => { if (event.target.matches('[data-run-team]')) switchTeam(event.target.value); });
     listen(detailScroll, 'click', event => {
       const liveLink = event.target.closest('[data-beat-row]');
