@@ -954,8 +954,17 @@ class ModelPrivacy(Scratch):
 # ---- the store is opened without leaving a trace ------------------------------------------------------------------
 
 def hashes(folder):
+    """Content hash of each file in the folder. On Windows a live SQLite writer holds byte-range locks (in the -shm lock index
+    and the store), so a plain read of a locked range is refused: such a file is hashed by size and modification time."""
     import hashlib
-    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(Path(folder).iterdir()) if path.is_file()}
+
+    def one(path):
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except PermissionError:
+            info = path.stat()
+            return f"locked:{info.st_size}:{info.st_mtime_ns}"
+    return {path.name: one(path) for path in sorted(Path(folder).iterdir()) if path.is_file()}
 
 
 class ReadOnly(Scratch):

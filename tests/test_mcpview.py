@@ -268,5 +268,56 @@ class Secrets(Scratch):
         self.assertNotIn("PLANTED", run.stdout)
 
 
+class ThroughTheCache(Scratch):
+    """Inside a snapshot request the two settings files come from the server's cache while they are unchanged."""
+
+    def aged(self, *paths):
+        for path in paths:
+            old = os.stat(path).st_mtime_ns - 100_000_000_000
+            os.utime(path, ns=(old, old))
+
+    def test_an_unchanged_file_is_not_opened_again_and_a_changed_one_is_read_again(self):
+        from unittest.mock import patch
+        from agentgraph.sources import StampCache, use_cache
+        self.write({"preset": "p", "presets": {"p": {"orchestrator": {"model": "a/b"}}}}, {"mcp": {"one": {"type": "local"}}})
+        self.aged(self.config, self.opencode)
+        cache, opened = StampCache(), []
+        real_open = open
+
+        def counting(path, *args, **kwargs):
+            opened.append(Path(path).name)
+            return real_open(path, *args, **kwargs)
+
+        def run():
+            with use_cache(cache), patch("builtins.open", counting):
+                return self.servers(self.annotate("orchestrator"))
+
+        plain = self.servers(self.annotate("orchestrator"))  # no cache: as before
+        self.assertEqual(run(), plain)
+        self.assertEqual(sorted(opened), ["oh-my-opencode-slim.json", "opencode.json"])
+        opened.clear()
+        self.assertEqual(run(), plain)
+        self.assertEqual(opened, [])
+        self.write(opencode={"mcp": {"one": {"type": "local"}, "two": {"type": "remote"}}})
+        self.aged(self.opencode)
+        self.assertIn("two", run())
+        self.assertEqual(opened, ["opencode.json"])  # that file alone
+        opened.clear()
+        self.assertIn("two", run())
+        self.assertEqual(opened, [])
+
+    def test_a_missing_or_oversized_file_is_the_same_answer_with_and_without_the_cache(self):
+        from agentgraph.sources import StampCache, use_cache
+        self.write({"preset": "p", "presets": {"p": {}}})
+        self.opencode.write_bytes(b" " * (mcpview.MAX_FILE + 1))
+        self.aged(self.config, self.opencode)
+        cache = StampCache()
+        for _ in range(2):
+            with use_cache(cache):
+                self.assertIsNone(mcpview._read(self.opencode))
+                self.assertIsNone(mcpview._read(self.root / "nowhere.json"))
+        self.assertIsNone(mcpview._read(self.opencode))
+
+
 if __name__ == "__main__":
     unittest.main()

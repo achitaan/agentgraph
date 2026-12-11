@@ -834,18 +834,31 @@ def _structure_locked(root):
         osfs.close(fd)
 
 
-def _read_at(folder_fd, name):
-    """The bytes of a regular file in a folder, never through a symlink; None when there is no such file."""
+def _open_at(folder_fd, name):
+    """(the bytes of a regular file in a folder, the `fstat` of the handle they were read from): never through a
+    symlink; (None, None) when there is no such file."""
     try:
         fd = osfs.open(name, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK, dir_fd=folder_fd)
     except FileNotFoundError:
-        return None
+        return None, None
     except OSError as exc:
         raise RosterError(f"structure: {name} is not a regular file ({exc.strerror}); nothing was changed") from exc
     with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise RosterError(f"structure: {name} is not a regular file; nothing was changed")
-        return stream.read(_STRUCTURE_FILE_LIMIT + 1)
+        return stream.read(_STRUCTURE_FILE_LIMIT + 1), info
+
+
+def _read_at(folder_fd, name, folder=None):
+    """The bytes of a regular file in a folder, never through a symlink; None when there is no such file.
+    `folder` (its path): read through the server's cache while the file is unchanged, as agentfiles._read_at does
+    (one `lstat` through this handle, no open; a link or a file that is not regular is refused as ever). Only the
+    snapshot's readers pass it."""
+    if folder is None:
+        return _open_at(folder_fd, name)[0]
+    return sources.stamped_at(f"{folder}\0{name}", lambda: osfs.lstat(name, dir_fd=folder_fd),
+                              lambda: _open_at(folder_fd, name))
 
 
 def _group_folders(root_fd):
@@ -879,14 +892,16 @@ def _open_folder(root_fd, folder, create):
     return _open_folder(root_fd, folder, False)
 
 
-def _listing(root_fd, folder):
-    """(name, bytes) of the `<id>.md` files in `flows` or `teams`, in id order."""
+def _listing(root_fd, folder, where=None):
+    """(name, bytes) of the `<id>.md` files in `flows` or `teams`, in id order. `where`: the structure folder's path,
+    to read the files through the server's cache (the snapshot's readers)."""
     fd = _open_folder(root_fd, folder, False)
     if fd is None:
         return []
     try:
         names = sorted(name for name in osfs.listdir(fd) if name.endswith(".md") and FLOW_ID.fullmatch(name[:-3]))
-        return [(name, data) for name in names if (data := _read_at(fd, name)) is not None]
+        here = None if where is None else os.path.join(where, folder)
+        return [(name, data) for name in names if (data := _read_at(fd, name, here)) is not None]
     finally:
         osfs.close(fd)
 
@@ -2060,6 +2075,56 @@ def _own_file(root_fd, name):
     return None
 
 
+def _agent_bytes_many(agents_dir, names):
+    """{name: what `_agent_bytes` gives} for each name, with the agents folder opened and locked once. Reads through
+    the server's cache when there is one (the snapshot): see agentfiles._read_at."""
+    found = dict.fromkeys(names)
+    try:
+        with agentfiles._folder(agents_dir) as fd:
+            where = os.path.abspath(agents_dir)
+            for name in found:
+                try:
+                    found[name] = agentfiles._read_at(fd, name + ".md", where)
+                except (SkillsetError, OSError):
+                    found[name] = None
+    except (SkillsetError, OSError):
+        return dict.fromkeys(names)
+    return found
+
+
+def _own_files(root_fd, names, where):
+    """{name: what `_own_file` gives} for each name, opening each group folder once for all of them. `where`: the
+    structure folder's path (the cache's key). Same answers, name by name: the first group folder with the file
+    wins; a file that cannot be read gives None for that name only; a group folder that cannot be opened ends the
+    search for the names still looking."""
+    found = dict.fromkeys(names)
+    if root_fd is None or not found:
+        return found
+    pending = list(found)
+    try:
+        for folder in _group_folders(root_fd):
+            if not pending:
+                break
+            fd = _open_folder(root_fd, folder, False)
+            if fd is None:
+                continue
+            try:
+                for name in list(pending):
+                    try:
+                        data = _read_at(fd, name + ".md", os.path.join(where, folder))
+                    except (SkillsetError, OSError):
+                        pending.remove(name)
+                        continue
+                    if data is not None:
+                        found[name] = data
+                        pending.remove(name)
+            finally:
+                osfs.close(fd)
+    except (SkillsetError, OSError):
+        pass
+    return found
+
+
 def _agent_rev(name, data, obj, map_text, own):
     entries = row = None
     try:
@@ -2181,7 +2246,7 @@ def _command_refusals(document, structure):
     if root_fd is None:
         return found
     try:
-        for file, data in _listing(root_fd, FLOWS_FOLDER):
+        for file, data in _listing(root_fd, FLOWS_FOLDER, os.path.abspath(structure)):
             note(file, flow_fields(data))
     except (OSError, SkillsetError):
         pass
@@ -2230,6 +2295,10 @@ def annotate(document, *, config=CONFIG, map_path=MAP, agents_dir=AGENTS_DIR, st
     from .routing import use_when_of  # routing imports this module
     rev_obj, rev_map = _rev_inputs(config, map_path)
     root_fd = _structure_fd(structure) if structure is not None else None
+    names = list(dict.fromkeys(agent["name"] for agent in document.get("agents", [])
+                               if isinstance(agent.get("name"), str) and agent["name"]))
+    owned = _own_files(root_fd, names, os.path.abspath(structure) if structure is not None else "")
+    held = _agent_bytes_many(agents_dir, names)
     for agent in document.get("agents", []):
         name = agent.get("name") if isinstance(agent.get("name"), str) else ""
         canonical = ALIASES.get(name, name)
@@ -2259,8 +2328,8 @@ def annotate(document, *, config=CONFIG, map_path=MAP, agents_dir=AGENTS_DIR, st
         reason = reason or commanded.get(name, "")
         agent["removable"] = not reason
         agent["removable_reason"] = reason
-        own = _own_file(root_fd, name) if name else None
-        agent["rev"] = _agent_rev(name, _agent_bytes(agents_dir, name) if name else None, rev_obj, rev_map, own)
+        own = owned.get(name) if name else None
+        agent["rev"] = _agent_rev(name, held.get(name) if name else None, rev_obj, rev_map, own)
         agent["use_when"] = use_when_of(own)  # when the orchestrator picks it (agentgraph.routing)
     if root_fd is not None:
         osfs.close(root_fd)

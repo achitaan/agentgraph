@@ -14,6 +14,7 @@ from unittest.mock import patch
 from agentgraph import skillfiles as sf
 from tests.winskip import needs_fifo, needs_symlinks, posix_only
 from agentgraph import skillset
+from agentgraph import sources as read_cache
 
 SCRATCH = Path(tempfile.gettempdir()).resolve() / "agentgraph-skillfiles"
 ROOT = Path(__file__).resolve().parent.parent
@@ -452,6 +453,42 @@ class SkillfilesTest(unittest.TestCase):
         result = sf.read("example", **self.options)
         self.assertEqual(result["body"], "concurrent body")
         self.assertEqual(result["frontmatter"]["description"], "concurrent description")
+
+class AnnotateThroughTheServersCache(unittest.TestCase):
+    """skillfiles.annotate reads each SKILL.md through the server's cache: none is opened again while unchanged, a
+    changed one is, and the rows are the rows an uncached pass gives."""
+
+    def setUp(self):
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(dir=SCRATCH)
+        self.addCleanup(temporary.cleanup)
+        self.skills = Path(temporary.name) / "skills"
+        self.path = self.skills / "example" / "SKILL.md"
+        self.path.parent.mkdir(parents=True)
+        self.original = b"---\nname: example\ndescription: Original description\n---\n\n# Example\nBody.\n"
+        self.path.write_bytes(self.original)
+
+    def rows(self, cache):
+        document = {"skills": [{"name": "example"}]}
+        with read_cache.use_cache(cache):
+            sf.annotate(document, skills=self.skills, bundled=[])
+        return document
+
+    def test_the_second_pass_opens_no_skill_file_and_matches_the_uncached_rows(self):
+        cache = read_cache.StampCache(young=0)
+        opened = []
+        real = skillset._read_file
+        with patch.object(skillset, "_read_file", side_effect=lambda path, label: (opened.append(Path(path).parent.name), real(path, label))[1]):
+            first = self.rows(cache)
+            self.assertEqual(opened, ["example"])
+            self.assertEqual(self.rows(cache), first)
+            self.assertEqual(opened, ["example"])
+            self.path.write_bytes(self.original.replace(b"Body.", b"Other."))
+            changed = self.rows(cache)
+            self.assertEqual(opened, ["example", "example"])
+            self.assertNotEqual(changed["skills"][0]["rev"], first["skills"][0]["rev"])
+            self.assertEqual(changed, self.rows(None))
+
 
 
 if __name__ == "__main__":
