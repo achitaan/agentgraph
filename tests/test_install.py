@@ -571,6 +571,20 @@ def tree_state(folder):
     return found
 
 
+def tree_modes(folder):
+    """Every file and folder below `folder` (and the folder itself) with its mode, and each file's bytes where it can
+    be read."""
+    found = []
+    for path in [Path(folder), *sorted(Path(folder).rglob("*"))] if Path(folder).exists() else []:
+        info = path.lstat()
+        try:
+            data = path.read_bytes() if path.is_file() else None
+        except PermissionError:
+            data = (info.st_size, info.st_mtime_ns)
+        found.append((path.relative_to(folder).as_posix(), stat.S_IMODE(info.st_mode), data))
+    return found
+
+
 def only_inserted(old, new):
     """Whether `new` is `old` with text inserted and nothing of `old` changed, moved or removed."""
     import difflib
@@ -638,8 +652,11 @@ class WithPlugins(PluginCase):
         proc = self.plugin_run("--dry-run")
         self.assertEqual(tree_hash(self.t), before)
         out = proc.stdout
-        oc_line = [line for line in out.splitlines() if line.split(": ")[0].endswith("opencode.json")]
-        cj_line = [line for line in out.splitlines() if line.split(": ")[0].endswith("cli.json")]
+        added = [line for line in out.splitlines() if line.startswith("add ")]  # (each file's backup has its own line)
+        oc_line = [line for line in added if line.split(": ")[0].endswith("opencode.json")]
+        cj_line = [line for line in added if line.split(": ")[0].endswith("cli.json")]
+        self.assertEqual([line for line in out.splitlines() if line.startswith("backup ")],
+                         [f"backup  {self.oc}", f"backup  {self.cj}"])
         self.assertEqual(len(oc_line), 1, out)
         self.assertIn("desktop-plugin", oc_line[0])
         self.assertIn("compaction.background", oc_line[0])
@@ -1101,7 +1118,12 @@ class RefusalRules(PluginCase):
             (folder / "index.js").write_text("// an older copy\n", encoding="utf-8")
             chmod_ro(folder / "index.js")
 
-        cases = {"read-only preset": preset, "read-only toolkit file": unchanged_file,
+        def update_and_stale_copy():
+            self.edit_kit("commands/flow.md", f"\nflow {self.t.name}\n")  # replaced: a backup and a new record
+            shutil.copy2(self.kit / "commands" / "note.md", self.t / "commands" / "note.md.toolkit-new")
+
+        cases = {"an update and a stale copy": update_and_stale_copy,
+                 "read-only preset": preset, "read-only toolkit file": unchanged_file,
                  "changed read-only toolkit file": changed_file, "read-only config file": config_file,
                  "config file with comments": comments, "read-only plugin file": plugin_file}
         if locked:
@@ -1142,8 +1164,52 @@ class RefusalRules(PluginCase):
                           "unreadable config file": unreadable_config})
         return cases
 
+    def test_a_dry_run_that_would_only_remove_a_stale_copy_says_so(self):
+        self.sh()
+        stale = self.t / "commands" / "note.md.toolkit-new"
+        shutil.copy2(self.kit / "commands" / "note.md", stale)
+        dry = self.sh("--dry-run", check=False)
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertNotIn("Nothing to change.", dry.stdout)
+        self.assertTrue(self.lines(dry.stdout, "remove", str(stale)), dry.stdout)
+        self.assertTrue(stale.exists())
+        real = self.sh()
+        self.assertTrue(self.lines(real.stdout, "remove", str(stale)), real.stdout)
+        self.assertFalse(stale.exists())
+        self.assertIn("Nothing to change.", self.sh().stdout)
+
+    @posix_only
+    def test_a_restore_into_a_read_only_folder_stops_before_its_first_write(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root writes into a read-only folder")
+        self.sh()
+        self.toolkit_update()  # commands/flow.md, a skill and a prompt file are replaced: a backup holds them
+        self.sh()
+        name = self.sh("--list-backups").stdout.split()[0]
+        places = {"commands": self.t / "commands", "a skill folder": self.t / "skills" / "grilling",
+                  "the prompts folder": self.t / SLIM, "the config folder": self.t}
+        for label, folder in places.items():
+            with self.subTest(label):
+                os.chmod(folder, stat.S_IREAD | stat.S_IEXEC)
+                try:
+                    before = tree_modes(self.t)
+                    dry = self.sh("--restore", name, "--dry-run", check=False)
+                    self.assertEqual(dry.returncode, 1, dry.stdout + dry.stderr)
+                    self.assertTrue(self.lines(dry.stdout, "would stop", str(folder), "read-only"), dry.stdout)
+                    self.assertEqual(tree_modes(self.t), before)
+                    real = self.sh("--restore", name, check=False)
+                    self.assertEqual(real.returncode, 1, real.stdout + real.stderr)
+                    self.assertNotIn("Traceback", real.stderr)
+                    self.assertTrue(self.lines(real.stderr, str(folder), "read-only", "nothing was changed"),
+                                    real.stderr)
+                    self.assertEqual(tree_modes(self.t), before)
+                finally:
+                    self.writable_again()
+        self.assertEqual(self.sh("--restore", name).returncode, 0)  # writable again, it goes through
+        self.assertNotIn("new flow text", (self.t / "commands" / "flow.md").read_text(encoding="utf-8"))
+
     def test_the_dry_run_foretells_the_real_run(self):
-        listed = re.compile(r"^(add|update|new|merge|manual|already|note) ")
+        listed = re.compile(r"^(add|update|new|merge|manual|already|note|remove|backup|record) ")
         for number, (label, prepare) in enumerate(self.refusal_fixtures().items()):
             with self.subTest(label):
                 self.t = self.base / f"case-{number}" / "opencode"
@@ -1164,6 +1230,11 @@ class RefusalRules(PluginCase):
                     else:
                         self.assertEqual([x for x in dry.stdout.splitlines() if listed.match(x)],
                                          [x for x in real.stdout.splitlines() if listed.match(x)])
+                    if label == "an update and a stale copy":  # each of these is listed, not only counted
+                        self.assertTrue(self.lines(dry.stdout, "record", installer.MANIFEST), dry.stdout)
+                        self.assertTrue(self.lines(dry.stdout, "backup", "flow.md"), dry.stdout)
+                        self.assertTrue(self.lines(dry.stdout, "remove", "note.md.toolkit-new"), dry.stdout)
+                        self.assertFalse((self.t / "commands" / "note.md.toolkit-new").exists())
                 finally:
                     self.writable_again()
 
@@ -1376,6 +1447,18 @@ class PluginIdentity(PluginCase):
         out = self.plugin_run().stdout
         self.assertNotIn("my-harvest", out)
         self.assertTrue((self.t / "plugins" / "agentgraph-harvest" / "index.js").is_file())
+
+    def test_the_id_line_is_matched_without_parsing_the_file(self):
+        cases = {"a byte order mark before it": ("\ufeffid: \"agentgraph-harvest\",\n", "ours"),
+                 "a line of a block comment": ('/*\n  id: "agentgraph-harvest",\n*/\n', "ours"),
+                 "a line of a template literal": ('const t = `\n  id: "agentgraph-harvest",\n`;\n', "ours"),
+                 "a byte order mark before other code": ('\ufeff// id: "agentgraph-harvest",\n', "other")}
+        for number, (label, (code, owner)) in enumerate(cases.items()):
+            with self.subTest(label):
+                folder = self.base / f"id-{number}"
+                folder.mkdir()
+                (folder / "index.js").write_bytes(code.encode("utf-8"))
+                self.assertEqual(self.owner(str(folder), "harvest-plugin"), owner)
 
     def test_each_folder_is_read_once_per_run(self):
         second = self.second_checkout()

@@ -394,6 +394,7 @@ def _marker(path: Path, seen: dict | None):
             if text is None:
                 fact = _MISSING
             elif path.name == "index.js":
+                text = text[1:] if text.startswith("\ufeff") else text  # a byte order mark is not part of line 1
                 fact = frozenset(match.group(2) for match in _ID_LINE.finditer(text))
             else:
                 try:
@@ -781,6 +782,23 @@ def edit_config(text: str, entry: dict | None, compaction: bool) -> str | None:
     return bom + body
 
 
+def blocked_folders(ops) -> list[Path]:
+    """The folders a run would write into or remove from that do not allow it: for each file in `ops`, the nearest
+    folder at or above it that exists."""
+    found: list[Path] = []
+    for path in ops:
+        place = path.parent
+        while not place.exists() and place.parent != place:
+            place = place.parent
+        if not os.access(place, os.W_OK | os.X_OK) and place not in found:
+            found.append(place)
+    return found
+
+
+def _are_read_only(folders: list[Path]) -> str:
+    return f"{', '.join(map(str, folders))} {'is' if len(folders) == 1 else 'are'} read-only"
+
+
 class Installer:
     def __init__(self, source: Path, target: Path, commands: list[str], dry: bool = False, out=print,
                  with_plugins: bool = False, env=None):
@@ -798,6 +816,7 @@ class Installer:
         self.backup_root = target / "backups"
         self.backup: Path | None = None
         self.changed = 0
+        self.removed = 0  # stale `.toolkit-new` copies removed (or, dry, that would be)
         self.beside: list[Path] = []
         self.added: set[str] = set()
         self.manifest = self._read_manifest()
@@ -830,11 +849,13 @@ class Installer:
             return
         path = self.target / MANIFEST
         no_links(path, self.target)
+        self.out(f"record  {path}")
         self._write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
     # -- writing
     def _backup(self, rel: str, dst: Path) -> None:
         self.ops.append((self.backup or self.backup_root / "new") / rel)
+        self.out(f"backup  {dst}")
         if self.dry:
             return
         if self.backup is None:
@@ -905,6 +926,8 @@ class Installer:
         new = dst.with_name(dst.name + NEW_SUFFIX)
         if new.is_file() and not is_link(new) and digest(new) == sh:
             self.ops.append(new)
+            self.out(f"remove  {new}  (it equals the file beside it)")
+            self.removed += 1
             if not self.dry:
                 new.unlink()
 
@@ -1170,16 +1193,7 @@ class Installer:
         return theirs
 
     def _blocked(self) -> list[Path]:
-        """The folders this run would write into or remove from that do not allow it: for each file in self.ops,
-        the nearest folder at or above it that exists."""
-        found: list[Path] = []
-        for path in self.ops:
-            place = path.parent
-            while not place.exists() and place.parent != place:
-                place = place.parent
-            if not os.access(place, os.W_OK | os.X_OK) and place not in found:
-                found.append(place)
-        return found
+        return blocked_folders(self.ops)
 
     def run(self) -> int:
         if not self.dry:  # a silent dry run first: stop before the first write if a folder would refuse one
@@ -1189,13 +1203,13 @@ class Installer:
             probe._run()
             blocked = probe._blocked()
             if blocked:
-                raise InstallError(f"{', '.join(map(str, blocked))} {'is' if len(blocked) == 1 else 'are'} "
-                                   "read-only, so nothing was changed. Make it writable and run the install again.")
+                raise InstallError(f"{_are_read_only(blocked)}, so nothing was changed. Make it writable and run the "
+                                   "install again.")
         code = self._run()
         blocked = self._blocked() if self.dry else []
         if blocked:
-            self.out(f"The real run would stop before its first write: {', '.join(map(str, blocked))} "
-                     f"{'is' if len(blocked) == 1 else 'are'} read-only. Make it writable first.")
+            self.out(f"The real run would stop before its first write: {_are_read_only(blocked)}. Make it writable "
+                     "first.")
             return 1
         return code
 
@@ -1214,12 +1228,13 @@ class Installer:
         wired = self.changed > before_plugins
         if self.fresh:
             self.personal_folder()
-        if self.changed == 0:
+        total = self.changed + self.removed
+        if total == 0:
             self.out("Nothing to change.")
         elif self.dry:
-            self.out(f"{self.changed} item(s) would change. Nothing was written.")
+            self.out(f"{total} item(s) would change. Nothing was written.")
         else:
-            self.out(f"{self.changed} item(s) installed.")
+            self.out(f"{total} item(s) installed.")
         if self.beside:
             self.out("You changed these files, so they were kept. The toolkit's newer version is beside each one;")
             self.out("merge what you want, then delete the .toolkit-new file:")
@@ -1296,12 +1311,12 @@ def restore(target: Path, name: str, dry: bool = False, out=print) -> int:
     if not folder.is_dir() or folder.parent != root or not any(m in folder.name for m in RESTORABLE):
         raise InstallError(f"not a toolkit backup of {root}: {name} (see --list-backups)")
     saved: Path | None = None
-    restored: list[str] = []
     files = _files(folder)
     kept_record = folder / MANIFEST
     for path in files:  # all checked first: a refused backup restores nothing
         if is_link(path):
             raise InstallError(f"refusing symlink in backup: {path}")
+    todo: list[tuple[str, Path, Path]] = []  # what the restore writes, worked out before it writes anything
     for path in files:
         if path == kept_record:
             continue
@@ -1312,8 +1327,22 @@ def restore(target: Path, name: str, dry: bool = False, out=print) -> int:
             if not dst.is_file():
                 raise InstallError(f"refusing non-regular file: {dst}")
             continue
+        todo.append((rel.as_posix(), path, dst))
+    restored = [rel for rel, _, _ in todo]
+    record = _read_record(kept_record) if kept_record.is_file() and not is_link(kept_record) else None
+    manifest = None
+    if restored:
+        manifest = _forget_data(target, restored) if record is None else _retrack_data(target, restored, record)
+    ops = [dst for _, _, dst in todo] + [root / "pre-restore" / rel for rel, _, dst in todo if dst.exists()]
+    ops += [target / MANIFEST] if manifest is not None else []
+    blocked = blocked_folders(ops)
+    if blocked and not dry:
+        raise InstallError(f"{_are_read_only(blocked)}, so nothing was changed. Make it writable and run the "
+                           "restore again.")
+    for rel, path, dst in todo:
         out(f"restore {dst}")
-        restored.append(rel.as_posix())
+        if dst.exists():
+            out(f"backup  {dst}")
         if dry:
             continue
         if dst.exists():
@@ -1325,6 +1354,15 @@ def restore(target: Path, name: str, dry: bool = False, out=print) -> int:
             shutil.copy2(dst, keep)
         dst.parent.mkdir(parents=True, exist_ok=True)
         atomic_copy(path, dst)
+    if manifest is not None:
+        out(f"record  {target / MANIFEST}")
+        if not dry:
+            no_links(target / MANIFEST, target)
+            atomic_write(target / MANIFEST, manifest)
+    if blocked:
+        out(f"The real restore would stop before its first write: {_are_read_only(blocked)}. Make it writable "
+            "first.")
+        return 1
     count = len(restored)
     if count == 0:
         out("Nothing to restore: every file already matches the backup.")
@@ -1334,12 +1372,6 @@ def restore(target: Path, name: str, dry: bool = False, out=print) -> int:
         out(f"{count} file(s) restored from {folder.name}.")
         if saved is not None:
             out(f"What they replaced is in {saved}.")
-    record = _read_record(kept_record) if kept_record.is_file() and not is_link(kept_record) else None
-    if count and not dry:
-        if record is None:
-            _forget(target, restored)
-        else:
-            _retrack(target, restored, record)
     if count and record is not None:
         out("The install's record of these files is put back as it was when the backup was made, so the next install")
         out("treats them as it did then.")
@@ -1358,9 +1390,9 @@ def _read_record(path: Path) -> dict | None:
     return data if isinstance(data, dict) and isinstance(data.get("files", {}), dict) else None
 
 
-def _retrack(target: Path, restored: list[str], record: dict) -> None:
-    """Put the manifest entries of restored files back as `record` (the manifest kept in the backup) had them; the
-    merge base too when the preset file was restored. Entries of other files stay as they are."""
+def _retrack_data(target: Path, restored: list[str], record: dict) -> bytes:
+    """The manifest with the entries of restored files put back as `record` (the manifest kept in the backup) had
+    them; the merge base too when the preset file was restored. Entries of other files stay as they are."""
     path = target / MANIFEST
     data = _read_record(path) if path.is_file() else None
     data = dict(data) if data is not None else {"version": 1, "files": {}}
@@ -1376,23 +1408,22 @@ def _retrack(target: Path, restored: list[str], record: dict) -> None:
             data["merge_base"] = record["merge_base"]
         else:
             data.pop("merge_base", None)
-    no_links(path, target)
-    atomic_write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+    return (json.dumps(data, indent=2) + "\n").encode("utf-8")
 
 
-def _forget(target: Path, restored: list[str]) -> None:
-    """Drop the manifest entries of restored files: the install then counts them as yours, as the output says."""
+def _forget_data(target: Path, restored: list[str]) -> bytes | None:
+    """The manifest without the entries of restored files (the install then counts them as yours, as the output
+    says), or None when it has none of them."""
     path = target / MANIFEST
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         files = data["files"]
     except (OSError, ValueError, KeyError, TypeError):
-        return
+        return None
     if not isinstance(files, dict) or not any(rel in files for rel in restored):
-        return
+        return None
     data["files"] = {rel: value for rel, value in files.items() if rel not in restored}
-    no_links(path, target)
-    atomic_write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+    return (json.dumps(data, indent=2) + "\n").encode("utf-8")
 
 
 def main(argv=None) -> int:

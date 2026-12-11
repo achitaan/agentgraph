@@ -25,7 +25,8 @@ file you changed follows the usual rule below whether it is read-only or not. A 
 Before a real run writes anything it checks, by the same run without writing, every folder it would write into or
 remove from; if one of them is read-only it changes nothing, names the folder and exits with code 1, and a
 `--dry-run` says the same and exits 1 too (a folder that becomes read-only between that check and the write is not
-foreseen). If a run stops part way, it prints the undo
+foreseen). A restore checks its folders the same way. A `--dry-run` lists every change on its own line, including a
+`.toolkit-new` it would remove (`remove`), each file it would back up first (`backup`) and the manifest (`record`). If a run stops part way, it prints the undo
 command when it had replaced files; on a first install nothing was replaced, so it says so and that running the install
 again continues from there.
 

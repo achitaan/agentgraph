@@ -53,9 +53,11 @@ All paths here are in OpenCode's config folder: `~/.config/opencode` (on Windows
   - a path elsewhere whose nearest folder that names itself names itself as the plugin, such as a second checkout of
     this toolkit, a fork, or an npm-installed copy (recognised by its own `package.json`): for `desktop-plugin` and
     `tui-plugin` the `name` in `package.json` (`agentgraph-desktop`, `agentgraph-tui`), for the four server plugins
-    that `name` or a line of `index.js` that is only the property itself, `id: "agentgraph-<name>"` with an optional
-    trailing comma (`agentgraph-harvest`, `agentgraph-mode`, `agentgraph-output-caps`, `agentgraph-rollover`); the
-    same text in a comment, in a string or on a line with more on it does not count. The search goes up from the
+    that `name` or one whole line of `index.js` that is `id: "agentgraph-<name>"`, with an optional trailing comma
+    and spaces around it (`agentgraph-harvest`, `agentgraph-mode`, `agentgraph-output-caps`,
+    `agentgraph-rollover`). The file is not parsed, only matched line by line (a byte order mark at its start is
+    ignored): the same text with something else on its line (a `//` comment, a string, other code) does not count,
+    but a line that is exactly that inside a `/* */` comment or a template literal does. The search goes up from the
     path and stops at the first folder with such a file or at a `node_modules` folder, and only the first 1 MiB of a
     `package.json` or `index.js` is read. So a fork that names itself as the plugin, or a `package.json` higher up
     the tree that does, counts as the plugin and this checkout's copy of it is not installed; to have this
@@ -80,15 +82,19 @@ All paths here are in OpenCode's config folder: `~/.config/opencode` (on Windows
   toolkit's version beside it as `<name>.toolkit-new`) or `oh-my-opencode-slim.json` (left unmerged; the merge
   arrives on the first run after you make it writable). Each is reported and the run exits with code **3**. A toolkit
   file you changed, or one the manifest does not know, follows the usual rule whether it is read-only or not: it is
-  kept, the toolkit's version goes beside it when it moved on, and the exit code is the usual one (0). Read-only means
+  kept, the toolkit's version is written beside it as `<name>.toolkit-new` when it moved on (the read-only file
+  itself is not replaced), and the exit code is the usual one (0). Read-only means
   no write bit for the owner (the read-only attribute on Windows) or no write access for you, even when another rule
   would allow the write. A file the install does replace keeps the mode it had; only a new file takes the toolkit's.
 - **A read-only folder** stops a run before its first write. Before a real run writes anything, it makes the same
   run without writing and lists every file it would create, replace, write beside another, remove (a `.toolkit-new`
   that is no longer needed) or back up, and the manifest; if the folder of any of them (the nearest one that exists)
   does not let you write into it, the run names that folder, changes nothing and exits with code 1. A run with
-  nothing to write finishes as usual, and a `--dry-run` lists what would change, says that the real run would stop
-  and exits with 1 like it. A folder that becomes read-only between that check and the write is not foreseen: that
+  nothing to write finishes as usual. A `--dry-run` prints each of these on its own line, as the real run does
+  (`remove` for a stale copy, `backup` for each file copied to the backup folder first, `record` for the manifest),
+  and when a folder would refuse a write it says that the real run would stop and exits with 1 like it.
+  `--restore` (and `--restore --dry-run`) checks the folders it would write into the same way, with the same exit
+  codes. A folder that becomes read-only between that check and the write is not foreseen: that
   is a failure part way (below). On Windows a folder's read-only attribute does not stop writes into it, so it is not
   treated as read-only there.
 - **A failure part way** (a disk error, a permission the run did not foresee) ends with a plain message and exit code
