@@ -26,10 +26,10 @@ const crypto = require("node:crypto");
 const DEFAULTS = {
   enabled: true,
   boundary_min: 35000,   // tokens of context: a lane whose fresh notes carry the subtask-boundary marker rolls over at the step end where they cover the context, from this much on (0 = off; below ask_at, so a tiny chat is never compacted for it)
-  ask_at: 115000,        // tokens of context: ask the lane to write its notes; the rollover starts at the first step end at or above this where the notes cover the context
-  hard_at: 160000,       // tokens of context: notes still do not cover it, so give up and log why (OpenCode's own compaction is the backstop)
+  ask_at: 150000,        // tokens of context: ask the lane to write its notes; the rollover starts at the first step end at or above this where the notes cover the context
+  hard_at: 600000,       // tokens of context: notes still do not cover it, so give up and log why (OpenCode's own compaction is the backstop)
   workers_only: true,    // act only on sessions that have a parent session
-  skip_agents: ["orchestrator", "build", "plan", "side-chat", "council"], // orchestrating agents: never touched (the team leads, hubs and council leads of the structure folder too)
+  skip_agents: ["orchestrator", "build", "plan", "side-chat", "council", "reviewer", "verifier", "researcher", "oracle", "oracle-lite"], // orchestrating agents: never touched (the team leads, hubs and council leads of the structure folder too)
   skip_leads: true,      // also leave alone the agents `agentgraph handoff leads` names (hubs, council leads, team leads of the structure folder; read once at start)
   only_agents: [],       // when not empty, act only on these agents (an unknown agent is then left alone)
   chat_agents: [],       // agents whose ROOT chat is covered too, with a chat-shaped ask and summary (default none: root chats stay untouched); e.g. ["orchestrator"]. Their child sessions follow the rules above

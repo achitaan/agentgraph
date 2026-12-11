@@ -106,14 +106,23 @@ with open(ARGS_FILE, "a") as handle:
 run(BUILD or "echo SUMMARY")
 `;
 
+// The thresholds most cases were written against (the code's defaults before the shipped rollover.json was made empty): a case's own file starts from them,
+// so a case that moves one number says so; `plainOwn: true` leaves them out and the code's real defaults (150,000, 600,000, the longer skip_agents) apply.
+const TEST_BASE = { ask_at: 115000, hard_at: 160000, skip_agents: ["orchestrator", "build", "plan", "side-chat", "council"] };
+// the DEFAULTS object of index.js as data (the shipped rollover.json is empty on purpose: the defaults live in the code)
+const codeDefaults = () => {
+  const src = fs.readFileSync(path.join(__dirname, "index.js"), "utf8"), a = src.indexOf("const DEFAULTS = {") + "const DEFAULTS = ".length;
+  return new Function("return (" + src.slice(a, src.indexOf("\n};", a) + 2) + ")")();
+};
 // A plugin copy with its own settings file, a fake `agentgraph` command and a fake OpenCode context.
 // `from` reuses the folders of an earlier harness (a restart of OpenCode).
 // `location`: ctx.location of this instance (null: none, as before OpenCode gave one; "main": the main session's folder; a path; or {directory, workspaceID}).
 // `delays`: ms the fake synthetic / compact calls take before they return.
 // `compactReject`: [v] makes the fake compact call reject with v (any value, also undefined).
 // `shared`: the text (or object) of the shared settings file (agentgraph-plugins.json) for this copy, read at setup (undefined: none);
-// `configEnv`: the value of OPENCODE_CONFIG_DIR during setup instead of the case's own empty folder.
-async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null, location = null, delays = {}, compactReject = null, shared = undefined, configEnv = undefined } = {}) {
+// `configEnv`: the value of OPENCODE_CONFIG_DIR during setup instead of the case's own empty folder;
+// `plainOwn`: the own file holds only what `settings` says (and the fake command), not TEST_BASE: the code's own defaults are in force.
+async function harness(settings, { build, leads = "true", from = null, rawSettings = null, getDelay = {}, getFail = false, pythonCli = null, location = null, delays = {}, compactReject = null, shared = undefined, configEnv = undefined, plainOwn = false } = {}) {
   const dir = from ? from.dir : path.join(root, `case${n++}`);
   const home = path.join(dir, "home");
   process.env.AGENTGRAPH_ROLLOVER_HOME = home;
@@ -135,7 +144,7 @@ async function harness(settings, { build, leads = "true", from = null, rawSettin
     fs.writeFileSync(fake, `#!/bin/sh\nif [ "$1 $2" = "handoff leads" ]; then\n${leads}\nexit 0\nfi\necho "$@" >> "${argsFile}"\n${build || "echo SUMMARY"}\n`, { mode: 0o755 });
   }
   const settingsFile = path.join(dir, "plugin", "rollover.json");
-  fs.writeFileSync(settingsFile, rawSettings !== null ? rawSettings : JSON.stringify({ agentgraph_bin: fake, ...settings }));
+  fs.writeFileSync(settingsFile, rawSettings !== null ? rawSettings : JSON.stringify({ agentgraph_bin: fake, ...(plainOwn ? {} : TEST_BASE), ...settings }));
   const queue = []; let wake = null;
   const calls = { synthetic: [], compact: [], get: [] }; const hooks = {};
   const infos = new Map(); const failures = new Set();
@@ -394,20 +403,20 @@ const cases = {
     const event = await h.hook(); assert.equal(event.result, undefined); assert.equal(h.logRows().length, 0); h.stop();
   },
   async "thresholds that are strings, null, too small or missing fall back to the defaults, with one log line"() {
-    const h = await harness({ ask_at: "5000", roll_at: null, hard_at: 10 }); await h.step(114000);
-    assert.equal(h.calls.synthetic.length, 0, "ask_at is the default 115,000, not the string");
-    await h.step(116000); assert.equal(h.calls.synthetic.length, 1);
+    const h = await harness({ ask_at: "5000", roll_at: null, hard_at: 10 }, { plainOwn: true }); await h.step(149000);
+    assert.equal(h.calls.synthetic.length, 0, "ask_at is the default 150,000, not the string");
+    await h.step(151000); assert.equal(h.calls.synthetic.length, 1);
     await h.step(107000); await h.step(108000);
     const rows = h.logRows().filter((r) => r.event === "settings_invalid"); assert.equal(rows.length, 1);
     assert.match(rows[0].reason, /ask_at/); assert.match(rows[0].reason, /roll_at/); assert.match(rows[0].reason, /hard_at/); h.stop();
   },
   async "thresholds out of order all go back to the defaults"() {
-    const h = await harness({ ask_at: 150000, hard_at: 140000 }); await h.step(120000);
-    assert.equal(h.calls.synthetic.length, 1, "ask_at is 115,000 again");
+    const h = await harness({ ask_at: 700000, hard_at: 140000 }, { plainOwn: true }); await h.step(120000);
+    assert.equal(h.calls.synthetic.length, 0, "ask_at is 150,000 again"); await h.step(151000); assert.equal(h.calls.synthetic.length, 1);
     assert.ok(h.has("settings_invalid", /ask_at < hard_at/)); h.stop();
   },
   async "a malformed rollover.json gives the defaults and one log line"() {
-    const h = await harness({}, { rawSettings: "{ not json" }); await h.step(116000); await h.step(107000);
+    const h = await harness({}, { rawSettings: "{ not json" }); await h.step(151000); await h.step(107000);
     assert.equal(h.calls.synthetic.length, 1); assert.equal(h.logRows().filter((r) => r.event === "settings_invalid").length, 1); h.stop();
   },
   async "a malformed family override is ignored, a good one applies"() {
@@ -584,10 +593,10 @@ const cases = {
     assert.match(text, /Finish the tool call you are in, then write your handoff notes NOW/); assert.match(text, /anything you do after writing them is lost/);
     assert.match(text, /nothing has to be read again/); assert.ok(text.length < 2400, String(text.length)); h.stop();
   },
-  async "the defaults, by behaviour: ask_at 115,000, notes_gap 10,000, hard_at 160,000, hook_growth 15,000; there is no roll_at"() {
-    const h = await harness({}); await h.step(114999); assert.equal(h.calls.synthetic.length, 0); await h.step(115000); assert.equal(h.calls.synthetic.length, 1); h.stop();
-    const f = await harness({}); await f.step(116000); await f.step(159999); assert.ok(!f.has("fell_back")); await f.step(160000); assert.ok(f.has("fell_back", /hard_at/)); f.stop();
-    const s = JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8"));
+  async "the defaults, by behaviour: ask_at 150,000, notes_gap 10,000, hard_at 600,000, hook_growth 15,000; there is no roll_at"() {
+    const h = await harness({}, { plainOwn: true }); await h.step(149999); assert.equal(h.calls.synthetic.length, 0); await h.step(150000); assert.equal(h.calls.synthetic.length, 1); h.stop();
+    const f = await harness({}, { plainOwn: true }); await f.step(151000); await f.step(599999); assert.ok(!f.has("fell_back")); await f.step(600000); assert.ok(f.has("fell_back", /hard_at/)); f.stop();
+    const s = codeDefaults();
     assert.ok(!("roll_at" in s)); assert.equal(s.ask_at, 150000); assert.equal(s.hard_at, 600000); assert.equal(s.notes_gap, 10000); assert.equal(s.hook_growth, 15000);
   },
   async "N2: crossing hard_at without coverage and then catching up"() {
@@ -789,11 +798,10 @@ const cases = {
     assert.equal(r.calls.synthetic.length, 1, "no second cycle of asking"); assert.equal(r.calls.compact.length, 1, "and no second request that would end in a model summary");
     const own = await r.hook(); assert.equal(own.result, undefined); r.stop();
   },
-  async "round 7 item 10: rollover.json lists every key of the defaults and loads with no settings_invalid line"() {
-    const file = fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8"), keys = Object.keys(JSON.parse(file));
-    const src = fs.readFileSync(path.join(__dirname, "index.js"), "utf8"), block = src.slice(src.indexOf("const DEFAULTS = {"), src.indexOf("};", src.indexOf("const DEFAULTS = {")));
-    const declared = [...block.matchAll(/^  ([a-z_]+):/gm)].map((x) => x[1]);
-    assert.deepEqual([...keys].sort(), [...declared].sort(), "every default is in rollover.json and nothing else is");
+  async "the shipped rollover.json is empty on purpose ({}): every default lives in the code, and the file loads with no settings_invalid line"() {
+    const file = fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8");
+    assert.deepEqual(JSON.parse(file), {}, "no key: a key the user sets, or the shared file's, is the only way a value differs from the code's default");
+    const declared = Object.keys(codeDefaults()); assert.ok(declared.length > 20 && declared.includes("ask_at") && declared.includes("families"));
     const h = await harness({}, { rawSettings: file }); await h.step(551000); assert.ok(!h.has("settings_invalid"), JSON.stringify(h.logRows())); assert.equal(h.calls.synthetic.length, 1); h.stop();
   },
   // ---- chat rollover (x1): a root chat of an agent in chat_agents ----
@@ -879,8 +887,8 @@ const cases = {
     fs.writeFileSync(h.settingsFile, JSON.stringify({ agentgraph_bin: JSON.parse(fs.readFileSync(h.settingsFile, "utf8")).agentgraph_bin })); const f = Date.now() / 1000 + 5; fs.utimesSync(h.settingsFile, f, f);
     const ev = { sessionID: c.sid, agent: "orchestrator" }; await h.hooks.compaction(ev); assert.equal(ev.result, undefined); assert.deepEqual(h.buildArgs(), []); h.stop();
   },
-  async "chat: rollover.json lists the chat settings with the defaults (workers_only true, orchestrator still in skip_agents)"() {
-    const s = JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8"));
+  async "chat: the defaults in the code hold the chat settings (workers_only true, orchestrator in skip_agents, no chat listed)"() {
+    const s = codeDefaults();
     assert.deepEqual(s.chat_agents, []); assert.equal(s.chat_ask_at, null); assert.ok(s.skip_agents.includes("orchestrator")); assert.equal(s.workers_only, true);
     assert.ok(s.chat_message_chars > 0 && s.chat_user_chars > s.chat_message_chars);
   },
@@ -1111,8 +1119,8 @@ const cases = {
     const f = await harness({ families: { opus: { boundary_min: 100 } } }); await f.emit("session.step.started", { agent: "impl-openai", model: { id: "claude-opus-5" } }); await f.step(30000);
     assert.ok(f.has("settings_invalid", /families\.opus\.boundary_min/)); f.stop();
   },
-  async "boundary: rollover.json lists boundary_min with the default 35,000"() {
-    const s = JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8")); assert.equal(s.boundary_min, 35000); assert.ok(s.boundary_min < s.ask_at);
+  async "boundary: the default boundary_min is 35,000"() {
+    const s = codeDefaults(); assert.equal(s.boundary_min, 35000); assert.ok(s.boundary_min < s.ask_at);
   },
   async "a torn or empty state file is ignored and replaced by a whole one"() {
     for (const torn of ['{"lastEnd": 12, "notesC', "", "[1,2", "null"]) {
@@ -1255,8 +1263,8 @@ const cases = {
     await c.emit("session.compaction.failed", { error: { type: "compaction.unavailable" } });
     assert.equal(c.state().failures, 1); assert.ok(!c.has("compaction_skipped")); c.stop();
   },
-  async "ask_at 150,000 with hard_at 600,000 and chat_ask_at 550,000: lanes roll at 150k, a listed root chat at 550k, an unlisted one never; rollover.json ships 150,000 and 600,000"() {
-    const s = JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8"));
+  async "ask_at 150,000 with hard_at 600,000 and chat_ask_at 550,000: lanes roll at 150k, a listed root chat at 550k, an unlisted one never; the code's defaults are 150,000 and 600,000"() {
+    const s = codeDefaults();
     assert.equal(s.ask_at, 150000); assert.equal(s.hard_at, 600000); assert.ok(s.boundary_min < s.ask_at);
     const h = await harness({ ask_at: 150000, hard_at: 600000, chat_agents: ["orchestrator"], chat_ask_at: 550000 });
     const c = h.add("ses_chat", { parent: null, agent: "orchestrator" }), chat = (x) => x.sessionID === c.sid;
@@ -1746,7 +1754,7 @@ const cases = {
     const all = [fs.readFileSync(path.join(h.home, "rollover.log"), "utf8"), ...fs.readdirSync(stateDir).map((f) => fs.readFileSync(path.join(stateDir, f), "utf8")), JSON.stringify(h.calls)].join("\n");
     assert.ok(!all.includes("TaskNameSecret42"), "nothing else of the marker is kept"); h.stop();
   },
-  async "task close: chat_task_min 0 turns it off; under 20,000 it is refused with one log line; the default is 100,000 in the code and in rollover.json"() {
+  async "task close: chat_task_min 0 turns it off; under 20,000 it is refused with one log line; the default is 100,000 in the code"() {
     const h = await harness({ ...TC, chat_task_min: 0 }); const c = h.add("ses_chat", { parent: null, agent: "orchestrator" });
     await h.step(140000, "tool-calls", c.sid); h.close(c.sid); await h.step(150000, "stop", c.sid);
     assert.equal(h.calls.synthetic.length, 0); assert.ok(!h.has("task_closed")); h.stop();
@@ -1754,7 +1762,7 @@ const cases = {
     await bad.step(140000, "tool-calls", b.sid); assert.ok(bad.has("settings_invalid", /chat_task_min/));
     bad.close(b.sid); await bad.step(150000, "stop", b.sid);
     assert.equal(bad.calls.synthetic.length, 1, "the default (100,000) is used instead"); bad.stop();
-    assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, "rollover.json"), "utf8")).chat_task_min, 100000);
+    assert.equal(codeDefaults().chat_task_min, 100000);
     assert.ok(/\n  chat_task_min: 100000,/.test(fs.readFileSync(path.join(__dirname, "index.js"), "utf8")));
   },
   async "task close: a chat at or above ask_at is asked and rolled as today"() {
@@ -2055,24 +2063,24 @@ const cases = {
     for (const [env, home, win, want] of rows) assert.equal(sharedFilePath(env, home, win), want, JSON.stringify([env, home, win]));
   },
   async "shared file: none means today's behaviour and no log line"() {
-    const h = await harness({}); await h.step(31000); assert.equal(h.calls.synthetic.length, 0, "ask_at is the default 115,000");
-    await h.step(116000); assert.equal(h.calls.synthetic.length, 1); assert.equal(h.logRows().filter((r) => r.event === "settings_invalid").length, 0); h.stop();
+    const h = await harness({}, { plainOwn: true }); await h.step(31000); assert.equal(h.calls.synthetic.length, 0, "ask_at is the default 150,000");
+    await h.step(151000); assert.equal(h.calls.synthetic.length, 1); assert.equal(h.logRows().filter((r) => r.event === "settings_invalid").length, 0); h.stop();
   },
   async "shared file: a shared key applies when the own file lacks it (or has no file at all)"() {
-    const h = await harness({}, { shared: { rollover: { ask_at: 30000, hard_at: 600000 } } });
+    const h = await harness({}, { plainOwn: true, shared: { rollover: { ask_at: 30000, hard_at: 600000 } } });
     await h.step(31000); assert.equal(h.calls.synthetic.length, 1, "ask_at 30,000 from the shared file"); assert.equal(h.logRows().filter((r) => r.event === "settings_invalid").length, 0); h.stop();
-    const own = await harness({ hard_at: 500000 }, { shared: { rollover: { ask_at: 30000 } } });
+    const own = await harness({ hard_at: 500000 }, { plainOwn: true, shared: { rollover: { ask_at: 30000 } } });
     await own.step(31000); assert.equal(own.calls.synthetic.length, 1, "the own file gives hard_at, the shared file ask_at"); own.stop();
-    const off = await harness({}, { shared: { rollover: { enabled: false } } });
-    await off.step(116000); assert.equal(off.calls.synthetic.length, 0, "enabled: false from the shared file"); off.stop();
-    const fam = await harness({}, { shared: { rollover: { families: { opus: { ask_at: 50000, hard_at: 70000 } } } } });
+    const off = await harness({}, { plainOwn: true, shared: { rollover: { enabled: false } } });
+    await off.step(151000); assert.equal(off.calls.synthetic.length, 0, "enabled: false from the shared file"); off.stop();
+    const fam = await harness({}, { plainOwn: true, shared: { rollover: { families: { opus: { ask_at: 50000, hard_at: 70000 } } } } });
     await fam.emit("session.step.started", { agent: "impl-openai", model: { id: "claude-opus-5" } });
     await fam.step(55000); assert.equal(fam.calls.synthetic.length, 1, "a family override from the shared file"); fam.stop();
-    const famOwn = await harness({ families: { opus: { ask_at: 60000, hard_at: 70000 } } }, { shared: { rollover: { families: { opus: { ask_at: 50000, hard_at: 65000 } } } } });
+    const famOwn = await harness({ families: { opus: { ask_at: 60000, hard_at: 70000 } } }, { plainOwn: true, shared: { rollover: { families: { opus: { ask_at: 50000, hard_at: 65000 } } } } });
     await famOwn.emit("session.step.started", { agent: "impl-openai", model: { id: "claude-opus-5" } });
     await famOwn.step(55000); assert.equal(famOwn.calls.synthetic.length, 0, "the own family override wins"); await famOwn.step(61000); assert.equal(famOwn.calls.synthetic.length, 1); famOwn.stop();
     // a lane file is read again when it changes, and the shared values stay under it
-    const live = await harness({}, { shared: { rollover: { ask_at: 30000 } } });
+    const live = await harness({}, { plainOwn: true, shared: { rollover: { ask_at: 30000 } } });
     fs.writeFileSync(live.settingsFile, JSON.stringify({ agentgraph_bin: JSON.parse(fs.readFileSync(live.settingsFile, "utf8")).agentgraph_bin, ask_at: 90000 }));
     const t = new Date(Date.now() + 5000); fs.utimesSync(live.settingsFile, t, t);
     await live.step(31000); assert.equal(live.calls.synthetic.length, 0, "the own file's ask_at 90,000 wins once it is there");
@@ -2080,14 +2088,14 @@ const cases = {
     await live.step(32000); assert.equal(live.calls.synthetic.length, 1, "and the shared ask_at shows again when it is gone"); live.stop();
   },
   async "shared file: the own file's key wins over the shared one"() {
-    const h = await harness({ ask_at: 50000, hard_at: 600000 }, { shared: { rollover: { ask_at: 30000, hard_at: 400000 } } });
+    const h = await harness({ ask_at: 50000, hard_at: 600000 }, { plainOwn: true, shared: { rollover: { ask_at: 30000, hard_at: 400000 } } });
     await h.step(31000); assert.equal(h.calls.synthetic.length, 0, "not at the shared 30,000");
     await h.step(51000); assert.equal(h.calls.synthetic.length, 1, "at the own 50,000"); h.stop();
-    const bad = await harness({ ask_at: "soon" }, { shared: { rollover: { ask_at: 30000 } } });
+    const bad = await harness({ ask_at: "soon" }, { plainOwn: true, shared: { rollover: { ask_at: 30000 } } });
     await bad.step(31000); assert.equal(bad.calls.synthetic.length, 1, "an own value that is not valid does not hide the shared one"); assert.ok(bad.has("settings_invalid", /ask_at/)); bad.stop();
   },
   async "shared file: a variable wins over both files"() {
-    const h = await harness({ state_dir: path.join(root, "own-state") }, { shared: { rollover: { ask_at: 30000, state_dir: path.join(root, "shared-state") } } });
+    const h = await harness({ state_dir: path.join(root, "own-state") }, { plainOwn: true, shared: { rollover: { ask_at: 30000, state_dir: path.join(root, "shared-state") } } });
     await h.step(31000); assert.equal(h.calls.synthetic.length, 1);
     assert.ok(h.state(), "AGENTGRAPH_ROLLOVER_HOME holds the state"); assert.ok(!fs.existsSync(path.join(root, "own-state")) && !fs.existsSync(path.join(root, "shared-state")));
     process.env.AGENTGRAPH_ROLLOVER = "off";
@@ -2101,7 +2109,7 @@ const cases = {
       ["an unknown key", { rollover: { ask_at: 30000, nope: 1 } }, /rollover\.nope: unknown setting/, 1], ["a bad value", { rollover: { ask_at: "soon", max_asks: 2 } }, /rollover\.ask_at: must be a number/, 0],
       ["an unknown family", { rollover: { ask_at: 30000, families: { gpt: {} } } }, /rollover\.families\.gpt: unknown family/, 1]];
     for (const [label, shared, re, asks] of table) {
-      const h = await harness({}, { shared });
+      const h = await harness({}, { plainOwn: true, shared });
       await h.step(31000);
       const rows = h.logRows().filter((r) => r.event === "settings_invalid");
       assert.equal(rows.length, 1, label + ": " + JSON.stringify(rows)); assert.match(rows[0].reason, re, label);
@@ -2114,8 +2122,8 @@ const cases = {
     const file = path.join(homeCfg, SHARED_NAME);
     fs.writeFileSync(file, JSON.stringify({ rollover: { ask_at: 30000 } }));
     try {
-      const h = await harness({}); await h.step(31000); assert.equal(h.calls.synthetic.length, 0, "an absolute folder with no file: nothing"); h.stop();
-      const g = await harness({}, { configEnv: "relative-config-folder" }); await g.step(31000); assert.equal(g.calls.synthetic.length, 1, "a relative folder is not used: the home folder's file is"); g.stop();
+      const h = await harness({}, { plainOwn: true }); await h.step(31000); assert.equal(h.calls.synthetic.length, 0, "an absolute folder with no file: nothing"); h.stop();
+      const g = await harness({}, { plainOwn: true, configEnv: "relative-config-folder" }); await g.step(31000); assert.equal(g.calls.synthetic.length, 1, "a relative folder is not used: the home folder's file is"); g.stop();
     } finally { fs.rmSync(file, { force: true }); }
   },
 };

@@ -169,9 +169,16 @@ own file takes (for harvest, the one key `enabled`, with the meaning of `AGENTGR
 For each key the order is: the environment variable (where there is one), then the plugin's own file, then this file's
 section, then the default. A plugin's own file that lacks a key lets the shared value through. A bad key, an unknown
 section or key, a section that is not an object, a file that is not valid JSON or is larger than 256 KB each give one
-warning (in the plugin's own log, or on the console for harvest and mode) and are ignored; nothing is thrown into
-OpenCode. The file is read once when a plugin starts, so restart OpenCode after changing it. Note that the shipped
-`output-caps.json` and `rollover.json` already list every key, so a key in the shared file takes effect only once it is removed from the plugin's own file (or the whole own file is deleted).
+warning and are ignored; nothing is thrown into OpenCode. The rollover and output-caps plugins write the warning to their
+own log; harvest and mode have no log, so it goes to `options.warn` when the entry sets one and is otherwise kept only
+in the plugin's `dispose.warnings` (nothing is printed). The file is read once when a plugin starts, so restart OpenCode
+after changing it.
+
+The `rollover.json` and `output-caps.json` that ship in the plugin folders are empty (`{}`) on purpose: the defaults live
+in the code, so a key you put in the shared file is not hidden by a copy of the default in the plugin's own file. The
+defaults are listed in the [rollover table](../docs/ROLLOVER.md) and in the [output caps README](../output-caps-plugin/README.md).
+An older install whose own file still lists every key keeps those values: each key in it still wins, key by key, over
+the shared file until you remove it from the own file (or delete the file).
 
 ## Settings and switches
 

@@ -605,6 +605,16 @@ const cases = {
     const quiet = await harness(null, { shared: { mode: { version: 1, updated: "x", mode: "auto" } } });
     assert.deepEqual(quiet.warned, [], "the version and updated stamps of the mode file are known"); assert.equal(quiet.run(parts()).length, 3);
   },
+  async "shared file: without options.warn the warning stays in dispose.warnings and is not printed"() {
+    const calls = [], real = console.warn; console.warn = (...args) => calls.push(args);
+    try {
+      const h = await harness(null, { shared: "{ nope", noOptions: true });
+      assert.equal(h.dispose.warnings.length, 1); assert.match(h.dispose.warnings[0], /does not parse/);
+      const k = await harness(null, { shared: { mode: { nope: 1 } }, viaEnv: true });
+      assert.equal(k.dispose.warnings.length, 1);
+    } finally { console.warn = real; }
+    assert.deepEqual(calls, [], "console.warn is never called");
+  },
   async "shared file: a relative OPENCODE_CONFIG_DIR is ignored, the file under the home folder is used"() {
     const homeCfg = path.join(os.homedir(), ".config", "opencode");
     fs.mkdirSync(homeCfg, { recursive: true });

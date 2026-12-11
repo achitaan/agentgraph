@@ -145,10 +145,10 @@ function harvestShared(values, warnings) {
   return out;
 }
 
-// a warning goes to options.warn when that is a function, else to the console; it never throws
+// a warning goes to options.warn when that is a function (and is in dispose.warnings); it is never printed, so a terminal client stays clean; it never throws
 function report(options, warnings) {
   for (const line of warnings) {
-    try { if (typeof options.warn === "function") options.warn(line); else console.warn("agentgraph-harvest: " + line); } catch { /* a warning is best effort */ }
+    try { if (options && typeof options.warn === "function") options.warn(line); } catch { /* a warning is best effort */ }
   }
 }
 

@@ -462,7 +462,7 @@ module.exports = {
     const warnings = sharedRead.warnings.slice();
     const shared = sharedRead.values ? sharedMode(sharedRead.values, warnings) : {};
     for (const line of warnings) {
-      try { if (isObj(options) && typeof options.warn === "function") options.warn(line); else console.warn("agentgraph-mode: " + line); } catch { /* a warning is best effort */ }
+      try { if (isObj(options) && typeof options.warn === "function") options.warn(line); } catch { /* a warning is best effort */ }
     }
     const readSeats = makeSeatReader(path.join(path.dirname(file), CONFIG_NAME));
     const readTeams = makeTeamReader(() => structureDir(options, path.dirname(file)));

@@ -899,6 +899,18 @@ function ok(name) { n++; console.log("ok " + name); }
       assert.strictEqual(x.d.state().enabled, stillOn, label); x.d();
     }
     ok("shared file: bad JSON, a non-object file, a non-object section, an unknown section, an unknown key and a bad value each give one warning and change nothing else");
+    {
+      // no options.warn: the warning is only in dispose.warnings; nothing is printed (a terminal client would show it)
+      const calls = [], real = console.warn; console.warn = (...args) => calls.push(args);
+      try {
+        const x = await withShared("{ nope", { warn: undefined });
+        assert.strictEqual(x.d.warnings.length, 1); assert.match(x.d.warnings[0], /does not parse/); x.d();
+        const y = await withShared({ harvest: { enabled: false, nope: 1 } }, { warn: "not a function" });
+        assert.strictEqual(y.d.warnings.length, 1); y.d();
+      } finally { console.warn = real; }
+      assert.deepStrictEqual(calls, [], "console.warn is never called");
+      ok("shared file: without options.warn the warning stays in dispose.warnings and is not printed");
+    }
 
     {
       const homeCfg = path.join(os.homedir(), ".config", "opencode"), file = path.join(homeCfg, SHARED_NAME);
