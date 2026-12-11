@@ -16,38 +16,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: closed pipe
+      - name: rollover padded in place
         run: |
-          cp "$GITHUB_WORKSPACE/.github/workflows/probe.yml" /dev/null
-          python3 - <<'PY'
-          import subprocess, sys, tempfile, fcntl
-          print("PROBE python", sys.version.split()[0])
-          with tempfile.TemporaryFile() as err:
-              child = subprocess.Popen([sys.executable, "-m", "agentgraph", "--demo", "--once", "--no-color", "--width", "600", "--height", "300", "--at", "1795000000"], stdout=subprocess.PIPE, stderr=err)
-              print("PROBE pipe size", fcntl.fcntl(child.stdout.fileno(), 1032))
-              first = child.stdout.readline()
-              print("PROBE first line bytes", len(first))
-              child.stdout.close()
-              code = child.wait(timeout=30)
-              err.seek(0)
-              print("PROBE code", code, "stderr", err.read()[:200])
-          out = subprocess.run([sys.executable, "-m", "agentgraph", "--demo", "--once", "--no-color", "--width", "600", "--height", "300", "--at", "1795000000"], capture_output=True)
-          print("PROBE frame bytes", len(out.stdout), "rc", out.returncode)
-          PY
-          PYTHONUNBUFFERED=1 python3 -m agentgraph --demo --once --no-color --width 600 --height 300 --at 1795000000 | head -c 100 >/dev/null; echo "PROBE unbuffered pipestatus ${PIPESTATUS[*]}"
-          python3 -m agentgraph --demo --once --no-color --width 600 --height 300 --at 1795000000 | head -c 100 >/dev/null; echo "PROBE pipestatus ${PIPESTATUS[*]}"
-      - name: rollover clock
-        run: |
-          ls -l /bin/sh | sed 's/^/PROBE /'
-          df -T /tmp | sed 's/^/PROBE /'
-          node -e '
-          const fs=require("fs"),os=require("os"),path=require("path");
-          const d=fs.mkdtempSync(path.join(os.tmpdir(),"p-")); let behind=0,max=0,n=2000;
-          for(let i=0;i<n;i++){const t0=Date.now(); while(Date.now()<t0+1){} const f=path.join(d,"f"); fs.writeFileSync(f,"x"); const m=Math.floor(fs.statSync(f).mtimeMs); const t1=Date.now(); if(m<=t0){behind++;} max=Math.max(max,t0-m);}
-          console.log("PROBE file time not after the clock read just before the write:",behind,"of",n,"; largest lag ms",max);'
-          cp -R rollover-plugin "$RUNNER_TEMP/rp-base"; cp -R rollover-plugin "$RUNNER_TEMP/rp-pad"
-          sed -i 's/(IS_WIN ? 25 : 1)/25/g' "$RUNNER_TEMP/rp-pad/test.js"
-          grep -c '+ 25)' "$RUNNER_TEMP/rp-pad/test.js" | sed 's/^/PROBE padded sites /'
-          node "$RUNNER_TEMP/rp-base/test.js" > "$RUNNER_TEMP/base.log" 2>&1 || true; echo "PROBE base fails: $(grep -c '^FAIL' "$RUNNER_TEMP/base.log")"
-          node "$RUNNER_TEMP/rp-pad/test.js" > "$RUNNER_TEMP/pad.log" 2>&1 || true; echo "PROBE padded fails: $(grep -c '^FAIL' "$RUNNER_TEMP/pad.log")"
+          sed -i 's/(IS_WIN ? 25 : 1)/25/g' rollover-plugin/test.js
+          git diff --stat | sed 's/^/PROBE /'
+          node rollover-plugin/test.js > "$RUNNER_TEMP/pad.log" 2>&1 || true; echo "PROBE in-place padded fails: $(grep -c '^FAIL' "$RUNNER_TEMP/pad.log")"; tail -2 "$RUNNER_TEMP/pad.log" | cut -c1-200 | sed 's/^/PROBE /'
           grep '^FAIL' "$RUNNER_TEMP/pad.log" | cut -c1-230 | sed 's/^/PROBE /'
+          python3 -m unittest tests.test_handoff.PluginScript 2>&1 | tail -3 | sed 's/^/PROBE /'
