@@ -5,9 +5,9 @@ folder cannot be deleted under it. `reap_detached(self)` records the processes t
 its temporary folder is removed (call it right after the folder is made: cleanups run last in, first out), stops those still
 running and waits for them. Elsewhere it does nothing: a running process holds no file there.
 
-`reap_controllers(self)` is the other half, for the folders of the controllers a test starts (`looprun.start` without `wait=True`): on
-every OS it stops what still runs and waits for it, so the test's folder is not removed under a controller that is still writing into it
-("Directory not empty"). On Windows it stops them by the same means as `reap_detached`."""
+`reap_controllers(self)` is the same for every other OS (`looprun.start` without `wait=True` starts a real controller there too): it stops
+what still runs and waits for it, so the test's folder is not removed under a controller that is still writing into it ("Directory not
+empty"). On Windows it is `reap_detached`."""
 import subprocess
 import threading
 import time
@@ -41,6 +41,7 @@ def reap_detached(case) -> list:
     started: list = []
     if not osproc.is_windows():
         return started
+    case._detached_started = started
     real = subprocess.Popen
 
     class Recording(real):
@@ -79,8 +80,12 @@ def reap_detached(case) -> list:
 def reap_controllers(case) -> list:
     """Stop, before the test's temporary folder is removed, the controllers the test started, and wait for them, on every OS. One that is
     still running keeps writing into the run folder (its log, its events), so the folder's removal can meet a file made a moment before
-    ("Directory not empty"), and on Windows it also keeps them open. Call it right after the folder is made (cleanups run last in, first
-    out). A controller that does not end within the wait is a leak: the test fails there (on Windows `_stop_all` has the last word)."""
+    ("Directory not empty"). Call it right after the folder is made (cleanups run last in, first out). Windows has `reap_detached` for this
+    (it also stops what a shell started and waits for the system to let go of the files): there this is the same reaper, made once for the
+    test. Elsewhere the controllers are stopped if they are still running and waited for; one that does not end within the wait is a leak:
+    the test fails there, it is not retried."""
+    if osproc.is_windows():
+        return getattr(case, "_detached_started", None) or reap_detached(case)
     started: list = []
     real = subprocess.Popen
 
@@ -94,24 +99,14 @@ def reap_controllers(case) -> list:
 
     def reap():
         patch.stop()
-        family = []
         for proc in started:
             if proc.poll() is None:
-                if osproc.is_windows():
-                    family += _below(proc.pid)  # as in `reap_detached`: a shell's children outlive it
                 try:
                     osproc.stop_family(proc)
                 except (ProcessLookupError, PermissionError):
                     pass  # gone between the check and the stop
         for proc in started:
-            try:
-                proc.wait(15)
-            except subprocess.TimeoutExpired:
-                if not osproc.is_windows():
-                    raise
-        _stop_all(family)
-        if osproc.is_windows():
-            time.sleep(0.2)  # the system lets go of the files a moment after the process has gone
+            proc.wait(15)
 
     case.addCleanup(reap)
     return started
