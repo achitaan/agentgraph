@@ -286,6 +286,12 @@ class HelpTests(unittest.TestCase):
                 if words:
                     self.assertIn("    " + " ".join(words), lines)
 
+    def test_help_help_is_the_menu(self):
+        for launcher in launchers():
+            with self.subTest(launcher=launcher):
+                self.assertEqual(run(["help", "help"], launcher), run(["help"], launcher))
+                self.assertEqual(run(["help", "help"], launcher)[0], 0)
+
     def test_help_for_each_verb_lists_its_words(self):
         for verb, words in cli.VERBS.items():
             with self.subTest(verb=verb):

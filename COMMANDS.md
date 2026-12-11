@@ -62,7 +62,7 @@ The convention: exit 0 when the command did what was asked, 1 when the check or 
 | `claude export --check` | `out of date: FILE` goes to stdout (exit 1) |
 | `improve --line` | errors go to stdout |
 | `--json` of `skill`, `preset`, `setup`, `model`, `council`, `mode`, `files`, `spend`, `route`, `skills` | an error is a JSON document on stdout, exit 1 |
-| `cost --check` | always exits 0: the verdict is in its text or JSON only; `cost` exits 1 when no chat is found |
+| `cost --check` | exits 0 whatever the verdict (the verdict is in its text or JSON only), and 1 when no database can be read; `cost` exits 1 when no chat is found |
 | `output` | success messages go to stderr |
 | `bench` | a sandbox note goes to stderr; exit 3 when stopped by the budget, 4 when a run was not recorded |
 | `route` | warnings go to stderr; usage and not-found errors exit 1 |

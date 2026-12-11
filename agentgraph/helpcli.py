@@ -311,6 +311,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args[:1] in (["-h"], ["--help"]):
         args = args[1:]
+    if args == ["help"]:
+        args = []  # `agentgraph help help`: the menu
     if len(args) > 1:
         print(USAGE, file=sys.stderr)
         return 2

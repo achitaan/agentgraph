@@ -8,7 +8,8 @@ on the command line (locks, refusals, the checker), and the tool result is only 
 Tools:
 
 - `agentgraph`: any command, as a list of arguments (`["check", "--task", "t1"]`). The live views (no arguments, `serve`, `--demo`)
-  are refused: they never end, and a tool call must.
+  and `--wait` runs are refused: they never end, and a tool call must. They are recognised by what the launcher would run
+  (`cli.resolve`), so a verb's spelling (`view serve`, `run loop start F --wait`, `graph node wait`) is refused as well.
 - `graph_check`, `task_status`: the task graph's checker and its resume view.
 - `loop_start`, `blocks_start`, `run_status`, `run_cancel`: run a drawn loop or a blocks program and follow it. A run started here is
   detached (it outlives the tool call) and runs its agent turns on the host in `AGENTGRAPH_HOST` (the plugin sets `claude`).
@@ -37,13 +38,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import cli
+
 REPO = Path(__file__).resolve().parent.parent
 NAME = "agentgraph"
 VERSION = "0.1.0"
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 TIMEOUT = 300
 OUTPUT_LIMIT = 60_000
-NEVER_ENDS = ("serve",)
+NEVER_ENDS = ("serve",)  # commands that never end on their own; the viewer (no word, a flag) and --wait runs are refused too
+WAITS = ("loop", "blocks", "node")  # with --wait these follow a run until it ends
 
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}
 _MUTATING = {"readOnlyHint": False, "destructiveHint": False}
@@ -154,6 +158,26 @@ def _strings(value, what: str) -> list[str]:
     return value
 
 
+def _module_of(word: str) -> str:
+    return cli.DEFAULT_MODULE if word in cli.VIEWER_WORDS else cli.COMMANDS[word][0]
+
+
+def never_ends(args: list[str]) -> bool:
+    """True when `agentgraph ARGS` would not end on its own: a live view, a server or a --wait run. Judged on what the launcher
+    would run (cli.resolve), so `view serve`, `run loop start F --wait` and `graph node wait` are refused as `serve`,
+    `loop start F --wait` and `node wait` are."""
+    module, rest = cli.resolve(args)
+    word = rest[0] if module == cli.DEFAULT_MODULE and rest and rest[0] in cli.VIEWER_WORDS else None  # node, handoff ...
+    if module == cli.DEFAULT_MODULE and word is None:
+        return True  # the viewer itself (no word, or a flag, `view`, `view --task X`)
+    if module in {cli.COMMANDS[name][0] for name in NEVER_ENDS}:
+        return True
+    if word == "node" and rest[1:2] == ["wait"]:
+        return True
+    waits = {_module_of(name) for name in WAITS} - {cli.DEFAULT_MODULE}
+    return "--wait" in rest and (module in waits or word in WAITS)
+
+
 def command_for(name: str, arguments: dict, read_only: bool = False) -> tuple[list[str], str | None]:
     """(the agentgraph arguments, stdin) a tool call stands for; ToolError when the call cannot be run."""
     a = arguments if isinstance(arguments, dict) else {}
@@ -162,8 +186,7 @@ def command_for(name: str, arguments: dict, read_only: bool = False) -> tuple[li
     text = lambda key: a.get(key) if isinstance(a.get(key), str) and a.get(key) else None  # noqa: E731
     if name == "agentgraph":
         args = _strings(a.get("args"), "args")
-        live = args[0] in NEVER_ENDS or (args[0].startswith("-") and not (args[0] == "--home" and len(args) >= 3))
-        if live or args[:2] == ["node", "wait"] or ("--wait" in args and args[0] in ("loop", "blocks", "node")):
+        if never_ends(args):
             raise ToolError("this command does not end on its own (a live view, a server, or a --wait run): run it in a terminal instead")
         return args, a.get("stdin") if isinstance(a.get("stdin"), str) else None
     if name == "graph_check":
