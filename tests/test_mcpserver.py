@@ -2,35 +2,70 @@
 import io
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
-from agentgraph import cli, mcpserver
+from agentgraph import blocks, cli, looprun, mcpserver, noderun
+from tests.test_noderun import graph
+from tests.winskip import posix_only
 
 REPO = Path(__file__).resolve().parent.parent
 
-# The raw `agentgraph` tool refuses what never ends on its own: a live view, a server, a --wait run. Each one-word spelling,
-# and then each spelling the verbs give it (`view serve`, `run loop ... --wait`, `graph node wait` ...).
-NEVER_ENDS = (["serve"], ["serve", "--port", "0"], ["--demo"], ["--task", "t"], ["--home", "X"],
-              ["loop", "start", "f", "--wait"], ["blocks", "start", "f", "--wait"], ["node", "wait"], ["node", "wait", "t"],
-              ["node", "t", "--wait"])
+# The raw `agentgraph` tool refuses what would not end on its own under the server (no terminal, empty stdin): a server, a run
+# followed in the foreground (--wait or any prefix argparse takes for it; the controllers' own `loop run`, `blocks run`, `node drive`),
+# `node wait` on a run, `loop supervise`. Each row is (the state it runs against in GuardMatchesBehaviour, the one-word spelling);
+# the {S}, {P}, {G}, {GF}, {D}, {R} in it are filled from that state there and stay as they are for the guard. None: not run there.
+NEVER_ENDS = (
+    (None, ["serve"]),  # stands for itself only in the guard: it would take the fixed port; `serve --port 0` is run
+    ("", ["serve", "--port", "0"]),
+    ("", ["loop", "start", "self", "--structure", "{S}", "--wait"]),
+    ("", ["loop", "start", "self", "--structure", "{S}", "--wa"]),
+    ("", ["loop", "start", "self", "--structure", "{S}", "--wai"]),
+    ("stale", ["loop", "resume", "{R}", "--wa"]),
+    ("loop", ["loop", "run", "--run-dir", "{D}"]),
+    ("timed", ["loop", "supervise", "--every", "5"]),
+    ("", ["blocks", "start", "self", "--structure", "{S}", "--goal", "x", "--wait"]),
+    ("", ["blocks", "start", "self", "--structure", "{S}", "--goal", "x", "--wa"]),
+    ("blocks", ["blocks", "run", "--run-dir", "{D}"]),
+    ("", ["node", "run", "--task", "demo", "--node", "n1", "--cost", "1", "--dir", "{G}", "--wait"]),
+    ("", ["node", "run", "--task", "demo", "--node", "n1", "--cost", "1", "--dir", "{G}", "--w"]),  # no other option of node run starts so
+    ("node", ["node", "wait", "--task", "demo", "--node", "n1", "--dir", "{G}"]),
+    ("node", ["node", "drive", "--run-dir", "{D}", "--graph", "{GF}", "--task", "demo", "--node", "n1"]),
+)
 
 
 def verb_spellings(args):
-    """Every spelling of a one-word command under a verb (`serve ...` -> `view serve ...`), and the viewer's as `view ...`."""
-    if args[0].startswith("-"):
-        return [["view", *args]]
+    """Every spelling of a one-word command under a verb (`serve ...` -> `view serve ...`); the viewer's flags as `view ...`."""
+    if not args[0] or args[0].startswith("-"):
+        return [["view", *args]] if args[0] else []
     return [[verb, *args] for verb, words in cli.VERBS.items() if words.get(args[0]) == args[0]]
 
 
-REFUSED = [*NEVER_ENDS, ["view"], *(spelled for args in NEVER_ENDS for spelled in verb_spellings(args))]
-# What ends: the same commands without --wait, and the verbs' other words, still run.
-ALLOWED = (["learn", "signals", "--json"], ["run", "loop", "list"], ["run", "loop", "start", "f"], ["run", "blocks", "status", "r"],
-           ["graph", "node", "t"], ["graph", "check", "--task", "t"], ["view", "snapshot"], ["view", "chat", "--limit", "3"],
-           ["cost", "spend", "show"], ["config", "paths", "show"], ["--home", "D", "record"], ["node", "t"], ["handoff", "leads"])
+def spelled(rows):
+    return [(state, spelling) for state, args in rows for spelling in (args, *verb_spellings(args))]
+
+
+REFUSED = spelled(NEVER_ENDS)
+# What ends: the viewer (with no terminal it draws one frame), the same commands without --wait or with a spelling argparse refuses
+# (`--w` names both --wait and --workdir on loop start; `--wait=1`), help, a parse error, and the verbs' other words.
+ENDS = (
+    ("", [""]), ("", ["--demo"]), ("", ["--task", "t"]), ("", ["--once"]), ("", ["--help"]), ("", ["--html", "{P}/v.html"]),
+    ("", ["--dir", "{G}", "--once"]),
+    ("", ["loop", "start", "self", "--structure", "{S}", "--w"]), ("", ["loop", "start", "self", "--structure", "{S}", "--wait=1"]),
+    ("", ["loop", "start", "--help", "--wait"]), ("", ["loop", "list"]), ("", ["loop", "start", "f"]),
+    ("", ["blocks", "status", "r"]), ("", ["node", "wait"]), ("", ["node", "wait", "t"]), ("", ["node", "t", "--wait"]), ("", ["node", "t"]),
+    ("", ["serve", "--help"]), ("", ["serve", "--he"]), ("", ["check", "--task", "t"]), ("", ["handoff", "leads"]),
+)
+ALLOWED = [("", ["view"]), *spelled(ENDS),
+           ("", ["--home", "D", "record"]), ("", ["learn", "signals", "--help"]), ("", ["view", "snapshot"]), ("", ["view", "chat", "--limit", "3"]),
+           ("", ["cost", "spend", "show"]), ("", ["config", "paths", "show"])]
 
 
 def rpc(method, params=None, mid=1):
@@ -91,7 +126,7 @@ class Tools(unittest.TestCase):
         self.assertEqual(self.calls[0][2], Path(self.project).absolute())
 
     def test_commands_that_never_end_and_bad_calls_are_refused_without_running(self):
-        for args in REFUSED:
+        for _, args in REFUSED:
             with self.subTest(args=args):
                 result = self.call("agentgraph", {"args": args})
                 self.assertTrue(result["isError"], args)
@@ -103,15 +138,22 @@ class Tools(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_every_verb_spelling_of_a_refused_command_is_in_the_table(self):
-        # each verb that holds serve, loop, blocks or node, and the viewer's own `view`
-        spelled = {tuple(args[:2]) for args in REFUSED if args[0] in cli.VERBS}
-        self.assertTrue({("view", "serve"), ("run", "loop"), ("run", "blocks"), ("graph", "node"), ("view", "--demo")} <= spelled)
+        # each verb that holds serve, loop, blocks or node; and the viewer's spellings, which end, among the allowed
+        refused = {tuple(args[:2]) for _, args in REFUSED if args[0] in cli.VERBS}
+        self.assertEqual({("view", "serve"), ("run", "loop"), ("run", "blocks"), ("graph", "node")}, refused)
+        refused_words = {(args[1] if args[0] in cli.VERBS else args[0], args[2] if args[0] in cli.VERBS else args[1]) for _, args in REFUSED if len(args) > 2}
+        self.assertTrue({("loop", "start"), ("loop", "resume"), ("loop", "run"), ("loop", "supervise"), ("blocks", "start"), ("blocks", "run"),
+                         ("node", "run"), ("node", "wait"), ("node", "drive")} <= refused_words)
+        allowed = [args for _, args in ALLOWED]
+        for args in (["view"], [""], ["view", "--demo"], ["view", "--once"], ["view", "--help"], ["view", "--html", "{P}/v.html"],
+                     ["view", "--dir", "{G}", "--once"], ["view", "--task", "t"], ["--demo"], ["--task", "t"]):
+            self.assertIn(args, allowed)
 
     def test_commands_that_end_run_as_given_in_either_spelling(self):
-        for args in ALLOWED:
+        for _, args in ALLOWED:
             with self.subTest(args=args):
                 self.assertFalse(self.call("agentgraph", {"args": args})["isError"], args)
-        self.assertEqual([c[0] for c in self.calls], [list(args) for args in ALLOWED])
+        self.assertEqual([c[0] for c in self.calls], [list(args) for _, args in ALLOWED])
 
     def test_the_answer_carries_output_and_exit_status(self):
         result = mcpserver.call("graph_check", {"project": self.project}, lambda a, s, p: {"code": 1, "out": "bad edge\n", "err": "oops\n"})
@@ -185,7 +227,7 @@ class ReadOnlyAndRoot(unittest.TestCase):
                               self.handle("agentgraph", {"args": args}, read_only=True)["error"]["message"])
                 self.assertIn("--allow-raw-args", self.handle("agentgraph", {"args": args}, root=self.root)["result"]["content"][0]["text"])
         # the opt-in allows the raw tool, not what never ends
-        for args in REFUSED:
+        for _, args in REFUSED:
             with self.subTest(args=args, allow_raw=True):
                 result = self.handle("agentgraph", {"args": args}, root=self.root, allow_raw=True)["result"]
                 self.assertIn("does not end on its own", result["content"][0]["text"])
@@ -232,6 +274,115 @@ class ReadOnlyAndRoot(unittest.TestCase):
         self.assertEqual(mcpserver.pinned_root(str(self.root)), self.root)
         with self.assertRaises(mcpserver.ToolError):
             mcpserver.pinned_root(__file__)
+
+
+@posix_only
+class GuardMatchesBehaviour(unittest.TestCase):
+    """Every row of REFUSED and ALLOWED run as the server runs a tool call (mcpserver.run: no terminal, empty stdin, the project as
+    the folder), with its timeout cut to a few seconds: a refused command must still be running when the timeout stops it, an
+    allowed one must end. Each row gets a fresh structure and project, in a temp HOME and config, against a stand-in opencode and
+    a check that only wait (both `sleep 30`, their pids written down and stopped at the end)."""
+    REFUSED_SECONDS = 5
+    ALLOWED_SECONDS = 90
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.addCleanup(self.stop_what_was_started)
+        self.pids = self.base / "pids"
+        self.hold = self.base / "hold"
+        self.hold.write_text(f'#!/bin/sh\necho $$ >> "{self.pids}"\nexec sleep 30\n')
+        self.hold.chmod(0o755)
+        home = self.base / "home"
+        env = {"HOME": str(home), "OPENCODE_CONFIG_DIR": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
+               "XDG_CONFIG_HOME": str(home / "xdg-config"), "XDG_STATE_HOME": str(home / "state"), "XDG_CACHE_HOME": str(home / "cache"),
+               "AGENTGRAPH_HOME": str(home / "agentgraph"), "AGENTGRAPH_HOST": "opencode", "OPENCODE_CLI": str(self.hold)}
+        self.enterContext(mock.patch.dict(os.environ, env))
+        for name in ("CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "CLAUDECODE", "AGENTGRAPH_MCP_ROOT"):
+            os.environ.pop(name, None)
+        self.count = 0
+
+    def stop_what_was_started(self):
+        """The stand-ins (their pids) and the detached controllers (their command names a folder in the temp folder)."""
+        pids = set(self.pids.read_text().split()) if self.pids.exists() else set()
+        listing = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+        pids |= {line.split(None, 1)[0] for line in listing.splitlines() if str(self.base) in line}
+        for pid in pids:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, ValueError):
+                pass
+
+    def state(self, kind):
+        """A fresh structure {S} (the self-loop flow `self`, its loop and its blocks), project {P} with the task graph `demo`
+        in {G} ({GF}), and for `loop`, `blocks`, `node` or `timed` a run made but not started ({D} its folder, {R} its id); `stale`:
+        a loop run no controller took in time, which `loop resume` starts."""
+        self.count += 1
+        root = self.base / f"row{self.count}"
+        structure, project = root / "structure", root / "project"
+        (structure / "30-build").mkdir(parents=True)
+        (structure / "30-build" / "worker.md").write_text("Does the work.\n")
+        (structure / "flows").mkdir()
+        (structure / "flows" / "self.md").write_text("path: worker -> worker\n\nCheck its own work.\n")
+        graphs = project / ".opencode" / "graph"
+        graphs.mkdir(parents=True)
+        task = graph()
+        task["nodes"][1]["check"] = str(self.hold)
+        (graphs / "demo.json").write_text(json.dumps(task))
+        settings = {"version": 1, "flow": "self", "check": {"command": str(self.hold), "timeout": 60}, "limits": {"attempts": 2, "cost": 1.0},
+                    "goal": "do it"}
+        if kind == "timed":
+            settings["limits"]["attempt_seconds"] = 60
+            settings["timing"] = {"kind": "interval", "every": 10, "for": 3600}
+        looprun.save_settings(structure, "self", settings)
+        blocks.save(structure, "self", blocks.starter(["worker", "worker"], check=str(self.hold), flow="self"))
+        values = {"S": structure, "P": project, "G": graphs, "GF": graphs / "demo.json"}
+        with mock.patch.object(subprocess, "Popen") as popen:  # the run is made; its controller is not started
+            if kind in ("loop", "timed", "stale"):
+                values["R"] = looprun.start(project, "self", structure=structure, goal="g", supervisor=False)
+                values["D"] = looprun.run_dir(project, values["R"])
+            elif kind == "blocks":
+                blocks.start(project, "self", structure=structure, goal="g")
+            elif kind == "node":
+                noderun.run("demo", "n1", directory=graphs, cost=1.0, wait=False)
+        if kind == "stale":
+            record = json.loads((values["D"] / "run.json").read_text())
+            record["created"] -= 2 * looprun.QUEUED_GRACE
+            (values["D"] / "run.json").write_text(json.dumps(record))
+        if kind in ("blocks", "node"):
+            argv = popen.call_args[0][0]
+            values["D"] = argv[argv.index("--run-dir") + 1]
+        return project, {f"{{{key}}}": str(value) for key, value in values.items()}
+
+    def test_refused_rows_do_not_end_and_allowed_rows_do(self):
+        rows = [(True, kind, args) for kind, args in REFUSED if kind is not None] + [(False, kind, args) for kind, args in ALLOWED]
+        jobs = []
+        for refused, kind, args in rows:  # serially: the states patch subprocess.Popen while they are made
+            project, values = self.state(kind)
+            filled = [self.fill(word, values) for word in args]
+            jobs.append((refused, args, filled, project))
+
+        def outcome(job):
+            refused, args, filled, project = job
+            seconds = self.REFUSED_SECONDS if refused else self.ALLOWED_SECONDS
+            return mcpserver.run(filled, "", project, timeout=seconds)
+
+        with ThreadPoolExecutor(8) as pool:
+            done = list(pool.map(outcome, jobs))
+        for (refused, args, filled, _), answer in zip(jobs, done):
+            with self.subTest(args=args):
+                self.assertEqual(mcpserver.never_ends(filled), refused)
+                if refused:
+                    self.assertIsNone(answer["code"], f"ended: {answer}")
+                else:
+                    self.assertIsNotNone(answer["code"], f"did not end: {answer}")
+                    self.assertNotIn("Traceback", answer["err"])
+
+    @staticmethod
+    def fill(word, values):
+        for key, value in values.items():
+            word = word.replace(key, value)
+        return word
 
 
 class RealProcess(unittest.TestCase):
