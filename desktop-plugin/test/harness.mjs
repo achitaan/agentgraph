@@ -442,6 +442,7 @@ function windowContext(definition, overrides = {}) {
           const request = JSON.parse(input.request);
           if (request.flow === "stale-loop") return JSON.stringify({ error: "the settings changed since you read them", rev: LOOP_REV_NOW });
           if (request.flow === "refused-loop") return JSON.stringify({ error: "a loop needs limits.attempts" });
+          if (request.op === "resume" && /-(?:live|idle)$/.test(request.run)) return JSON.stringify({ error: "run " + request.run + " already has a controller", live: request.run.endsWith("-live") });
           if (request.flow === "old-main-loop") throw new Error('Ipc "agentgraph-desktop.snapshot" is unavailable: no method "loops"');
           if (request.op === "read" && request.run) return JSON.stringify({ run: { run: request.run, status: "passed" }, definition: {}, attempts: [] });
           if (request.op === "read") return JSON.stringify({ project: input.directory, scratch: false, loops: [{ flow: "fix-loop", runnable: true }], orphans: [], runs: [] });
@@ -546,7 +547,7 @@ await check("main registers exactly one Ipc (<id>.snapshot) with snapshot, flow,
   // n10: the setup and spend methods (the preset, the saved setups, the spend limit) joined them.
   assert.deepEqual(Object.keys(token.spec.methods), ["snapshot", "flow", "skills", "roster", "skillfile", "team", "output", "chat", "side", "setup", "spend", "improve", "loops", "mode", "files"]);
   // n24: the improve method (the improvement proposals) joined them.
-  assert.deepEqual(Object.keys(token.spec.methods.improve.input.fields), ["op", "id", "note"]);
+  assert.deepEqual(Object.keys(token.spec.methods.improve.input.fields), ["op", "id", "note", "confirm"]);
   assert.ok(Object.values(token.spec.methods.improve.input.fields).every((field) => field._tag === "String"), "improve: strings only");
   assert.ok(typeof impl.improve === "function");
   // v4: the loops method (the loop settings and runs of a self-loop flow) joined them.
@@ -3563,7 +3564,7 @@ esac
   const m = mainContext({ home: ORCHESTRATION, python });
   resolveDefault(loaded.module.exports).main(m.ctx);
   const impl = m.provided[0].impl;
-  const improve = async (fields) => JSON.parse(await impl.improve({ op: "read", id: "", note: "", ...fields }));
+  const improve = async (fields) => JSON.parse(await impl.improve({ op: "read", id: "", note: "", confirm: "", ...fields }));
   assert.equal((await improve({})).args, "list --line");
   assert.equal((await improve({ id: "p-1.a_b" })).args, "show p-1.a_b --line");
   assert.equal((await improve({ op: "approve", id: "p-1" })).args, "approve p-1 --by-user approved in the panel --line");
@@ -3572,10 +3573,19 @@ esac
   assert.equal((await improve({ op: "reopen", id: "p-1" })).args, "reopen p-1 --line");
   assert.equal((await improve({ op: "revert", id: "p-1", note: "x" })).args, "revert p-1 --note x --line");
   assert.match((await improve({ op: "approve", id: "refused" })).error, /is applied/);
+  // The confirmation the panel's second click sends goes to the command as `--confirm` for an approve and a revert only.
+  assert.equal((await improve({ op: "approve", id: "p-1", confirm: "approve:p-1" })).args, "approve p-1 --by-user approved in the panel --line --confirm approve:p-1");
+  assert.equal((await improve({ op: "revert", id: "p-1", confirm: "revert:p-1" })).args, "revert p-1 --line --confirm revert:p-1");
+  assert.equal((await improve({ op: "revert", id: "p-1", note: "x", confirm: "revert:p-1" })).args, "revert p-1 --note x --line --confirm revert:p-1");
+  for (const fields of [{ op: "reject", id: "p-1", note: "no", confirm: "approve:p-1" }, { op: "reopen", id: "p-1", confirm: "revert:p-1" }, { op: "read", id: "p-1", confirm: "approve:p-1" }, { op: "read", confirm: "approve:p-1" }])
+    assert.equal((await improve(fields)).args.includes("--confirm"), false, "a confirm was passed for " + fields.op);
+  // Old window (no `confirm` key at all): no flag, so the command refuses a --line approve in its own words.
+  assert.equal(JSON.parse(await impl.improve({ op: "approve", id: "p-1", note: "" })).args, "approve p-1 --by-user approved in the panel --line");
   const spawned = log.length;
-  assert.equal(spawned, 8, "one command each");
+  assert.equal(spawned, 16, "one command each");
   for (const fields of [{ op: "reject", id: "p-1" }, { op: "reject", id: "p-1", note: "  " }, { op: "approve", id: "" }, { op: "approve", id: "-x" }, { op: "approve", id: "../x" }, { op: "show", id: "p" },
-    { op: "read", id: "a b" }, { op: "read", id: "-x" }, { op: "read", id: "p-1", note: "x" }, { op: "revert", id: "a".repeat(65) }, { op: "approve", id: "p-1", note: "x".repeat(301) }, { op: "approve", id: "p-1", note: "a\0b" }])
+    { op: "read", id: "a b" }, { op: "read", id: "-x" }, { op: "read", id: "p-1", note: "x" }, { op: "revert", id: "a".repeat(65) }, { op: "approve", id: "p-1", note: "x".repeat(301) }, { op: "approve", id: "p-1", note: "a\0b" },
+    { op: "approve", id: "p-1", confirm: "--force" }, { op: "approve", id: "p-1", confirm: "approve:p-1 --force" }, { op: "approve", id: "p-1", confirm: "x".repeat(200) }, { op: "approve", id: "p-1", confirm: 5 }])
     assert.equal(typeof (await improve(fields)).error, "string", JSON.stringify(fields));
   assert.equal(typeof JSON.parse(await impl.improve({ op: "approve" })).error, "string", "missing fields");
   assert.equal(log.length, spawned, "invalid proposal requests spawned something");
@@ -3601,9 +3611,13 @@ await check("n24 panel: the view gets actions.improve, which asks main with stri
   assert.equal((await improve({ op: "reject", id: "p-1", note: "no" })).state, "rejected");
   assert.equal((await improve({ op: "reopen", id: "p-1" })).state, "drafted");
   assert.equal((await improve({ op: "revert", id: "p-1" })).state, "reverted");
+  // The page's second click: the confirmation crosses to main as a string, only for an approve and a revert, and only as "<action>:<id>".
+  assert.equal((await improve({ op: "approve", id: "p-1", confirm: "approve:p-1" })).state, "applied");
+  assert.equal((await improve({ op: "revert", id: "p-1", confirm: "revert:p-1" })).state, "reverted");
   assert.deepEqual(w.calls.filter((c) => c.op === "improve").map((c) => c.input), [
-    { op: "read", id: "", note: "" }, { op: "read", id: "p-1", note: "" }, { op: "approve", id: "p-1", note: "" },
-    { op: "reject", id: "p-1", note: "no" }, { op: "reopen", id: "p-1", note: "" }, { op: "revert", id: "p-1", note: "" },
+    { op: "read", id: "", note: "", confirm: "" }, { op: "read", id: "p-1", note: "", confirm: "" }, { op: "approve", id: "p-1", note: "", confirm: "" },
+    { op: "reject", id: "p-1", note: "no", confirm: "" }, { op: "reopen", id: "p-1", note: "", confirm: "" }, { op: "revert", id: "p-1", note: "", confirm: "" },
+    { op: "approve", id: "p-1", note: "", confirm: "approve:p-1" }, { op: "revert", id: "p-1", note: "", confirm: "revert:p-1" },
   ]);
   const failure = async (request) => {
     try {
@@ -3615,7 +3629,8 @@ await check("n24 panel: the view gets actions.improve, which asks main with stri
   };
   assert.match(await failure({ op: "approve", id: "p-refused" }), /changed since the proposal was drafted/);
   const asked = w.calls.filter((c) => c.op === "improve").length;
-  for (const bad of [undefined, null, {}, { op: "show" }, { op: "approve" }, { op: "approve", id: "-x" }, { op: "read", id: "a b" }, { op: "approve", id: "p-1", note: 5 }, { op: "reject", id: "p-1", note: "x".repeat(301) }])
+  for (const bad of [undefined, null, {}, { op: "show" }, { op: "approve" }, { op: "approve", id: "-x" }, { op: "read", id: "a b" }, { op: "approve", id: "p-1", note: 5 }, { op: "reject", id: "p-1", note: "x".repeat(301) },
+    { op: "approve", id: "p-1", confirm: "revert:p-1" }, { op: "approve", id: "p-1", confirm: "approve:p-2" }, { op: "reject", id: "p-1", note: "no", confirm: "reject:p-1" }, { op: "revert", id: "p-1", confirm: 5 }, { op: "approve", id: "p-1", confirm: "--force" }])
     assert.equal(await failure(bad), "Bad proposal request.", JSON.stringify(bad));
   assert.equal(w.calls.filter((c) => c.op === "improve").length, asked, "a bad request reached main");
   rendered.dispose();
@@ -3706,6 +3721,12 @@ await check("v4 panel: the view gets actions.loops, which asks main with the ses
   assert.notEqual(refused.status, 409);
   const stale = await failure({ op: "save", flow: "stale-loop", settings: {}, rev: "" });
   assert.deepEqual([stale.message, stale.status, stale.stale, stale.rev], ["the settings changed since you read them", 409, true, LOOP_REV_NOW]);
+  // A refused resume says whether a controller holds the run (`live`), as the web page needs it; any other refusal has no such key.
+  const picked = await failure({ op: "resume", run: "20261121-043755-live" });
+  assert.deepEqual([picked.message, picked.live, picked.stale], ["run 20261121-043755-live already has a controller", true, undefined]);
+  const notLive = await failure({ op: "resume", run: "20261121-043755-idle" });
+  assert.equal(notLive.live, false);
+  assert.equal(refused.live, undefined);
   // A main process that loaded the plugin before `loops` existed: the host's words become what to do about it.
   const old = await failure({ op: "start", flow: "old-main-loop", goal: "g" });
   assert.equal(old.message, "OpenCode Desktop is still running an older copy of this plugin. Quit the app and open it again to use loops.");

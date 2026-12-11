@@ -343,9 +343,10 @@ function snapshotIpc(pluginId) {
         // ---- end n10 ----
         // ---- n24: improvement proposals (Learning area) ----
         // improve (`agentgraph.improve`): op ("read", "approve", "reject", "reopen" or "revert"), id ("" for the list) and
-        // note (a rejection's reason; "" otherwise). Output: JSON text, {"proposals": [...]}, the proposal, or {"error": "..."}.
+        // note (a rejection's reason; "" otherwise) and confirm ("approve:ID" or "revert:ID" from the panel's second click, "" otherwise).
+        // Output: JSON text, {"proposals": [...]}, the proposal, or {"error": "..."}.
         improve: {
-          input: Schema.Struct({ op: Schema.String, id: Schema.String, note: Schema.String }),
+          input: Schema.Struct({ op: Schema.String, id: Schema.String, note: Schema.String, confirm: Schema.String }),
           output: Schema.String,
         },
         // ---- end n24 ----
@@ -529,8 +530,9 @@ function runCommand(deps, request, label, accept) {
       } catch (_) {
         doc = undefined;
       }
+      // `live` (a refused resume: a controller holds the run now) crosses as it is; nothing else of the document does.
       if (isPlainObject(doc) && typeof doc.error === "string" && doc.error)
-        return anyRev(doc.rev) ? { error: oneLine(doc.error), rev: doc.rev } : fail(doc.error);
+        return Object.assign(anyRev(doc.rev) ? { error: oneLine(doc.error), rev: doc.rev } : fail(doc.error), typeof doc.live === "boolean" ? { live: doc.live } : {});
       const answer = !error && isPlainObject(doc) ? accept(doc) : null;
       if (answer) return answer;
       if (error && error.code === "ENOENT")
@@ -1094,11 +1096,16 @@ function createFilesRunner(deps) {
 // back. `--force` is never given: a changed file refuses the approval, an edited one the revert.
 const PROPOSAL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const PROPOSAL_NOTE_CHARS = 300;
+const PROPOSAL_CONFIRM = /^(?:approve|revert):[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/; // what the panel's second click sends; the command holds it to "<action>:<id>" of this very request
 function createImproveRunner(deps) {
   const fail = (message) => ({ error: oneLine(message) });
   function command(input) {
     if (!isPlainObject(input) || !["op", "id", "note"].every((key) => typeof input[key] === "string")) return fail("Bad proposal request.");
     const { op, id, note } = input;
+    // `confirm` is optional on the wire (an older window sends none); only an approve or a revert passes it on, and never anything but its own shape.
+    const confirm = input.confirm === undefined ? "" : input.confirm;
+    if (typeof confirm !== "string" || (confirm && !PROPOSAL_CONFIRM.test(confirm))) return fail("Bad proposal request.");
+    const confirming = () => (confirm ? ["--confirm", confirm] : []);
     const base = ["-P", "-m", "agentgraph.improve"];
     if (note.length > PROPOSAL_NOTE_CHARS || note.includes("\0")) return fail("The note is longer than " + PROPOSAL_NOTE_CHARS + " characters.");
     if (op === "read") {
@@ -1108,12 +1115,12 @@ function createImproveRunner(deps) {
       return { args: base.concat(["show", id, "--line"]), stdin: "" };
     }
     if (!PROPOSAL_ID.test(id)) return fail("The proposal needs a valid id.");
-    if (op === "approve") return { args: base.concat(["approve", id, "--by-user", note.trim() || "approved in the panel", "--line"]), stdin: "" };
+    if (op === "approve") return { args: base.concat(["approve", id, "--by-user", note.trim() || "approved in the panel", "--line"], confirming()), stdin: "" };
     if (op === "reject") {
       if (!note.trim()) return fail("Rejecting needs a reason.");
       return { args: base.concat(["reject", id, "--reason", note.trim(), "--line"]), stdin: "" };
     }
-    if (op === "reopen" || op === "revert") return { args: base.concat([op, id].concat(note.trim() ? ["--note", note.trim()] : [], ["--line"])), stdin: "" };
+    if (op === "reopen" || op === "revert") return { args: base.concat([op, id].concat(note.trim() ? ["--note", note.trim()] : [], ["--line"], op === "revert" ? confirming() : [])), stdin: "" };
     return fail("Bad proposal request.");
   }
   const accept = (doc) => (Array.isArray(doc.proposals) || typeof doc.id === "string" ? doc : null);
@@ -1467,6 +1474,7 @@ function renderPanel(ctx, solid, props) {
     const error = new Error(oneLine(isPlainObject(doc) && doc.error ? doc.error : fallback));
     if (isPlainObject(doc) && typeof doc.error === "string" && doc.error && anyRev(doc.rev))
       Object.assign(error, { status: 409, stale: true, rev: doc.rev });
+    if (isPlainObject(doc) && typeof doc.error === "string" && doc.error && typeof doc.live === "boolean") Object.assign(error, { live: doc.live });
     return error;
   };
   const flow = async (request) => {
@@ -1767,8 +1775,10 @@ function renderPanel(ctx, solid, props) {
     if (!isPlainObject(request) || !ops.includes(request.op)) throw new Error("Bad proposal request.");
     const idOk = typeof request.id === "string" && PROPOSAL_ID.test(request.id);
     if (request.op === "read" ? request.id !== undefined && !idOk : !idOk) throw new Error("Bad proposal request.");
+    if (request.confirm !== undefined && (typeof request.confirm !== "string" || (request.confirm && !PROPOSAL_CONFIRM.test(request.confirm))
+      || (request.confirm && request.confirm !== request.op + ":" + request.id) || (request.confirm && request.op !== "approve" && request.op !== "revert"))) throw new Error("Bad proposal request.");
     if (request.note !== undefined && (typeof request.note !== "string" || request.note.length > PROPOSAL_NOTE_CHARS || (request.op !== "reject" && request.op !== "reopen" && request.op !== "revert" && request.op !== "approve"))) throw new Error("Bad proposal request.");
-    const input = { op: request.op, id: request.id || "", note: request.note || "" };
+    const input = { op: request.op, id: request.id || "", note: request.note || "", confirm: request.confirm || "" };
     return askMain("improve", input, "proposals", (doc) => Array.isArray(doc.proposals) || typeof doc.id === "string");
   };
   // ---- end n24 ----

@@ -56,6 +56,10 @@ RULE = (
     f"interval), the discordant pairs (only B passed, only A passed) and an exact sign test on them. Better or worse needs at least "
     f"{MIN_PAIRS} pairs and an interval that excludes zero; the same needs the interval inside plus or minus {SAME_MARGIN:.0%}; "
     f"otherwise \"{INCONCLUSIVE}\". Reps of one task are not independent, so the interval is optimistic when the reps agree.",
+    "Visible and hidden: a row of a scenario whose check is a unittest run records which of the failing tests (names only) came from "
+    "the visible tests and which from the hidden ones, so a quick fix that passes what the agent could see shows as hidden failures. "
+    "The visible and hidden pass rates count only runs where that is known; the paired hidden pass rate uses the same method as the "
+    "paired pass rate, on the pairs where both runs know it. A check that is not a unittest run, or a row from before the split, is unknown.",
     "Cost per solved task: the cost of a setup's unbroken paired runs (failed runs included) divided by the runs that passed, with a "
     "95% bootstrap interval that resamples whole tasks.",
     "Cache state: cost and token numbers are only fair when both setups started from the same cache state. Rows record it "
@@ -89,7 +93,9 @@ def _scenario_run(row: dict):
     if row.get("probe_agent") or not isinstance(passed, bool) or not isinstance(row.get("scenario"), str):
         return None
     calls = row.get("agent_calls")
-    return {"task": row["scenario"], "rep": _rep(row), "passed": passed, "broken": _broken(row), "cost": _number(row.get("cost")), "seconds": _number(row.get("wall_seconds")),
+    visible, hidden = row.get("visible_passed"), row.get("hidden_passed")   # rows from before the split have neither
+    return {"task": row["scenario"], "rep": _rep(row), "passed": passed,
+            "visible": visible if isinstance(visible, bool) else None, "hidden": hidden if isinstance(hidden, bool) else None, "broken": _broken(row), "cost": _number(row.get("cost")), "seconds": _number(row.get("wall_seconds")),
             "turns": _number(row.get("turns")),
             "calls": sum(v for v in calls.values() if _number(v) is not None) if isinstance(calls, dict) else None,
             "cache_start": row["cache_start"] if isinstance(row.get("cache_start"), str) else None,
@@ -101,7 +107,7 @@ def _lsuite_run(row: dict):
     if row.get("fake") or not isinstance(row.get("task"), str) or not isinstance(row.get("visible"), bool) or not isinstance(row.get("hidden"), bool):
         return None
     roots, sessions = row.get("roots"), _number(row.get("sessions"))
-    return {"task": row["task"], "rep": _rep(row), "passed": row["visible"] and row["hidden"], "broken": _broken(row), "cost": _number(row.get("cost")),
+    return {"task": row["task"], "rep": _rep(row), "passed": row["visible"] and row["hidden"], "visible": row["visible"], "hidden": row["hidden"], "broken": _broken(row), "cost": _number(row.get("cost")),
             "seconds": _number(row.get("seconds")), "turns": _number(row.get("calls")),
             "calls": max(0, sessions - len(roots)) if sessions is not None and isinstance(roots, list) else None,
             "cache_start": None, "first_read": None}
@@ -142,7 +148,7 @@ def load_runs(spec: str, results: Path | None = None, suite: str | None = None) 
         listed = [m for m in row.get("models_used") or [] if isinstance(m, str)] if isinstance(row.get("models_used"), list) else []
         used.update(listed)
         if row.get("model"):
-            off.update(m for m in listed if m != str(row["model"]))
+            off.update(m for m in listed if m != str(row["model"]).partition("#")[0])
     runs = [run for _, run in pairs]
     for run in runs:
         run["minutes"] = run["seconds"] / 60 if run["seconds"] is not None else None
@@ -181,8 +187,10 @@ def _summary(data: dict) -> dict:
     runs = data["runs"]
     tasks = _by_task(runs)
     clean = _clean(runs)
+    known = {side: [r[side] for r in runs if r.get(side) is not None] for side in ("visible", "hidden")}   # runs whose result is known
     return {"label": data["label"], "runs": len(runs), "passed": sum(1 for r in runs if r["passed"]), "tasks": len(tasks),
             "broken": len(runs) - len(clean),
+            **{f"{side}_passed": sum(values) for side, values in known.items()}, **{f"{side}_runs": len(values) for side, values in known.items()},
             "tasks_all_passed": sum(1 for t in tasks.values() if all(r["passed"] for r in t)),
             **{key: _median([r[key] for r in clean]) for key, _ in MEASURES}}
 
@@ -342,6 +350,16 @@ def paired_difference(pairs: list[tuple[str, dict, dict]], unpaired: int = 0) ->
             "unpaired_runs": unpaired}
 
 
+def hidden_paired(pairs: list[tuple[str, dict, dict]], unpaired: int = 0) -> dict | None:
+    """The paired view on the hidden tests alone: pairs where both runs have a known hidden result. None when there is none."""
+    known = [(t, {**x, "passed": x["hidden"]}, {**y, "passed": y["hidden"]}) for t, x, y in pairs if x.get("hidden") is not None and y.get("hidden") is not None]
+    if not known:
+        return None
+    got = paired_difference(known, unpaired)
+    got.update(measure="hidden_paired", name="paired hidden pass rate")
+    return got
+
+
 def _cost_sums(runs: list[dict]) -> tuple[float, int]:
     """(cost, passed) over the unbroken runs that have a cost."""
     used = [r for r in runs if not r["broken"] and r["cost"] is not None]
@@ -440,6 +458,7 @@ def build_card(a: dict, b: dict, suite: str | None = None) -> dict:
     pairs = [(_task_row(tasks_a[t]), _task_row(tasks_b[t])) for t in both]
     matched, unpaired = pair_runs(tasks_a, tasks_b, both)
     paired = paired_difference(matched, unpaired)
+    hidden = hidden_paired(matched)
     verdicts = [passing_verdict(pairs, paired)] + [measure_verdict(key, name, pairs) for key, name in MEASURES] + [
         {k: paired[k] for k in ("measure", "name", "verdict", "detail", "tasks")}]
     warnings = list(a["notes"]) + list(b["notes"])
@@ -471,7 +490,7 @@ def build_card(a: dict, b: dict, suite: str | None = None) -> dict:
     warnings += cache.pop("warnings")
     if unpaired:
         warnings.append(f"{_runs(unpaired)} had no partner (a task or rep only one setup ran) and are left out of the paired view")
-    return {"a": summary_a, "b": summary_b, "paired": paired, "cost_per_solved": cost_per_solved(matched), "compared": both, "no_clean": no_clean, "only_a": only_a, "only_b": only_b, "verdicts": verdicts,
+    return {"a": summary_a, "b": summary_b, "paired": paired, "hidden_paired": hidden, "cost_per_solved": cost_per_solved(matched), "compared": both, "no_clean": no_clean, "only_a": only_a, "only_b": only_b, "verdicts": verdicts,
             "table": [{"task": t, "a": _task_row(tasks_a.get(t)), "b": _task_row(tasks_b.get(t)), "compared": t in both}
                       for t in sorted(set(tasks_a) | set(tasks_b))],
             "warnings": warnings, "suite": suite, "models": sorted(set(a["models"]) | set(b["models"])), "cache": cache}
@@ -528,10 +547,17 @@ def render_text(card: dict) -> str:
     names = ("runs passed", "tasks all passed", "cost a run (median)", "minutes a run (median)", "turns (median)", "agent calls (median)")
     for name, x, y in zip(names, _cells(a), _cells(b)):
         lines.append(f"{name:<24}{x:>{width}}{y:>{width}}")
+    for side, name in (("visible", "visible tests passed"), ("hidden", "hidden tests passed")):
+        if a[f"{side}_runs"] or b[f"{side}_runs"]:
+            cells = [f"{x[f'{side}_passed']} of {x[f'{side}_runs']}" if x[f"{side}_runs"] else "-" for x in (a, b)]
+            lines.append(f"{name:<24}{cells[0]:>{width}}{cells[1]:>{width}}")
     if a["broken"] or b["broken"]:
         lines.append(f"{'broken runs':<24}{a['broken'] or '-':>{width}}{b['broken'] or '-':>{width}}")
     lines += ["", f"B compared with A, on {_tasks(len(card['compared']))} both have:"]
     lines += [f"  {v['name']:<18}{v['verdict']:<22}{v['detail']}" for v in card["verdicts"]]
+    if card.get("hidden_paired"):
+        h = card["hidden_paired"]
+        lines.append(f"  {h['name']:<18}{h['verdict']:<22}{h['detail']}")
     lines += ["", f"Cost per solved task, over the {_tasks(card['cost_per_solved']['tasks'])} with paired runs (failed runs' cost included):"]
     lines += [f"  {text}" for text in cost_per_solved_lines(card)]
     lines += ["", "How to read this:"] + [f"  {text}" for text in RULE]
@@ -592,11 +618,13 @@ def _dots(row) -> str:
 def _setup_block(name: str, summary: dict) -> str:
     broken = (f'<div class="small worse">{_e(_runs(summary["broken"]))} broken, left out of cost and time</div>'
               if summary["broken"] else "")
+    split = "".join(f'<div class="small muted">{_e(label)}: {_e(summary[f"{side}_passed"])} of {_e(summary[f"{side}_runs"])}</div>'
+                    for side, label in (("visible", "visible tests passed"), ("hidden", "hidden tests passed")) if summary[f"{side}_runs"])
     return (f'<div class="setup"><h3>{_e(name)}</h3><div class="numbers">'
             f'<div class="number"><span class="big">{_e(summary["passed"])} of {_e(summary["runs"])}</span><span class="small">runs passed</span></div>'
             f'<div class="number"><span class="big">{_e(_money(summary["cost"]))}</span><span class="small">cost a run</span></div>'
             f'<div class="number"><span class="big">{_e(_minutes(summary["minutes"]))}</span><span class="small">minutes a run</span></div>'
-            f"</div>{broken}</div>")
+            f"</div>{split}{broken}</div>")
 
 
 def _cell(row, key: str) -> str:
@@ -611,6 +639,10 @@ def render_html(card: dict) -> str:
     verdicts = "".join(
         f'<li><span class="word {_verdict_class(v["verdict"])}">{_e(v["name"])}: {_e(v["verdict"])}</span>'
         f'<span class="small muted">{_e(v["detail"])}</span></li>' for v in card["verdicts"])
+    if card.get("hidden_paired"):
+        h = card["hidden_paired"]
+        verdicts += (f'<li><span class="word {_verdict_class(h["verdict"])}">{_e(h["name"])}: {_e(h["verdict"])}</span>'
+                     f'<span class="small muted">{_e(h["detail"])}</span></li>')
     solved = "".join(f'<li><span class="small muted">{_e(text)}</span></li>' for text in cost_per_solved_lines(card))
     rows = []
     for item in card["table"]:

@@ -209,6 +209,34 @@ class ScratchConfigTests(Base):
         with self.assertRaises(bench.BenchError):
             self.scratch("bad", pin_model="not a model")
 
+    def test_a_model_with_a_variant_is_accepted_and_pinned_as_model_plus_variant(self):
+        pin = MODEL + "#high"
+        self.assertEqual(bench.split_model(pin), (MODEL, "high"))
+        self.assertEqual(bench.split_model(MODEL), (MODEL, None))
+        config = Path(self.scratch("var", pin_model=pin)["config"])
+        plugin = json.loads((config / "oh-my-opencode-slim.json").read_text())
+        self.assertEqual(plugin["council"]["presets"]["ideas"]["fable"], {"model": MODEL, "variant": "high", "prompt": "p"})
+        main = json.loads((config / "opencode.json").read_text())
+        self.assertEqual((main["model"], main["agent"]["explore"]), (MODEL, {"model": MODEL, "variant": "high"}))   # the top-level model stays provider/model
+        agent = (config / "agents" / "side-chat.md").read_text()
+        self.assertIn(f'model: "{MODEL}"', agent)
+        self.assertIn("variant: high", agent)
+        self.assertEqual(agent.count("variant"), 1)
+        self.assertIn("body model: keep", agent)
+        info = self.scratch("var2", pin_model=pin)
+        self.assertEqual(bench.open_scratch(info["dir"], live=self.live)["pin_model"], pin)    # the run is told the whole string
+
+    def test_the_command_passes_a_model_variant_through_as_one_argument(self):
+        pin = MODEL + "#high"
+        cmd = bench.build_command("/x/opencode-cli", agent="orchestrator", model=pin, title="t")
+        self.assertEqual(cmd[cmd.index("--model") + 1], pin)
+        for bad in ("a/b#", "a/b#c d", "a#b", "a/b#c#d", "#x", "a/b##c", "--x#y"):
+            with self.subTest(model=bad):
+                with self.assertRaises(bench.BenchError):
+                    bench.build_command("/x/cli", agent="ok", model=bad, title="t")
+                with self.assertRaises(bench.BenchError):
+                    self.scratch("badvar", pin_model=bad)
+
     def test_hash_is_the_same_for_two_scratch_folders_and_changes_with_the_text(self):
         a, b = self.scratch("a"), self.scratch("b")
         self.assertEqual(a["prompt_hash"], b["prompt_hash"])
@@ -288,6 +316,11 @@ class PlainConfigTests(Base):
         self.assertEqual((scratch["kind"], scratch["agent"]), ("toolkit", None))
         (Path(toolkit["dir"]) / bench.SETUP_FILE).unlink()                          # a copy made before the marker existed
         self.assertEqual(bench.open_scratch(toolkit["dir"], live=self.live)["kind"], "toolkit")
+
+    def test_a_plain_copy_pins_the_model_and_the_variant_too(self):
+        pin = "openai/gpt-6-luna#high"
+        kept = json.loads((Path(self.plain("pv", pin_model=pin)["config"]) / "opencode.json").read_text())
+        self.assertEqual((kept["model"], kept["small_model"]), ("openai/gpt-6-luna",) * 2)
 
     def test_plain_copy_keeps_the_pin_option_and_the_same_refusals(self):
         keep = json.loads((Path(self.plain("k", pin_model=None)["config"]) / "opencode.json").read_text())
@@ -807,6 +840,117 @@ class RunTests(Base):
         self.assertEqual(bench.graph_state(self.base / "none")["nodes"], 0)
 
 
+UNIT_CHECK = "python3 -m unittest discover -s tests -t . -q"
+VIS_OK = "import unittest\nclass V(unittest.TestCase):\n    def test_vis_one(self): self.assertTrue(True)\n"
+VIS_BAD = "import unittest\nclass V(unittest.TestCase):\n    def test_vis_one(self): self.assertTrue(False)\n"
+HID_OK = "import unittest\nclass H(unittest.TestCase):\n    def test_hid_one(self): self.assertTrue(True)\n"
+HID_BAD = "import unittest\nclass H(unittest.TestCase):\n    def test_hid_one(self): self.assertTrue(False)\n    def test_hid_two(self): self.assertTrue(False)\n    def test_hid_ok(self): pass\n"
+
+
+@unittest.skipUnless(shutil.which("python3"), "python3 is not on PATH")
+class VisibleAndHiddenTests(Base):
+    """The check runs once; the failing tests of that one run are sorted into the scenario's visible tests and its hidden ones."""
+
+    def setUp(self):
+        super().setUp()
+        self.sdir = self.base / "scen"
+        (self.sdir / "hidden" / "tests").mkdir(parents=True)
+        self.workdir = self.root / "model-work"
+        (self.workdir / "tests").mkdir(parents=True)
+        (self.workdir / "tests" / "__init__.py").write_text("")
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.base), **{k: os.environ[k] for k in osproc.base_env_names() if k in os.environ}}
+
+    def check(self, visible, hidden, command=UNIT_CHECK, with_hidden=True):
+        (self.workdir / "tests" / "test_vis.py").write_text(visible)
+        if with_hidden:
+            (self.sdir / "hidden" / "tests" / "test_hid.py").write_text(hidden)
+        else:
+            shutil.rmtree(self.sdir / "hidden")
+        return bench.run_check_split({"dir": self.sdir, "check": command, "check_timeout": 60}, self.workdir, self.env)
+
+    def test_both_pass(self):
+        got = self.check(VIS_OK, HID_OK)
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (True, True, True))
+        self.assertEqual(got["failing_tests"], {"visible": [], "hidden": [], "more": 0})
+
+    def test_the_shortcut_passes_the_visible_tests_and_fails_the_hidden_ones_by_name(self):
+        got = self.check(VIS_OK, HID_BAD)
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (False, True, False))
+        self.assertEqual(got["failing_tests"]["visible"], [])
+        self.assertEqual(len(got["failing_tests"]["hidden"]), 2)
+        self.assertTrue(all("test_hid_" in n for n in got["failing_tests"]["hidden"]))
+        self.assertFalse(any("test_hid_ok" in n for n in got["failing_tests"]["hidden"]))
+        self.assertTrue(all(len(n) <= 120 for n in got["failing_tests"]["hidden"]))
+
+    def test_a_failing_visible_test_and_a_failing_hidden_test(self):
+        got = self.check(VIS_BAD, HID_BAD)
+        self.assertEqual((got["visible_passed"], got["hidden_passed"]), (False, False))
+        self.assertEqual(len(got["failing_tests"]["visible"]), 1)
+        self.assertIn("test_vis_one", got["failing_tests"]["visible"][0])
+
+    def test_a_hidden_test_that_cannot_be_imported_counts_as_hidden(self):
+        got = self.check(VIS_OK, "import not_a_module_anywhere\n")
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (False, True, False))
+        self.assertEqual(len(got["failing_tests"]["hidden"]), 1)
+
+    def test_visible_tests_that_fail_alone_leave_the_hidden_ones_passing(self):
+        got = self.check(VIS_BAD, HID_OK)
+        self.assertEqual((got["visible_passed"], got["hidden_passed"]), (False, True))
+
+    def test_a_test_that_fails_in_several_subtests_is_named_once(self):
+        sub = ("import unittest\nclass H(unittest.TestCase):\n    def test_many(self):\n        for i in range(5):\n"
+               "            with self.subTest(i=i):\n                self.fail()\n")
+        got = self.check(VIS_OK, sub)
+        self.assertEqual(len(got["failing_tests"]["hidden"]), 1)
+        self.assertTrue(got["failing_tests"]["hidden"][0].startswith("test_many (tests.test_hid.H.test_many)"))
+        self.assertNotIn("i=", got["failing_tests"]["hidden"][0])
+
+    def test_the_names_are_capped(self):
+        many = "import unittest\nclass H(unittest.TestCase):\n" + "".join(f"    def test_h{i:02d}(self): self.fail()\n" for i in range(30))
+        got = self.check(VIS_OK, many)
+        self.assertEqual(len(got["failing_tests"]["hidden"]), bench.FAILING_TESTS_SHOWN)
+        self.assertEqual(got["failing_tests"]["more"], 30 - bench.FAILING_TESTS_SHOWN)
+
+    def test_a_check_that_is_not_unittest_says_unknown_when_it_fails_and_passed_when_it_passes(self):
+        got = self.check(VIS_OK, HID_OK, command="python3 -c 'raise SystemExit(1)'")
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"], got["failing_tests"]), (False, None, None, None))
+        got = self.check(VIS_OK, HID_OK, command="python3 -c 'print(1)'")
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (True, True, True))
+
+    def test_a_scenario_without_hidden_files_has_no_hidden_result(self):
+        got = self.check(VIS_OK, "", with_hidden=False)
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (True, True, None))
+
+    def test_a_failure_with_no_test_names_in_the_output_is_unknown(self):
+        got = self.check(VIS_OK, HID_OK, command="python3 -m unittest discover -s tests -t . -q; exit 3")
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (False, None, None))
+
+    def test_a_row_keeps_check_as_it_was_and_adds_the_three_fields(self):
+        scenarios = self.base / "scenarios"
+        s = scenarios / "t1"
+        (s / "fixture" / "tests").mkdir(parents=True)
+        (s / "hidden" / "tests").mkdir(parents=True)
+        (s / "fixture" / "tests" / "__init__.py").write_text("")
+        (s / "fixture" / "tests" / "test_vis.py").write_text(VIS_OK)
+        (s / "hidden" / "tests" / "test_hid.py").write_text(HID_BAD)
+        (s / "scenario.json").write_text(json.dumps({"agent": "orchestrator", "prompt": "p", "timeout": 20, "check": UNIT_CHECK}))
+        cli_dir = self.base / "cli"
+        cli_dir.mkdir()
+        cli = install_fake_cli(cli_dir)
+        (cli_dir / "plan.json").write_text(json.dumps([{"write": {"note.txt": "x\n"}}]))
+        db = self.base / "opencode.db"
+        make_db(db, [("ses_root", None, "orchestrator", "agentgraph-bench: t1 lab r1", 0.1, 1)], [("ses_root", "assistant", message(1, 1, 0, 0, 0, 0.1))])
+        info = self.scratch("vh")
+        row = bench.run_scenarios(["t1"], label="lab", config=info["dir"], executable=str(cli), db_path=db, results=self.base / "res",
+                                  scenarios_root=scenarios, live=self.live, sandbox=False, reps=1)[0]
+        self.assertEqual(set(row["check"]), {"passed", "detail"})
+        self.assertFalse(row["check"]["passed"])
+        self.assertEqual((row["visible_passed"], row["hidden_passed"]), (True, False))
+        self.assertEqual(len(row["failing_tests"]["hidden"]), 2)
+        saved = json.loads((self.base / "res" / "lab.jsonl").read_text().splitlines()[0])
+        self.assertEqual((saved["visible_passed"], saved["hidden_passed"]), (True, False))
+
+
 class CacheStartTests(Base):
     """Both arms of a comparison start from the same cache state: every run, toolkit or plain, gets its own nonce at the very start
     of the system prompt, through a one-file plugin the harness installs in the scratch config. No model runs: the fake CLI records
@@ -957,6 +1101,61 @@ class CacheStartTests(Base):
                 self.assertEqual(got, {"same": True})
         got = self.run_plugin(self.REGISTER + "const e = {system: [Object.freeze({text: 'hi'})]}; await hooks.context(e); out(e);")   # a frozen block is replaced, not edited
         self.assertEqual(got["system"], [{"text": "bench run abc123\n\nhi"}])
+
+    APP_CONTENT = {"providers": {"acme": {"settings": {"baseURL": "https://x.invalid"}, "headers": {"X-Affinity": "static", "tag": "t"}}},
+                   "experimental": {"policies": [{"action": "provider.use", "resource": "*", "effect": "deny"}]},
+                   "share": "disabled", "autoupdate": False, "plugins": ["/store/app/plugin"], "model": "a/b", "mcp": {"s": {}}, "agent": {"x": {}}}
+
+    def test_both_arms_start_in_the_same_environment_apart_from_the_setup(self):
+        content = json.dumps(self.APP_CONTENT)
+        base = {"PATH": "/usr/bin", "TERM": "xterm", "OPENCODE_CONFIG_CONTENT": content, "KEEP": "1"}
+        tk = bench.run_env(bench.open_scratch(self.tk, live=self.live), Path("/w"), dict(base), live=self.live, nonce="n1")
+        plain = bench.run_env(bench.open_scratch(self.plain, live=self.live), Path("/w"), dict(base), live=self.live, nonce="n1")
+        own = {"HOME", "XDG_CONFIG_HOME", "AGENTGRAPH_HOME", "USERPROFILE", "OPENCODE_CONFIG_CONTENT"}
+        self.assertEqual({k: v for k, v in tk.items() if k not in own}, {k: v for k, v in plain.items() if k not in own})
+        # the routing headers and the app's plugin reach the plain run as they reach the toolkit run; only toolkit keys are gone
+        got = json.loads(plain["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(got["providers"], self.APP_CONTENT["providers"])
+        self.assertEqual(got["plugins"], ["/store/app/plugin"])
+        for key in ("experimental", "share", "autoupdate"):
+            self.assertEqual(got[key], self.APP_CONTENT[key])
+        self.assertEqual(sorted(got), sorted(["providers", "experimental", "share", "autoupdate", "plugins", "model"]))
+        self.assertEqual(json.loads(tk["OPENCODE_CONFIG_CONTENT"]), self.APP_CONTENT)
+
+    def test_a_plugin_entry_inside_the_toolkit_folders_is_dropped_for_the_plain_arm_only(self):
+        inside = str(self.live / "plugins" / "mode-plugin")
+        content = json.dumps({"plugins": ["/store/app/plugin", inside, {"package": inside}, {"package": "/store/other"}, 5]})
+        plain = bench.run_env(bench.open_scratch(self.plain, live=self.live), Path("/w"), {"OPENCODE_CONFIG_CONTENT": content}, live=self.live)
+        self.assertEqual(json.loads(plain["OPENCODE_CONFIG_CONTENT"])["plugins"], ["/store/app/plugin", {"package": "/store/other"}, 5])
+        tk = bench.run_env(bench.open_scratch(self.tk, live=self.live), Path("/w"), {"OPENCODE_CONFIG_CONTENT": content}, live=self.live)
+        self.assertEqual(tk["OPENCODE_CONFIG_CONTENT"], content)
+
+    def tools_event(self, tools):
+        return "const e = {system: [{text: 'sys'}], tools: " + tools + "}; "
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_plugin_makes_the_tool_list_cold_through_the_first_tool_only(self):
+        got = self.run_plugin(self.REGISTER + self.tools_event("{a: {description: 'first', input: {x: 1}}, b: {description: 'second', input: {}}}")
+                              + "await hooks.context(e); out(e);")
+        self.assertEqual(got["tools"], {"a": {"description": "bench run abc123\n\nfirst", "input": {"x": 1}}, "b": {"description": "second", "input": {}}})
+        self.assertEqual(got["system"], [{"text": "bench run abc123\n\nsys"}])
+        again = self.run_plugin(self.REGISTER + self.tools_event("{a: {description: 'first', input: {}}}") + "await hooks.context(e); await hooks.context(e); out(e);")
+        self.assertEqual(again["tools"]["a"]["description"], "bench run abc123\n\nfirst")    # once
+        none = self.run_plugin(self.REGISTER + "out(Object.keys(hooks));", nonce=None)
+        self.assertEqual(none, [])                                          # no nonce, no hook, so tools and system stay as they are
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_tool_hook_never_throws_and_changes_nothing_it_cannot_change(self):
+        for tools, same in (("undefined", True), ("null", True), ("{}", True), ("[]", True), ("'x'", True), ("{a: null}", True), ("{a: {description: 5}}", True),
+                            ("{a: {}}", True), ("Object.freeze({a: {description: 'f'}})", False), ("{a: Object.freeze({description: 'f'})}", False)):
+            with self.subTest(tools=tools):
+                got = self.run_plugin(self.REGISTER + self.tools_event(tools) + "const before = JSON.stringify(e.tools); await hooks.context(e); "
+                                      "out({same: JSON.stringify(e.tools) === before, system: e.system[0].text});")
+                self.assertEqual(got["system"], "bench run abc123\n\nsys")     # a bad tool list never stops the system block
+                if same:
+                    self.assertTrue(got["same"])
+        got = self.run_plugin(self.REGISTER + self.tools_event("{a: Object.freeze({description: 'f', input: {}})}") + "await hooks.context(e); out(e.tools);")
+        self.assertEqual(got, {"a": {"description": "bench run abc123\n\nf", "input": {}}})     # a frozen tool is replaced, not edited
 
     def test_the_command_line_defaults_to_cold_for_run_and_suite(self):
         for argv, name in ((["run", "t1", "--label", "L", "--config", "x"], "run_scenarios"),

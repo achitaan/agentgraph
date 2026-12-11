@@ -70,22 +70,33 @@ agentgraph bench card toolkit plain --suite compare --html card.html
 ## Cache state: every run starts cold
 
 Cost depends on what the first request finds in the provider's prompt cache. Plain OpenCode sends the same system prompt in
-every session, so a plain run reads about 5,000 tokens of it from the cache a toolkit run has to pay to write: the toolkit
-puts a new header in every session, so it never finds its prefix. Left alone, a "toolkit against plain" cost comparison is biased
-against the toolkit by that first write, and by whatever else earlier runs left in the cache.
+every session, so a plain run reads about 5,000 tokens of it from the cache a toolkit run has to pay to write. Left alone, a
+"toolkit against plain" cost comparison is biased against the toolkit by that first write, and by whatever else earlier runs left in the cache.
+
+**Same environment in both arms (the routing header).** The app that starts OpenCode passes a config in the environment
+(`OPENCODE_CONFIG_CONTENT`): the provider table with its headers, a few app settings (`experimental`, `share`, `autoupdate`) and
+`plugins`, the app's own plugin, which gives every session its own cache-routing header. The plain run used to drop all of it but the
+providers, so every plain run kept the one static header and landed on the same cache route, while every toolkit run was routed
+on its own. A first fair run showed it: with the system prompt made cold, plain still read its 4.7k-token tool list from the cache on
+18 of 20 runs and the toolkit on 9 of 20. Now a plain run keeps what the toolkit run keeps from that environment: the provider
+table, `experimental`, `share`, `autoupdate` and every plugin entry that does not point into this repository or the real config folder;
+only the toolkit's own entries are dropped. The two arms get the same environment, variable for variable, apart from `HOME`,
+`XDG_CONFIG_HOME` and `AGENTGRAPH_HOME` (which point at their own scratch copy); `tests/test_bench.py` checks that.
 
 **Design: cold for every arm, by a per-run nonce.** `bench run` and `bench suite` give every run, of every setup, its own random
 value (16 hex digits, in the environment as `AGENTGRAPH_BENCH_NONCE`) and write one small plugin into that run's scratch config
 (`plugins/agentgraph-bench-cache/index.js`, the same file for a toolkit copy and a plain copy). It hooks the `context` event
-and puts `bench run <nonce>` in front of the first system block. A provider's cache matches on a prefix, so a change at the very start means no
-earlier run, of either setup, can match the system prompt or the messages after it: the first request pays the full write, as a
-new user's first chat does. The plugin adds no tool, no setting and no prompt text of its own beyond that line, and does nothing when the variable is
+and puts `bench run <nonce>` in front of the description of the first tool and in front of the first system block. A provider's cache
+matches on a prefix and the request sends the tool definitions before the system prompt, so a change at the very start of the tools
+means no earlier run, of either setup, can match the tools, the system prompt or the messages after them, whatever cache route the
+request takes: the first request pays the full write, as a new user's first chat does. The plugin adds no tool, no setting and no prompt text of its own beyond that line, and does nothing when the variable is
 not set. The prompt hash does not change.
 
 Why cold and not a warm-up turn for every arm: a warm-up can only warm a prefix that repeats, and the toolkit's does not
-(the header differs in every session), so "both warm" cannot be reached; "both cold" can, and it is what a first chat costs. The
-tool definitions come before the system prompt in the request and the nonce cannot move them, so a stable tool list can still be read from the cache
-(a plain copy has fewer tools); that part is measured, not hidden, see below.
+(the header differs in every session), so "both warm" cannot be reached; "both cold" can, and it is what a first chat costs. The nonce goes
+into the tool list as well as the system prompt for the reason above: with only the system prompt cold, a stable tool list could still be read from the
+cache, and by one arm far more often than by the other. Both changes are the one plugin and the same in both arms; the evidence that
+both arms really started cold is `first_turn_cache_read` in each row, which should be small for both.
 
 - `--cache-start cold` (the default) or `--cache-start none` (nothing is injected; the rows say `uncontrolled`). Probes always
   use `none`: they count the prompt as it is, and a nonce would add a few tokens.
@@ -94,14 +105,31 @@ tool definitions come before the system prompt in the request and the nonce cann
 - `cache_start` says what the harness asked for (it is set from the nonce it put in the environment), not what it saw: nothing
   in a row proves the plugin ran. The evidence is `first_turn_cache_read` in each row, and the check is the card's warning for a gap of
   more than 1,000 tokens between the setups' median reads. A plugin that did not run shows up there, not in `cache_start`.
-- The plugin never throws into OpenCode: with no nonce, no session API, a missing or frozen system list or a first block that
-  is not text, it changes nothing; run twice on one request it adds its line once. `tests/test_bench.py` runs it in `node` (skipped when `node` is absent).
-- The hook name (`context`, with the system blocks in `event.system`) was read from the OpenCode 2.5.1 app, and no model was run to try
-  it. If a later version stops passing the system blocks, the plugin does nothing and the rows show it in `first_turn_cache_read`.
+- The plugin never throws into OpenCode: with no nonce, no session API, a missing or frozen system list or tool list, a first block or first tool that
+  is not text, it changes nothing; run twice on one request it adds its line once to each. `tests/test_bench.py` runs it in `node` (skipped when `node` is absent).
+- The hook name (`context`, with the system blocks in `event.system` and the tool definitions in `event.tools`, an object of
+  `{description, input}` by tool name) was read from the OpenCode 2.5.1 app, and no model was run to try it. If a later version stops passing
+  them, the plugin does nothing and the rows show it in `first_turn_cache_read`.
 - `bench card` flags, and does not refuse, a comparison in which the setups started from different states (or one side's rows
   differ among themselves, or one side has no state because its rows are older: two sides without it are left alone), a pair of
   `uncontrolled` setups, and a gap of more than 1,000 tokens between the setups' median first-turn cache reads. The JSON card adds
   a `cache` section (the states per side, `mixed`, the median reads) and the warnings carry the text.
+
+## Visible and hidden results, and model variants
+
+- A row's `check` stays the combined result (`passed`, `detail`). From the same single run of the check each row also records
+  `visible_passed`, `hidden_passed` (true, false, or null when it cannot be told) and `failing_tests` (`visible` and `hidden`: test
+  names only, at most 10 each, and `more` for the rest). For a `unittest` check the failing tests are read from the `FAIL:` and `ERROR:` lines of
+  its output and sorted by module: a test from a file that came from the scenario's `hidden/` folder is a hidden failure, any other is a visible one.
+  A passing check passed both; a failing check with no test names in its output, or a check that is not `unittest` (the `p2check.py` and `p4check.py`
+  ones), gives null. A scenario with no `hidden/` files has no hidden result.
+- `bench card` shows the visible and the hidden pass rate of each setup (runs with a known result only) and, as `hidden_paired` in the JSON
+  card, the paired difference on the hidden tests with the same interval and verdict rules as the combined paired view. Rows from before
+  the split show neither. This is where a quick fix that passes what the agent could see and fails the hidden tests shows up.
+- `--pin-model` and a model for a run take `provider/model` or `provider/model#variant`. The whole string goes to `opencode run --model`;
+  in the scratch config the `model` is `provider/model` and the `variant` is its own key (a plugin config entry, an agent in `opencode.json`,
+  the `variant:` line of an agent file); the top-level `model` and `small_model` of `opencode.json` stay `provider/model`. A row's `model` holds the
+  string as given, and the card compares the models seen in the database with the part before the `#`.
 
 ## Hard tasks (`bench/suites/hard.json`)
 
