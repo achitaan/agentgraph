@@ -25,8 +25,12 @@ const timeout = setTimeout(() => {
   browsers.forEach(b => b.kill()); process.exit(1);
 }, LIMIT);
 
+// A headless Chrome on Linux has no mouse as far as its media queries go ((hover: none), (pointer: coarse)): the page's
+// hover-only controls would then be always shown and the checks of that would fail. These say a mouse is there, as on a desktop.
+const LINUX_FLAGS = ['--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4'];
+
 async function runPage(shard) {
-  const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--window-size=1400,900', '--remote-debugging-port=0', '--user-data-dir=' + work + '/profile-' + shard, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--window-size=1400,900', ...(process.platform === 'linux' ? LINUX_FLAGS : []), '--remote-debugging-port=0', '--user-data-dir=' + work + '/profile-' + shard, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   browsers.push(browser);
   let socket;
   try {
