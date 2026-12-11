@@ -339,7 +339,7 @@
     if (CI) {
       const probe = document.createElement('canvas').getContext('2d'), widthOf = font => (probe.font = font, probe.measureText('mmmmmmmmmmlliWW').width);
       const missing = family => widthOf('18px "' + family + '", monospace') === widthOf('18px monospace') && widthOf('18px "' + family + '", serif') === widthOf('18px serif');
-      const stand = [['Segoe UI', 'Liberation Sans, Arimo, Helvetica, Arial', 109], ['Georgia', 'Liberation Serif, Tinos, Times New Roman', 114]];
+      const stand = [['Segoe UI', 'Liberation Sans, Arimo, Helvetica, Arial', 106], ['Georgia', 'Liberation Serif, Tinos, Times New Roman', 114]];
       const rules = stand.filter(([family]) => missing(family) && (family !== 'Segoe UI' || missing('-apple-system'))).map(([family, local, size]) =>
         '@font-face { font-family: "' + family + '"; src: ' + local.split(', ').map(name => 'local("' + name + '")').join(', ') + '; size-adjust: ' + size + '%; }');
       if (rules.length) {
