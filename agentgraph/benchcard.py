@@ -39,6 +39,7 @@ Z95 = 1.959963984540054
 BOOTSTRAP = 2000
 BOOTSTRAP_SEED = 20260101
 LSUITE = "l-suite"
+FIRST_READ_GAP = 1000   # tokens: a larger gap between the setups' median first-turn cache reads is flagged
 MEASURES = (("cost", "cost a run"), ("minutes", "time a run"), ("turns", "turns a run"), ("calls", "agent calls a run"))
 RULE = (
     f"Every verdict compares B with A on the tasks both setups have, and needs at least {MIN_TASKS} of them. "
@@ -57,6 +58,9 @@ RULE = (
     f"otherwise \"{INCONCLUSIVE}\". Reps of one task are not independent, so the interval is optimistic when the reps agree.",
     "Cost per solved task: the cost of a setup's unbroken paired runs (failed runs included) divided by the runs that passed, with a "
     "95% bootstrap interval that resamples whole tasks.",
+    "Cache state: cost and token numbers are only fair when both setups started from the same cache state. Rows record it "
+    "(cold: a nonce per run, uncontrolled: left alone) with the root's first-turn cache read; a card whose setups differ, or whose "
+    "first-turn cache reads differ by more than 1,000 tokens, says so in its warnings.",
     "A broken run (an error was recorded, or its session was not found) counts as a failed run, but is left out of cost, time, "
     "turns and agent calls. A task with no unbroken run in a setup is left out of those comparisons and listed.",
 )
@@ -87,7 +91,9 @@ def _scenario_run(row: dict):
     calls = row.get("agent_calls")
     return {"task": row["scenario"], "rep": _rep(row), "passed": passed, "broken": _broken(row), "cost": _number(row.get("cost")), "seconds": _number(row.get("wall_seconds")),
             "turns": _number(row.get("turns")),
-            "calls": sum(v for v in calls.values() if _number(v) is not None) if isinstance(calls, dict) else None}
+            "calls": sum(v for v in calls.values() if _number(v) is not None) if isinstance(calls, dict) else None,
+            "cache_start": row["cache_start"] if isinstance(row.get("cache_start"), str) else None,
+            "first_read": _number(row.get("first_turn_cache_read"))}
 
 
 def _lsuite_run(row: dict):
@@ -97,7 +103,8 @@ def _lsuite_run(row: dict):
     roots, sessions = row.get("roots"), _number(row.get("sessions"))
     return {"task": row["task"], "rep": _rep(row), "passed": row["visible"] and row["hidden"], "broken": _broken(row), "cost": _number(row.get("cost")),
             "seconds": _number(row.get("seconds")), "turns": _number(row.get("calls")),
-            "calls": max(0, sessions - len(roots)) if sessions is not None and isinstance(roots, list) else None}
+            "calls": max(0, sessions - len(roots)) if sessions is not None and isinstance(roots, list) else None,
+            "cache_start": None, "first_read": None}
 
 
 def load_runs(spec: str, results: Path | None = None, suite: str | None = None) -> dict:
@@ -393,6 +400,39 @@ def cost_per_solved(pairs: list[tuple[str, dict, dict]], resamples: int = BOOTST
     return out
 
 
+def _states(data: dict) -> list[str]:
+    return sorted({r.get("cache_start") or "unknown" for r in data["runs"]})
+
+
+def cache_state(a: dict, b: dict) -> dict:
+    """The cache state each label's runs started from, and what to warn about. Cost and token numbers are only fair when both
+    sides started alike: rows of one label in several states, or two labels in different ones, are flagged (rows with no state, from
+    before it was recorded, on both sides are left alone). The median first-turn cache read of the root session is the realised
+    state: sides that both say cold but read very different amounts from the cache are flagged too."""
+    states_a, states_b = _states(a), _states(b)
+    out = {"a": states_a, "b": states_b, "mixed": False, "warnings": []}
+    for side, states in ((a, states_a), (b, states_b)):
+        if len(states) > 1:
+            out["mixed"] = True
+            out["warnings"].append(f"{side['label']}'s rows started from different cache states ({', '.join(states)}); "
+                                   f"cost and token numbers over them are not comparable")
+    if states_a != states_b and not out["mixed"]:
+        out["mixed"] = True
+        out["warnings"].append(f"the two setups started from different cache states (A {', '.join(states_a)}; B {', '.join(states_b)}); "
+                               f"their cost and token numbers are not comparable (a setup that starts warm is paid less for the same work)")
+    elif states_a != states_b:
+        out["warnings"].append(f"the two setups started from different cache states (A {', '.join(states_a)}; B {', '.join(states_b)})")
+    if not out["mixed"] and states_a == states_b == ["uncontrolled"]:
+        out["warnings"].append("the cache state was not controlled (--cache-start none): a setup whose prompt prefix is shared by every "
+                               "session reads it from the cache and pays less than one whose prefix is new each time")
+    reads = [_median([r.get("first_read") for r in side["runs"]]) for side in (a, b)]
+    out["first_read_a"], out["first_read_b"] = reads
+    if None not in reads and abs(reads[0] - reads[1]) > FIRST_READ_GAP:
+        out["warnings"].append(f"the first-turn cache read differs between the setups (median {reads[0]:,.0f} tokens in A, {reads[1]:,.0f} in B): "
+                               f"they did not start from the same cache state in practice")
+    return out
+
+
 def build_card(a: dict, b: dict, suite: str | None = None) -> dict:
     """The whole card as plain data, from two `load_runs` results."""
     tasks_a, tasks_b = _by_task(a["runs"]), _by_task(b["runs"])
@@ -427,12 +467,14 @@ def build_card(a: dict, b: dict, suite: str | None = None) -> dict:
         if no_clean[side]:
             warnings.append(f"tasks with no unbroken run in {(a if side == 'a' else b)['label']}, left out of the cost, time, turns "
                             f"and agent call comparisons: {', '.join(no_clean[side])}")
+    cache = cache_state(a, b)
+    warnings += cache.pop("warnings")
     if unpaired:
         warnings.append(f"{_runs(unpaired)} had no partner (a task or rep only one setup ran) and are left out of the paired view")
     return {"a": summary_a, "b": summary_b, "paired": paired, "cost_per_solved": cost_per_solved(matched), "compared": both, "no_clean": no_clean, "only_a": only_a, "only_b": only_b, "verdicts": verdicts,
             "table": [{"task": t, "a": _task_row(tasks_a.get(t)), "b": _task_row(tasks_b.get(t)), "compared": t in both}
                       for t in sorted(set(tasks_a) | set(tasks_b))],
-            "warnings": warnings, "suite": suite, "models": sorted(set(a["models"]) | set(b["models"]))}
+            "warnings": warnings, "suite": suite, "models": sorted(set(a["models"]) | set(b["models"])), "cache": cache}
 
 
 # ---- text ----

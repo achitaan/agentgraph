@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.detached import reap_detached
+from tests.detached import reap_controllers, reap_detached
 from agentgraph import loopapi, looprun
 from tests.shellskip import CHECK_SECOND, FALSE, TRUE
 from tests.test_looprun3 import LockHolder
@@ -23,6 +23,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         reap_detached(self)
+        reap_controllers(self)  # a controller the API started is still running when the test ends, or just ending: the folder is not removed under it
         self.structure = self.tmp / "structure"
         (self.structure / "30-build").mkdir(parents=True)
         (self.structure / "30-build" / "worker.md").write_text("Does the work.\n")
@@ -282,9 +283,15 @@ class Release3Tests(Base):
         self.assertEqual(caught.exception.status, status)
         return caught.exception
 
-    def until_final(self, run, seconds=30):
+    def until_final(self, run, seconds=30, over=(*looprun.FINAL, "paused")):
+        """Wait until the run's record says it is over (or paused) and its controller has let go of the lock. The controller writes the last
+        record first and releases the lock when its process ends, a moment later (longer on a loaded machine): a resume sent in between is
+        refused, rightly, as "a controller holds its lock"."""
+        folder = looprun.run_dir(self.project, run)
         end = time.monotonic() + seconds
-        while time.monotonic() < end and looprun.read_run(looprun.run_dir(self.project, run))["status"] not in (*looprun.FINAL, "paused"):
+        while time.monotonic() < end and looprun.read_run(folder)["status"] not in over:
+            time.sleep(0.05)
+        while time.monotonic() < end and looprun._held(folder):
             time.sleep(0.05)
 
     def interrupted(self):
@@ -403,9 +410,7 @@ class Release3Tests(Base):
         self.assertIn("nothing was sent", record["reason"])
         self.refused(lambda: loopapi.resume(self.project, run, "maybe"), 400)
         self.assertEqual(loopapi.resume(self.project, run, "redo"), {"run": run, "status": "running"})
-        end = time.monotonic() + 30
-        while time.monotonic() < end and looprun.read_run(looprun.run_dir(self.project, run))["status"] not in looprun.FINAL:
-            time.sleep(0.05)
+        self.until_final(run, over=looprun.FINAL)  # the record still says `paused` until the new controller has begun
         self.assertEqual(looprun.read_run(looprun.run_dir(self.project, run))["status"], "passed")
 
     def test_cancel_of_an_interrupted_run_marks_it_cancelled(self):

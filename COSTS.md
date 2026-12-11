@@ -46,6 +46,8 @@ It is applied to the two Fable models the orchestrator runs on, and to nothing e
 
 To undo, delete the `providers` block.
 
+**Does the hour hold? (checked 2026-12-11).** A request-level probe (an `http.request`/`http.response` plugin on a scratch config) showed OpenCode 2.5.1 sends four markers, all `ttl: "1h"`, and the gateway reports the writes as one-hour writes (`ephemeral_1h`, none as five-minute). After pauses of 344 to 613 seconds, plain Fable (history of 80 blocks, one with thinking blocks) and `-fast` (prompts of 26k to 33k) each read the whole previous prompt. In the real chats, plain Fable read it back after 151 of 165 pauses of 5 to 55 minutes, but `claude-fable-5-2-fast` after none of 41 (the misses start just past 5 minutes, while 813 of 814 turns under 5 minutes hit). The probe did not reproduce the `-fast` misses (they are prompts of 70k to 600k tokens, the probe stayed under 51k), and no marker, order or prefix problem was seen, so no plugin fix was made. Until it is explained, the one-hour write on `-fast` costs about $12 per million written tokens more for no gain seen (about $120 since 2026-11-19); plain Fable's hour pays about $44 net over the same period. Details and numbers: `.opencode/artifacts/agentgraph-gains/g_cache/r1/probe.md`.
+
 ## Tracked over time
 
 `cost-settings.jsonl` (git-ignored) records each change to the two settings above. `agentgraph cost --trend` splits the last 30 days of chats into periods at those changes and reports, for each, dollars per turn, the share spent on cold turns, and what pauses cost. `agentgraph signals` carries the same numbers.
