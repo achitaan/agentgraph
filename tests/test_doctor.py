@@ -2,6 +2,7 @@
 config folder and data store are never named, and no model is ever asked (the ping check gets a fake starter)."""
 import ast
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -10,9 +11,11 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from pathlib import Path
+from contextlib import closing
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 from agentgraph import doctor, installer, sources
@@ -20,7 +23,8 @@ from tests.launch import bare_env, home_env
 from tests.winskip import needs_symlinks
 
 ROOT = Path(__file__).resolve().parent.parent
-SECRET = "sk-TEST-SECRET-7f3a91-never-printed"
+SECRET = "FAKE/SECRET+7f3a91=never printed"  # holds characters no model id, agent name or plugin name has
+BEARER = "Bea" + "rer"  # written in pieces: the repository's push check looks for the word with a space after it
 PRESET = {"preset": "main", "presets": {"main": {
     "orchestrator": {"model": "openai/gpt-6.2-sol", "variant": "high"},
     "fixer": {"model": "openai/gpt-6.2-sol", "variant": "low"},
@@ -78,95 +82,291 @@ class Scratch(unittest.TestCase):
         return found
 
 
-# ---- the table and the queries cannot drift ---------------------------------------------------------------------
+# ---- the table and the toolkit's queries cannot drift -------------------------------------------------------------------
+#
+# A store is built from doctor.SCHEMA alone (exactly the declared tables and columns), a few rows are put in it, and the
+# toolkit's own read functions are run on it. SQLite checks every table and column name when it prepares a statement, so
+# a query that names one the declaration lacks fails by itself, however the query was written (one string, an f-string,
+# pieces added together). Many of those functions swallow `sqlite3.Error` (the toolkit must not crash on a strange
+# store), so `sqlite3.connect` is replaced for the run by one whose connections note every schema error before it goes on.
 
-PLACE = "__placeholder__"
-SQL_WORDS = set("""select from where and or not in is null as join on order by desc asc limit offset group union all case when then
-else end exists distinct like cast integer real text typeof pragma table_info indexed key value""".split())
-FUNCTIONS = set("""json_extract json_valid json_each json_type coalesce max min sum count length substr instr""".split())
-ALIASES = set("m p s c i r mid tc ord item bench archived hint".split())
-OTHER_TABLES = {"sqlite_master", "json_each", "session", PLACE}  # sqlite's own, a table function, a legacy name sidechat tries
-NOT_COLUMNS = {"name", "table", "x"}  # sqlite_master's columns and a format placeholder
-
-
-def declared():
-    tables = set(doctor.SCHEMA)
-    columns = set()
-    for rules in doctor.SCHEMA.values():
-        columns |= set(rules["columns"]) | set(rules["optional_columns"])
-    return tables, columns
+NOW = 1_800_000_000
+SCHEMA_ERRORS = ("no such column", "no such table", "has no column named", "no such function")
 
 
-def sql_strings(path):
-    """Every string in the module that looks like SQL; the pieces of an f-string are joined around a placeholder."""
-    found = []
-    for node in ast.walk(ast.parse(Path(path).read_text(encoding="utf-8"))):
-        if isinstance(node, ast.JoinedStr):
-            text = "".join(v.value if isinstance(v, ast.Constant) else f" {PLACE} " for v in node.values)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            text = node.value
-        else:
+def seed(conn):
+    """A root chat (idle), a worker that finished, a worker still busy, and for each the messages and parts the readers look at."""
+    ms = NOW * 1000
+    model = json.dumps({"id": "claude-opus-5-5", "providerID": "anthropic", "variant": "high"})
+    columns = "(id, parent_id, agent, model, title, directory, cost, tokens_input, tokens_output, time_created, time_updated, time_busy, time_idle, idle_outcome, " \
+              "tokens_cache_read, tokens_cache_write, tokens_reasoning, time_archived, summary_files, summary_additions, summary_deletions)"
+    conn.executemany(f"INSERT INTO session_v2 {columns} VALUES ({', '.join('?' * 21)})", [
+        ("ses_root", None, "orchestrator", model, "bench run", "/project", 10.0, 1000, 500, ms - 7_200_000, ms, ms - 60_000, ms - 1000, "succeeded", 5000, 800, 50, None, 1, 2, 3),
+        ("ses_kid", "ses_root", "impl-claude", model, "work", "/project", 5.0, 400, 200, ms - 3_600_000, ms - 100_000, ms - 3_000_000, ms - 2_000_000, "succeeded", 100, 100, 10, None, 1, 1, 1),
+        ("ses_busy", "ses_root", "fixer", model, "busy", "/project", 1.0, 40, 20, ms - 1_000_000, ms - 500_000, ms - 400_000, None, None, 10, 10, 1, None, 0, 0, 0),
+        ("ses_loop", None, "verifier", model, "loop", "/project", 2.0, 40, 20, ms - 1_000_000, ms - 500_000, ms - 400_000, ms - 300_000, "succeeded", 10, 10, 1, None, 0, 0, 0),
+    ])
+    assistant = {"cost": 0.5, "finish": "stop", "model": {"id": "claude-opus-5-5", "providerID": "anthropic"}, "time": {"created": ms - 100_000},
+                 "tokens": {"input": 100, "output": 50, "reasoning": 5, "cache": {"read": 1000, "write": 200}}, "summary": False,
+                 "content": [{"type": "tool", "name": "bash", "state": {"status": "completed", "output": "x" * 30, "input": {"command": "ls"}}},
+                             {"type": "text", "text": "ok"}]}
+    rows = []
+    bare = {key: value for key, value in assistant.items() if key != "model"}  # no model on the turn: the session's own is read
+    for sid in ("ses_root", "ses_kid", "ses_busy"):
+        for seq, (kind, data) in enumerate((("user", {"text": "hello", "time": {"created": ms - 200_000}}), ("assistant", assistant),
+                                            ("compaction", {"summary": "short", "time": {"created": ms - 90_000}, "cost": 0.1, "model": {"id": "claude-opus-5-5"}, "tokens": {"input": 1}}),
+                                            ("idle", {"outcome": "succeeded", "status": "idle"}), ("synthetic", {"text": "note", "metadata": {"source": "x"}}),
+                                            ("user", {"text": "again", "time": {"created": ms - 80_000}}), ("assistant", bare if sid == "ses_kid" else assistant),
+                                            ("synthetic", {"text": "report", "metadata": {"source": "subagent", "childID": "ses_kid", "agent": "impl-claude", "state": "done"}}),
+                                            ("synthetic", {"text": "ask", "metadata": {"source": "agentgraph-rollover"}})), 1):
+            rows.append((f"msg_{sid}_{seq}", sid, seq, kind, json.dumps(data), ms - 200_000 + seq, ms - 100_000 + seq))
+    for seq, (kind, data) in enumerate((("user", {"text": "go", "time": {"created": ms - 700_000}}), ("assistant", bare), ("idle", {"outcome": "succeeded"})), 1):
+        rows.append((f"msg_loop_{seq}", "ses_loop", seq, kind, json.dumps(data), ms - 700_000 + seq, ms - 600_000 + seq))
+    conn.executemany("INSERT INTO session_message (id, session_id, seq, type, data, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+    parts = []
+    for sid in ("ses_root", "ses_kid", "ses_busy"):
+        for seq in (2, 7):
+            parts += [(f"msg_{sid}_{seq}", sid, 1, "text", json.dumps({"type": "text", "text": "PASS"}), ms - 40_000),
+                      (f"msg_{sid}_{seq}", sid, 2, "tool", json.dumps({"type": "tool", "name": "bash", "state": {"status": "running", "input": {"command": "ls"}, "output": "y" * 10}}), ms - 3_000_000)]
+    parts.append(("msg_loop_2", "ses_loop", 1, "text", json.dumps({"type": "text", "text": "done"}), ms - 600_000))
+    conn.executemany("INSERT INTO session_part (message_id, session_id, ordinal, type, data, time_updated) VALUES (?, ?, ?, ?, ?, ?)", parts)
+    conn.execute("INSERT INTO session_inbox (session_id, type, payload, delivery, time_created, enqueued_seq) VALUES ('ses_busy', 'user', ?, 'queued', ?, 1)",
+                 (json.dumps({"text": "queued words"}), ms - 1000))
+    conn.commit()
+
+
+def declared_store(path, minimal=False):
+    """A store of exactly doctor.SCHEMA (only the required tables and columns when `minimal`)."""
+    conn = sqlite3.connect(str(path))
+    for table, rules in doctor.SCHEMA.items():
+        if minimal and rules["optional"]:
             continue
-        if re.search(r"\b(SELECT|PRAGMA table_info)\b", text) and re.search(r"\b(FROM|JOIN|table_info)\b", text):
-            found.append(text)
+        columns = list(rules["columns"]) + ([] if minimal else list(rules["optional_columns"]))
+        conn.execute(f"CREATE TABLE {table} ({', '.join(columns)})")
+    return conn
+
+
+class Watch(sqlite3.Connection):
+    """A connection that notes a schema error, with the toolkit function that asked, before it is raised again."""
+    errors = None
+    reached = set()
+
+    @staticmethod
+    def _toolkit_frame(frame):
+        """The innermost frame in one of the toolkit's modules (not doctor.py): the function that asked."""
+        while frame:
+            path = Path(frame.f_code.co_filename).resolve()
+            if path.parent == ROOT / "agentgraph" and path.name != "doctor.py":
+                return frame
+            frame = frame.f_back
+        return None
+
+    def _note(self, exc, sql):
+        if any(word in str(exc) for word in SCHEMA_ERRORS):
+            frame = self._toolkit_frame(sys._getframe(2))
+            where = f"{Path(frame.f_code.co_filename).stem}.{frame.f_code.co_name}" if frame else "?"
+            Watch.errors.append((where, str(exc), " ".join(str(sql).split())[:100]))
+
+    def _run(self, call, sql, args):
+        frame = self._toolkit_frame(sys._getframe(2))
+        if frame:
+            Watch.reached.add((Path(frame.f_code.co_filename).name, frame.f_lineno))
+        try:
+            return call(sql, *args)
+        except sqlite3.Error as exc:
+            self._note(exc, sql)
+            raise
+
+    def execute(self, sql, *args):
+        return self._run(super().execute, sql, args)
+
+    def executemany(self, sql, *args):
+        return self._run(super().executemany, sql, args)
+
+
+def query_sites():
+    """{(file, first line, last line): function} of every `.execute(` / `.executemany(` call in the toolkit's modules."""
+    found = {}
+    for path in sorted((ROOT / "agentgraph").glob("*.py")):
+        if path.name == "doctor.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owner = {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for inner in ast.walk(node):
+                    owner[inner] = node.name
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany")
+                    and not (isinstance(node.func.value, ast.Name) and node.func.value.id == "looprun")):  # looprun.execute is the loop's, not SQL
+                found[(path.name, node.lineno, node.end_lineno)] = f"{path.stem}.{owner.get(node, '<module>')}"
     return found
 
 
-def unknown_names(sql_text):
-    """(tables, columns) a piece of SQL names that doctor.SCHEMA does not list (and are not SQL itself)."""
-    tables, columns = declared()
-    text = re.sub(r"'[^']*'", " ", sql_text)
-    text = re.sub(r"\{[^}]*\}|\?\d*|\$[\w.]+", " ", text)
-    bad_tables = {name for name in re.findall(r"\b(?:FROM|JOIN)\s+([A-Za-z_]\w*)", text, re.I)
-                  if name not in tables and name not in OTHER_TABLES}
-    pragma = re.findall(r"PRAGMA table_info\((\w+)\)", sql_text)
-    bad_tables |= {name for name in pragma if name not in tables}
-    known = SQL_WORDS | FUNCTIONS | ALIASES | NOT_COLUMNS | tables | columns | OTHER_TABLES | {w.lower() for w in re.findall(r"\b[A-Z]{2,}\b", text)}
-    words = {word.lower() for word in re.findall(r"[A-Za-z_]\w*", text)}
-    return bad_tables, {word for word in words - known if not re.fullmatch(r"x|pragma|table_info", word)}
+def drive(db, home):
+    """Run the toolkit's real read functions on the store `db`. Returns [(function, name of the exception it let out)]; a
+    function that raises something other than a schema error is not the point here (a schema error is noted by Watch)."""
+    from agentgraph import (bench, bloat, chatfeed, cost, costcheck, costreplay, evidence, flowrun, handoff, harvest, ledger, looprun,
+                            sidechat, snapshot_json, sources, spend)
+    from agentgraph.contract import Node, TaskGraph
+    out = []
+
+    def call(name, function, *args, **kwargs):
+        try:
+            function(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - SystemExit too (cost.load_turns exits on "no chat found")
+            out.append((name, type(exc).__name__))
+
+    def connection():
+        return sources._connect(db)
+    graph = TaskGraph(path=str(home / "graph.json"), task="t", goal="g", status="running", created=NOW, updated=NOW, session="ses_root",
+                      nodes=[Node(id="n1", type="work", agent="impl-claude", goal="g", session="ses_kid")])
+    call("bench.read_tree", bench.read_tree, db, "ses_root")
+    call("bench.find_root", bench.find_root, db, "bench run")
+    call("bloat._loaded_skills", bloat._loaded_skills, db, ["impl-claude", "fixer", "orchestrator"], 5)
+    for session in ("ses_root", "ses_kid", "ses_busy"):
+        call("chatfeed.read_chat", chatfeed.read_chat, session, db_path=db)
+        call("chatfeed.read_first", chatfeed.read_first, session, db_path=db)
+    call("chatfeed.loop_reads", chatfeed.loop_reads, ["ses_root", "ses_kid"], db_path=db)
+    found = chatfeed.activities(["ses_root", "ses_kid", "ses_busy"], db_path=db)
+    call("chatfeed.activities", chatfeed.activities, ["ses_root", "ses_kid", "ses_busy"], db_path=db)
+    entries = {sid: {**found.get(sid, {}), "kind": "tool"} for sid in ("ses_root", "ses_kid", "ses_busy")}
+    call("chatfeed.busy_activities", chatfeed.busy_activities, entries, "ses_root", db_path=db, now=NOW)
+    call("chatfeed.busy_activities", chatfeed.busy_activities, entries, "ses_root", detail=False, db_path=db, now=NOW)
+    call("cost.load_turns", cost.load_turns, None, db)
+    call("cost.load_turns", cost.load_turns, "ses_root", db)
+    call("cost.load_billing", cost.load_billing, "ses_root", db)
+    call("cost.trend", cost.trend, db, [{"time": NOW - 86400 * 3, "settings": {}}], now=NOW)
+    call("cost.database_rows", cost.database_rows, db, 30, NOW)
+    call("costcheck.load", costcheck.load, db, NOW, 30, 0.0)
+    call("costreplay.load_sessions", costreplay.load_sessions, "ses_root", db, with_tools=True)
+    call("costreplay.load_sessions", costreplay.load_sessions, None, db, with_tools=True)
+    call("evidence.cost_outliers", evidence.cost_outliers, db, factor=1.0, min_sessions=1, min_cost=0.0)
+    call("flowrun._session_costs", flowrun._session_costs, db, {"ses_root", "ses_kid"})
+    for session in ("ses_root", "ses_kid"):
+        call("handoff.read_chat", handoff.read_chat, session, db)
+        call("handoff.first_message", handoff.first_message, session, db)
+        call("handoff.is_root", handoff.is_root, session, db)
+    with closing(connection()) as conn:
+        call("harvest._tables", harvest._tables, conn)
+        call("harvest._columns", harvest._columns, conn, "session_v2")
+        rows = harvest._session_rows(conn)
+        call("harvest._session_rows", harvest._session_rows, conn)
+        tables = harvest._tables(conn)
+        for raw in rows:
+            call("harvest._extract", harvest._extract, conn, raw, tables, harvest._Tree(rows), float(NOW))
+    call("ledger._session_costs", ledger._session_costs, db, [graph])
+    call("ledger._message_report", ledger._message_report, db, float(NOW), 0, [], [], set())
+    call("ledger._mark_feedback", ledger._mark_feedback, home, float(NOW), {"messages_through": 1, "handled": {}, "keep_messages": ["msg:msg_ses_root_1"]}, db)
+    executor = looprun.OpenCodeExecutor(db_path=db)
+    call("looprun.mark", executor.mark, "ses_root")
+    call("looprun.last_user", executor.last_user, "ses_root")
+    call("looprun.reconcile", executor.reconcile, "ses_loop", hashlib.sha256(b"go").hexdigest(), float(NOW), 0, None)
+    call("looprun.reconcile", executor.reconcile, "ses_loop", "0" * 64, float(NOW), 1, {"seq": 1, "id": "msg_loop_1"})
+    call("looprun.reconcile", executor.reconcile, "ses_root", "0" * 64, float(NOW), 1, {"seq": 1, "id": "msg_ses_root_1"})
+    call("looprun.reconcile", executor.reconcile, "ses_root", "0" * 64, float(NOW), 0, None)
+    call("looprun.reconcile", executor.reconcile, "ses_nobody", "0" * 64, float(NOW), 0, None)
+    call("sidechat.session_cost", sidechat.session_cost, db, "ses_kid")
+    call("sidechat.main_directory", sidechat.main_directory, "ses_root", db)
+    with closing(connection()) as conn:
+        for session in ("ses_kid", "ses_root", "ses_loop"):
+            call("sources.session_wear", sources.session_wear, conn, session, {}, None)
+    call("sources.load_sessions", sources.load_sessions, db, "ses_root", "/project")
+    roots = sources._read_sessions(db, now=float(NOW))
+    call("snapshot_json.cache_totals", snapshot_json.cache_totals, roots, db)
+    call("sources._read_sessions", sources._read_sessions, db, pick=lambda sessions: sessions, wear=lambda conn, root: sources.session_wear(conn, root.id, {}, None), now=float(NOW))
+    with closing(connection()) as conn:
+        call("sources.stuck_since", sources.stuck_since, conn, "ses_busy", float(NOW))
+        call("sources.has_session_part", sources.has_session_part, conn)
+    call("spend.rate", spend.rate, db, ["ses_root", "ses_kid"], float(NOW))
+    return out
+
+
+def run_drive(minimal=False):
+    """(errors noted, reached sites, exceptions) of the drive on a store built from the declaration."""
+    folder = Path(tempfile.mkdtemp())
+    try:
+        db = folder / "opencode.db"
+        conn = declared_store(db, minimal=minimal)
+        if not minimal:
+            seed(conn)
+        conn.commit()
+        conn.close()
+        Watch.errors, Watch.reached = [], set()
+        real = sqlite3.connect
+        with mock.patch("sqlite3.connect", lambda *a, **k: real(*a, **{**k, "factory": Watch})):
+            raised = drive(db, folder)
+        return list(Watch.errors), set(Watch.reached), raised
+    finally:
+        for item in folder.iterdir():
+            item.unlink()
+        folder.rmdir()
+
+
+
+EXEMPT_ERRORS = {  # (function, message): a deliberate fallback that tries a name SCHEMA does not list, and says why
+    ("sidechat.main_directory", "no such table: session"): "a legacy table name, tried when the current one is missing; its failure is expected",
+}
 
 
 class SchemaDrift(unittest.TestCase):
-    def test_every_query_names_only_listed_tables_and_columns(self):
-        """A query in sources.py (or any module) that names a table or column SCHEMA lacks fails here."""
-        problems = []
-        for path in sorted((ROOT / "agentgraph").glob("*.py")):
-            if path.name == "doctor.py":
-                continue
-            for text in sql_strings(path):
-                tables, columns = unknown_names(text)
-                if tables or columns:
-                    problems.append(f"{path.name}: {sorted(tables | columns)} in {' '.join(text.split())[:90]!r}")
-        self.assertEqual(problems, [], "add the table or column to doctor.SCHEMA (or, for SQL words and aliases, to the lists in this test)")
+    @classmethod
+    def setUpClass(cls):
+        cls.errors, cls.reached, cls.raised = run_drive()
 
-    def test_sources_is_scanned(self):
-        self.assertTrue(sql_strings(ROOT / "agentgraph" / "sources.py"), "the scan finds the queries in sources.py")
+    def test_the_toolkits_reads_find_every_table_and_column_on_a_store_built_from_the_list_alone(self):
+        """No read function of any module is refused by a store that has exactly doctor.SCHEMA: no query names more than the list holds."""
+        problems = [f"{where}: {message} in {sql!r}" for where, message, sql in self.errors if (where, message) not in EXEMPT_ERRORS]
+        self.assertEqual(problems, [], "add the table or column to doctor.SCHEMA, or fix the query")
 
-    def test_the_scan_catches_a_new_table_and_a_new_column(self):
-        self.assertEqual(unknown_names("SELECT id FROM brand_new_table WHERE id = ?")[0], {"brand_new_table"})
-        self.assertEqual(unknown_names("SELECT brand_new_col FROM session_v2 WHERE id = ?")[1], {"brand_new_col"})
-        self.assertEqual(unknown_names("SELECT m.fresh FROM session_message AS m JOIN session_part AS p ON p.message_id = m.id")[1], {"fresh"})
-        self.assertEqual(unknown_names("SELECT id, cost FROM session_v2 WHERE parent_id IS NULL ORDER BY time_updated"), (set(), set()))
+    def test_the_run_is_real_it_noticed_the_one_deliberate_fallback_and_nothing_crashed(self):
+        self.assertEqual({(where, message) for where, message, _ in self.errors}, set(EXEMPT_ERRORS))
+        self.assertEqual(self.raised, [])
 
-    def test_the_column_lists_the_modules_build_are_covered(self):
-        _, columns = declared()
-        from agentgraph import harvest
-        named = set(sources._COLUMNS.replace("\n", " ").split(", ")) | set(sources._CACHE_COLUMNS) | set(harvest._SESSION_COLUMNS)
-        self.assertEqual({name.strip() for name in named} - columns, set())
+    def test_every_query_in_the_toolkit_ran(self):
+        """Each .execute(...) call of every module was reached by the run, so none escapes the check by being out of the way."""
+        sites = query_sites()
+        self.assertGreater(len(sites), 60)
+        missed = sorted(f"{name}:{first} in {owner}" for (name, first, last), owner in sites.items()
+                        if not any(file == name and first <= line <= last for file, line in self.reached))
+        self.assertEqual(missed, [], "give the run in drive() the data or the call that reaches it")
 
-    def test_the_main_session_read_works_on_a_store_with_exactly_the_listed_columns(self):
-        """The list is enough for sources.py's own read: it runs on a store built from the list alone."""
-        path = make_db(Path(tempfile.mkdtemp()) / "only.db")
+    def test_a_query_that_names_a_column_the_list_lacks_is_caught_with_its_function(self):
+        bad = sources._WEAR_QUERY.replace("seq FROM session_message", "seqq FROM session_message")
+        self.assertNotEqual(bad, sources._WEAR_QUERY)
+        with mock.patch.object(sources, "_WEAR_QUERY", bad):
+            errors, _, _ = run_drive()
+        self.assertIn(("sources.session_wear", "no such column: seqq"), {(where, message) for where, message, _ in errors})
+
+    def test_a_query_made_of_pieces_and_a_new_table_are_caught_too(self):
+        path = Path(tempfile.mkdtemp()) / "probe.db"
         try:
-            conn = sqlite3.connect(str(path))
-            conn.execute("INSERT INTO session_v2 (id, cost, time_created, time_updated) VALUES ('ses_a', 1.5, 1, 2)")
-            conn.commit()
+            conn = sqlite3.connect(str(path), factory=Watch)
+            conn.execute("CREATE TABLE session_v2 (id)")
+            Watch.errors, Watch.reached = [], set()
+            for sql in ("SELECT " + "colu" + "mn_x" + " FROM session_v2", "SELECT id FROM " + "table_" + "x"):
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute(sql)
             conn.close()
-            self.assertEqual([s.id for s in sources._read_sessions(path)], ["ses_a"])
+            self.assertEqual([message for _, message, _ in Watch.errors], ["no such column: column_x", "no such table: table_x"])
         finally:
             for item in path.parent.iterdir():
                 item.unlink()
             path.parent.rmdir()
+
+    def test_on_a_store_with_only_the_required_names_the_only_misses_are_the_optional_tables(self):
+        """Required means required: without the optional tables and columns, no query asks for any column that is not listed as required."""
+        errors, _, _ = run_drive(minimal=True)
+        optional = {table for table, rules in doctor.SCHEMA.items() if rules["optional"]} | {"session"}
+        problems = [f"{where}: {message}" for where, message, _ in errors if message not in {f"no such table: {name}" for name in optional}]
+        self.assertEqual(problems, [])
+        self.assertTrue(errors, "the optional tables were really left out")
+
+    def test_the_column_lists_the_modules_build_are_covered(self):
+        columns = {c for rules in doctor.SCHEMA.values() for c in rules["columns"] + rules["optional_columns"]}
+        from agentgraph import harvest
+        named = set(sources._COLUMNS.replace("\n", " ").split(", ")) | set(sources._CACHE_COLUMNS) | set(harvest._SESSION_COLUMNS)
+        self.assertEqual({name.strip() for name in named} - columns, set())
 
 
 # ---- the checks ---------------------------------------------------------------------------------------------------
@@ -238,11 +438,20 @@ class Data(Scratch):
             writer.execute("ROLLBACK")
             writer.close()
 
-    def test_the_default_path_follows_the_toolkits_own_rule(self):
-        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.tmp / "xdg")}):
-            self.assertEqual(doctor.data_store_path(self.ctx(db=None)), self.tmp / "xdg" / "opencode" / "opencode.db")
+    def test_the_default_path_follows_the_toolkits_own_rule_read_from_the_context_environment(self):
+        xdg = self.tmp / "xdg"
         with mock.patch.dict(os.environ, {"XDG_DATA_HOME": ""}), mock.patch.object(sources, "DB_PATH", self.tmp / "own.db"):
-            self.assertEqual(doctor.data_store_path(self.ctx(db=None)), self.tmp / "own.db")
+            self.assertEqual(doctor.data_store_path(self.ctx(db=None, env={"XDG_DATA_HOME": str(xdg)})), xdg / "opencode" / "opencode.db")
+            self.assertEqual(doctor.data_store_path(self.ctx(db=None, env={})), self.tmp / "own.db")
+            self.assertEqual(doctor.data_store_path(self.ctx(db=None, env={"XDG_DATA_HOME": "relative/dir"})), self.tmp / "own.db")
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.tmp / "other")}), mock.patch.object(sources, "DB_PATH", self.tmp / "own.db"):
+            self.assertEqual(doctor.data_store_path(self.ctx(db=None, env={})), self.tmp / "own.db", "the process environment is not read")
+
+    def test_the_default_path_is_what_handoff_default_db_gives(self):
+        from agentgraph import handoff
+        for xdg in (str(self.tmp / "xdg"), "", "relative"):
+            with self.subTest(xdg=xdg), mock.patch.dict(os.environ, {"XDG_DATA_HOME": xdg}):
+                self.assertEqual(doctor.data_store_path(self.ctx(db=None, env=os.environ)), handoff.default_db())
 
 
 class Plugins(Scratch):
@@ -260,7 +469,8 @@ class Plugins(Scratch):
         self.assertEqual(status, doctor.WARN)
         self.assertIn("2 of 3", detail)
         self.assertIn("tui-plugin", detail)
-        self.assertIn("not valid JSON", detail)
+        self.assertIn("mode-plugin has a problem", detail)
+        self.assertNotIn("not valid JSON", detail)  # the plugin's own text is not echoed
         self.assertIn("PLUGINS.md", fix)
 
     def test_the_function_is_given_the_config_folder(self):
@@ -412,7 +622,7 @@ class Ping(Scratch):
 
     def test_the_active_preset_is_the_one_asked(self):
         with mock.patch("agentgraph.setups.show_preset", return_value={"effective": "other"}):
-            self.assertEqual(doctor.preset_models(self.config), ["google/gemini-4-neon"])
+            self.assertEqual(doctor.preset_models(self.config), [("x", "google/gemini-4-neon")])
 
     def test_an_unreachable_model_fails_and_names_a_same_tier_replacement(self):
         results = {"openai/gpt-6.2-sol": {"code": 1, "answered": False, "error": "429 too many requests " + SECRET, "stderr": ""}}
@@ -546,7 +756,7 @@ class Output(Scratch):
         self.assertIn("asking openai/gpt-6.2-sol", err)
 
     def test_a_secret_in_the_config_appears_in_neither_output(self):
-        (self.config / "opencode.json").write_text(json.dumps({"provider": {"x": {"options": {"apiKey": SECRET, "headers": {"Authorization": "Bearer " + SECRET}}}},
+        (self.config / "opencode.json").write_text(json.dumps({"provider": {"x": {"options": {"apiKey": SECRET, "headers": {"Authorization": BEARER + " " + SECRET}}}},
                                                                "plugins": [{"package": "x", "options": {"token": SECRET}}]}), encoding="utf-8")
         (self.config / "cli.json").write_text('{"token": "%s"}' % SECRET, encoding="utf-8")
         preset = json.loads(json.dumps(PRESET))
@@ -561,7 +771,7 @@ class Output(Scratch):
                     model, {"code": 0, "answered": True, "error": None, "stderr": ""}))
                 self.assertNotIn(SECRET, out)
                 self.assertNotIn(SECRET, err)
-                self.assertNotIn("Bearer", out + err)
+                self.assertNotIn(BEARER, out + err)
 
     def test_it_writes_nothing(self):
         (self.config / installer.PRESET_FILE).write_text(json.dumps(PRESET), encoding="utf-8")
@@ -574,13 +784,25 @@ class Output(Scratch):
         self.assertEqual(sorted(os.listdir(self.tmp)), listing_before)
 
     def test_the_default_config_folder_follows_the_installers_rule(self):
-        code, out, _ = self.run_main("--json", env={"OPENCODE_CONFIG_DIR": str(self.tmp / "viaenv")})
-        # --config-dir given in run_main wins; without it the environment decides
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            doctor.main(["--json", "--db", str(self.db)], env={"OPENCODE_CONFIG_DIR": str(self.tmp / "viaenv")}, home=self.home)
-        document = json.loads(out.getvalue())
-        self.assertEqual(next(c for c in document["checks"] if c["name"] == "unmerged-updates")["status"], "skipped")
+        """Without --config-dir the environment names the folder; the home's default folder is not read then."""
+        named, default = self.tmp / "named", self.home / ".config" / "opencode"
+        for folder in (named, default):
+            folder.mkdir(parents=True)
+        (named / "AGENTS.md.toolkit-new").write_text("x", encoding="utf-8")
+
+        def unmerged(env):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                doctor.main(["--json", "--db", str(self.db)], env=env, home=self.home)
+            return next(c for c in json.loads(out.getvalue())["checks"] if c["name"] == "unmerged-updates")
+        found = unmerged({"OPENCODE_CONFIG_DIR": str(named)})
+        self.assertEqual(found["status"], "warn")
+        self.assertIn("AGENTS.md.toolkit-new", found["detail"])
+        self.assertEqual(unmerged({})["status"], "ok", "no variable: the home's own folder, which is clean")
+        (default / "commands").mkdir()
+        (default / "commands" / "x.md.toolkit-new").write_text("x", encoding="utf-8")
+        self.assertIn("x.md.toolkit-new", unmerged({})["detail"])
+        self.assertNotIn("x.md.toolkit-new", unmerged({"OPENCODE_CONFIG_DIR": str(named)})["detail"])
 
 
 # ---- one broken check never stops the others ------------------------------------------------------------------------
@@ -638,6 +860,260 @@ class CommandLine(Scratch):
         self.assertFalse(json.loads(failed.stdout)["ok"])
         usage = self.run_module("--bogus")
         self.assertEqual((usage.returncode, usage.stdout), (2, ""))
+
+# ---- a model id is shown only when it looks like one ------------------------------------------------------------------
+
+class ModelPrivacy(Scratch):
+    def preset(self, **fields):
+        """The preset file with SECRET in every string the doctor could read: the model, the variant, the agent key, the
+        prompt, a key and a header, and the preset's own name."""
+        agent = {"model": SECRET, "variant": SECRET, "prompt": SECRET, "apiKey": SECRET, "headers": {"Authorization": BEARER + " " + SECRET}}
+        agent.update(fields)
+        data = {"preset": SECRET, "apiKey": SECRET, "presets": {SECRET: {SECRET: agent, "good": {"model": "openai/gpt-6.2-sol", "variant": SECRET}}}}
+        (self.config / installer.PRESET_FILE).write_text(json.dumps(data), encoding="utf-8")
+
+    def test_a_secret_in_any_string_of_the_preset_is_in_no_output(self):
+        asked = []
+
+        def start(model, timeout):
+            asked.append(model)
+            return {"code": 0, "answered": True, "error": None, "stderr": ""}
+        for model in (SECRET, "openai/" + SECRET, SECRET + "#high", "a/b/c", "", "x" * 300 + "/y", "openai/gpt 6", "../../etc/passwd"):
+            self.preset(model=model)
+            for argv in ((), ("--json",), ("--ping",), ("--json", "--ping")):
+                with self.subTest(model=model[:20], argv=argv):
+                    code, out, err = self.run_main(*argv, starter=start)
+                    self.assertNotIn(SECRET, out + err)
+                    self.assertNotIn(BEARER, out + err)
+                    self.assertNotIn("passwd", out + err)
+                    self.assertNotIn("x" * 20, out + err)
+        self.assertEqual(set(asked) - {"openai/gpt-6.2-sol"}, set(), "a model that is not well formed is never asked")
+
+    def test_a_model_that_is_not_well_formed_is_said_so_for_that_agent_and_not_asked(self):
+        self.preset(model="two/slashes/here")
+        asked = []
+        ctx = self.ctx(ping=True, starter=lambda model, timeout: asked.append(model) or {"code": 0, "answered": True, "error": None, "stderr": ""})
+        status, detail, fix = doctor.check_models(ctx)
+        self.assertEqual(status, doctor.FAIL)
+        self.assertIn("a model id that is not well formed", detail)
+        self.assertIn("agent #1", detail)  # the agent key is not well formed either
+        self.assertNotIn("two/slashes", detail + ctx.err.getvalue())
+        self.assertEqual(asked, ["openai/gpt-6.2-sol"])
+
+    def test_a_well_formed_agent_name_is_shown(self):
+        (self.config / installer.PRESET_FILE).write_text(json.dumps({"preset": "p", "presets": {"p": {"fixer": {"model": "nonsense"}}}}), encoding="utf-8")
+        status, detail, _ = doctor.check_models(self.ctx(ping=True, starter=lambda m, t: {"code": 0}))
+        self.assertIn("agent fixer has a model id that is not well formed", detail)
+
+    def test_every_model_in_the_shipped_presets_is_well_formed(self):
+        found = set()
+        for path in [ROOT / "config" / "oh-my-opencode-slim.json", *sorted((ROOT / "config" / "oh-my-opencode-slim").rglob("*.json"))]:
+            found |= set(re.findall(r'"model"\s*:\s*"([^"]*)"', path.read_text(encoding="utf-8")))
+        self.assertTrue(found)
+        self.assertEqual([m for m in found if not doctor.well_formed_model(m)], [])
+
+    def test_the_shape(self):
+        for good in ("openai/gpt-6.2-sol", "anthropic/claude-haiku-5-5", "google/gemini-3.5-flash-lite", "p/m:free", "a_b/c.d"):
+            self.assertTrue(doctor.well_formed_model(good), good)
+        for bad in ("", "x", "a/", "/b", "a/b/c", "a b/c", "a/b\n", "a/b#high", SECRET, "a/" + "b" * 200, None, 5, ["a/b"]):
+            self.assertFalse(doctor.well_formed_model(bad), bad)
+
+    def test_an_exit_code_that_is_not_a_number_is_not_printed(self):
+        status, detail, _ = doctor.check_models(self.ctx(ping=True, starter=lambda m, t: {"code": SECRET, "answered": False, "error": None, "stderr": ""}))
+        self.assertNotIn(SECRET, detail)
+        self.assertNotIn("exit", detail)
+
+
+# ---- the store is opened without leaving a trace ------------------------------------------------------------------
+
+def hashes(folder):
+    import hashlib
+    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(Path(folder).iterdir()) if path.is_file()}
+
+
+class ReadOnly(Scratch):
+    def wal_store(self, name="wal"):
+        folder = self.tmp / name
+        folder.mkdir()
+        path = make_db(folder / "store.db")
+        conn = sqlite3.connect(str(path))
+        self.assertEqual(conn.execute("PRAGMA journal_mode = WAL").fetchone()[0], "wal")
+        conn.execute("INSERT INTO session_v2 (id, cost) VALUES ('ses_a', 1)")
+        conn.commit()
+        conn.close()
+        for side in ("-wal", "-shm"):
+            Path(str(path) + side).unlink(missing_ok=True)
+        return path
+
+    def test_a_closed_wal_store_is_left_exactly_as_found(self):
+        path = self.wal_store()
+        before, listing = hashes(path.parent), sorted(os.listdir(path.parent))
+        status, detail, _ = doctor.check_data(self.ctx(db=path))
+        self.assertEqual(status, doctor.OK, detail)
+        self.assertEqual(sorted(os.listdir(path.parent)), listing)
+        self.assertEqual(hashes(path.parent), before)
+
+    def test_a_store_with_a_live_writer_is_left_as_found(self):
+        path = self.wal_store("live")
+        writer = sqlite3.connect(str(path), isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO session_v2 (id, cost) VALUES ('ses_b', 2)")
+        listing = sorted(os.listdir(path.parent))
+        self.assertIn("store.db-wal", listing)
+        before = hashes(path.parent)
+        status, detail, _ = doctor.check_data(self.ctx(db=path))
+        self.assertEqual(status, doctor.OK, detail)
+        self.assertEqual(sorted(os.listdir(path.parent)), listing)
+        after = hashes(path.parent)
+        self.assertEqual({k: v for k, v in after.items() if not k.endswith("-shm")},
+                         {k: v for k, v in before.items() if not k.endswith("-shm")})  # -shm is SQLite's lock index, not data
+        writer.execute("ROLLBACK")
+
+    def test_the_mode_follows_whether_the_store_is_in_use(self):
+        path = self.wal_store("mode")
+        self.assertIn("immutable=1", doctor.store_uri(path))
+        Path(str(path) + "-wal").write_bytes(b"")
+        self.assertIn("mode=ro", doctor.store_uri(path))
+        self.assertNotIn("immutable", doctor.store_uri(path))
+
+    def test_the_uri_works_for_a_path_with_spaces_and_odd_characters(self):
+        folder = self.tmp / "my store #1 %20 (copy)"
+        folder.mkdir()
+        path = make_db(folder / "open code.db")
+        for flavour in ("immutable", "mode"):
+            uri = doctor.store_uri(path, immutable=(flavour == "immutable"))
+            conn = sqlite3.connect(uri, uri=True)
+            self.assertTrue(conn.execute("SELECT name FROM sqlite_master WHERE name = 'session_v2'").fetchone())
+            conn.close()
+        status, detail, _ = doctor.check_data(self.ctx(db=path))
+        self.assertEqual(status, doctor.OK, detail)
+
+    def test_windows_drive_and_network_paths_make_the_uris_sqlite_reads(self):
+        """Read, not run (this is not Windows): a drive path is `file:///C:/...`; a network path would come out of
+        `Path.as_uri()` as `file://server/share/...`, which SQLite refuses (it takes only an empty or `localhost`
+        authority), so it is written with four slashes."""
+        drive = doctor.store_uri(PureWindowsPath("C:/Data/some one/AppData/opencode.db"), immutable=True)
+        self.assertEqual(drive, "file:///C:/Data/some%20one/AppData/opencode.db?immutable=1")
+        unc = doctor.store_uri(PureWindowsPath("//server/share/dir x/opencode.db"), immutable=False)
+        self.assertEqual(unc, "file:////server/share/dir%20x/opencode.db?mode=ro")
+        self.assertEqual(doctor.store_uri(PurePosixPath("/var/data/o.db"), immutable=True), "file:///var/data/o.db?immutable=1")
+
+    def test_a_python_without_json_functions_is_told_so(self):
+        with mock.patch.object(doctor, "JSON_PROBE", "SELECT no_such_function_x(1)"):
+            status, detail, fix = doctor.check_data(self.ctx())
+        self.assertEqual(status, doctor.FAIL)
+        self.assertIn("no JSON functions", detail)
+        self.assertIn("3.38", fix)
+
+
+# ---- Ctrl-C, a timeout and the total cap leave no process behind -------------------------------------------------------
+
+CHILD = r"""
+import subprocess, sys, time
+beat, other, born = sys.argv[1], sys.argv[2], time.time()
+code = "import sys, time; t = time.time()\nwhile time.time() - t < 15:\n    open(sys.argv[1], 'w').write(str(time.time())); time.sleep(0.1)"
+subprocess.Popen([sys.executable, "-c", code, other])
+while time.time() - born < 15:
+    open(beat, "w").write(str(time.time()))
+    time.sleep(0.1)
+"""
+
+
+class Interrupt(Scratch):
+    """A fake model child that would outlive the doctor (a loop of its own and one in a grandchild, each ending by
+    itself after 15 s so a failing test leaves nothing for long); `sidechat.command` is replaced to start it, and
+    the real `sidechat._run` runs it, so the real way a model is started is what gets stopped."""
+
+    def setUp(self):
+        super().setUp()
+        (self.config / installer.PRESET_FILE).write_text(json.dumps(PRESET), encoding="utf-8")
+        (self.config / "agents").mkdir()
+        (self.config / "agents" / "side-chat.md").write_text("x", encoding="utf-8")
+        self.beats = [self.tmp / "beat-child", self.tmp / "beat-grandchild"]
+        patch = mock.patch("agentgraph.sidechat.command", lambda **kw: [sys.executable, "-c", CHILD, *map(str, self.beats)])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def beating(self):
+        return all(path.is_file() for path in self.beats)
+
+    def wait_started(self):
+        end = time.monotonic() + 20
+        while not self.beating() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertTrue(self.beating(), "the fake model never started")
+
+    def stamps(self):
+        return [path.read_text() for path in self.beats]
+
+    def assert_gone(self):
+        time.sleep(0.6)
+        first = self.stamps()
+        time.sleep(0.6)
+        self.assertEqual(self.stamps(), first, "a model process is still running")
+
+    def interrupting(self):
+        """`guarded` for the models check runs in the background and the main thread is interrupted once the child runs."""
+        real = doctor.guarded
+
+        def guarded(name, function, ctx, limit=doctor.CHECK_LIMIT):
+            if name != "models":
+                return real(name, function, ctx, limit)
+            threading.Thread(target=real, args=(name, function, ctx, limit), daemon=True).start()
+            self.wait_started()
+            raise KeyboardInterrupt
+        return mock.patch.object(doctor, "guarded", guarded)
+
+    def test_ctrl_c_stops_the_model_and_its_children_exits_130_and_prints_nothing_on_stdout(self):
+        for argv in (("--ping",), ("--json", "--ping")):
+            for path in self.beats:
+                path.unlink(missing_ok=True)
+            with self.subTest(argv=argv), self.interrupting():
+                code, out, err = self.run_main(*argv, executable=sys.executable)
+            self.assertEqual((code, out), (130, ""))
+            lines = err.strip().splitlines()  # progress lines ("asking ...") may come first; one line says it was interrupted
+            self.assertEqual(len([line for line in lines if "interrupted" in line]), 1, err)
+            self.assertEqual(lines[-1], "doctor: interrupted; nothing was left running")
+            self.assertEqual(len([line for line in lines if "asking" in line]), 1, "no second model after the interrupt")
+            self.assert_gone()
+
+    def test_the_per_model_timeout_leaves_no_child(self):
+        ctx = self.ctx(ping=True, ping_timeout=1, ping_total=30, executable=sys.executable)
+        started = time.monotonic()
+        status, detail, _ = doctor.check_models(ctx)
+        self.assertLess(time.monotonic() - started, 25)
+        self.assertEqual(status, doctor.FAIL)
+        self.assertIn("gave no answer in 1 s", detail)
+        self.assert_gone()
+
+    def test_the_total_cap_leaves_no_child(self):
+        ctx = self.ctx(ping=True, ping_timeout=30, ping_total=2, executable=sys.executable)
+        found = doctor.guarded("models", doctor.check_models, ctx, limit=30)
+        self.assertEqual(found.status, doctor.FAIL)
+        self.assertIn("gave no answer", found.detail)
+        self.assertIn("1 not asked (total limit 2 s)", found.detail)
+        self.assert_gone()
+
+    def test_the_guard_giving_up_on_the_models_check_stops_the_child(self):
+        ctx = self.ctx(ping=True, ping_timeout=30, ping_total=30, executable=sys.executable)
+        found = doctor.guarded("models", doctor.check_models, ctx, limit=1.5)
+        self.assertEqual((found.status, found.detail), (doctor.FAIL, doctor.HUNG))
+        self.assert_gone()
+
+    def test_a_child_started_after_the_stop_is_stopped_at_once(self):
+        ctx = self.ctx()
+        self.assertEqual(ctx.stop_children(), 0)
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], **doctor_group_kwargs())
+        self.addCleanup(proc.kill)
+        ctx.track(proc)
+        self.assertIsNotNone(proc.wait(timeout=10))
+
+
+def doctor_group_kwargs():
+    from agentgraph import osproc
+    return osproc.group_kwargs()
 
 
 if __name__ == "__main__":

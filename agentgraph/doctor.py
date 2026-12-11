@@ -3,6 +3,9 @@
     python3 -m agentgraph.doctor [--json] [--ping] [--config-dir DIR] [--db FILE]
                                  [--ping-timeout SECONDS] [--ping-total SECONDS]
 
+(`python3 -m agentgraph.doctor` is the form that works in every install; the commands this tool tells you to run are
+written the same way.)
+
 It looks for the failures this project has actually hit: a Python that is too old, an OpenCode data store the
 toolkit cannot read, plugins that were never registered, half-merged updates (`.toolkit-new` files), a link where
 the installer refuses to write, no personal folder, and (with `--ping`) a model that does not answer.
@@ -19,11 +22,15 @@ Statuses: `ok`, `warn` (works, but look at it), `fail` (will not work), `skipped
 `fix` is null for an ok check. The check names, in order: python, opencode-data, plugins, unmerged-updates, links,
 personal-folder, models. Notes and progress go to stderr.
 
-Exit code: 0 when no check failed, 1 when any failed, 2 for bad usage.
+Exit code: 0 when no check failed, 1 when any failed, 2 for bad usage, 130 when interrupted (Ctrl-C: every model
+process it started is stopped first, nothing is printed on stdout, one line on stderr says so).
 
 Read-only and private. It writes no file. It never prints what a file holds (`opencode.json`, a settings file, a
 session): only facts it derived (a plugin is registered or not, a table exists or not, a model answered or not). The
-data store is opened read-only with a short timeout. Each check runs in a guard: an exception or a hang in one
+data store is opened read-only with a short timeout, and in a way that creates no file beside it (`immutable=1` when
+no `-wal`, `-shm` or `-journal` file shows the store is in use, else `mode=ro`). A model id is shown only when it has
+the shape `provider/model` (letters, digits and `. _ : -`); any other value in the preset is called "a model id that is
+not well formed" and is neither shown nor asked. Each check runs in a guard: an exception or a hang in one
 becomes that check's `fail` with a fixed phrase and the others still run.
 
 `--ping` is the only check that makes a request: one tiny turn per distinct model of the active preset (the one
@@ -41,6 +48,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -62,14 +70,17 @@ CHECK_LIMIT = 30.0         # seconds one check may take (the ping gets its own t
 PING_TIMEOUT = 45.0        # seconds one model has to answer
 PING_TOTAL = 180.0         # seconds for all models together
 PING_MESSAGE = "Reply with the single word: ok"
-WALK_LIMIT = 20000         # directory entries looked at in the config folder
-SKIP_DIRS = ("backups", "node_modules", ".git", "__pycache__")
+JSON_PROBE = "SELECT json_extract('{\"a\": 1}', '$.a')"
+MODEL_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}/[A-Za-z0-9][A-Za-z0-9._:-]{0,95}")  # provider/model, one slash
+AGENT_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
+NOT_WELL_FORMED = "a model id that is not well formed"
 
 # The OpenCode data store the toolkit reads (agentgraph/sources.py and every other module that queries it).
 # "columns" are used by queries that do not guard for them: a missing one is a `fail`. "optional_columns" are ones the
 # toolkit checks for itself (`PRAGMA table_info`) before using. "optional": the table may be absent (an older store);
-# when it is there its columns must be. tests/test_doctor.py scans the SQL of every module against this table and fails
-# when a query names a table or column that is not listed here, so the two cannot drift.
+# when it is there its columns must be. tests/test_doctor.py builds a store from exactly this table and runs the
+# toolkit's own read functions on it, so a query that names a table or column not listed here fails there by SQLite's own
+# error (and the test names the module and function); the two cannot drift.
 SCHEMA = {
     "session_v2": {
         "columns": ("id", "parent_id", "agent", "model", "title", "directory", "cost", "tokens_input", "tokens_output",
@@ -147,12 +158,51 @@ class Context:
         self.ping, self.ping_timeout, self.ping_total = ping, ping_timeout, ping_total
         self.starter, self.plugin_status, self.executable = starter, plugin_status, executable
         self.err = err if err is not None else sys.stderr
+        self._lock = threading.Lock()
+        self._live = []        # model processes this run started and that have not ended
+        self._closing = False  # set by stop_children: a process that starts after that is stopped at once
 
     def note(self, text: str) -> None:
         try:
             print(text, file=self.err, flush=True)
         except (OSError, ValueError):
             pass
+
+    def track(self, proc) -> None:
+        """Told by `sidechat._run` (its `on_proc`) of each model process it starts, and with None when it ended."""
+        with self._lock:
+            if proc is None:
+                self._live = [p for p in self._live if p.poll() is None]
+                return
+            self._live.append(proc)
+            stop_now = self._closing
+        if stop_now:
+            self._stop(proc)
+
+    @property
+    def closing(self) -> bool:
+        """True once `stop_children` ran: nothing more is to be started."""
+        with self._lock:
+            return self._closing
+
+    def stop_children(self) -> int:
+        """Stop every model process this run started, with its own children (`osproc`'s way, which also works on
+        Windows). Returns how many could not be stopped. Afterwards a process that starts is stopped at once."""
+        with self._lock:
+            self._closing = True
+            live, self._live = self._live, []
+        return sum(1 for proc in live if not self._stop(proc))
+
+    @staticmethod
+    def _stop(proc) -> bool:
+        """True when `proc` is gone. Never signals a process that already ended (its pid may be someone else's)."""
+        try:
+            if proc.poll() is None:
+                from . import sidechat
+                sidechat._stop(proc)
+            return proc.poll() is not None
+        except Exception:  # noqa: BLE001 - stopping must never raise; the caller counts what is left
+            return False
 
 
 # ---- the checks: each returns (status, detail, fix) ----------------------------------------------------------------
@@ -167,12 +217,30 @@ def check_python(ctx):
 
 
 def data_store_path(ctx) -> Path:
-    """The store the toolkit reads: `--db`, else `handoff.default_db()` (`$XDG_DATA_HOME/opencode/opencode.db` when
-    that is set, else `sources.DB_PATH`)."""
+    """The store the toolkit reads: `--db`, else the rule of `handoff.default_db()` read from the context's environment
+    (`$XDG_DATA_HOME/opencode/opencode.db` when that is an absolute path, else `sources.DB_PATH`).
+    tests/test_doctor.py checks it gives what `handoff.default_db()` gives, so the two cannot drift."""
     if ctx.db is not None:
         return ctx.db
-    from . import handoff
-    return handoff.default_db()
+    xdg = ctx.env.get("XDG_DATA_HOME", "")
+    if xdg and os.path.isabs(xdg):
+        return Path(xdg) / "opencode" / "opencode.db"
+    from . import sources
+    return sources.DB_PATH
+
+
+def store_uri(path, immutable=None) -> str:
+    """The SQLite URI to open `path` without writing or locking anything. A store that is closed (no `-wal`, `-shm` or
+    `-journal` beside it) is opened `immutable=1`, so SQLite does not create the side files a read-only open of a WAL
+    store would; one in use (any of them present) is opened `mode=ro`, whose files are already there. `immutable` forces
+    one or the other. A network path (`file://server/share/..`) gets four slashes: SQLite refuses any authority but
+    empty or `localhost`, and `file:////server/share/..` is the path `//server/share/..`."""
+    if immutable is None:
+        immutable = not any(Path(str(path) + side).exists() for side in ("-wal", "-shm", "-journal"))
+    uri = path.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://"):]
+    return uri + ("?immutable=1" if immutable else "?mode=ro")
 
 
 def _columns_of(conn, table: str) -> set:
@@ -185,15 +253,17 @@ def check_data(ctx):
     if not path.is_file():
         return WARN, f"no OpenCode data store at {shown}", "run OpenCode once so it creates its store, or point at it with --db FILE"
     try:
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=SQL_TIMEOUT)  # never a write lock
+        conn = sqlite3.connect(store_uri(path.resolve()), uri=True, timeout=SQL_TIMEOUT)  # never a write lock, no side file
     except sqlite3.Error:
         return FAIL, f"the store at {shown} cannot be opened read-only", "check the file's permissions, or point at it with --db FILE"
     try:
         try:
             conn.execute("PRAGMA query_only = ON")
-            json_ok = conn.execute("SELECT json_extract('{\"a\": 1}', '$.a')").fetchone()[0] == 1
+            json_ok = conn.execute(JSON_PROBE).fetchone()[0] == 1
             found = {table: _columns_of(conn, table) for table in SCHEMA}
         except sqlite3.OperationalError as exc:
+            if "no such function" in str(exc).lower():
+                return FAIL, "this Python's SQLite has no JSON functions", "use a Python build with SQLite 3.38 or newer"
             if "locked" in str(exc).lower() or "busy" in str(exc).lower():
                 return WARN, f"the store at {shown} is busy right now", "run doctor again in a moment"
             return FAIL, f"the store at {shown} cannot be read", "check the file is OpenCode's database and not damaged"
@@ -243,7 +313,7 @@ def check_plugins(ctx):
     name = lambda row: _clean(row["plugin"], 40)  # noqa: E731
     registered = [row for row in plugins if row.get("registered") is True]
     loose = [row for row in plugins if row.get("registered") is not True]
-    problems = [f"{name(row)} ({_clean(row['problem'], 60)})" for row in plugins
+    problems = [f"{name(row)} has a problem" for row in plugins  # the plugin's own text may quote a file: not echoed
                 if isinstance(row.get("problem"), str) and row["problem"]]
     if not loose and not problems:
         return OK, f"all {len(plugins)} registered", None
@@ -251,37 +321,34 @@ def check_plugins(ctx):
     if loose:
         detail += "; not registered: " + _names([name(row) for row in loose], 6)
     if problems:
-        detail += "; problems: " + _names(problems, 3)
+        detail += "; " + _names(problems, 3)
     return WARN, detail, "register them as config/PLUGINS.md says, then restart OpenCode"
 
 
-def _walk_names(root: Path, suffix: str):
-    """(relative names of files ending in `suffix`, whether the walk was cut short). Never follows a link; bounded."""
-    from . import osfs
-    found, seen, pending, cut = [], 0, [root], False
-    while pending:
-        folder = pending.pop()
+def _unmerged_names(config_dir: Path) -> list:
+    """Relative names of the `.toolkit-new` files the installer may have left: beside the files it writes, which are
+    `AGENTS.md` and the preset file at the top, and what is below `commands`, `skills` and `oh-my-opencode-slim`.
+    The installer's own walk, which never follows a link; `backups` and the rest of the folder are not looked at."""
+    from . import installer, osfs
+    found = []
+    try:
+        with os.scandir(config_dir) as listing:
+            top = [Path(entry.path) for entry in listing]
+    except OSError:
+        top = []
+    for path in top:
         try:
-            with os.scandir(folder) as listing:
-                entries = list(listing)
+            plain = stat.S_ISREG(osfs.lstat(path).st_mode)
         except OSError:
             continue
-        for entry in entries:
-            seen += 1
-            if seen > WALK_LIMIT:
-                return sorted(found), True
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if osfs.is_link(info):
-                continue
-            if entry.is_dir(follow_symlinks=False):
-                if entry.name not in SKIP_DIRS:
-                    pending.append(Path(entry.path))
-            elif entry.name.endswith(suffix):
-                found.append(Path(entry.path).relative_to(root).as_posix())
-    return sorted(found), cut
+        if plain and path.name.endswith(installer.NEW_SUFFIX):
+            found.append(path)
+    for tree in ("commands", "skills", "oh-my-opencode-slim"):
+        folder = config_dir / tree
+        if folder.is_dir() and not installer.is_link(folder):
+            found += [path for path in installer._walk(folder, links=False) if path.name.endswith(installer.NEW_SUFFIX)
+                      and not installer.SKIP_NAMES.intersection(path.relative_to(config_dir).parts)]
+    return sorted({path.relative_to(config_dir).as_posix() for path in found})
 
 
 def _no_config(ctx):
@@ -292,11 +359,10 @@ def check_unmerged(ctx):
     from . import installer
     if not ctx.config_dir.is_dir():
         return _no_config(ctx)
-    names, cut = _walk_names(ctx.config_dir, installer.NEW_SUFFIX)
+    names = _unmerged_names(ctx.config_dir)
     if not names:
         return OK, "no half-merged update", None
-    more = "at least " if cut else ""
-    return (WARN, f"{more}{len(names)} {installer.NEW_SUFFIX} file(s): {_names(names, 3)}",
+    return (WARN, f"{len(names)} {installer.NEW_SUFFIX} file(s): {_names(names, 3)}",
             f"compare each with the file beside it, keep what you want, then delete the {installer.NEW_SUFFIX} file")
 
 
@@ -328,9 +394,17 @@ def check_personal(ctx):
             "run: python3 -m agentgraph.paths init")
 
 
+def well_formed_model(model) -> bool:
+    """True for `provider/model` of letters, digits and `. _ : -`, one slash, of bounded length: what a model id looks
+    like. Anything else in a preset's `model` field could be a pasted key or a path, and is never shown."""
+    return isinstance(model, str) and MODEL_SHAPE.fullmatch(model) is not None
+
+
 def preset_models(config_dir) -> list:
-    """The distinct `provider/model` ids (no variant) of the preset OpenCode will use, in the preset's order; [] when
-    the preset file cannot be read. The same reading as `noderun.agent_model`."""
+    """`[(agent, model)]` of the preset OpenCode will use, in the preset's order, one pair per distinct well-formed
+    `provider/model` (no variant; the first agent that uses it) and one with model None per agent whose model is not
+    well formed. `agent` is the agent's name when that is well formed, else `agent #N` (N counts from 1 in the preset).
+    [] when the preset file cannot be read. The same reading as `noderun.agent_model`."""
     from . import fallback, installer, sources
     path = Path(config_dir) / installer.PRESET_FILE
     try:
@@ -349,13 +423,18 @@ def preset_models(config_dir) -> list:
     except Exception:  # noqa: BLE001 - an unreadable override: the file's own default
         pass
     preset = presets.get(name)
-    found = []
-    for spec in (preset.values() if isinstance(preset, dict) else ()):
+    found, seen = [], set()
+    for number, (agent, spec) in enumerate(preset.items() if isinstance(preset, dict) else (), 1):
         parsed = sources._model_spec(spec)
-        if parsed:
-            model = fallback.split(parsed[0])[0]
-            if model not in found:
-                found.append(model)
+        if not parsed:
+            continue
+        label = agent if isinstance(agent, str) and AGENT_SHAPE.fullmatch(agent) else f"agent #{number}"
+        model = fallback.split(parsed[0])[0]
+        if not well_formed_model(model):
+            found.append((label, None))
+        elif model not in seen:
+            seen.add(model)
+            found.append((label, model))
     return found
 
 
@@ -373,21 +452,21 @@ def default_starter(ctx):
 
     def start(model, timeout):
         cmd = sidechat.command(model=model, side=None, title="agentgraph doctor", tree=set(), executable=exe, route="standalone")
-        code, events, first = sidechat._run(cmd, PING_MESSAGE, cwd, timeout)
+        code, events, first = sidechat._run(cmd, PING_MESSAGE, cwd, timeout, on_proc=ctx.track)  # so Ctrl-C can stop it
         return {"code": code, "answered": bool("".join(events["text"]).strip()), "error": events["error"], "stderr": first}
     return start
 
 
 _STARTER_FIXES = {
     "the OpenCode command line was not found": "set OPENCODE_CLI to its full path",
-    "the side-chat agent (every tool denied) is not installed": "run: agentgraph sidechat install (the ping asks through that agent)",
+    "the side-chat agent (every tool denied) is not installed": "run: python3 -m agentgraph.sidechat install (the ping asks through that agent)",
 }
 
 
 def check_models(ctx):
     if not ctx.ping:
-        return SKIPPED, "not asked: no request was made", "run with --ping to ask each model of the active preset once"
-    from . import agentfiles, fallback
+        return SKIPPED, "not asked: no request was made", "run again with: python3 -m agentgraph.doctor --ping (it asks each model of the active preset once)"
+    from . import fallback
     models = preset_models(ctx.config_dir)
     if not models:
         return SKIPPED, "no preset with models was found in the config folder", "run the installer first"
@@ -395,19 +474,21 @@ def check_models(ctx):
         start = ctx.starter or default_starter(ctx)
     except LookupError as why:
         text = str(why)
-        return WARN, f"{text}, so no model was asked", _STARTER_FIXES.get(text, "see agentgraph sidechat status")
+        return WARN, f"{text}, so no model was asked", _STARTER_FIXES.get(text, "run: python3 -m agentgraph.sidechat status")
     began = time.monotonic()
     answered, failed, not_asked = [], [], []
-    for model in models:
+    for agent, model in models:
+        if ctx.closing:  # interrupted, or the guard gave up on this check: ask nobody else
+            break
+        if model is None:  # never shown, never asked
+            failed.append((f"agent {agent}" if not agent.startswith("agent #") else agent, f"has {NOT_WELL_FORMED}", None))
+            continue
         left = ctx.ping_total - (time.monotonic() - began)
         if left < 1:
             not_asked.append(model)
             continue
         wait = min(ctx.ping_timeout, left)
         ctx.note(f"doctor: asking {model} (up to {int(wait)} s)")
-        if not agentfiles.MODEL.fullmatch(model):
-            failed.append((model, "is not written provider/model", None))
-            continue
         try:
             result = start(model, wait)
         except Exception:  # noqa: BLE001 - one model that cannot be started does not stop the others
@@ -426,7 +507,8 @@ def check_models(ctx):
                 other = fallback.fallbacks_for(model, exclude=skip)
                 failed.append((model, f"is not reachable ({reason})", other[0] if other else None))
             else:
-                failed.append((model, f"failed with another error (exit {code})", None))
+                shown = f" (exit {code})" if isinstance(code, int) and not isinstance(code, bool) else ""
+                failed.append((model, f"failed with another error{shown}", None))
     parts = [f"{len(answered)} of {len(models)} answered"]
     for model, why, other in failed[:3]:
         parts.append(f"{model} {why}" + (f", same-tier replacement {other}" if other else ""))
@@ -435,7 +517,8 @@ def check_models(ctx):
     if not_asked:
         parts.append(f"{len(not_asked)} not asked (total limit {int(ctx.ping_total)} s)")
     if failed:
-        return FAIL, "; ".join(parts), "change those agents' models (agentgraph model fallback MODEL names a same-tier one), then run --ping again"
+        return FAIL, "; ".join(parts), ("change those agents' models (python3 -m agentgraph.setups model fallback MODEL names a "
+                                         "same-tier one), then run python3 -m agentgraph.doctor --ping again")
     if not_asked:
         return WARN, "; ".join(parts), "run again with a larger --ping-total"
     return OK, "; ".join(parts), None
@@ -467,6 +550,8 @@ def guarded(name: str, function, ctx, limit: float = CHECK_LIMIT) -> Check:
     thread.start()
     thread.join(limit)
     if thread.is_alive():
+        if name == "models":  # the check is stuck on a model: never leave that process running
+            ctx.stop_children()
         return Check(name, FAIL, HUNG, HUNG_FIX)
     result = box.get("result")
     if not (isinstance(result, tuple) and len(result) == 3 and result[0] in STATUSES):
@@ -513,7 +598,7 @@ def _seconds(text: str) -> float:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agentgraph doctor", description="Check that the setup can work; read-only.")
+    parser = argparse.ArgumentParser(prog="python3 -m agentgraph.doctor", description="Check that the setup can work; read-only.")
     parser.add_argument("--json", action="store_true", help="print one JSON document instead of the table")
     parser.add_argument("--ping", action="store_true",
                         help="ask each distinct model of the active preset one tiny question (a real request, a few tokens)")
@@ -544,9 +629,13 @@ def main(argv=None, *, env=None, home=None, starter=None, plugin_status=None, ex
                   ping_total=args.ping_total, starter=starter, plugin_status=plugin_status, executable=executable)
     try:
         found = run_checks(ctx, CHECKS)
-    except KeyboardInterrupt:
-        print("doctor: interrupted", file=sys.stderr)
-        return 1
+    except KeyboardInterrupt:  # Ctrl-C: stop what was started, print nothing on stdout, say so once on stderr
+        left = ctx.stop_children()
+        print("doctor: interrupted; " + ("nothing was left running" if not left else f"{left} model process(es) could not be stopped"),
+              file=sys.stderr)
+        return 130
+    finally:
+        ctx.stop_children()
     text = json.dumps(document(found), indent=2) if args.json else table(found)
     print(text)
     return 1 if counts(found)[FAIL] else 0
