@@ -68,8 +68,9 @@ copy is written beside it.
 arrive as `AGENTS.md.toolkit-new`.
 
 The copied server plugins (`plugins/agentgraph-*/`) are updated only by `sh install.sh --with-plugins`, by the same
-rules, except that their settings files (`rollover.json`, `output-caps.json`) are never overwritten: a newer toolkit
-version arrives beside yours as `<name>.toolkit-new`. A plain `sh install.sh` leaves the plugins as they are.
+rules, except that their settings files (`rollover.json`, `output-caps.json`) are never overwritten once you change
+them: a newer toolkit version then arrives beside yours as `<name>.toolkit-new`, while a settings file you never changed
+is replaced after a backup. A plain `sh install.sh` leaves the plugins as they are.
 
 ## Backups and restore
 
