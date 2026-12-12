@@ -13,15 +13,24 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "mode-plugin-test-"));
   Object.assign(process.env, { HOME: scratchHome, USERPROFILE: scratchHome });
   delete process.env.AGENTGRAPH_MODE_FILE;
   delete process.env.AGENTGRAPH_MODE_PLUGIN;
+  delete process.env.OH_MY_OPENCODE_SLIM_PRESET;
+  delete process.env.OPENCODE_DISABLE_PROJECT_CONFIG;
 }
 let n = 0;
+// the shared settings file lives in OPENCODE_CONFIG_DIR: here a scratch folder with no file, unless a case puts one in its own
+const SCRATCH_CONFIG = path.join(root, "no-config");
+const SHARED_NAME = "agentgraph-plugins.json";
+process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG;
 const plugin = require("./index.js");
 const AUTO = "Execution mode: AUTO. The user opted out of clarifying questions, plan confirmations, and permission pauses. Treat the request as full approval within your role to plan, delegate, implement, apply requested config/prompt/setting changes, verify, fix, and push when asked—finishing end-to-end without calling the question tool or pausing unless destructive/irreversible (data deletion, force-push, billing/prod changes) or blocked by missing credentials/access.";
 
 // a plugin set up with its own mode file (written from `content`, absent when null) and a fake context that keeps the hook
-async function harness(content, { viaEnv = false, hookFails = false, noOptions = false, meter = undefined } = {}) {
+// `shared`: the text (or object) of the shared settings file for this copy, read at setup (undefined: none).
+async function harness(content, { viaEnv = false, hookFails = false, noOptions = false, meter = undefined, shared = undefined } = {}) {
   const dir = path.join(root, `case${n++}`);
   fs.mkdirSync(dir, { recursive: true });
+  process.env.OPENCODE_CONFIG_DIR = path.join(dir, "config");
+  if (shared !== undefined) { fs.mkdirSync(process.env.OPENCODE_CONFIG_DIR, { recursive: true }); fs.writeFileSync(path.join(process.env.OPENCODE_CONFIG_DIR, SHARED_NAME), typeof shared === "string" ? shared : JSON.stringify(shared)); }
   const file = path.join(dir, "agentgraph-mode.json");
   if (content !== null) fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content));
   const h = { dir, file, registered: [], disposed: 0 };
@@ -32,7 +41,10 @@ async function harness(content, { viaEnv = false, hookFails = false, noOptions =
   } } };
   if (viaEnv) process.env.AGENTGRAPH_MODE_FILE = file; else delete process.env.AGENTGRAPH_MODE_FILE;
   if (!noOptions && !viaEnv) ctx.options = { file, ...(meter !== undefined ? { meter } : {}) };
-  h.dispose = await plugin.setup(ctx);
+  const warned = [];
+  if (ctx.options) ctx.options.warn = (line) => warned.push(line);
+  try { h.dispose = await plugin.setup(ctx); } finally { process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG; }
+  h.warned = warned;
   h.hook = () => h.registered[0] && h.registered[0].fn;
   h.run = (system) => { const event = { system }; h.hook()(event); return event.system; };
   delete process.env.AGENTGRAPH_MODE_FILE;
@@ -44,6 +56,124 @@ const bump = (file) => { const t = new Date(Date.now() + 5000 * (++n)); fs.utime
 const putTeam = (teams, id, content) => { fs.mkdirSync(teams, { recursive: true }); const file = path.join(teams, id + ".md"); fs.writeFileSync(file, content); return file; };
 
 const cases = {
+  async "two simultaneous chats and their children follow their own policy, including explicit Standard"() {
+    const dir = path.join(root, "private-routes"), folder = path.join(dir, "agentgraph-session-policies");
+    fs.mkdirSync(folder, {recursive: true});
+    fs.writeFileSync(path.join(dir, "oh-my-opencode-slim.json"), '{"preset":"normal"}');
+    fs.writeFileSync(path.join(dir, "agentgraph-orchestration.json"), '{"version":1,"presets":{"normal":"minimal"}}');
+    const set = (sid, profile) => {
+      const key = require("node:crypto").createHash("sha256").update(sid).digest("hex");
+      fs.writeFileSync(path.join(folder, key + ".json"), JSON.stringify({version:1, profile}));
+    };
+    const hooks = {};
+    const hook = (key, fn) => { hooks[key] = fn; };
+    const get = async ({sessionID}) => ({id: sessionID, parentID: sessionID.startsWith("child_") ? sessionID.slice(6) : undefined});
+    const dispose = await plugin.setup({options:{file:path.join(dir, "agentgraph-mode.json")}, session:{hook, get}, tool:{hook}});
+    const agent = sid => sid.startsWith("child") ? "explorer" : "build";
+    const turn = async (sessionID, id) => {
+      await hooks.prompt({sessionID, messageID:id});
+      const e = {sessionID, agent:agent(sessionID), system:[], tools:{subagent:{}},
+        messages:[{id, role:"user", content:[{type:"text", text:"implement in parallel"}]}]};
+      await hooks.context(e);
+      return !!e.tools.subagent;
+    };
+    const start = async sessionID => {
+      const e = {sessionID, agent:agent(sessionID), tool:"subagent", input:{agent:"explorer"}};
+      await hooks["execute.before"](e); return e.tool === "subagent";
+    };
+    set("a", "standard");
+    assert.deepEqual(await Promise.all([turn("a", "1"), turn("b", "1")]), [true,true]);
+    assert.deepEqual(await Promise.all([start("a"),start("b"),start("a"),start("b")]), [true,true,true,false]);
+    assert.deepEqual(await Promise.all([turn("child_a","1"),turn("child_b","1")]), [true,false]);
+    set("a", "solo");
+    assert.equal(await start("a"), false, "change checked at dispatch");
+    assert.equal(await turn("a","2"), false);
+    assert.equal(await start("b"), false, "switch did not refill the other chat");
+    set("b","adaptive");
+    assert.equal(await turn("b","2"), true);
+    assert.deepEqual(await Promise.all([start("b"),start("a"),start("b"),start("b"),start("b")]), [true,false,true,true,false]);
+    set("a","standard");
+    assert.equal(await turn("a","3"), true);
+    assert.equal(await start("b"), false);
+    dispose();
+  },
+  async "preset profiles restrict real tools, not just the prompt; parallel calls share a budget"() {
+    const dir = path.join(root, "routing");
+    fs.mkdirSync(dir);
+    const config = path.join(dir, "oh-my-opencode-slim.json");
+    const policy = path.join(dir, "agentgraph-orchestration.json");
+    fs.writeFileSync(config, JSON.stringify({preset: "normal"}));
+    const hooks = {};
+    const install = (name, fn) => { hooks[name] = fn; return { dispose() { delete hooks[name]; } }; };
+    const context = { options: {file: path.join(dir, "agentgraph-mode.json")}, location: {directory: dir},
+      session: {hook: install}, tool: {hook: install} };
+    const dispose = await plugin.setup(context);
+    const run = (text, agent = "orchestrator", sessionID = "ses_a", id = "first") => {
+      const event = {agent, sessionID, system: [], tools: {subagent: {}, task: {}, task_status: {}, read: {}},
+        messages: [{id, role: "user", content: [{type: "text", text}]}]};
+      hooks.context(event); return event;
+    };
+    const launch = (sessionID = "ses_a", agent = "orchestrator") => {
+      const e = {agent, sessionID, tool: "subagent", input: {agent: "explorer"}};
+      hooks["execute.before"](e); return e.tool === "subagent";
+    };
+    const set = profile => fs.writeFileSync(policy, JSON.stringify({version: 1, presets: {normal: profile, fast: "solo"}}));
+    assert.ok(run("simple").tools.subagent);
+    set("solo");
+    assert.deepEqual(Object.keys(run("parallel work").tools), ["task_status", "read"]);
+    assert.equal(launch(), false);
+    set("minimal");
+    hooks.prompt({sessionID: "ses_a", messageID: "first"});
+    assert.ok(run("large work").tools.subagent);
+    assert.deepEqual([launch(), launch()], [true, false]);
+    assert.equal(run("large work").tools.subagent, undefined);
+    hooks.prompt({sessionID: "ses_a", messageID: "next"});
+    assert.equal(run("tool result").tools.subagent, undefined, "queued prompts do not release the current cap");
+    assert.ok(run("next request", "build", "ses_a", "next").tools.subagent);
+    assert.equal(launch("ses_a", "build"), true);
+    hooks.prompt({sessionID: "ses_a", messageID: "next"});
+    assert.equal(run("duplicate", "build", "ses_a", "next").tools.subagent, undefined);
+    hooks.prompt({sessionID: "ses_b", messageID: "first"});
+    assert.ok(run("second project", "build", "ses_b").tools.subagent);
+    assert.equal(launch("ses_b", "build"), true);
+    assert.equal(run("extra", "explorer", "ses_child").tools.subagent, undefined);
+    assert.equal(launch("ses_child", "explorer"), false);
+    set("adaptive");
+    hooks.prompt({sessionID: "ses_a", messageID: "broad"});
+    assert.ok(run("implement in parallel", "build", "ses_a", "broad").tools.subagent);
+    assert.equal(launch(), true);
+    assert.ok(run("done", "build", "ses_a", "synthetic").tools.subagent, "background result does not change scope");
+    assert.deepEqual([launch(), launch(), launch()], [true, true, false]);
+    hooks.prompt({sessionID: "ses_a", messageID: "small"});
+    assert.equal(run("one typo", "build", "ses_a", "small").tools.subagent, undefined);
+    assert.equal(run("parallel", "build", "ses_a", "synthetic").tools.subagent, undefined);
+    fs.mkdirSync(path.join(dir, ".opencode"));
+    fs.writeFileSync(path.join(dir, ".opencode", "oh-my-opencode-slim.jsonc"), '{//project\n"preset":"fast",}');
+    hooks.prompt({sessionID: "ses_a", messageID: "override"});
+    assert.equal(run("parallel", "build", "ses_a", "override").tools.subagent, undefined);
+    process.env.OH_MY_OPENCODE_SLIM_PRESET = "normal";
+    hooks.prompt({sessionID: "ses_a", messageID: "env"});
+    assert.ok(run("parallel", "build", "ses_a", "env").tools.subagent);
+    delete process.env.OH_MY_OPENCODE_SLIM_PRESET;
+    fs.unlinkSync(path.join(dir, ".opencode", "oh-my-opencode-slim.jsonc"));
+    fs.writeFileSync(config, JSON.stringify({preset: "fast"}));
+    assert.equal(run("anything", "build", "ses_new").tools.subagent, undefined);
+    fs.writeFileSync(policy, "{");
+    assert.equal(run("broken policy").tools.subagent, undefined);
+    dispose();
+    assert.deepEqual(Object.keys(hooks), []);
+  },
+  async "scope grows from solo to parallel and saver limits the same task"() {
+    const narrow = "Fix the spelling in main.py", medium = "Update api.py, ui.py and test.py";
+    const large = "Update api.py, ui.py, core.py, test.py and model.py in parallel";
+    assert.equal(plugin.laneLimit("adaptive", narrow), 0);
+    assert.equal(plugin.laneLimit("adaptive", medium), 1);
+    assert.equal(plugin.laneLimit("adaptive", large), 3);
+    assert.equal(plugin.laneLimit("saver", large), 1);
+    assert.equal(plugin.laneLimit("solo", large), 0);
+    assert.equal(plugin.laneLimit("minimal", large), 1);
+    assert.equal(plugin.laneLimit("adaptive", large + " but do this alone"), 0);
+  },
   async "the plugin id and the shape of the module"() {
     assert.equal(plugin.id, "agentgraph-mode"); assert.equal(typeof plugin.setup, "function"); assert.equal(plugin.AUTO_TEXT, AUTO);
   },
@@ -321,7 +451,8 @@ const cases = {
     }
     const { spawnSync } = require("node:child_process");
     const run = spawnSync("python3", ["-P", "-m", "agentgraph.teams", "--structure", structure, "add", "reviewer", "impl-openai", "impl-claude", "--json"], { cwd: path.resolve(__dirname, ".."), env: { ...process.env, PYTHONPATH: path.resolve(__dirname, "..") }, encoding: "utf8" });
-    if (run.error || run.status !== 0) { console.log("     (skipped: python3 is not available here)"); return; }
+    if (run.error?.code === "ENOENT") { console.log("     (skipped: python3 is not available here)"); return; }
+    assert.equal(run.status, 0, "Python team integration failed");
     const made = JSON.parse(run.stdout).team;
     const registered = []; await plugin.setup({ options: { file: path.join(root, "py-mode.json"), structure }, session: { hook: async (name, fn) => { registered.push(fn); return {}; } } });
     const e = { agent: "reviewer", system: parts() }; registered[0](e);
@@ -521,10 +652,118 @@ const cases = {
     const dir = path.join(root, "py"); fs.mkdirSync(dir, { recursive: true }); const file = path.join(dir, "agentgraph-mode.json");
     const { spawnSync } = require("node:child_process");
     const run = spawnSync("python3", ["-P", "-m", "agentgraph.mode", "set", "auto", "--file", file, "--json"], { cwd: path.resolve(__dirname, ".."), env: { ...process.env, PYTHONPATH: path.resolve(__dirname, "..") }, encoding: "utf8" });
-    if (run.error || run.status !== 0) { console.log("     (skipped: python3 is not available here)"); return; }
+    if (run.error?.code === "ENOENT") { console.log("     (skipped: python3 is not available here)"); return; }
+    assert.equal(run.status, 0, "Python mode integration failed");
     process.env.AGENTGRAPH_MODE_FILE = file;
     const p = { registered: [] }; await plugin.setup({ session: { hook: async (name, f) => { p.registered.push(f); return {}; } } }); delete process.env.AGENTGRAPH_MODE_FILE;
     const event = { system: parts() }; p.registered[0](event); assert.equal(event.system.length, 3);
+  },
+  // ---- the shared settings file (agentgraph-plugins.json, section "mode") ----
+  async "shared file: the four plugins carry the same shared-settings block"() {
+    const blocks = ["harvest", "mode", "output-caps", "rollover"].map((p) => {
+      const text = fs.readFileSync(path.join(__dirname, "..", p + "-plugin", "index.js"), "utf8");
+      const a = text.indexOf("// ---- shared settings file (this block"), mark = "// ---- end of the shared settings file block ----";
+      assert.ok(a >= 0 && text.indexOf(mark) > a, p + ": block markers");
+      return text.slice(a, text.indexOf(mark) + mark.length);
+    });
+    // the extraction must find a real block in each of the four files, so an empty comparison cannot pass
+    assert.equal(blocks.length, 4);
+    for (const b of blocks) assert.ok(b.length > 1500 && b.includes("function sharedFilePath") && b.includes("function readSharedSettings"), "a block of the real size: " + b.length);
+    for (const b of blocks.slice(1)) assert.equal(b, blocks[0]);
+  },
+  async "shared file: where it is looked for (table)"() {
+    const { sharedFilePath } = plugin;
+    const F = "agentgraph-plugins.json";
+    const rows = [   // [env, home, windows, expected]
+      [{}, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "/etc/oc" }, "/home/someone", false, "/etc/oc/" + F],
+      [{ OPENCODE_CONFIG_DIR: "rel/dir" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "C:\\cfg" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{}, "", false, null], [{}, "relative", false, null],
+      [{}, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "D:\\cfg" }, "C:\\Users\\someone", true, "D:\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\\\srv\\share\\cfg" }, "C:\\Users\\someone", true, "\\\\srv\\share\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{}, "\\Users\\someone", true, null],
+    ];
+    for (const [env, home, win, want] of rows) assert.equal(sharedFilePath(env, home, win), want, JSON.stringify([env, home, win]));
+  },
+  async "shared file: none means today's behaviour and no warning"() {
+    const h = await harness({ mode: "auto" }); assert.equal(h.run(parts()).length, 3); assert.deepEqual(h.dispose.warnings, []); assert.deepEqual(h.warned, []);
+    const k = await harness(null); assert.equal(k.run(parts()).length, 2); assert.deepEqual(k.warned, []);
+  },
+  async "shared file: a shared mode applies when the mode file is missing, has no usable mode or is damaged"() {
+    const shared = { mode: { mode: "auto" } };
+    for (const content of [null, { version: 1 }, { mode: "AUTO" }, "{ broken", ""]) {
+      const h = await harness(content, { shared });
+      assert.deepEqual(h.run(parts())[2], { type: "text", text: AUTO }, JSON.stringify(content));
+      assert.deepEqual(h.warned, []);
+    }
+    const viaEnv = await harness(null, { shared, viaEnv: true });
+    assert.equal(viaEnv.run(parts()).length, 3);
+  },
+  async "shared file: the mode file's own mode wins, both ways"() {
+    const ask = await harness({ mode: "ask" }, { shared: { mode: { mode: "auto" } } }); assert.equal(ask.run(parts()).length, 2);
+    const auto = await harness({ mode: "auto" }, { shared: { mode: { mode: "ask" } } }); assert.equal(auto.run(parts()).length, 3);
+    bump(auto.file); fs.writeFileSync(auto.file, JSON.stringify({ mode: "ask" })); bump(auto.file);
+    assert.equal(auto.run(parts()).length, 2, "the page still changes the mode on the next turn");
+  },
+  async "shared file: AGENTGRAPH_MODE_PLUGIN=off wins over the shared mode"() {
+    const h = await harness(null, { shared: { mode: { mode: "auto" } } });
+    process.env.AGENTGRAPH_MODE_PLUGIN = "off";
+    try { assert.equal(h.run(parts()).length, 2); } finally { delete process.env.AGENTGRAPH_MODE_PLUGIN; }
+    assert.equal(h.run(parts()).length, 3);
+  },
+  async "shared file: bad JSON, a non-object file, a non-object section, an unknown section and an unknown key each give one warning and change nothing else"() {
+    const big = JSON.stringify({ mode: { mode: "auto" }, pad: "x".repeat(300 * 1024) });
+    const table = [["bad JSON", "{ nope", /does not parse/, 2], ["a list", "[1]", /not an object/, 2], ["oversize", big, /larger than 256 KB/, 2],
+      ["a section that is not an object", { mode: "auto" }, /mode: not an object/, 2], ["an unknown section", { mode: { mode: "auto" }, extras: {} }, /unknown section "extras"/, 3],
+      ["an unknown key", { mode: { mode: "auto", nope: 1 } }, /mode\.nope: unknown setting/, 3], ["a bad value", { mode: { mode: "yes" } }, /mode\.mode: must be/, 2]];
+    for (const [label, shared, re, parts_] of table) {
+      const h = await harness(null, { shared });
+      assert.equal(h.dispose.warnings.length, 1, label + ": " + JSON.stringify(h.dispose.warnings)); assert.match(h.dispose.warnings[0], re, label);
+      assert.deepEqual(h.warned, h.dispose.warnings, label + ": reported once");
+      assert.equal(h.run(parts()).length, parts_, label);
+    }
+    const quiet = await harness(null, { shared: { mode: { version: 1, updated: "x", mode: "auto" } } });
+    assert.deepEqual(quiet.warned, [], "the version and updated stamps of the mode file are known"); assert.equal(quiet.run(parts()).length, 3);
+  },
+  async "shared file: without options.warn the warning stays in dispose.warnings and is not printed"() {
+    const calls = [], real = console.warn; console.warn = (...args) => calls.push(args);
+    try {
+      const h = await harness(null, { shared: "{ nope", noOptions: true });
+      assert.equal(h.dispose.warnings.length, 1); assert.match(h.dispose.warnings[0], /does not parse/);
+      const k = await harness(null, { shared: { mode: { nope: 1 } }, viaEnv: true });
+      assert.equal(k.dispose.warnings.length, 1);
+    } finally { console.warn = real; }
+    assert.deepEqual(calls, [], "console.warn is never called");
+  },
+  async "shared file: names that every object inherits (constructor, toString, __proto__) are unknown keys and sections, never a throw"() {
+    const before = Object.getOwnPropertyNames(Object.prototype).sort().join();
+    const h = await harness(null, { shared: '{"mode":{"toString":1,"constructor":1,"__proto__":{"x":1},"mode":"auto"}}' });
+    assert.equal(h.dispose.warnings.length, 3, JSON.stringify(h.dispose.warnings));
+    for (const k of ["toString", "constructor", "__proto__"]) assert.equal(h.dispose.warnings.filter((w) => w.includes("mode." + k + ": unknown setting")).length, 1, k);
+    assert.equal(h.run(parts()).length, 3, "the good key still applies");
+    const g = await harness(null, { shared: '{"constructor":{},"toString":1,"__proto__":{},"mode":{"mode":"auto"}}' });
+    assert.equal(g.dispose.warnings.length, 3, JSON.stringify(g.dispose.warnings)); assert.equal(g.run(parts()).length, 3);
+    assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(), before); assert.equal(({}).x, undefined);
+  },
+  async "shared file: a relative OPENCODE_CONFIG_DIR is ignored, the file under the home folder is used"() {
+    const homeCfg = path.join(os.homedir(), ".config", "opencode");
+    fs.mkdirSync(homeCfg, { recursive: true });
+    const file = path.join(homeCfg, SHARED_NAME);
+    fs.writeFileSync(file, JSON.stringify({ mode: { mode: "auto" } }));
+    try {
+      const h = await harness(null);
+      assert.equal(h.run(parts()).length, 2, "an absolute folder with no file: nothing");
+      process.env.OPENCODE_CONFIG_DIR = "relative-config-folder";
+      let dispose;
+      try { const reg = []; dispose = await plugin.setup({ options: { file: h.file }, session: { hook: async (name, fn) => { reg.push(fn); return { dispose() {} }; } } }); h.fn2 = reg[0]; } finally { process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG; }
+      const event = { system: parts() }; h.fn2(event); dispose();
+      assert.equal(event.system.length, 3);
+    } finally { fs.rmSync(file, { force: true }); }
   },
 };
 

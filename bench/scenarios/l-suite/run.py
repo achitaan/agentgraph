@@ -27,14 +27,15 @@ location is not mentioned in any goal. The rows say if an agent's transcript men
 
 A row (one JSON line in bench/results/l-suite.jsonl): method, task, rep, visible, hidden, status/reason/attempts/retries (loops;
 direct: status = returned|timeout|error), sessions (sessions in the tree: every root session plus subagent sessions), calls
-(assistant messages that carry token usage in `session_message`, summed over those sessions: one per model step), tokens
-{input, output, reasoning, cache_read, cache_write}, cost (sum of those messages' cost from the database; null when the sessions
-could not be read), loop_cost (`totals.cost` of run.json), seconds (wall clock of the method, checks excluded), run (loop run id),
+(assistant messages that carry usage in `session_message`, summed over those sessions: one per model step), tokens
+{input, output, reasoning, cache_read, cache_write}, cost (known charges; null when none), cost_incomplete (true for a
+partial or unknown bill), loop_cost (`totals.cost` of run.json), seconds (wall clock of the method, checks excluded), run (loop run id),
 roots (root session ids), errors, peeked, changed (files the agent changed), time.
 """
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -43,6 +44,7 @@ import sys
 import tempfile
 import time
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
 
 SUITE = Path(__file__).resolve().parent
@@ -187,33 +189,61 @@ def descendants(db, root: str) -> list[str]:
     return ids
 
 
+def _charge(value):
+    return value if type(value) in (int, float) and 0 <= value < math.inf else None
+
+
+def _bill(row: dict) -> tuple[float | None, bool]:
+    """Known subtotal and whether it is incomplete. Older rows can have a loop bill but no usable tree bill."""
+    cost = _charge(row.get("cost"))
+    floor = _charge(row.get("loop_cost"))
+    if cost is None:
+        return floor, True
+    incomplete = bool(row.get("cost_incomplete"))
+    if floor is not None and floor > cost:
+        # As in bench, tolerate one adjacent float for the flag only. Never discard a higher known floor.
+        return floor, incomplete or cost == 0 or floor > math.nextafter(cost, math.inf)
+    return cost, incomplete
+
+
 def unknown_measure() -> dict:
-    return {"sessions": None, "calls": None, "tokens": None, "cost": None, "peeked": None}
+    return {"sessions": None, "calls": None, "tokens": None, "cost": None, "cost_incomplete": True, "peeked": None}
 
 
-def measure(roots: list[str], bench, db_path: Path) -> dict:
+def measure(roots: list[str], bench, db_path: Path, *, stream=None) -> dict:
     """Sessions, calls, tokens, cost summed over the roots' trees (bench.read_tree); peeked: messages that mention the suite."""
     out = {"sessions": 0, "calls": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0},
-           "cost": 0.0, "peeked": 0}
-    if not roots:
-        return unknown_measure()
+           "cost": None, "peeked": 0}
+    missing, charges = False, []
     for root in roots:
         tree = None
         for _ in range(6):
             try:
-                tree = bench.read_tree(db_path, root)
+                tree = bench.read_tree(db_path, root, per_session=stream is not None)
             except sqlite3.Error:
                 tree = None
             if tree and tree["sessions"]:
                 break
             time.sleep(0.5)
         if not tree or not tree["sessions"]:
-            return unknown_measure()
+            missing = True
+            continue  # another root can still have a known charge
         out["sessions"] += tree["sessions"]
         out["calls"] += tree["turns"]
-        out["cost"] += tree["cost"]
+        if stream is not None:
+            out.setdefault("session_costs", {}).update(tree["session_costs"])
+        cost, incomplete = _bill(tree)
+        if incomplete:
+            out["cost_incomplete"] = True
+        if cost is not None:
+            charges.append(Decimal(str(cost)))
         for key in out["tokens"]:
             out["tokens"][key] += tree["tokens"].get(key, 0)
+    out["cost"] = float(sum(charges)) if charges else None
+    if stream is not None:  # direct runs: compare each stream price with its own session, not the entire tree
+        bench.reconcile_stream(out, stream)
+    if missing or not roots:
+        return {**unknown_measure(), "cost": out["cost"]}
     try:
         with closing(bench.costmod._connect(db_path)) as db:
             ids = [i for root in roots for i in descendants(db, root)]
@@ -222,7 +252,6 @@ def measure(roots: list[str], bench, db_path: Path) -> dict:
                                             "OR data LIKE '%hidden/check%' OR data LIKE '%FROZEN.sha256%')", (sid,)).fetchone()[0]
     except sqlite3.Error:
         out["peeked"] = None
-    out["cost"] = round(out["cost"], 6)
     return out
 
 
@@ -264,19 +293,24 @@ def rows_of(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def spend(rnd=None) -> tuple[float, int]:
-    """(dollars, unknown costs) over every real row ever made, kept or discarded (of one round, or all); an unknown cost counts as $0.30."""
-    total, unknown = 0.0, 0
-    for path in (RESULTS, DISCARDED):
+def _spend(rnd=None, results=None) -> tuple[Decimal, int]:
+    """Known charges plus one reserve per unpriced row, and the number of such rows. Never spend against an estimate."""
+    total, unknown = Decimal(0), 0
+    paths = (RESULTS, DISCARDED, Path(results) if results else RESULTS)
+    for path in dict.fromkeys(p.resolve() for p in paths):
         for row in rows_of(path):
             if row.get("fake") or (rnd is not None and ROUND_OF.get(row.get("task")) != rnd):
                 continue
-            if row.get("cost") is None:
-                total += UNKNOWN_COST
+            cost, incomplete = _bill(row)
+            total += Decimal(str(cost or 0))
+            if incomplete:
                 unknown += 1
-            else:
-                total += row["cost"]
-    return round(total, 4), unknown
+    return total + unknown * Decimal(str(UNKNOWN_COST)), unknown
+
+
+def spend(rnd=None, results=None) -> tuple[float, int]:
+    total, unknown = _spend(rnd, results)
+    return float(total), unknown
 
 
 def run_cell(method: str, task: str, rep: int, args) -> dict:
@@ -287,10 +321,12 @@ def run_cell(method: str, task: str, rep: int, args) -> dict:
     results = Path(args.results)
     if not args.again and any((r["method"], r["task"], r["rep"]) == (method, task, rep) for r in rows_of(results)):
         raise SystemExit(f"{method} {task} r{rep} already has a row in {results}")
-    total, _ = spend(rnd)
+    total, unknown = _spend(rnd, results)
     stop_at = args.stop_at if args.stop_at is not None else STOP_AT[rnd]
-    if not args.fake and total >= stop_at:
-        raise SystemExit(f"round {rnd} spend {total:.2f} has reached the stop line {stop_at:.2f}: not starting {method} {task} r{rep}")
+    if not args.fake and unknown:
+        raise SystemExit(f"round {rnd} has {unknown} unknown or partial cost(s): not starting {method} {task} r{rep}")
+    if not args.fake and total >= Decimal(str(stop_at)):
+        raise SystemExit(f"round {rnd} spend {num(total, 2)} has reached the stop line {num(stop_at, 2)}: not starting {method} {task} r{rep}")
     bench, sources = host()
     scratch = bench.open_scratch(SCRATCH)
     info = task_info(task)
@@ -304,6 +340,7 @@ def run_cell(method: str, task: str, rep: int, args) -> dict:
            "config_hash": scratch["hash"], "fake": bool(args.fake), "work": str(work)}
     roots: list[str] = []
     errors: list[str] = []
+    stream = None
     if method == "direct":
         prompt = info["goal"].rstrip() + "\n\n" + NOTE.format(cmd=info["check"])
         session = None
@@ -314,7 +351,8 @@ def run_cell(method: str, task: str, rep: int, args) -> dict:
             title = f"agentgraph-bench: l-suite direct {task} r{rep}"
             cmd = bench.build_command(bench.executable_path(), agent=AGENT, model=scratch.get("pin_model"), title=title, auto=True)
             result = bench._spawn(cmd, prompt, work, env, DIRECT_TIMEOUT)
-            events = bench.sidechat._events(result["stdout"])
+            stream = result["stdout"]
+            events = bench.sidechat._events(stream)
             session = events["session"] or bench.find_root(db_path, title)
             if events["error"]:
                 errors.append(events["error"])
@@ -350,17 +388,22 @@ def run_cell(method: str, task: str, rep: int, args) -> dict:
         steps = [s for a in attempts for s in a.get("steps", [])]
         roots = [] if args.fake else sorted({s["session"] for s in steps if s.get("session")})
         totals = state.get("totals") or {}
+        if totals.get("cost_unknown_steps"):
+            row["cost_incomplete"] = True
         row.update(status=state.get("status"), reason=(state.get("reason") or "")[:200], attempts=totals.get("attempts"),
                    retries=sum(1 for s in steps if (s.get("try") or 1) > 1), run=state.get("run"), seconds=wall,
                    loop_seconds=totals.get("seconds"), loop_cost=totals.get("cost"), passed_by=state.get("passed_by"),
                    step_outcomes=[f"{s.get('agent')}:{s.get('outcome')}" for s in steps])
         if not runs:
             errors.append("no run record was made")
-    row.update(unknown_measure())
-    if roots:
-        row.update(measure(roots, bench, db_path))
+    row.update(measure(roots, bench, db_path, stream=stream))
     if args.fake:
         row["cost"] = 0.0
+        row.pop("cost_incomplete", None)
+    else:
+        row["cost"], incomplete = _bill(row)
+        if incomplete:
+            row["cost_incomplete"] = True
     visible = run_visible(info, work, env)
     hidden = run_hidden(info, work, env)
     row.update(visible=visible["pass"], visible_detail=visible["detail"], hidden=hidden["pass"], hidden_detail=hidden["detail"],
@@ -373,7 +416,16 @@ def run_cell(method: str, task: str, rep: int, args) -> dict:
 # ---- the report ----
 
 def num(value, digits=0) -> str:
+    if value is not None and digits and 0 < value < 10 ** -digits:
+        return format(Decimal(str(value)), "f")
     return "n/a" if value is None else f"{value:,.{digits}f}"
+
+
+def price(row: dict) -> str:
+    cost, incomplete = _bill(row)
+    if incomplete:
+        return f"at least {num(cost, 3)}" if cost else "unknown"
+    return num(cost, 3)
 
 
 def method_table(rows: list[dict]) -> list[str]:
@@ -388,8 +440,10 @@ def method_table(rows: list[dict]) -> list[str]:
             vals = [(r[key] if sub is None else (r[key] or {}).get(sub)) for r in mine]
             return None if any(v is None for v in vals) else sum(vals)
 
-        unknown = sum(1 for r in mine if r.get("cost") is None)
-        cost = sum(r["cost"] for r in mine if r.get("cost") is not None)
+        bills = [_bill(r) for r in mine]
+        unknown = sum(incomplete for _, incomplete in bills)
+        charges = [cost for cost, _ in bills if cost is not None]
+        cost = sum(Decimal(str(v)) for v in charges) if charges else None
         statuses: dict[str, int] = {}
         for r in mine:
             statuses[r.get("status") or "?"] = statuses.get(r.get("status") or "?", 0) + 1
@@ -420,12 +474,12 @@ def task_table(rows: list[dict]) -> list[str]:
 
             out.append("| " + " | ".join([
                 task, method, str(len(mine)), f"{sum(1 for r in mine if r['visible'])}/{len(mine)}", f"{sum(1 for r in mine if r['hidden'])}/{len(mine)}",
-                seq("sessions"), seq("calls"), seq("cost", lambda v: f"{v:.3f}"), seq("seconds", lambda v: f"{v:.0f}"),
+                seq("sessions"), seq("calls"), "/".join(price(r) for r in mine), seq("seconds", lambda v: f"{v:.0f}"),
                 seq("attempts") if method != "direct" else "n/a", "/".join(str(r.get("status")) for r in mine)]) + " |")
     return out
 
 
-def report(rows: list[dict]) -> str:
+def report(rows: list[dict], results=None) -> str:
     rows = [r for r in rows if not r.get("fake")]
     if not rows:
         return "no rows"
@@ -446,11 +500,12 @@ def report(rows: list[dict]) -> str:
     for r in sorted(rows, key=lambda r: (r["round"], METHODS.index(r["method"]), r["task"], r["rep"])):
         out.append("| " + " | ".join([str(r["round"]), r["method"], r["task"], str(r["rep"]), "pass" if r["visible"] else "FAIL", "pass" if r["hidden"] else "FAIL",
                                       str(r.get("status")), num(r.get("attempts")), num(r.get("sessions")), num(r.get("calls")),
-                                      num(r.get("cost"), 3), num(r.get("seconds")), num(r.get("peeked")),
+                                      price(r), num(r.get("seconds")), num(r.get("peeked")),
                                       str(r.get("run") or (r.get("roots") or ["-"])[0])]) + " |")
-    total, unknown = spend()
-    parts = ", ".join(f"round {rnd} ${spend(rnd)[0]:.4f}" for rnd in rounds)
-    out += ["", f"spend over every row ever made (kept and discarded; an unknown cost counts ${UNKNOWN_COST:.2f}): ${total:.4f} in all ({parts}), {unknown} unknown"]
+    total, unknown = spend(results=results)
+    parts = ", ".join(f"round {rnd} ${num(spend(rnd, results)[0], 4)}" for rnd in rounds)
+    out += ["", f"budget accounting (kept and discarded; known charges plus a ${UNKNOWN_COST:.2f} reserve per unpriced row): "
+             f"${num(total, 4)} in all ({parts}), {unknown} unknown"]
     return "\n".join(out)
 
 
@@ -483,17 +538,18 @@ def main() -> int:
         print("frozen hashes match" if not problems else "\n".join(problems))
         return 1 if problems else 0
     if args.spend:
-        total, unknown = spend(args.round if args.round_given else None)
-        print(f"${total:.4f} spent{f' in round {args.round}' if args.round_given else ' in all rounds'}, {unknown} unknown cost(s) counted at ${UNKNOWN_COST:.2f}")
+        total, unknown = spend(args.round if args.round_given else None, args.results)
+        print(f"${num(total, 4)} counted{f' in round {args.round}' if args.round_given else ' in all rounds'}, "
+              f"including a ${UNKNOWN_COST:.2f} reserve for each of {unknown} unknown cost(s)")
         return 0
     if args.report:
-        print(report(rows_of(Path(args.results))))
+        print(report(rows_of(Path(args.results)), args.results))
         return 0
     if not (args.method and args.task and args.rep):
         ap.error("--method, --task and --rep are required (or --report)")
     row = run_cell(args.method, args.task, args.rep, args)
     print(json.dumps({k: row.get(k) for k in ("method", "task", "rep", "visible", "hidden", "status", "attempts", "sessions", "calls",
-                                                "cost", "seconds", "peeked", "errors")}))
+                                                "cost", "cost_incomplete", "seconds", "peeked", "errors")}))
     return 0
 
 

@@ -4,7 +4,7 @@
 // of every turn, telling the agents the user opted out of clarifying questions, plan confirmations and permission pauses. In "ask" (the default, and the
 // answer to a missing or damaged file) it adds nothing at all. The file is checked by modification time on every turn (one stat), so a
 // change made in the page applies on the very next turn, with no restart. The entry goes last so the start of the prompt (the cached
-// prefix) is never changed. It is never added twice. Nothing here throws into OpenCode. Off switch: AGENTGRAPH_MODE_PLUGIN=off. See README.md.
+// prefix) is never changed. It is never added twice. When the file gives no usable mode, the "mode" section of agentgraph-plugins.json (one settings file for the four plugins, in the same folder) supplies one, else "ask". Nothing here throws into OpenCode. Off switch: AGENTGRAPH_MODE_PLUGIN=off. See README.md.
 // The same hook also tells the `council` agent which seats exist: the seat NAMES (the keys of the active council preset in
 // oh-my-opencode-slim.json, beside the mode file) become one line at the end of its system prompt, so seats added, removed or renamed in
 // the page need no edit of the council's prompt. Only the key names are kept; prompts, models and every other setting are never exposed.
@@ -21,6 +21,7 @@
 // to show means no line. A readout, never advice. Nothing about it can throw into OpenCode. Off: options.meter = false, or AGENTGRAPH_MODE_METER=off.
 "use strict";
 const fs = require("node:fs");
+const crypto = require("node:crypto");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -52,6 +53,52 @@ const METER_SESSIONS = 200;            // sessions whose step figures are kept i
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
+// ---- shared settings file (this block is the same in all four plugins; a test compares the copies) ----
+// agentgraph-plugins.json in OpenCode's config folder ($OPENCODE_CONFIG_DIR when it is set and absolute, else <home>/.config/opencode) is an optional
+// place for the settings of the four behaviour plugins: {"rollover": {...}, "output_caps": {...}, "mode": {...}, "harvest": {...}}. Each plugin reads its own
+// section once at setup. Per key the order is: environment variable, the plugin's own file, this file's section, the default. It never throws:
+// a file that is missing is no change; one that is too big (over 256 KB), unreadable or not JSON is ignored with one warning, and so is
+// an unknown section or a section that is not an object (a plugin only reports on its own section's shape).
+const SHARED_FILE = "agentgraph-plugins.json";
+const SHARED_LIMIT = 256 * 1024;
+const SHARED_SECTIONS = ["rollover", "output_caps", "mode", "harvest"];
+// an absolute folder by the rule the agentgraph tools use: on Windows a drive letter with a separator or a UNC prefix, elsewhere a leading /
+// a key of the file as it may appear in a warning: short, printable
+const sharedKey = (k) => String(k).slice(0, 40).replace(/[^\x20-\x7e]/g, "?");
+const sharedAbs = (v, win) => typeof v === "string" && (win ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(v) : v.startsWith("/"));
+// where the file is, or null when there is no usable folder (no absolute home)
+function sharedFilePath(env = process.env, home = os.homedir(), win = path.sep === "\\") {
+  const pm = win ? path.win32 : path.posix;
+  const given = env && env.OPENCODE_CONFIG_DIR;
+  if (sharedAbs(given, win)) return pm.join(given, SHARED_FILE);
+  return sharedAbs(home, win) ? pm.join(home, ".config", "opencode", SHARED_FILE) : null;
+}
+// {values: the section as written (undefined when there is none), warnings: lines to report}
+function readSharedSettings(section, opts = {}) {
+  const out = { values: undefined, warnings: [] };
+  try {
+    const file = sharedFilePath(opts.env, opts.home, opts.win);
+    if (!file) return out;
+    let st;
+    try { st = fs.statSync(file); } catch (e) { if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) return out; throw e; }
+    if (!st.isFile()) { out.warnings.push(`${SHARED_FILE}: not a file; ignored`); return out; }
+    if (st.size > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    const buf = fs.readFileSync(file);
+    if (buf.length > SHARED_LIMIT) { out.warnings.push(`${SHARED_FILE}: larger than 256 KB; ignored`); return out; }
+    let doc;
+    try { doc = JSON.parse(buf.toString("utf8").replace(/^\uFEFF/, "")); } catch { out.warnings.push(`${SHARED_FILE}: does not parse as JSON; ignored`); return out; }
+    if (!isObj(doc)) { out.warnings.push(`${SHARED_FILE}: not an object; ignored`); return out; }
+    for (const key of Object.keys(doc)) {
+      if (!SHARED_SECTIONS.includes(key)) out.warnings.push(`${SHARED_FILE}: unknown section "${sharedKey(key)}"; ignored`);
+    }
+    if (Object.prototype.hasOwnProperty.call(doc, section)) {
+      if (isObj(doc[section])) out.values = doc[section]; else out.warnings.push(`${SHARED_FILE} ${section}: not an object; ignored`);
+    }
+  } catch { out.values = undefined; out.warnings.push(`${SHARED_FILE}: cannot be read; ignored`); }
+  return out;
+}
+// ---- end of the shared settings file block ----
+
 // where the mode file is: options.file, else $AGENTGRAPH_MODE_FILE, else <home>/.config/opencode/agentgraph-mode.json (as agentgraph/mode.py)
 function modeFile(options) {
   if (isObj(options) && typeof options.file === "string" && options.file) return options.file;
@@ -60,30 +107,39 @@ function modeFile(options) {
   return path.join(os.homedir(), ".config", "opencode", FILE_NAME);
 }
 
-// the mode a file's text names: "auto" only for exactly that value, anything else is "ask"
+// the mode a file's text names: "auto" or "ask" when the file says exactly that, else null (the file says nothing usable, so the shared
+// settings file's value, and then "ask", decides)
 function parseMode(text) {
   try {
     const doc = JSON.parse(text);
-    return isObj(doc) && doc.mode === "auto" ? "auto" : "ask";
-  } catch { return "ask"; }
+    return isObj(doc) && (doc.mode === "auto" || doc.mode === "ask") ? doc.mode : null;
+  } catch { return null; }
+}
+
+// the mode section of the shared settings file: the keys the mode file has (mode, and the version and updated stamps the page writes);
+// returns {mode} ("auto" or "ask", undefined when not set) and adds a line to `warnings` for every key or value that is not understood
+function sharedMode(values, warnings) {
+  const out = {};
+  for (const [k, v] of Object.entries(values)) {
+    if (k === "mode") {
+      if (v === "auto" || v === "ask") out.mode = v; else warnings.push(`${SHARED_FILE} mode.mode: must be "ask" or "auto"; ignored`);
+    } else if (k !== "version" && k !== "updated") warnings.push(`${SHARED_FILE} mode.${sharedKey(k)}: unknown setting; ignored`);
+  }
+  return out;
 }
 
 // a reader that keeps the last answer until the file's modification time (or size) changes; never throws
 function makeReader(file) {
-  let cache = { stamp: null, mode: "ask" };
+  let cache = { stamp: null, mode: null };
   return () => {
     try {
       let stamp = "missing";
-      try { const st = fs.statSync(file); stamp = st.isFile() ? st.mtimeMs + ":" + st.size : "other"; } catch (e) { if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) throw e; }
+      try { const st = fs.lstatSync(file); stamp = st.isFile() && st.size <= READ_LIMIT ? `${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}` : "other"; } catch (e) { if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) throw e; }
       if (stamp !== cache.stamp) {
-        let mode = "ask";
+        let mode = null;
         if (stamp !== "missing" && stamp !== "other") {
-          const fd = fs.openSync(file, "r");
-          try {
-            const buf = Buffer.alloc(READ_LIMIT);
-            const n = fs.readSync(fd, buf, 0, READ_LIMIT, 0);
-            mode = parseMode(buf.subarray(0, n).toString("utf8"));
-          } finally { fs.closeSync(fd); }
+          const buf = readHead(file, READ_LIMIT + 1);
+          if (buf.length <= READ_LIMIT) mode = parseMode(buf.toString("utf8"));
         }
         cache = { stamp, mode };
       }
@@ -175,7 +231,7 @@ function cleanText(text) {
 
 // the bytes at the start of a regular file (never through a symlink), at most `limit`
 function readHead(file, limit) {
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
   const fd = fs.openSync(file, flags);
   try { const buf = Buffer.alloc(limit); return buf.subarray(0, fs.readSync(fd, buf, 0, limit, 0)); } finally { fs.closeSync(fd); }
 }
@@ -254,6 +310,193 @@ function applyGroups(event, read) {
     added = true;
   }
   return added;
+}
+
+// Orchestration is a ceiling, separate from permission to work without asking.
+// No configuration means no change to the request or to existing teams.
+const POLICY_FILE = "agentgraph-orchestration.json";
+const PROFILES = ["standard", "solo", "minimal", "adaptive", "saver"];
+const SPAWN = ["subagent", "task"];
+function laneLimit(profile, request) {
+  if (profile === "standard") return Infinity;
+  const text = request.slice(0, 16384);
+  if (profile === "solo" || /\b(?:no (?:subagents?|delegation)|do (?:it|this) alone|main chat only)\b/i.test(text)) return 0;
+  if (profile === "minimal") return 1;
+  const files = new Set(text.match(/[\w./-]+\.(?:[cm]?[jt]sx?|py|rs|go|java|cpp|cs|css|html|md|sql|ya?ml|json)\b/gi));
+  const big = files.size >= 5 || /\b(?:parallel|cross[- ]module|codebase[- ]wide|multi[- ]service|end[- ]to[- ]end|frontend and backend)\b/i.test(text);
+  const medium = files.size >= 3 || /\b(?:refactor|migration|redesign|multi[- ]file|implement|integration|concurrency|security review)\b/i.test(text);
+  if (profile === "saver" || /\b(?:save (?:money|costs?)|low budget|keep it cheap)\b/i.test(text)) return big ? 1 : 0;
+  return big ? 3 : medium ? 1 : 0;
+}
+
+// Read only bounded, regular files. A missing policy is opt-out; a damaged one
+// must never silently turn an explicit Solo setting back into unlimited dispatch.
+function policyJSON(file, limit, comments = false) {
+  const info = fs.lstatSync(file, {throwIfNoEntry: false});
+  if (!info) return undefined;
+  if (!info.isFile() || info.size > limit) throw new Error("Invalid orchestration file");
+  const raw = readHead(file, info.size + 1);
+  if (raw.length !== info.size) throw new Error("Orchestration file changed during read");
+  let text = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(raw);
+  if (comments) {
+    const strings = /"(?:[^"\\]|\\.)*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+    text = text.replace(strings, s => s.startsWith('"') ? s : "").replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g, s => s === "," ? "" : s);
+  }
+  return JSON.parse(text);
+}
+
+function activePreset(dir, project) {
+  const forced = process.env.OH_MY_OPENCODE_SLIM_PRESET?.trim();
+  if (forced) return forced;
+  if (project && path.isAbsolute(project) && !/^(?:1|true)$/i.test(process.env.OPENCODE_DISABLE_PROJECT_CONFIG || "")) {
+    for (let here = project; ; here = path.dirname(here)) {
+      const stem = path.join(here, ".opencode", CONFIG_NAME);
+      try {
+        const doc = policyJSON(stem + "c", CONFIG_LIMIT, true) ?? policyJSON(stem, CONFIG_LIMIT, true);
+        if (typeof doc?.preset === "string" && doc.preset.trim()) return doc.preset.trim();
+      } catch { /* invalid project overrides are ignored, like setups._project_preset */ }
+      if (here === path.dirname(here)) break;
+    }
+  }
+  return policyJSON(path.join(dir, CONFIG_NAME), CONFIG_LIMIT)?.preset;
+}
+
+function delegation(dir, project, host) {
+  const sessions = new Map();
+  const overrides = path.join(dir, "agentgraph-session-policies");
+  const owners = new Map();
+  // Child sessions inherit the root's restriction, never a sibling's. Resolve
+  // before model invocation so parallel dispatch reservations stay synchronous.
+  async function resolveOwner(sid) {
+    let timer;
+    try {
+      const lookup = async () => {
+        let current = sid;
+        for (let depth = 0; depth < 32; depth++) {
+          if (owners.has(current)) return owners.get(current);
+          const info = await host.get({sessionID: current});
+          if (!info || info.id !== current) return null;
+          if (!info.parentID) return current;
+          current = info.parentID;
+        }
+        return null;
+      };
+      const root = await Promise.race([lookup(), new Promise(resolve => { timer = setTimeout(() => resolve(null), 1500); })]);
+      if (root) {
+        if (owners.size >= 500) owners.delete(owners.keys().next().value);
+        owners.set(sid, root);
+      }
+      return root;
+    } catch { return null; } finally { clearTimeout(timer); }
+  }
+  function prepare(event) {
+    const sid = sessionOf(event);
+    if (!sid || typeof host?.get !== "function" || owners.has(sid) || !fs.existsSync(overrides)) return;
+    return resolveOwner(sid);
+  }
+  // Prompt admission can precede delivery (queue), and tool results can arrive
+  // as synthetic user messages. Only a delivered, admitted ID grants a budget.
+  function admit({sessionID, messageID}) {
+    if (!sessionID || !messageID) return;
+    const state = sessions.get(sessionID) || {pending: new Set(), used: 0, limit: 0};
+    if (state.current === messageID) return;
+    state.pending.add(messageID);
+    if (state.pending.size > 32) state.pending.delete(state.pending.values().next().value);
+    sessions.delete(sessionID);
+    if (sessions.size >= 500) sessions.delete(sessions.keys().next().value);
+    sessions.set(sessionID, state);
+  }
+  // A small, bounded display cache. The reader verifies the full digest, preset
+  // and profile. Never write prompt text, paths, model names or raw session IDs.
+  function publish(sid, state) {
+    if (!sid || !state.preset) return;
+    try {
+      const key = crypto.createHash("sha256").update(sid).digest("hex");
+      const {preset, profile, limit} = state, used = Math.min(limit, state.used);
+      const body = JSON.stringify({key, preset, profile, limit, used});
+      if (state.published === body) return;
+      const folder = path.join(dir, "agentgraph-routing");
+      fs.mkdirSync(folder, {recursive: true, mode: 0o700});
+      if (!fs.lstatSync(folder).isDirectory()) return;
+      const file = path.join(folder, (state.private ? key : key.slice(0, 2)) + ".json");
+      const tmp = file + "." + crypto.randomBytes(8).toString("hex") + ".tmp";
+      fs.writeFileSync(tmp, body, {flag: "wx", mode: 0o600});
+      try { fs.renameSync(tmp, file); } catch (e) { fs.unlinkSync(tmp); throw e; }
+      state.published = body;
+    } catch { /* a read-only config must never weaken the gate */ }
+  }
+  const profileOf = sid => {
+    try {
+      const doc = policyJSON(path.join(dir, POLICY_FILE), 65536);
+      if (doc !== undefined && !(doc?.version === 1 && isObj(doc.presets) && Object.values(doc.presets).every(p => PROFILES.includes(p)))) {
+        throw new Error("Invalid preset policy");
+      }
+      let local;
+      const directory = fs.lstatSync(overrides, {throwIfNoEntry: false});
+      if (directory) {
+        const owner = typeof host?.get === "function" ? owners.get(sid) : sid;
+        if (!directory.isDirectory() || !owner) throw new Error("Unknown chat");
+        const key = crypto.createHash("sha256").update(owner).digest("hex");
+        local = policyJSON(path.join(overrides, key + ".json"), 4096);
+        if (local !== undefined && (local?.version !== 1 || !PROFILES.includes(local.profile))) throw new Error("Invalid chat policy");
+      }
+      if (doc === undefined && local === undefined) return {profile: "standard"};
+      const preset = activePreset(dir, project);
+      if (typeof preset === "string" && preset) {
+        const fallback = doc && Object.hasOwn(doc.presets, preset) ? doc.presets[preset] : "standard";
+        return {preset, profile: local?.profile ?? fallback, private: !!local};
+      }
+    } catch { /* fall through to the restrictive profile */ }
+    return {profile: "solo", damaged: true};
+  };
+  function context(event) {
+    const sid = sessionOf(event), {preset, profile, damaged, private: scoped} = profileOf(sid);
+    if (profile === "standard") { sessions.delete(sid); return; }
+    const root = (!owners.has(sid) || owners.get(sid) === sid) && (event.agent === "orchestrator" || event.agent === "build");
+    const state = sessions.get(sid) || {used: 0, limit: 0};
+    if (state.private !== scoped) state.published = null;
+    state.private = scoped;
+    if (root && state.pending?.size && Array.isArray(event.messages)) {
+      let delivered;
+      for (const msg of event.messages) {
+        if (msg?.role === "user" && state.pending.delete(msg.id)) delivered = msg;
+      }
+      if (delivered) {
+        const request = Array.isArray(delivered.content) ? delivered.content.filter(p => p?.type === "text").map(p => p.text).join("\n") : "";
+        state.current = delivered.id;
+        state.used = 0;
+        state.published = null;
+        state.limit = laneLimit(profile, request);
+        state.preset = preset;
+        state.profile = profile;
+      }
+    }
+    // A plugin reload, evicted session or mid-request preset change cannot
+    // manufacture another allowance. Wait for the next admitted request.
+    if (!root || state.preset !== preset || state.profile !== profile) {
+      state.limit = 0;
+      state.preset = preset;
+      state.profile = profile;
+    }
+    if (root) publish(sid, state);
+    if (state.used >= state.limit && event.tools) for (const name of SPAWN) delete event.tools[name];
+    const text = `Orchestration: ${profile}${damaged ? " (unreadable policy)" : ""}. ` + (state.limit > state.used
+      ? `At most ${state.limit - state.used} more direct helper call(s) for this request. Parallelize independent work within this cap; no councils or nested teams. Verify directly after the cap.`
+      : "Work and check directly. Do not start agents, councils or background workers by any route.");
+    if (Array.isArray(event.system) && !event.system.some(part => part?.text === text)) event.system.push({type: "text", text});
+  }
+  function before(event) {
+    if (!SPAWN.includes(event.tool)) return;
+    const state = sessions.get(event.sessionID), {preset, profile} = profileOf(event.sessionID);
+    if (profile === "standard") return;
+    // Reserve synchronously before a parallel batch starts. Redirect a refused
+    // call to an unavailable tool (OpenCode V2), never to a different worker.
+    if (!state || state.profile !== profile || state.preset !== preset || state.used >= state.limit || !["build", "orchestrator"].includes(event.agent)
+        || ["build", "orchestrator", "council"].includes(event.input?.agent)) {
+      event.tool = "agentgraph_delegation_disabled";
+    } else { state.used++; publish(event.sessionID, state); }
+  }
+  return {context, before, admit, prepare};
 }
 
 // the hook: in auto mode, one entry last in event.system (unless it is already there); otherwise nothing
@@ -392,10 +635,23 @@ module.exports = {
   seatsText,
   groupText,
   meterText,
+  laneLimit,
+  sharedFilePath,
+  readSharedSettings,
   async setup(ctx) {
     const options = isObj(ctx) ? ctx.options : undefined;
     const file = modeFile(options);
     const read = makeReader(file);
+    // A custom Ask/Auto file must not silently opt out of preset restrictions.
+    const routes = delegation(path.dirname(options?.file || path.join(os.homedir(), ".config", "opencode", FILE_NAME)), ctx?.location?.directory, ctx?.session);
+    // the shared settings file (agentgraph-plugins.json, section "mode"), read once: used when the mode file has no usable mode of its own
+    const sharedRead = readSharedSettings("mode");
+    const warnings = sharedRead.warnings.slice();
+    let shared = {};
+    try { if (sharedRead.values) shared = sharedMode(sharedRead.values, warnings); } catch { shared = {}; warnings.push(`${SHARED_FILE} mode: could not be checked; ignored`); }
+    for (const line of warnings) {
+      try { if (isObj(options) && typeof options.warn === "function") options.warn(line); } catch { /* a warning is best effort */ }
+    }
     const readSeats = makeSeatReader(path.join(path.dirname(file), CONFIG_NAME));
     const readTeams = makeTeamReader(() => structureDir(options, path.dirname(file)));
     const off = () => String(process.env.AGENTGRAPH_MODE_PLUGIN || "").toLowerCase() === "off";
@@ -432,10 +688,11 @@ module.exports = {
     };
     const handler = (event) => {
       if (off()) return;
+      try { routes.context(event); } catch { /* malformed event: leave the rest of the hooks available */ }
       try {
         applySeats(event, readSeats);
         applyGroups(event, readTeams);
-        applyMode(event, read());
+        applyMode(event, read() || shared.mode || "ask");
       } catch { /* never into OpenCode */ }
       try { applyMeter(event, meterLine(event)); } catch { /* the meter is optional: a failure leaves the prompt as it was */ }
     };
@@ -446,10 +703,28 @@ module.exports = {
         void (async () => { try { for await (const ev of stream) tracker.note(ev); } catch { /* the stream ended */ } })();
       }
     } catch { /* no event stream: the meter uses the event's own fields and options.meter */ }
-    let registration = null;
-    try { registration = await ctx.session.hook("context", handler); } catch { /* no hook: the agents run as they always did */ }
-    const dispose = () => { try { stop.abort(); } catch { /* nothing */ } try { if (registration && typeof registration.dispose === "function") registration.dispose(); } catch { /* nothing */ } registration = null; };
+    const registrations = [];
+    try {
+      registrations.push(await ctx.session.hook("context", event => {
+        if (off()) return;
+        const ready = routes.prepare(event);
+        return ready ? ready.then(() => handler(event)) : handler(event);
+      }));
+      if (typeof ctx.tool?.hook === "function") {
+        registrations.push(await ctx.tool.hook("execute.before", e => {
+          if (off() || !SPAWN.includes(e.tool)) return;
+          const ready = routes.prepare(e);
+          return ready ? ready.then(() => routes.before(e)) : routes.before(e);
+        }));
+        registrations.push(await ctx.session.hook("prompt", e => { if (!off()) routes.admit(e); }));
+      }
+    } catch { /* optional host APIs */ }
+    const dispose = () => {
+      stop.abort();
+      for (const hook of registrations.splice(0)) { try { hook?.dispose?.(); } catch { /* already disposed */ } }
+    };
     dispose.handler = handler;   // so a test can call it directly
+    dispose.warnings = warnings;
     return dispose;
   },
 };

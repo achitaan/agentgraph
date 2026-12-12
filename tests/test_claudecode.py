@@ -79,6 +79,22 @@ def stream(*events) -> str:
 
 
 class ReadStream(unittest.TestCase):
+    def test_origin_requires_a_tagged_result_and_consistent_assistant(self):
+        result = {"type": "result", "session_id": SID, "subtype": "success", "result": "VERDICT: PASS"}
+        assistant = {"type": "assistant", "session_id": SID, "uuid": "a", "message": {"id": "m", "content": []}}
+        for case in ("own", "foreign", "untagged", "conflicting"):
+            row = dict(assistant)
+            if case == "foreign":
+                row["session_id"] = "another"
+            if case == "untagged":
+                del row["session_id"]
+            if case == "conflicting":
+                row["message"] = dict(row["message"], session_id="another")
+            with self.subTest(case=case):
+                parsed = claudecode.read_stream(stream(row, result))
+                self.assertEqual(parsed["final"], result["result"])  # ordinary readers are unchanged
+                self.assertEqual(parsed.get("origin"), SID if case == "own" else None)
+
     def test_final_is_the_result_text_and_text_is_every_main_thread_message(self):
         out = stream({"type": "system", "subtype": "init", "session_id": SID},
                      {"type": "assistant", "parent_tool_use_id": None, "uuid": "1", "message": {"id": "m1", "content": [{"type": "text", "text": "a"}]}},
@@ -260,6 +276,27 @@ class Reconcile(FakeClaude):
         self.assertEqual(ex.mark(sid), 0)
         self.assertEqual(ex.reconcile(sid, self.sha("x"), users=0)["answer"], "not_sent")
         self.assertEqual(ex.reconcile(sid, self.sha("x"), users=None)["answer"], "unknown", "no count, no answer")
+
+    def test_recovered_origin_requires_consistent_transcript_session_tags(self):
+        ex = self.executor()
+        sid = ex.new_session()
+        self.turn(ex, sid, True, "first")
+        path = claudecode.transcript_path(sid, self.config)
+        rows = claudecode.read_rows(path)
+        for case in ("untagged", "own", "duplicate", "foreign"):
+            if case == "own":
+                for row in rows:
+                    row["sessionId"] = sid
+            if case == "foreign":
+                rows[1]["sessionId"] = "another"
+            wire = stream(*rows)
+            if case == "duplicate":
+                wire = wire.replace('"sessionId":', '"sessionId": "another", "sessionId":', 1)
+            path.write_text(wire)
+            with self.subTest(case=case):
+                result = ex.reconcile(sid, self.sha("first"), users=0)
+                self.assertEqual(result["answer"], "finished")
+                self.assertEqual(result.get("verified_origin"), case == "own")
 
     def test_a_finished_turn_is_read_back_from_the_transcript(self):
         ex = self.executor()

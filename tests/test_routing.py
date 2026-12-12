@@ -503,6 +503,13 @@ class SoloTests(unittest.TestCase):
         found = routing.solo_map([self.root / "pkg" / "a.py", self.root / "pkg" / "b.py"])
         self.assertEqual((found["mode"], found["candidates"]), ("solo", ["a.py", "b.py"]))
 
+    def test_empty_and_overlapping_targets_do_not_inflate_the_scope(self):
+        with self.assertRaises(routing.RouteError):
+            routing.solo_map([""])
+        self.make("pkg/a.py", "pkg/b.py")
+        scope = routing.solo_map([self.root, self.root / "pkg", self.root / "pkg/a.py"])
+        self.assertEqual((scope["mode"], scope["source_files"]), ("solo", 2))
+
     def test_three_source_files_or_more_modules_delegate(self):
         self.make("api/routes.py", "api/models.py", "web/app.js", "README.md", "docs/guide.md")
         found = routing.solo_map(self.root)
@@ -531,6 +538,15 @@ class SoloTests(unittest.TestCase):
         self.assertEqual(found["files"], routing.SOLO_FILE_LIMIT)
         self.assertTrue(found["truncated"])
         self.assertIn("+ source files", found["reason"])
+
+    def test_incomplete_walk_is_not_proof_a_task_is_small(self):
+        self.make("a/b/c/hidden.py", "a.py", "b.py")
+        partial = routing.solo_map(self.root)
+        self.assertTrue(partial["truncated"])
+        self.assertNotEqual(partial["mode"], "solo")
+        self.assertIn("narrow", partial["reason"])
+        # A bounded search of the actual edits can still take the cheap path.
+        self.assertEqual(routing.solo_map([self.root / "a.py", self.root / "b.py"])["mode"], "solo")
 
     def test_the_map_is_at_most_twelve_lines(self):
         self.make(*[f"m{n:02}/x.py" for n in range(20)])

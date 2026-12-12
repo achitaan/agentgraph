@@ -1,4 +1,82 @@
-# Orchestration slash commands
+# Commands
+
+`agentgraph` (on native Windows `bin\agentgraph.cmd`) is one command with twelve verbs; the slash commands further down call it. `agentgraph help` lists the verbs in one screen, `agentgraph help VERB` lists a verb's words with a line each, and `agentgraph VERB WORD --help` shows a word's own options.
+
+## The twelve verbs
+
+| Verb | What it covers | Words |
+|---|---|---|
+| `graph` | task graphs: check, find ready work, change one node, resume, run a node | `check`, `record`, `status`, `node`, `review-copy`, `handoff`, and its own `ready`, `set`, `event` |
+| `run` | loops, control blocks and the failures kept to replay | `loop`, `blocks`, `cases`, `mark` |
+| `structure` | the drawn flows and the teams | its own `flows`, `teams`, `flow`, and `team` |
+| `learn` | the ledger, improvements, recipes and harvested sessions | `improve`, `improved`, `signals`, `feedback`, `recipe`, `harvest` |
+| `cost` | where a chat's money went, the spend limit, fixed text per turn | no word (the cost report, flags as before), `cost`, `spend`, `bloat` |
+| `view` | the live view, the web page and the read-only views | no word (the viewer and its flags), `serve`, `snapshot`, `chat`, `sidechat`, `files`, `output` |
+| `config` | presets, models, agents, skills, mode, routing, paths, policy | `preset`, `setup`, `model`, `council`, `agent`, `skill`, `skills`, `mode`, `route`, `paths`, `policy` |
+| `install` | install the toolkit into the OpenCode config | none; `--with-plugins`, `--dry-run`, `--list-backups`, `--restore NAME` as `install.sh` takes them |
+| `doctor` | after installing: can this setup work | none; `--json`, `--ping` (`python3 -m agentgraph.doctor`) |
+| `mcp` | the commands as MCP tools on stdio | none; `--read-only`, `--root DIR` (see [MCP server](#mcp-server)) |
+| `claude` | the roster and rules as Claude Code agents and a skill | `export` |
+| `bench` | a fixed-task bench on a scratch copy of the config | `scratch-config`, `run`, `probe`, `report`, `suite`, `card` ... |
+
+`agentgraph VERB WORD ...` runs exactly what the one-word form runs, with the same arguments, output and exit code: `agentgraph learn signals --json` is `agentgraph signals --json`, `agentgraph config paths show` is `python3 -m agentgraph.paths show`, `agentgraph config policy check` is `python3 -m agentgraph.policygen check`. With no word, `graph` and `structure` behave as before (their own usage, exit 2), `cost` prints the cost report, `view` is the live view (`agentgraph view --task X` is `agentgraph --task X`), and `install`, `doctor`, `mcp`, `claude` and `bench` run as they are; `run`, `learn` and `config` list their words on stderr and exit 2 (`agentgraph run --help` lists them on stdout, exit 0). A first argument that starts with `-` is the viewer's: `agentgraph --help` is the viewer's own help, as before.
+
+An unknown command prints `agentgraph: unknown command 'NAME'`, with `; did you mean 'X'?` when a known name is close, and then `run 'agentgraph help' for the list`, all on stderr, and exits 2; an unknown word under a verb says the same with `agentgraph VERB: unknown word 'NAME'`. `bin/agentgraph` and `bin/agentgraph.cmd` route the verbs through one table, `agentgraph/cli.py`.
+
+## Old names
+
+Every one-word form keeps working, with the same output and exit code. The names the prompts, skills and plugins run never print anything extra. Each other one-word form that now sits under a verb prints one line on stderr, `agentgraph: 'preset' is now 'agentgraph config preset'`, and only when stderr is a terminal: never in a pipe, a test or a plugin, and never on stdout.
+
+| Old form | New form | Pointer |
+|---|---|---|
+| `check`, `record`, `node`, `review-copy`, `handoff` | `graph check`, `graph record`, `graph node`, `graph review-copy`, `graph handoff` | no |
+| `status` | `graph status` | yes |
+| `graph set`, `graph event` | unchanged (`graph` is the verb) | no |
+| `loop` | `run loop` | no |
+| `blocks`, `cases`, `mark` | `run blocks`, `run cases`, `run mark` | yes |
+| `structure flows`, `structure teams`, `flow` | unchanged, or `structure flow` | no |
+| `team` | `structure team` | yes |
+| `improve`, `improved`, `signals`, `feedback`, `harvest` | `learn improve`, `learn improved`, `learn signals`, `learn feedback`, `learn harvest` | no |
+| `recipe` | `learn recipe` | yes |
+| `cost`, `bloat` | unchanged, or `cost cost`, `cost bloat` | no |
+| `spend` | `cost spend` | yes |
+| `snapshot`, `chat`, `sidechat` | `view snapshot`, `view chat`, `view sidechat` | no |
+| `serve`, `files`, `output` | `view serve`, `view files`, `view output` | yes |
+| `model`, `skills`, `route` | `config model`, `config skills`, `config route` | no |
+| `preset`, `setup`, `council`, `agent`, `skill`, `mode` | `config preset`, `config setup`, `config council`, `config agent`, `config skill`, `config mode` | yes |
+| `python3 -m agentgraph.paths`, `python3 -m agentgraph.policygen` | `config paths`, `config policy` (the module forms still work) | no |
+| `sh install.sh`, `install.cmd` | `install` (both still work) | no |
+| `python3 -m agentgraph.doctor` | `doctor` | no |
+| `mcp`, `claude`, `bench`, `help`, `--home DIR COMMAND` | unchanged | no |
+
+## Exit codes and streams
+
+The convention: exit 0 when the command did what was asked, 1 when the check or the result failed, 2 for bad usage or something not found; the result goes to stdout, notes and errors to stderr. The commands below differ. They are kept for compatibility: the Desktop panel and the plugins read some of these.
+
+| Command | Differs how |
+|---|---|
+| `check` | every message, errors included, goes to stdout; with no `.opencode/graph` folder and no `--task` it exits 0 |
+| `graph set`, `graph event` | a refused change (exit 1) and an output or file error (exit 2) are printed on stdout |
+| `review-copy` | errors are printed on stdout |
+| `record` | with no graph folder it says so on stdout and exits 0 |
+| `claude export --check` | `out of date: FILE` goes to stdout (exit 1) |
+| `improve --line` | errors go to stdout |
+| `--json` of `skill`, `preset`, `setup`, `model`, `council`, `mode`, `files`, `spend`, `route`, `skills` | an error is a JSON document on stdout, exit 1 |
+| `cost --check` | exits 0 whatever the verdict (the verdict is in its text or JSON only), and 1 when no database can be read; `cost` exits 1 when no chat is found |
+| `output` | success messages go to stderr |
+| `bench` | a sandbox note goes to stderr; exit 3 when stopped by the budget, 4 when a run was not recorded |
+| `route` | warnings go to stderr; usage and not-found errors exit 1 |
+| `spend`, `skill` | usage errors exit 1 |
+| `blocks`, `skills`, `agent`, `setup` | not found exits 1 |
+| `serve`, `preset`/`setup`/`model`/`council`, `skills`, `agent`, `mode`, `files`, `spend`, `team`, `improve`, `output`, `sidechat`, `handoff`, `install` | a file or I/O error exits 1 (2 in `bloat`, `record`, `recipe`, `cases`, `graph`) |
+| `handoff` | exit 3 stale, 4 no task, 5 database unreadable |
+| `doctor` | exit 130 when interrupted |
+| `signals --messages` | a second JSON document follows the text |
+| `chat` | text by default; `--json` asks for JSON |
+| `install` | its usage line names `install.cmd`, the front door it shares with Windows |
+| `agentgraph` (the viewer) | exit 141 on a broken pipe |
+
+## Orchestration slash commands
 
 Global command files live in `~/.config/opencode/commands/`; the toolkit's copies are in `orchestration/commands/`. `install.sh` (on Windows `install.cmd`) and `sync.sh` copy only the eight commands on the shared toolkit allowlist. `sync.sh` is the maintainer's copy tool: optional and Unix-only. On native Windows each command calls `bin\\agentgraph.cmd` in place of `bin/agentgraph` (the command files say how for PowerShell, cmd and Git Bash). Neither deletes commands or copies personal commands. Both back up replaced command files and refuse symlink paths. `sh sync.sh --commands-and-learning` limits sync to the toolkit commands and the two improvement skills. `/learn` does not run full sync: it mirrors only the exact approved changes.
 
@@ -14,7 +92,7 @@ Global command files live in `~/.config/opencode/commands/`; the toolkit's copie
 | *(no command file)* | Make a scratch HOME of plain OpenCode: provider entries and the pinned model only, no agents, prompts, plugins, skills, instructions, MCP servers or commands. | `agentgraph bench plain-config --to DIR [--pin-model M]` |
 | *(no command file)* | Run a suite of fixed tasks on two or more setups, interleaved, with one total budget; rows go to the bench results. | `agentgraph bench suite NAME --setup LABEL=DIR --setup LABEL=DIR [--reps N] [--budget DOLLARS] [--interrupt-after S]` |
 | *(no command file)* | Compare two sets of bench rows: per-measure verdicts (better, worse, same or too few runs to say), and an optional HTML card. | `agentgraph bench card LABEL_A LABEL_B [--suite NAME] [--html FILE]` |
-| *(no command file)* | Print a grouped, 80-column guide to every command (Live Views, Task Graphs, Self-Learning & Telemetry, Config & Tools); a topic prints one group with examples and an unknown topic exits 2. Reads no database or config. | `agentgraph help [views\|graphs\|learning\|config]` |
+| *(no command file)* | Print the twelve verbs in one 80-column screen, each with what it covers and its words; a verb prints its words with a line each; a topic (Live Views, Task Graphs, Self-Learning & Telemetry, Config & Tools) prints one group with examples, and an unknown topic exits 2. Reads no database or config. | `agentgraph help [VERB\|views\|graphs\|learning\|config]` |
 | `/graph-check [task]` | Validate this project's graphs and report unfinished work. | `agentgraph check [--task NAME]` |
 | `/quiz [target]` | Quiz you, one question at a time, on how this repo's architecture works: no target covers recent changes or the core, `diff` for the current diff, a path for that code, or a topic for that concern. Eight to ten grounded questions in four tiers, then a scorecard and reading list. Read-only. | none (loads the `architecture-quiz` skill; works without it) |
 
@@ -44,7 +122,7 @@ Harvested sessions: `agentgraph harvest [--home DIR] [--db FILE] [--claude-dir P
 
 Every change to the prompts or settings gets a row in the improvement ledger.
 
-- `improve approve ID --by-user WORDS [--force]` writes the row with the proposal's recorded results as its metric: runs, passes, mean cost, mean turns and mean weighted tokens, before and after. If no results were recorded, the row says "no results recorded". A proposal whose verdict is `worse` is refused unless `--force`. The proposal, its application and the row record `verification_status`: `verified` only for a `better` verdict on paired held-out cases with no regression and consistent versions, `untested` when no paired held-out result exists, `unverified` otherwise (for example `mixed`), `forced_override` for a forced `worse` one. The row consumes the feedback notes the proposal cites (`--note-id`: a note id or its time) and sees runs through the time the proposal was drafted.
+- `improve approve ID --by-user WORDS [--force]` writes the row with the proposal's recorded results as its metric: runs, passes, mean cost, mean turns and mean weighted tokens, before and after. If no results were recorded, the row says "no results recorded". A proposal whose verdict is `worse` is refused unless `--force`. The proposal, its application and the row record `verification_status`: `verified` requires a `better` verdict with a gained held-out case, no regressions, no unpaired or duplicate evidence and consistent versions. Too few paired held-out results gives `untested`; otherwise the status is `unverified` (for example `mixed`), or `forced_override` for a forced `worse` one. Verification never grants approval. The row consumes the feedback notes the proposal cites (`--note-id`: a note id or its time) and sees runs through the time the proposal was drafted.
 - `improve revert ID [--note WHY]` writes a row too: the proposal, who put it back, why, and each file's hash after.
 - `improve note --kind settings|install|revert|other --title T --why W --by-user WORDS [--files PATH ...] [--metric-before V] [--metric-after V] [--unit U] [--when TIME]` records a change made by hand. It changes nothing but the ledger. Files are given relative to the config folder and are recorded with their sha256 only, never their contents. `--by-user` (the user's own words approving the change) is required. `--when` is `YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS]` or seconds; the default is now.
 - `improve note --from-file FILE [--by-user WORDS]` records every note in a JSON-lines file, all or none. Each line needs `kind`, `title`, `why` and `when`, and may have `files`, `sha256` (path to hash), `metric_before`, `metric_after`, `unit`, `by_user`, `source`. Applying the same file twice is refused ("already recorded").
@@ -59,9 +137,9 @@ Every change to the prompts or settings gets a row in the improvement ledger.
 
 `improve evidence --home SCRATCH --to-cases [--top N] [--only cost|rule|feedback|session] [--pick KEY]` stores the top items as cases of kind `cost`, `rule` or `feedback` (session anomalies are kind `rule`, key `session:...`), which `agentgraph cases [--kind K]` lists. They have no commit, so they are never replayable. A live memory folder is refused.
 
-Paired verdict: `improve summary` (and `show`) compares before and after case by case, on the cases both sides ran under the same `model` and `check_rev` (a case passes in a phase when all its runs there pass): `gained`, `regressed`, `unchanged_pass`, `unchanged_fail` and `unpaired`. The verdict is decided on the paired rows only, so unpaired rows never make one ("not enough runs" below 2 paired held-out runs a side); any regression makes the verdict `mixed` (with gains) or `worse`, never `better`, and the text names the regressed cases. `manifest` lists each side's `config_hash`, `model`, `suite` and `check_rev` and its problems (mixed versions, the same config on both sides). `import-bench` keeps those identifiers on each result; bench rows carry `check_rev`, a hash of the scenario's check files. A stored case's tune or held-out side is that of its task family (project and task), so sibling nodes never straddle the split.
+Paired verdict: `improve show ID` (or `improve show ID --json`) compares cases on the same split, `model`, `suite` and `check_rev`. All reps of one case must use the same check revision; different cases can have different checks. Numbered runs and bench imports need the same unique rep numbers on both sides of each case; unnumbered manual trials count once per case and repeated unnumbered trials cannot verify. A case passes only if all its runs pass: `gained`, `regressed`, `unchanged_pass`, `unchanged_fail` or `unpaired`. Only paired results decide the verdict ("not enough runs" below 2 paired held-out runs a side). `better` requires a higher paired held-out rate and a held-out case going from fail to pass. A regression makes the verdict `mixed` (with gains) or `worse`, never `better`, and the text names the regressed cases. `manifest` lists each side's `config_hash`, `model`, `suite` and `check_rev` and its problems (mixed versions, the same config on both sides, missing bench versions). `import-bench` rejects broken runs, missing or invalid integer reps and duplicate scenario/rep rows within a label. A phase cannot exceed 500 results; new results never evict old ones. A stored case's tune or held-out side is that of its task family (project and task), so sibling nodes never straddle the split.
 
-`improve import-bench` now also records each run's cost in weighted tokens (cache read 0.1, cache write 1.25, output 5, plain input 1; dollars if the rows carry no token counts). `improve show` and `improve summary` rank before against after by passes first. When passes are equal they rank by cost and say "cheaper", "dearer" or "no clear difference" (the gap must be more than two standard errors of the difference across runs, and at least 5%). With fewer than 3 runs a side they say "too few runs to tell". The rule used is printed.
+`improve show ID` ranks comparable samples by passes first, then by cost when pass rates tie. Unmatched benchmark cases, reps or versions cannot earn a ranking; raw counts remain visible. `improve import-bench` records weighted tokens (cache read 0.1, cache write 1.25, output 5, plain input 1). The comparison uses weighted tokens only when every run has them, otherwise complete dollar prices. Missing or partial benchmark prices and uncontrolled cache starts block cost comparisons. Older samples with no session or cache fields remain readable. A cost difference is "cheaper" or "dearer" only if the gap exceeds two standard errors of the difference across runs and is at least 5%; otherwise "no clear difference". At least 3 runs a side are needed.
 
 ## Chat of one session
 
@@ -89,9 +167,15 @@ Measured on a scratch OpenCode 2.3.2 server with the plugin loaded (`.opencode/a
 
 ## Path task graphs
 
+`agentgraph graph ready TASK [--dir DIR] [--json]` reads the graph, input pins, session status and linked runs. `DIR` is the graph folder. `ready` lists **new** independent dispatch candidates only. Other rows distinguish waiting, same-owner repair, external verification, main review and intervention. `inspect` means **do not resend**. The command never runs a check, starts an agent, accepts a result or updates history. Exit 0 for a report (even if nothing is ready), 2 for an unusable task. See [Reading readiness](GRAPH_FORMAT.md#reading-readiness).
+
 `agentgraph flow scaffold P --task T` writes the task graph a path's run message describes (`GRAPH_FORMAT.md`, "Pool, escalation and groups from the structure folder"), so the orchestrator fills in goals and checks instead of laying out nodes. The run message ends by naming it; a command file's body names it too, and like the rest of that body it does not list which other paths or groups bind (the scaffold works that out when it runs). The command body before this line was added (`0859580`) is in `agentgraph/flowearlier.py`.
 
 ## One node as a loop
+
+For eligible Standard work, the explicit `agentgraph node run --task T --node W` dispatch includes the dedicated verifier by default. A check and spend limit are still required. Neither viewing a graph nor ordinary host delegation launches this controller. A declared `verify` or explicit `--verify` can name a judge directly; an unpaired check-only result still needs its external gate.
+
+`agentgraph node accept-pair --task T --node W --run RUN --evidence TEXT` is the main's decision **after** inspecting the returned pair's report. It validates the current run and accepts the worker and companion together, without sending another turn. A failed, flagged, stale or superseded result is not eligible. See [Running one node as a loop](GRAPH_FORMAT.md#running-one-node-as-a-loop).
 
 `agentgraph node run --task T --node N [--check CMD] [--verify AGENT] [--attempts K] [--cost DOLLARS] [--attempt-seconds S] [--raise-budget] [--amend-check] [--accept-unpriced] [--brief FILE] [--wait]` works one ready node of a task graph in rounds until its check passes or a limit is reached: the controller runs the check, sends the tail of a failing check back to the same session, and, with `--verify`, asks that agent to judge once the check passes. A spend limit is required, and it belongs to the node: `--cost` and `--attempts` set it only when the node has none, later runs get what is left and are refused at zero, and `--raise-budget` changes it on purpose (an `amended` event; never below what is spent). Turns with no known cost block a new run until `--accept-unpriced` or `--raise-budget`. An earlier run of the node that is not over (paused, interrupted) is cancelled and counted first. A node's check is frozen after its first dispatch: another one needs `--amend-check`. A node whose last loop run is not over is refused whatever its status says. Leave a node under `node run` alone until it ends. The node ends `returned` (never `passed`), `failed` or `blocked`, with a report under `.opencode/artifacts/T/N/`. `node status`, `node wait [--timeout S]` and `node cancel` take `--task T --node N`; status and wait print one line: `WORD attempts=N cost=$D seconds=S check="CMD" sha256=H report=PATH`, with WORD `passed-check`, `passed-check-flagged` (the check passed but a file its command names, the node's own definition, or a file outside its scope that no running node owns and git does not ignore changed during the run), `failed`, `limit`, `blocked` or `running`. Exit codes of status, wait and `run --wait`: 0 passed-check, 1 failed or limit, 2 blocked or passed-check-flagged, 3 running (a `wait` timeout). A turn whose model could not answer (weekly cap, rate limit, unavailable model) is sent again in the same session with `--model` set to a same-tier model of another provider (at most 2 swaps a turn, within the turn's time and the run's cost limit; later turns of that agent keep the working model); each swap is a line of `model-fallback.jsonl` in the run folder and of the report's "Model fallbacks" section. Details: `GRAPH_FORMAT.md`, "Running one node as a loop".
 
@@ -104,13 +188,35 @@ Measured on a scratch OpenCode 2.3.2 server with the plugin loaded (`.opencode/a
 - **No sandbox.** A command that writes into the project by its absolute path (or `cd ../../../project`) cannot be stopped. So the copied files, `.git/hooks`, `.git/config`, `.git/HEAD`, `.git/refs` and `.opencode/artifacts` are compared before and after the commands (in a linked git work tree, whose `.git` is a file, the common git folder's `hooks`, `config` and `refs` instead, found with `git rev-parse --git-common-dir`; size, modification time, change time and inode of each; this run's own two result files excepted); a difference is reported (`PROJECT CHANGED`, the first files named) and the run fails. A listing that is refused after the run (the file cap, the watch limit) counts as a change: `project_unchanged` is false, the line says `PROJECT NOT CHECKED AFTER THE RUN`, the run is recorded and exits 1. `.opencode/graph` is not compared, so a concurrent `graph set` raises no alarm. **Not seen:** git-ignored files, `.opencode/loops` and `.opencode/handoff`, the rest of `.git` (objects, `packed-refs`, the index), file contents (only size, times and inode are compared, so a rewrite that leaves all of them, the change time included, is unseen), and anything outside the project. Another writer in the project during the run (an agent) shows up as a change: the result names the files.
 - **Limits that remain.** A command that leaves its process group (`setsid`, a daemon, macOS `open`) is out of reach of the group kill and may keep running. The kill is by process group id, taken before the command is reaped, but a group id could in theory be handed out again; the risk is small. The project's own code (its tests, its entry point, anything the commands start) runs with your user's rights. The `.git`, artifacts and `setsid` limits above are what the permission proposal lists as risks.
 - **The result:** `.opencode/artifacts/T/N/review-copy-STAMP.json` (for each command its text, sha256, exit code, timed-out flag and seconds; a digest of the copied tree; the graph's revision; whether the project was unchanged; whether the node's commands in the graph are still the ones that ran) and `.txt` (the last 200 lines of each command's combined output, control characters replaced). The same is recorded on the node as `review_copy` (`result`, `check_exit`, `e2e_exit`, `tree`, `started`, `at`, `check_sha256`, `e2e_sha256`, `project_unchanged`) by the graph's own write path (the lock and the validation `graph set` uses). **The node's status and events are never changed.**
-- **One line:** `review-copy T/N: check exit 0 (12s), e2e exit 1 (3s), result .opencode/artifacts/T/N/review-copy-STAMP.json`, with `timed out (Ns)` for a timeout. **Exit codes:** 0 every command that exists exited 0 and the project was unchanged; 1 a command failed or timed out, or the project changed; 2 refused (no such task or node, no commands, a folder that is not this one's project, a linked graph or artifacts folder, a project over the caps, a temp folder inside the project), stopped by SIGTERM, SIGHUP or Ctrl-C, or an error (a file name that is not UTF-8 is shown escaped, not an error), including a result that could not be recorded on the node. A failing run on a node that is already `passed` is recorded too (exit 1), so `check` then reports that node; `check` also warns when a node's `review_copy` does not match the result file it names (its exits, hashes, `started`, `at`, `tree` or `project_unchanged`); the file is opened without following links and never waited for, only a regular file of at most 1 MiB is read, and anything odd in it is a warning, not an error.
+- **One line:** `review-copy T/N: check exit 0 (12s), e2e exit 1 (3s), result .opencode/artifacts/T/N/review-copy-STAMP.json`, with `timed out (Ns)` for a timeout. **Exit codes:** 0 every command that exists exited 0 and the project was unchanged; 1 a command failed or timed out, or the project changed; 2 refused (no such task or node, no commands, a folder that is not this one's project, a linked graph or artifacts folder, a project over the caps, a temp folder inside the project), stopped by SIGTERM, SIGHUP or Ctrl-C, or an error (a file name that is not UTF-8 is shown escaped, not an error), including a result that could not be recorded on the node. A failing run on a node that is already `passed` is recorded too (exit 1), so `check` then reports that node; `check` also warns when a node's `review_copy` does not match the result file it names (its exits, hashes, `started`, `at`, `tree` or `project_unchanged`); the file is opened without following links and never waited for, only a regular file of at most 1 MiB is read, and mismatches block a passed `e2e` node in a project rather than just warning. Before passing, mismatches remain warnings.
 
 ## Agents
 
 `agentgraph agent add NAME` with no other option adds a blank agent (description "An agent you added. Open it to say what it does.", an empty instruction, the default verifier's model, writer permissions). `--template verifier` or `--copy-of AGENT` start from the verifier or a copy instead; `--model`, `--variant`, `--description`, `--prompt-file`, `--skills` and `--read-only/--no-read-only` replace a default. `agentgraph agent rename NAME TO` renames an added agent with its flows, groups and path commands in one undoable step; `agentgraph agent remove NAME` is refused while a path through the agent is a command (turn it off first). `agent text|rename|remove`, `skills add|remove|all`, `skill write|delete` and `team members|text|remove` take `--expect REV` as the path commands do. A group's lead is the orchestrator of the group's own chat: `team add|members|remove` also let it start exactly its members in the preset file (for the orchestration's own structure folder, or the preset file `--config F` names), and `team sync-permissions` does only that (with `--structure` it needs `--config`; `WEB_API.md`, `POST /api/structure/team`). Every option of these commands is listed in `WEB_API.md`, "2. The commands".
 
 ## Presets and saved setups
+
+`agentgraph config preset orchestration [standard|solo|minimal|adaptive|saver|inherit] [--session ID] [--preset NAME] [--dir PROJECT] [--json]`
+reads the policy without a profile. In a chat, the default target is `OPENCODE_SESSION_ID`. From a separate
+terminal, name `--session ID` for one chat or explicitly pass `--preset NAME` to change the shared default.
+When both are given, the session is the target and the preset must match. `--expect REV` rejects stale edits,
+including another chat's revision. `--json` returns `scope`, `preset`, `profile`, `rev`, `changed`, `ok` and `message`.
+
+```sh
+agentgraph config preset orchestration minimal
+agentgraph config preset orchestration standard --session CHAT_ID
+agentgraph config preset orchestration inherit --session CHAT_ID
+agentgraph config preset orchestration adaptive --preset normal  # shared default, not just this chat
+```
+
+`standard` pins an unrestricted chat, or clears a shared default with `--preset` alone. `inherit` clears only
+the chat override. `solo` allows no helper calls, `minimal` at most one, `adaptive`
+zero/one/three by request scope and `saver` zero/one. These are calls per request, including follow-ups, not
+concurrency levels or dollar limits. Run → Orchestration always edits the watched chat, not other sessions. The
+[V2 mode plugin](mode-plugin/README.md#orchestration) enforces them. The policy lives separately in
+`agentgraph-orchestration.json`, keyed by preset name, with per-chat overrides in `agentgraph-session-policies/`;
+switching, saving or restoring models does not rewrite them.
+If you remove a preset and reuse its name, its policy still applies. Ask/Auto never changes these limits.
 
 `agentgraph preset show` prints the default preset (the top-level `preset` of `~/.config/opencode/oh-my-opencode-slim.json`), the preset names, and `Overridden by: env` when `OH_MY_OPENCODE_SLIM_PRESET` is set or `project` when a `.opencode/oh-my-opencode-slim.json[c]` in this folder or above sets one (by name only). `agentgraph preset switch NAME` changes only that one string, in place (every other byte stays), under the lock, after a dated backup, and prints a `record`. It applies at the next start of OpenCode; a session already open keeps its models. It refuses an unknown name, the preset already in use, and a switch an override would defeat. `agentgraph preset restore RECORD` puts the file back byte for byte, and is refused when the file changed since.
 
@@ -122,7 +228,7 @@ Measured on a scratch OpenCode 2.3.2 server with the plugin loaded (`.opencode/a
 
 ## Auto / Ask mode
 
-`agentgraph mode show [--json]` prints the execution mode, `ask` or `auto`, and when it was set. `agentgraph mode set auto|ask [--json]` keeps it in `agentgraph-mode.json` beside the preset file (`--file F` names another file, for tests). In `auto` the agents finish end to end without clarifying questions or confirmation waits; `ask` (the default, also for a missing or damaged file) changes nothing. The mode plugin (`mode-plugin/README.md`) reads the file on every turn, so a change applies from the next turn without a restart. `POST /api/mode` is the same through the page (`WEB_API.md`, section 3).
+`agentgraph mode show [--json]` prints the execution mode, `ask` or `auto`, and when it was set. `agentgraph mode set auto|ask [--json]` keeps it in `agentgraph-mode.json` beside the preset file (`--file F` names another file, for tests). `auto` asks agents to proceed without routine questions; host permissions still apply. A missing or damaged file falls back to the shared mode setting, then `ask`. The mode plugin (`mode-plugin/README.md`) reads the dedicated file on every turn. `POST /api/mode` is the same through the page (`WEB_API.md`, section 3).
 
 ## Files browser
 
@@ -137,6 +243,13 @@ Measured on a scratch OpenCode 2.3.2 server with the plugin loaded (`.opencode/a
 `agentgraph spend limit AMOUNT [--warn AMOUNT]` keeps one limit in dollars for this project in `.opencode/spend.json` (next to the task graphs; `spend.lock` beside it), `agentgraph spend limit --off` takes it away, and `agentgraph spend show [--json]` prints the limit, what the tree has cost (chat against workers) and the rate. An amount is a plain number of dollars, above 0 and at most 1,000,000, with a leading `$` allowed and rounded to the cent. The warning amount defaults to 90% of the limit and must be below it. **Nothing is stopped at the limit.** The view draws the top total against it (`$7.65 / $50` with a thin line), in its attention colour from the warning amount, and says "at limit" or "over". The rate is the cost of the tree's last 30 minutes of messages, doubled, in dollars an hour (not shown when the database cannot give it). A spend file that cannot be read counts as no limit and is replaced by the next `limit`; its contents are never printed. The same is in the view's run details (the top total opens them) and `POST /api/spend` (`WEB_API.md`).
 
 ## Model fallback, cost outliers, solo or delegate
+
+Per-chat billing and replay include the full worker tree, including council seats and nested teams.
+Each descendant counts once; other root chats and their descendants stay out of the subtotal.
+
+The `verified` label on a learning proposal is a local regression check, **not** statistical proof of a model
+improvement. It can be based on just two paired held-out runs per side and never grants approval. Use the
+[benchmark evidence rules](bench/README.md) for a comparative quality or savings claim.
 
 All three only read; none changes a prompt or a config file.
 
@@ -174,4 +287,6 @@ Static and ledger tests do not verify live discovery, built-in or project-name c
 
 ## MCP server
 
-`agentgraph mcp` serves the commands as MCP tools over stdio (full mode, for the trusted Claude Code plugin). For a new or untrusted MCP client, such as Codex or a shared setup, use `agentgraph mcp --read-only --root DIR`: only `graph_check` (without history writes), `task_status`, `run_status` and `route` are offered and enforced, and every `project` must stay inside DIR (also settable as `AGENTGRAPH_MCP_ROOT`). See `docs/CLAUDE_CODE.md`.
+`agentgraph mcp` serves the commands as MCP tools over stdio (full mode, for the trusted Claude Code plugin). For a new or untrusted MCP client, such as Codex or a shared setup, use `agentgraph mcp --read-only --root DIR`: only `graph_check` (without history writes), `task_status`, `run_status` and `route` are offered and enforced, and every `project` must stay inside DIR (also settable as `AGENTGRAPH_MCP_ROOT`). The root is the project folder the server is pinned to: `--root DIR`, else `$AGENTGRAPH_MCP_ROOT`, with `~` expanded and links resolved; it must be an existing folder (otherwise the server exits 2), a call with no `project` works in it, and a `project` or `workdir` must resolve inside it. See `docs/CLAUDE_CODE.md`.
+
+The raw `agentgraph` tool refuses a command that would not end under the server (no terminal, a 300 s limit), in every spelling (`serve` and `view serve`, `loop start F --wait` and `run loop start F --wa`): `serve` (help forms excepted), `loop run`, `blocks run`, `node drive`, `node wait`, `loop supervise`, and `loop`, `blocks` or `node` with `--wait` as their own parser reads it. The internal runners and `loop supervise` are refused even when they would have nothing to do, since the server cannot see that; run them from a terminal. The viewer is allowed: with no terminal it draws one frame and ends.

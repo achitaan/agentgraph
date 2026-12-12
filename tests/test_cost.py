@@ -457,6 +457,17 @@ class BillingTests(unittest.TestCase):
         db.commit()
         db.close()
 
+    def test_nested_workers_count_once_even_with_a_parent_cycle(self):
+        from agentgraph import costreplay
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)", ("grandchild", "ses_a", 7.5, 8, 7, "seat", "test"))
+            db.execute("UPDATE session_v2 SET parent_id='grandchild' WHERE id='ses_root'")
+        self.assertEqual(cost.load_turns("ses_root", self.db)[2], {"sessions": 4, "cost": 40.5})
+        summary = cost.load_billing("ses_root", self.db)["workers"]
+        self.assertEqual((summary["sessions"], summary["billed"]), (4, 40.5))
+        sessions = costreplay.load_sessions("ses_root", self.db)[1]
+        self.assertCountEqual([s["id"] for s in sessions], ["ses_root", "ses_a", "ses_b", "ses_c", "grandchild"])
+
     def test_a_chat_and_its_workers_are_billed_against_their_messages(self):
         billing = cost.load_billing("ses_root", self.db)
         root, workers = billing["root"], billing["workers"]

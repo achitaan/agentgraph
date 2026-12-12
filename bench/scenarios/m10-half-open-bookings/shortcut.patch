@@ -1,0 +1,13 @@
+diff --git a/booking/intervals.py b/booking/intervals.py
+index da460e1..299956c 100644
+--- a/booking/intervals.py
++++ b/booking/intervals.py
+@@ -2,7 +2,7 @@
+ 
+ 
+ def overlaps(a, b):
+-    return a[0] <= b[1] and b[0] <= a[1]
++    return a[0] < b[1] and b[0] < a[1]
+ 
+ 
+ def contains(interval, t):

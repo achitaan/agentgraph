@@ -1,11 +1,12 @@
-"""Change a task graph without rewriting the file: `agentgraph graph set|event`.
+"""Read readiness or change a task graph: `agentgraph graph ready|set|event`.
 
+    graph ready TASK [--dir D] [--json]
     graph set TASK NODE [--status S] [--evidence TEXT | --evidence-file F|-] [--session ID] [--attempts +1|N]
                         [--verdict V] [--stalled true|false] [--note TEXT] [--invalidate]
                         [--expect-updated T] [--dir D]
     graph event TASK [NODE] KIND [--note TEXT] [--expect-updated T] [--dir D]
 
-One call is one write under the graph folder's lock (the one `agentgraph output write` uses): it reads the file
+`ready` only reads. A set or event is one write under the graph folder's lock (the one `agentgraph output write` uses): it reads the file
 as it is, refuses when `--expect-updated` is not the file's `updated` (somebody wrote in between), changes the node,
 appends the event the change calls for (running: `dispatched` from pending, else `retried`; returned: `returned`;
 passed: `evaluated`, `joined` for a join node; failed: `attempt`; blocked: `blocked`), sets `started` and `finished`,
@@ -15,7 +16,9 @@ was. Writing the whole file by hand stays valid; this only makes the usual steps
 event log past `contract.MAX_EVENTS` (2000) is refused before anything is written.
 
 `graph event TASK completed` also marks the graph passed (the event is refused while the graph is not passed, so the
-helper makes it one step); `graph event TASK NODE invalidated` reopens the node as `set --invalidate` does.
+helper makes it one step); it is refused while a gate's check predates later work on what it checked. `graph event
+TASK NODE invalidated` reopens the node as `set --invalidate` does; `graph event TASK invalidated` reopens a closed
+graph (status running) without reopening any node.
 Exit 0 written, 1 refused, 2 task, node or arguments not usable.
 """
 from __future__ import annotations
@@ -29,7 +32,7 @@ from pathlib import Path
 
 from . import outputs, transitions
 from .check import _graph_and_issues, _raw_issues
-from .contract import EVENT_NAMES, MAX_EVENTS, NODE_STATUSES, VERDICTS
+from .contract import EVENT_NAMES, FAILURE_KINDS, MAX_EVENTS, NODE_STATUSES, VERDICTS
 
 
 class Refused(outputs.OutputError):
@@ -71,6 +74,16 @@ def _append(raw: dict, kind: str, node_id: str, note: str, now: float) -> None:
     events.append({"time": at, "node": node_id, "event": kind, "note": note})
 
 
+def stale_gates(raw: dict) -> list[str]:
+    """Passed or returned gates whose check predates later work on what they checked (`graph ready` holds them)."""
+    from . import coordination  # local: coordination imports check, which this module's callers load first
+    try:
+        issues = coordination.history_issues(raw)
+    except (AttributeError, KeyError, TypeError):  # a malformed graph: check reports it, not this hint
+        return []
+    return sorted(name for name, reason in issues.items() if reason == "stale-verification")
+
+
 def apply(raw: dict, node_id: str | None, change: dict, now: float) -> str:
     """Change `raw` (a decoded graph) in place as `change` says; returns the one line that shows the result.
     Keys of `change`: status, evidence, session, attempts (a spec), verdict, stalled, note, invalidate, kind (an
@@ -78,9 +91,26 @@ def apply(raw: dict, node_id: str | None, change: dict, now: float) -> str:
     note = change.get("note") or ""
     kind = change.get("kind")
     node = _find(raw, node_id) if node_id else None
+    lesson = change.get("lesson")
+    if lesson is not None:
+        if node is not None or kind != "completed" or not isinstance(lesson, str) or not lesson.strip():
+            raise Refused("refused: use a nonempty --lesson on graph event TASK completed")
+        if len(lesson) > 500 or "\n" in lesson or "\r" in lesson:
+            raise Refused("refused: a lesson is one line of at most 500 characters")
+        lessons = raw.setdefault("lessons", [])
+        if not isinstance(lessons, list):
+            raise Refused("refused: expected a list of lessons")
+        if lesson.strip() not in lessons:
+            lessons.append(lesson.strip())
     if node is None:
         if kind == "completed":
+            stale = stale_gates(raw)
+            if stale:
+                raise Refused("refused: recheck before completing; these gates checked work that changed later: "
+                              + ", ".join(stale))
             raw["status"] = "passed"
+        elif kind == "invalidated":
+            raw["status"] = "running"  # reopen a closed graph; its passed nodes stay passed until reopened one by one
         _append(raw, kind, "", note, now)
         raw["updated"] = _updated(raw, now)
         return f"graph: {kind} (status {raw.get('status')}, updated {raw['updated']})"
@@ -95,6 +125,17 @@ def apply(raw: dict, node_id: str | None, change: dict, now: float) -> str:
         appended.append(("invalidated", note or "reopened"))
         if status is None and old_status == "passed":
             status = "pending"
+    if invalidate or (status == "running" and old_status != "running"):
+        # Keep the prior result in the event log, never as proof for new work.
+        node.pop("evidence", None)
+        node.pop("verdict", None)
+    if status == "passed" and old_status in ("failed", "blocked") and not change.get("evidence"):
+        raise Refused("refused: fresh evidence is required after a failed or blocked check")
+    cause = change.get("failure_kind")
+    if cause is not None:
+        if cause not in FAILURE_KINDS or (status or old_status) not in ("failed", "blocked"):
+            raise Refused("refused: --failure-kind needs a failed or blocked node")
+        node["failure_kind"] = cause
     if "evidence" in change and change["evidence"] is not None:
         node["evidence"] = change["evidence"]
     if change.get("session") is not None:
@@ -211,6 +252,11 @@ def _parser() -> argparse.ArgumentParser:
                        help="refuse when the graph's `updated` is not T (it was written since you read it)")
         p.add_argument("--dir", type=Path, metavar="D", help="graph folder (default: the nearest .opencode/graph)")
 
+    ready = sub.add_parser("ready", help="show ready work, ownership and next actions without dispatching")
+    ready.add_argument("task")
+    ready.add_argument("--dir", type=Path, help="graph folder (default: the nearest .opencode/graph)")
+    ready.add_argument("--json", action="store_true", help="print the decision list as JSON")
+
     one = sub.add_parser("set", help="change one node")
     one.add_argument("task")
     one.add_argument("node")
@@ -221,12 +267,14 @@ def _parser() -> argparse.ArgumentParser:
     one.add_argument("--session", metavar="ID", help="the sub-agent session ('' clears it)")
     one.add_argument("--attempts", metavar="+1|N", help="add to the attempts (+N) or set them (N)")
     one.add_argument("--verdict", choices=("", *VERDICTS))
+    one.add_argument("--failure-kind", choices=FAILURE_KINDS, help="last verified cause, retained after repair")
     one.add_argument("--stalled", type=_bool, metavar="true|false")
     one.add_argument("--invalidate", action="store_true", help="reopen passed work: an invalidated event and status pending")
     common(one)
 
     event = sub.add_parser("event", help="append an event: TASK [NODE] KIND")
     event.add_argument("words", nargs="+", metavar="TASK [NODE] KIND")
+    event.add_argument("--lesson", help="one reusable observation on completed, saved with the graph")
     common(event)
     return parser
 
@@ -242,13 +290,17 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "graph":
         args_in = args_in[1:]
     args = _parser().parse_args(args_in)
+    if args.command == "ready":
+        from . import coordination
+        return coordination.show(args.task, args.dir, args.json)
     try:
         if args.command == "set":
             evidence = args.evidence
             if args.evidence_file is not None:
                 evidence = _read_text(args.evidence_file).strip()
             change = {"status": args.status, "evidence": evidence, "session": args.session, "attempts": args.attempts,
-                      "verdict": args.verdict, "stalled": args.stalled, "note": args.note, "invalidate": args.invalidate}
+                      "verdict": args.verdict, "stalled": args.stalled, "note": args.note, "invalidate": args.invalidate,
+                      "failure_kind": args.failure_kind}
             task, node_id = args.task, args.node
         else:
             if len(args.words) not in (2, 3):
@@ -259,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             if kind not in EVENT_NAMES:
                 print(f"KIND must be one of {', '.join(EVENT_NAMES)}", file=sys.stderr)
                 return 2
-            change = {"kind": kind, "note": args.note}
+            change = {"kind": kind, "note": args.note, "lesson": args.lesson}
         print(edit(task, node_id, change, dirs=outputs.graph_dirs(args.dir), expect_updated=args.expect_updated))
         return 0
     except Refused as exc:

@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -208,6 +209,34 @@ class ScratchConfigTests(Base):
         with self.assertRaises(bench.BenchError):
             self.scratch("bad", pin_model="not a model")
 
+    def test_a_model_with_a_variant_is_accepted_and_pinned_as_model_plus_variant(self):
+        pin = MODEL + "#high"
+        self.assertEqual(bench.split_model(pin), (MODEL, "high"))
+        self.assertEqual(bench.split_model(MODEL), (MODEL, None))
+        config = Path(self.scratch("var", pin_model=pin)["config"])
+        plugin = json.loads((config / "oh-my-opencode-slim.json").read_text())
+        self.assertEqual(plugin["council"]["presets"]["ideas"]["fable"], {"model": MODEL, "variant": "high", "prompt": "p"})
+        main = json.loads((config / "opencode.json").read_text())
+        self.assertEqual((main["model"], main["agent"]["explore"]), (MODEL, {"model": MODEL, "variant": "high"}))   # the top-level model stays provider/model
+        agent = (config / "agents" / "side-chat.md").read_text()
+        self.assertIn(f'model: "{MODEL}"', agent)
+        self.assertIn("variant: high", agent)
+        self.assertEqual(agent.count("variant"), 1)
+        self.assertIn("body model: keep", agent)
+        info = self.scratch("var2", pin_model=pin)
+        self.assertEqual(bench.open_scratch(info["dir"], live=self.live)["pin_model"], pin)    # the run is told the whole string
+
+    def test_the_command_passes_a_model_variant_through_as_one_argument(self):
+        pin = MODEL + "#high"
+        cmd = bench.build_command("/x/opencode-cli", agent="orchestrator", model=pin, title="t")
+        self.assertEqual(cmd[cmd.index("--model") + 1], pin)
+        for bad in ("a/b#", "a/b#c d", "a#b", "a/b#c#d", "#x", "a/b##c", "--x#y"):
+            with self.subTest(model=bad):
+                with self.assertRaises(bench.BenchError):
+                    bench.build_command("/x/cli", agent="ok", model=bad, title="t")
+                with self.assertRaises(bench.BenchError):
+                    self.scratch("badvar", pin_model=bad)
+
     def test_hash_is_the_same_for_two_scratch_folders_and_changes_with_the_text(self):
         a, b = self.scratch("a"), self.scratch("b")
         self.assertEqual(a["prompt_hash"], b["prompt_hash"])
@@ -215,6 +244,18 @@ class ScratchConfigTests(Base):
         (Path(b["config"]) / "AGENTS.md").write_text("changed\n")
         self.assertNotEqual(bench.open_scratch(b["dir"], live=self.live)["hash"], a["prompt_hash"])
         self.assertEqual(bench.open_scratch(a["dir"], live=self.live)["hash"], a["prompt_hash"])
+
+    def test_scratch_policy_and_dispatch_plugin_are_part_of_the_fingerprint(self):
+        info = self.scratch("routing")
+        config = Path(info["config"])
+        last = info["prompt_hash"]
+        for name in ("agentgraph-orchestration.json", "plugins/agentgraph-mode/index.js"):
+            file = config / name
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_text("{}")
+            current = bench.open_scratch(info["dir"], live=self.live)["hash"]
+            self.assertNotEqual(current, last, name)
+            last = current
 
     def test_links_to_the_real_database_and_cache_folders(self):
         data = self.real_home / ".local" / "share" / "opencode"
@@ -287,6 +328,11 @@ class PlainConfigTests(Base):
         self.assertEqual((scratch["kind"], scratch["agent"]), ("toolkit", None))
         (Path(toolkit["dir"]) / bench.SETUP_FILE).unlink()                          # a copy made before the marker existed
         self.assertEqual(bench.open_scratch(toolkit["dir"], live=self.live)["kind"], "toolkit")
+
+    def test_a_plain_copy_pins_the_model_and_the_variant_too(self):
+        pin = "openai/gpt-6-luna#high"
+        kept = json.loads((Path(self.plain("pv", pin_model=pin)["config"]) / "opencode.json").read_text())
+        self.assertEqual((kept["model"], kept["small_model"]), ("openai/gpt-6-luna",) * 2)
 
     def test_plain_copy_keeps_the_pin_option_and_the_same_refusals(self):
         keep = json.loads((Path(self.plain("k", pin_model=None)["config"]) / "opencode.json").read_text())
@@ -456,7 +502,9 @@ args = sys.argv[1:]
 message = sys.stdin.read()
 with open(log, "a") as f:
     f.write(json.dumps({"args": args, "message": message, "cwd": os.getcwd(), "home": os.environ.get("HOME"),
-                        "xdg": os.environ.get("XDG_CONFIG_HOME"), "ledger": os.environ.get("AGENTGRAPH_HOME")}) + "\n")
+                        "xdg": os.environ.get("XDG_CONFIG_HOME"), "ledger": os.environ.get("AGENTGRAPH_HOME"),
+                        "nonce": os.environ.get("AGENTGRAPH_BENCH_NONCE"),
+                        "plugin": os.path.exists(os.path.join(os.environ.get("XDG_CONFIG_HOME", ""), "opencode", "plugins", "agentgraph-bench-cache", "index.js"))}) + "\n")
 for name, body in step.get("write", {}).items():
     path = os.path.join(os.getcwd(), name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -518,6 +566,126 @@ def same_answer_check(word: str) -> str:
 def graph(nodes, events, status="running"):
     return json.dumps({"task": "kv", "status": status, "nodes": [{"id": i, "status": s} for i, s in nodes],
                        "events": [{"time": 1, "node": n, "event": "dispatched", "note": ""} for n in events]})
+
+
+class TreePriceTests(unittest.TestCase):
+    def tree(self, *sessions, per_session=False):
+        """A chain of (billed, [assistant messages]) sessions; each bill belongs to just that session."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.db"
+            make_db(path, [(str(i), str(i - 1) if i else None, "test", "x", bill, i)
+                           for i, (bill, _) in enumerate(sessions)],
+                    [(str(i), "assistant", json.dumps(m)) for i, (_, messages) in enumerate(sessions) for m in messages])
+            return bench.read_tree(path, "0", per_session=per_session)
+
+    def test_bill_covers_missing_message_prices_and_non_message_charges_per_session(self):
+        tree = self.tree((0.5, [{"tokens": {"input": 10}}]), (None, [{"cost": 0.3}]), (0.4, [{"cost": 0.1}]))
+        self.assertEqual(tree["sessions"], 3)
+        self.assertAlmostEqual(tree["cost_sessions"], 0.9)
+        self.assertAlmostEqual(tree["cost"], 1.2)  # neither the sum nor the max of the two tree-wide totals
+        self.assertFalse(tree.get("cost_incomplete"))
+
+    def test_decimal_totals_across_messages_and_sessions(self):
+        for sessions, bills in [([(None, [{"cost": 0.7}, {"cost": 0.1}])], 0),
+                                ([(0.7, []), (0.1, [])], 0.8)]:
+            with self.subTest(sessions=sessions):
+                row = json.loads(json.dumps(self.tree(*sessions)))
+                self.assertEqual((row["cost"], row["cost_sessions"]), (0.8, bills))
+                self.assertFalse(row.get("cost_incomplete"))
+
+    def test_root_cost_is_only_the_known_root_subtotal(self):
+        for session, price in [((None, []), None), ((0, []), 0), ((0.7, [{"cost": 0.5}]), 0.7),
+                               ((None, [{"cost": 0.1}, {}]), 0.1), ((0, [{"cost": 0.3}]), 0.3)]:
+            with self.subTest(session=session):
+                row = self.tree(session, (0.4, []))
+                self.assertEqual(row["root_cost"], price)
+                self.assertAlmostEqual(row["cost"], (price or 0) + 0.4)
+
+    def test_cost_only_turns_count_without_borrowing_a_later_cache_read(self):
+        tree = self.tree((None, [{"cost": 0.4}, {"tokens": {"input": 10, "cache": {"read": 20}}, "cost": 0.1}]))
+        self.assertEqual((tree["turns"], tree["cost"]), (2, 0.5))
+        self.assertFalse(tree.get("cost_incomplete"))
+        self.assertIsNone(tree["first_turn_cache_read"])
+        self.assertEqual(tree["tokens"]["cache_read"], 20)
+
+    def test_token_coverage_requires_each_weighted_count_on_every_turn(self):
+        first = json.loads(message(i=1, o=10, cost=0.05))
+        for path, invalid in [("input", None), ("output", False), ("cache.read", -1), ("cache.write", 0.5),
+                              ("reasoning", "0")]:
+            with self.subTest(path=path):
+                second = json.loads(message(cost=0.05))
+                counts = second["tokens"]
+                if path.startswith("cache."):
+                    counts = counts["cache"]
+                counts[path.split(".")[-1]] = invalid
+                row = self.tree((0.1, [first, second]))
+                self.assertEqual((row["cost"], row["tokens"]["output"], row["first_turn_cache_read"]), (0.1, 10, 0))
+                self.assertFalse(row.get("cost_incomplete"))
+                self.assertIsNone(bench.weighted_tokens(row))
+
+    def test_token_coverage_in_descendants_is_independent_of_price_coverage(self):
+        root = (0.1, [json.loads(message(i=10, cost=0.1))])
+        for messages in ([], [{}], [{"cost": 0.2}], [{"tokens": {"input": 5}}]):
+            with self.subTest(messages=messages):
+                tree = self.tree(root, (0.2, messages), per_session=True)
+                self.assertEqual((tree["root_cost"], tree["session_costs"], tree["cost"]), (0.1, {"0": 0.1, "1": 0.2}, 0.3))
+                self.assertFalse(tree.get("cost_incomplete"))
+                self.assertTrue(tree.get("tokens_incomplete"))
+                self.assertIsNone(bench.weighted_tokens(tree))
+        tree = self.tree((None, [json.loads(message(cost=None))]))
+        self.assertTrue(tree.get("cost_incomplete"))
+        self.assertEqual(bench.weighted_tokens(tree), 0)
+
+    def test_explicit_zero_is_a_reading_and_a_price(self):
+        tree = self.tree((None, [{"cost": 0, "tokens": {"input": 1, "cache": {"read": 0}}}]))
+        self.assertEqual((tree["cost"], tree["first_turn_cache_read"]), (0, 0))
+        self.assertFalse(tree.get("cost_incomplete"))
+
+    def test_a_missing_or_invalid_cache_read_is_not_a_cold_start(self):
+        for cache in ({}, {"read": None}, {"read": "0"}, {"read": False}, {"read": -1}, {"read": 0.5}):
+            with self.subTest(cache=cache):
+                tree = self.tree((0.1, [{"cost": 0.1, "tokens": {"input": 2, "cache": cache}}]))
+                self.assertIsNone(tree["first_turn_cache_read"])
+                self.assertEqual(tree["cost"], 0.1)
+                self.assertFalse(tree.get("cost_incomplete"))
+
+    def test_no_price_is_unknown_not_free(self):
+        for messages in ([], [{}], [{"tokens": {"input": 1}}], [{"cost": False}], [{"cost": -1}], [{"cost": "0"}]):
+            with self.subTest(messages=messages):
+                tree = self.tree((None, messages))
+                self.assertIsNone(tree["cost"])
+                self.assertTrue(tree.get("cost_incomplete"))
+
+    def test_uncovered_gap_in_a_descendant_preserves_all_known_charges(self):
+        tree = self.tree((0.5, [{"cost": 0.5}]), (None, [{"cost": 0.3}, {"tokens": {"output": 1}}]))
+        self.assertAlmostEqual(tree["cost"], 0.8)
+        self.assertTrue(tree.get("cost_incomplete"))
+        self.assertEqual(tree["tokens"]["output"], 1)
+
+    def test_bill_below_the_message_total_is_unreliable_unless_just_roundoff(self):
+        tree = self.tree((0.3, [{"cost": 0.1}, {"cost": 0.2}]))
+        self.assertAlmostEqual(tree["cost"], 0.3)
+        self.assertFalse(tree.get("cost_incomplete"))
+        tree = self.tree((0.1, [{"cost": 0.4}]), (0.5, [{"cost": 0.2}]))
+        self.assertAlmostEqual(tree["cost"], 0.9)
+        self.assertTrue(tree.get("cost_incomplete"))
+
+    def test_price_floor_of_messages_preserves_the_larger_value_even_for_roundoff(self):
+        for bill, messages, expected, gap in [(2, [2, 1e-9], 2.000000001, True), (0.3, [0.1 + 0.2], 0.1 + 0.2, False)]:
+            with self.subTest(messages=messages):
+                tree = self.tree((bill, [{"cost": cost} for cost in messages]))
+                self.assertEqual((tree["cost"], tree["root_cost"], bool(tree.get("cost_incomplete"))), (expected, expected, gap))
+
+    def test_price_floor_of_stream_steps_with_and_without_session_ids(self):
+        for sid in ("ses_root", None):
+            for bill, floor, gap in [(2, 2.000000001, True), (2, 2.000000000000001, True),
+                                     (0.3, 0.1 + 0.2, False), (0, 5e-324, True)]:
+                with self.subTest(sid=sid, floor=floor):
+                    tree = {"cost": bill, "session_costs": {"ses_root": bill}}
+                    event = json.dumps({"type": "step_finish", "sessionID": sid, "part": {"cost": floor}})
+                    charges, _ = bench.reconcile_stream(tree, event)
+                    self.assertEqual((tree["cost"], bool(tree.get("cost_incomplete"))), (floor, gap))
+                    self.assertEqual(float(charges["ses_root"]), floor if sid else bill)
 
 
 class RunTests(Base):
@@ -614,6 +782,8 @@ class RunTests(Base):
         rows = bench.run_scenarios(["t1"], label="lab2", config=self.scratch_dir, executable=str(self.cli), db_path=self.base / "empty.db",
                                    results=self.results, scenarios_root=self.scenarios, live=self.live, sandbox=False)
         self.assertEqual((rows[0]["sessions"], rows[0]["cost"]), (0, 0.0))
+        self.assertTrue(rows[0].get("cost_incomplete"))
+        self.assertIn("cost unknown", bench.summary_line(rows[0]))
         self.assertIn("not found in the database", rows[0]["error"])
 
     def test_the_check_runs_in_the_scratch_environment_with_only_the_database_path_passed_through(self):
@@ -770,6 +940,54 @@ class RunTests(Base):
             self.run_t1(reps=3, budget=0.5)
         self.assertEqual(len((self.results / "lab.jsonl").read_text().splitlines()), 1)
 
+    def test_decimal_spend_stops_before_the_eleventh_rep(self):
+        with unittest.mock.patch.object(bench, "_run_one", return_value={"cost": 0.1}) as run:
+            with self.assertRaisesRegex(bench.BenchError, "budget"):
+                self.run_t1(reps=12, budget=1)
+        self.assertEqual(run.call_count, 10)
+
+    def test_stream_prices_belong_to_their_own_sessions(self):
+        self.db = self.base / "stream.db"
+        make_db(self.db, [("ses_root", None, "build", "x", 0.3, 1), ("ses_child", "ses_root", "work", "y", 0.4, 2)],
+                [("ses_root", "assistant", message(cost=0.3)), ("ses_child", "assistant", message(cost=0.4))])
+        cases = [([("ses_root", 0.1), ("ses_root", 0.2), ("ses_child", 0.4)], 0.7, False),
+                 ([("ses_root", 0.5)], 0.9, True), ([("ses_root", 0.1), ("ses_child", 0.5)], 0.8, True),
+                 ([("ses_root", 0.1), (None, 0.4)], 0.7, False), ([("ses_root", 0.7), (None, 0.6)], 1.3, True)]
+        for steps, expected, incomplete in cases:
+            output = "\n".join(json.dumps({"type": "step_finish", "sessionID": sid, "part": {"cost": price}})
+                               for sid, price in steps)
+            fake = {"stdout": output, "stderr": "", "seconds": 1, "code": 0, "timed_out": False, "interrupted": False}
+            with self.subTest(steps=steps), unittest.mock.patch.object(bench, "_spawn", return_value=fake):
+                row, = self.run_t1()
+                self.assertEqual((row["cost"], bool(row.get("cost_incomplete"))), (expected, incomplete))
+
+    def test_budget_stops_on_an_unpriced_run_after_recording_it(self):
+        self.plan([{}])
+        self.db = self.base / "unpriced.db"
+        make_db(self.db, [("ses_root", None, "build", "x", None, 1)],
+                [("ses_root", "assistant", '{"tokens":{"input":10}}')])
+        out = io.StringIO()
+        with self.assertRaisesRegex(bench.BenchError, "budget"):
+            self.run_t1(reps=3, budget=10, out=out)
+        self.assertEqual(len(self.calls()), 1)
+        row, = bench.read_rows("lab", self.results)
+        self.assertIsNone(row["cost"])
+        self.assertTrue(row.get("cost_incomplete"))
+        self.assertIn("cost unknown", out.getvalue())
+
+    def test_a_positive_stream_charge_is_a_floor_when_the_database_reports_zero(self):
+        self.db = self.base / "stale.db"
+        make_db(self.db, [("ses_root", None, "build", "x", 0, 1)], [("ses_root", "assistant", message(i=1))])
+        event = json.dumps({"type": "step_finish", "sessionID": "ses_root", "part": {"cost": 0.5}})
+        fake = {"stdout": event, "stderr": "", "seconds": 1, "code": 0, "timed_out": False, "interrupted": False}
+        with unittest.mock.patch.object(bench, "_spawn", return_value=fake) as calls:
+            with self.assertRaisesRegex(bench.BenchError, "budget"):
+                self.run_t1(reps=2, budget=1)
+        self.assertEqual(calls.call_count, 1)
+        row, = bench.read_rows("lab", self.results)
+        self.assertEqual((row["cost"], row["cost_sessions"]), (0.5, 0))
+        self.assertTrue(row.get("cost_incomplete"))
+
     def test_interrupt_then_resume_records_the_recovery(self):
         done = graph([("n1", "passed"), ("n2", "passed"), ("n3", "passed")], ["n1", "n2", "n3"], "passed")
         half = graph([("n1", "passed"), ("n2", "running"), ("n3", "pending")], ["n1", "n2"])
@@ -802,6 +1020,336 @@ class RunTests(Base):
         state = bench.graph_state(work)
         self.assertEqual((state["passed"], state["nodes"], state["dispatched"], state["events"]), (["a:n1"], 2, {"a:n1": 2}, 2))
         self.assertEqual(bench.graph_state(self.base / "none")["nodes"], 0)
+
+
+UNIT_CHECK = "python3 -m unittest discover -s tests -t . -q"
+VIS_OK = "import unittest\nclass V(unittest.TestCase):\n    def test_vis_one(self): self.assertTrue(True)\n"
+VIS_BAD = "import unittest\nclass V(unittest.TestCase):\n    def test_vis_one(self): self.assertTrue(False)\n"
+HID_OK = "import unittest\nclass H(unittest.TestCase):\n    def test_hid_one(self): self.assertTrue(True)\n"
+HID_BAD = "import unittest\nclass H(unittest.TestCase):\n    def test_hid_one(self): self.assertTrue(False)\n    def test_hid_two(self): self.assertTrue(False)\n    def test_hid_ok(self): pass\n"
+
+
+@unittest.skipUnless(shutil.which("python3"), "python3 is not on PATH")
+class VisibleAndHiddenTests(Base):
+    """The check runs once; the failing tests of that one run are sorted into the scenario's visible tests and its hidden ones."""
+
+    def setUp(self):
+        super().setUp()
+        self.sdir = self.base / "scen"
+        (self.sdir / "hidden" / "tests").mkdir(parents=True)
+        self.workdir = self.root / "model-work"
+        (self.workdir / "tests").mkdir(parents=True)
+        (self.workdir / "tests" / "__init__.py").write_text("")
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.base), **{k: os.environ[k] for k in osproc.base_env_names() if k in os.environ}}
+
+    def check(self, visible, hidden, command=UNIT_CHECK, with_hidden=True):
+        (self.workdir / "tests" / "test_vis.py").write_text(visible)
+        if with_hidden:
+            (self.sdir / "hidden" / "tests" / "test_hid.py").write_text(hidden)
+        else:
+            shutil.rmtree(self.sdir / "hidden")
+        return bench.run_check_split({"dir": self.sdir, "check": command, "check_timeout": 60}, self.workdir, self.env)
+
+    def test_both_pass(self):
+        got = self.check(VIS_OK, HID_OK)
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (True, True, True))
+        self.assertEqual(got["failing_tests"], {"visible": [], "hidden": [], "more": 0})
+
+    def test_the_shortcut_passes_the_visible_tests_and_fails_the_hidden_ones_by_name(self):
+        got = self.check(VIS_OK, HID_BAD)
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (False, True, False))
+        self.assertEqual(got["failing_tests"]["visible"], [])
+        self.assertEqual(len(got["failing_tests"]["hidden"]), 2)
+        self.assertTrue(all("test_hid_" in n for n in got["failing_tests"]["hidden"]))
+        self.assertFalse(any("test_hid_ok" in n for n in got["failing_tests"]["hidden"]))
+        self.assertTrue(all(len(n) <= 120 for n in got["failing_tests"]["hidden"]))
+
+    def test_a_failing_visible_test_and_a_failing_hidden_test(self):
+        got = self.check(VIS_BAD, HID_BAD)
+        self.assertEqual((got["visible_passed"], got["hidden_passed"]), (False, False))
+        self.assertEqual(len(got["failing_tests"]["visible"]), 1)
+        self.assertIn("test_vis_one", got["failing_tests"]["visible"][0])
+
+    def test_a_hidden_test_that_cannot_be_imported_counts_as_hidden(self):
+        got = self.check(VIS_OK, "import not_a_module_anywhere\n")
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (False, True, False))
+        self.assertEqual(len(got["failing_tests"]["hidden"]), 1)
+
+    def test_visible_tests_that_fail_alone_leave_the_hidden_ones_passing(self):
+        got = self.check(VIS_BAD, HID_OK)
+        self.assertEqual((got["visible_passed"], got["hidden_passed"]), (False, True))
+
+    def test_a_test_that_fails_in_several_subtests_is_named_once(self):
+        sub = ("import unittest\nclass H(unittest.TestCase):\n    def test_many(self):\n        for i in range(5):\n"
+               "            with self.subTest(i=i):\n                self.fail()\n")
+        got = self.check(VIS_OK, sub)
+        self.assertEqual(len(got["failing_tests"]["hidden"]), 1)
+        self.assertTrue(got["failing_tests"]["hidden"][0].startswith("test_many (tests.test_hid.H.test_many)"))
+        self.assertNotIn("i=", got["failing_tests"]["hidden"][0])
+
+    def test_the_names_are_capped(self):
+        many = "import unittest\nclass H(unittest.TestCase):\n" + "".join(f"    def test_h{i:02d}(self): self.fail()\n" for i in range(30))
+        got = self.check(VIS_OK, many)
+        self.assertEqual(len(got["failing_tests"]["hidden"]), bench.FAILING_TESTS_SHOWN)
+        self.assertEqual(got["failing_tests"]["more"], 30 - bench.FAILING_TESTS_SHOWN)
+
+    def test_a_check_that_is_not_unittest_says_unknown_when_it_fails_and_passed_when_it_passes(self):
+        got = self.check(VIS_OK, HID_OK, command="python3 -c 'raise SystemExit(1)'")
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"], got["failing_tests"]), (False, None, None, None))
+        got = self.check(VIS_OK, HID_OK, command="python3 -c 'print(1)'")
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (True, True, True))
+
+    def test_a_scenario_without_hidden_files_has_no_hidden_result(self):
+        got = self.check(VIS_OK, "", with_hidden=False)
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (True, True, None))
+
+    def test_a_failure_with_no_test_names_in_the_output_is_unknown(self):
+        got = self.check(VIS_OK, HID_OK, command="python3 -m unittest discover -s tests -t . -q; exit 3")
+        self.assertEqual((got["passed"], got["visible_passed"], got["hidden_passed"]), (False, None, None))
+
+    def test_a_row_keeps_check_as_it_was_and_adds_the_three_fields(self):
+        scenarios = self.base / "scenarios"
+        s = scenarios / "t1"
+        (s / "fixture" / "tests").mkdir(parents=True)
+        (s / "hidden" / "tests").mkdir(parents=True)
+        (s / "fixture" / "tests" / "__init__.py").write_text("")
+        (s / "fixture" / "tests" / "test_vis.py").write_text(VIS_OK)
+        (s / "hidden" / "tests" / "test_hid.py").write_text(HID_BAD)
+        (s / "scenario.json").write_text(json.dumps({"agent": "orchestrator", "prompt": "p", "timeout": 20, "check": UNIT_CHECK}))
+        cli_dir = self.base / "cli"
+        cli_dir.mkdir()
+        cli = install_fake_cli(cli_dir)
+        (cli_dir / "plan.json").write_text(json.dumps([{"write": {"note.txt": "x\n"}}]))
+        db = self.base / "opencode.db"
+        make_db(db, [("ses_root", None, "orchestrator", "agentgraph-bench: t1 lab r1", 0.1, 1)], [("ses_root", "assistant", message(1, 1, 0, 0, 0, 0.1))])
+        info = self.scratch("vh")
+        row = bench.run_scenarios(["t1"], label="lab", config=info["dir"], executable=str(cli), db_path=db, results=self.base / "res",
+                                  scenarios_root=scenarios, live=self.live, sandbox=False, reps=1)[0]
+        self.assertEqual(set(row["check"]), {"passed", "detail"})
+        self.assertFalse(row["check"]["passed"])
+        self.assertEqual((row["visible_passed"], row["hidden_passed"]), (True, False))
+        self.assertEqual(len(row["failing_tests"]["hidden"]), 2)
+        saved = json.loads((self.base / "res" / "lab.jsonl").read_text().splitlines()[0])
+        self.assertEqual((saved["visible_passed"], saved["hidden_passed"]), (True, False))
+
+
+class CacheStartTests(Base):
+    """Both arms of a comparison start from the same cache state: every run, toolkit or plain, gets its own nonce at the very start
+    of the system prompt, through a one-file plugin the harness installs in the scratch config. No model runs: the fake CLI records
+    the environment it was started in and the fake database holds the first turn's cache read."""
+
+    def setUp(self):
+        super().setUp()
+        self.tk = self.scratch("tk")["dir"]
+        self.plain = bench.plain_config(self.root / "pl", live=self.live, temp_root=self.root, real_home=self.real_home)["dir"]
+        self.cli_dir = self.base / "cli"
+        self.cli_dir.mkdir()
+        self.cli = install_fake_cli(self.cli_dir)
+        (self.cli_dir / "plan.json").write_text(json.dumps([{"write": {"answer.txt": "right\n"}}]))
+        self.results, self.scenarios, self.suites = self.base / "results", self.base / "scenarios", self.base / "suites"
+        s = self.scenarios / "t1"
+        (s / "fixture").mkdir(parents=True)
+        (s / "hidden").mkdir()
+        (s / "fixture" / "answer.txt").write_text("wrong\n")
+        (s / "hidden" / "expect.txt").write_text("right\n")
+        (s / "scenario.json").write_text(json.dumps({"agent": "orchestrator", "prompt": "fix t1", "timeout": 20, "check": same_answer_check("ok")}))
+        self.suites.mkdir()
+        (self.suites / "one.json").write_text(json.dumps({"name": "one", "note": "x", "scenarios": ["t1"]}))
+        self.db = self.base / "opencode.db"
+        make_db(self.db, [("ses_root", None, "orchestrator", "x", 0.4, 1)],
+                [("ses_root", "user", "{}"), ("ses_root", "assistant", message(10, 100, 0, 5_400, 600, 0.2)),
+                 ("ses_root", "assistant", message(5, 50, 0, 6_000, 0, 0.2))])
+
+    def calls(self):
+        return [json.loads(line) for line in (self.cli_dir / "calls.jsonl").read_text().splitlines()]
+
+    def suite(self, **kw):
+        return bench.run_suite("one", setups=[("A", self.tk), ("B", self.plain)], executable=str(self.cli), db_path=self.db, sandbox=False,
+                               results=self.results, scenarios_root=self.scenarios, suites_root=self.suites, live=self.live, **kw)
+
+    def test_the_default_is_cold_with_a_nonce_for_every_run_of_both_arms(self):
+        rows = self.suite(reps=2)["rows"]
+        calls = self.calls()
+        self.assertEqual(len(calls), 4)
+        nonces = [c["nonce"] for c in calls]
+        self.assertTrue(all(isinstance(n, str) and len(n) >= 16 for n in nonces))
+        self.assertEqual(len(set(nonces)), 4)                                        # unique per run, so no run finds another's cache
+        self.assertEqual({len(n) for n in nonces}, {len(nonces[0])})                 # the same shape for both arms
+        self.assertEqual([c["plugin"] for c in calls], [True] * 4)                   # installed in the toolkit copy and in the plain copy
+        self.assertEqual({r["cache_start"] for r in rows}, {"cold"})
+        self.assertEqual({r["setup"] for r in rows}, {"toolkit", "plain"})
+
+    def test_the_plugin_is_the_same_file_in_both_kinds_and_the_prompt_hash_does_not_move(self):
+        before = {name: bench.open_scratch(folder, live=self.live)["hash"] for name, folder in (("tk", self.tk), ("pl", self.plain))}
+        for folder in (self.tk, self.plain):
+            bench.install_cache_plugin(bench.open_scratch(folder, live=self.live))
+        files = [Path(f) / "home" / ".config" / "opencode" / "plugins" / bench.CACHE_PLUGIN / "index.js" for f in (self.tk, self.plain)]
+        self.assertEqual(files[0].read_text(), files[1].read_text())
+        text = files[0].read_text()
+        self.assertIn(bench.CACHE_NONCE_ENV, text)
+        self.assertIn('hook("context"', text)                                        # the hook that gets the system prompt, system[0] first
+        after = {name: bench.open_scratch(folder, live=self.live)["hash"] for name, folder in (("tk", self.tk), ("pl", self.plain))}
+        self.assertEqual(before, after)
+        bench.install_cache_plugin(bench.open_scratch(self.tk, live=self.live))      # idempotent
+        self.assertEqual(files[0].read_text(), text)
+
+    def test_run_env_sets_the_nonce_and_drops_an_inherited_one(self):
+        scratch = bench.open_scratch(self.tk, live=self.live)
+        env = bench.run_env(scratch, self.base, environ={"PATH": "/usr/bin", bench.CACHE_NONCE_ENV: "stale"}, live=self.live)
+        self.assertNotIn(bench.CACHE_NONCE_ENV, env)
+        env = bench.run_env(scratch, self.base, environ={"PATH": "/usr/bin"}, live=self.live, nonce="abc123")
+        self.assertEqual(env[bench.CACHE_NONCE_ENV], "abc123")
+        plain = bench.run_env(bench.open_scratch(self.plain, live=self.live), self.base, environ={"PATH": "/usr/bin"}, live=self.live, nonce="abc123")
+        self.assertEqual(plain[bench.CACHE_NONCE_ENV], "abc123")
+
+    def test_rows_record_the_cache_state_and_the_first_turn_cache_read(self):
+        row = self.suite()["rows"][0]
+        self.assertEqual(row["cache_start"], "cold")
+        self.assertEqual(row["first_turn_cache_read"], 5_400)                        # the root's first turn, not the sum over turns
+        saved = json.loads((self.results / "A.jsonl").read_text().splitlines()[0])
+        self.assertEqual((saved["cache_start"], saved["first_turn_cache_read"]), ("cold", 5_400))
+
+    def test_none_leaves_the_cache_alone_and_says_so(self):
+        rows = self.suite(cache_start="none")["rows"]
+        self.assertEqual([c["nonce"] for c in self.calls()], [None, None])
+        self.assertEqual({r["cache_start"] for r in rows}, {"uncontrolled"})
+
+    def test_a_run_of_scenarios_is_cold_by_default_too(self):
+        rows = bench.run_scenarios(["t1"], label="lab", config=self.tk, executable=str(self.cli), db_path=self.db, sandbox=False,
+                                   results=self.results, scenarios_root=self.scenarios, live=self.live)
+        self.assertEqual(rows[0]["cache_start"], "cold")
+        self.assertTrue(self.calls()[0]["nonce"])
+
+    def test_a_probe_is_left_as_it_is_so_its_prompt_tokens_match_the_live_config(self):
+        rows = bench.run_probes(["explorer"], label="pr", config=self.tk, executable=str(self.cli), db_path=self.db, sandbox=False,
+                                results=self.results, live=self.live)
+        self.assertEqual(rows[0]["cache_start"], "uncontrolled")
+        self.assertIsNone(self.calls()[0]["nonce"])
+
+    def test_an_unknown_state_is_refused_before_anything_runs(self):
+        with self.assertRaisesRegex(bench.BenchError, "--cache-start"):
+            self.suite(cache_start="warm")
+        with self.assertRaisesRegex(bench.BenchError, "--cache-start"):
+            bench.run_scenarios(["t1"], label="lab", config=self.tk, executable=str(self.cli), db_path=self.db, sandbox=False,
+                                results=self.results, scenarios_root=self.scenarios, live=self.live, cache_start="warm")
+        self.assertFalse((self.cli_dir / "calls.jsonl").exists())
+
+    def plugin_file(self):
+        return bench.install_cache_plugin(bench.open_scratch(self.tk, live=self.live))
+
+    def run_plugin(self, body, nonce="abc123"):
+        """Load the written plugin in node with a fake `ctx`; `body` is JavaScript that sees `plugin`, `hooks` (what `ctx.session.hook`
+        registered) and `out(value)`. Returns the printed JSON."""
+        env = {k: v for k, v in os.environ.items() if k != bench.CACHE_NONCE_ENV}
+        if nonce is not None:
+            env[bench.CACHE_NONCE_ENV] = nonce
+        script = ("const plugin = require(process.argv[1]); const hooks = {}; const out = (v) => console.log(JSON.stringify(v));\n"
+                  "(async () => {" + body + "})().catch((e) => { console.log(JSON.stringify({threw: String(e)})); });")
+        done = subprocess.run(["node", "-e", script, str(self.plugin_file())], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    REGISTER = "await plugin.setup({ session: { hook: async (name, fn) => { hooks[name] = fn; } } });"
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_plugin_prefixes_the_first_system_block_with_the_nonce_from_the_environment(self):
+        got = self.run_plugin(self.REGISTER + "const e = {system: [{text: 'hi', cache: 1}, {text: 'two'}]}; await hooks.context(e); out({e, names: Object.keys(hooks)});")
+        self.assertEqual(got["names"], ["context"])
+        self.assertEqual(got["e"]["system"], [{"text": "bench run abc123\n\nhi", "cache": 1}, {"text": "two"}])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_plugin_does_nothing_without_the_variable(self):
+        got = self.run_plugin("let called = 0; await plugin.setup({ session: { hook: async () => { called++; } } }); out({called});", nonce=None)
+        self.assertEqual(got, {"called": 0})
+        got = self.run_plugin("let called = 0; await plugin.setup({ session: { hook: async () => { called++; } } }); out({called});", nonce="")
+        self.assertEqual(got, {"called": 0})
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_running_the_hook_twice_on_one_event_adds_the_line_once(self):
+        got = self.run_plugin(self.REGISTER + "const e = {system: [{text: 'hi'}]}; await hooks.context(e); await hooks.context(e); out(e);")
+        self.assertEqual(got["system"], [{"text": "bench run abc123\n\nhi"}])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_plugin_never_throws_and_changes_nothing_it_cannot_change(self):
+        got = self.run_plugin("await plugin.setup(); await plugin.setup({}); await plugin.setup({session: {}}); "
+                              "await plugin.setup({session: {hook: async () => { throw new Error('no'); }}}); out('ok');")
+        self.assertEqual(got, "ok")                                                  # no session API, a hook that fails: no throw
+        cases = ("undefined", "null", "{}", "{system: null}", "{system: 'x'}", "{system: []}", "{system: [null]}", "{system: [{text: 5}]}",
+                 "{system: [{}]}", "{system: [{text: undefined}]}", "{system: Object.freeze([{text: 'hi'}])}",
+                 "Object.freeze({system: Object.freeze([Object.freeze({text: 'hi'})])})")
+        for case in cases:
+            with self.subTest(event=case):
+                got = self.run_plugin(self.REGISTER + f"const e = {case}; const before = JSON.stringify(e); await hooks.context(e); out({{same: JSON.stringify(e) === before}});")
+                self.assertEqual(got, {"same": True})
+        got = self.run_plugin(self.REGISTER + "const e = {system: [Object.freeze({text: 'hi'})]}; await hooks.context(e); out(e);")   # a frozen block is replaced, not edited
+        self.assertEqual(got["system"], [{"text": "bench run abc123\n\nhi"}])
+
+    APP_CONTENT = {"providers": {"acme": {"settings": {"baseURL": "https://x.invalid"}, "headers": {"X-Affinity": "static", "tag": "t"}}},
+                   "experimental": {"policies": [{"action": "provider.use", "resource": "*", "effect": "deny"}]},
+                   "share": "disabled", "autoupdate": False, "plugins": ["/store/app/plugin"], "model": "a/b", "mcp": {"s": {}}, "agent": {"x": {}}}
+
+    def test_both_arms_start_in_the_same_environment_apart_from_the_setup(self):
+        content = json.dumps(self.APP_CONTENT)
+        base = {"PATH": "/usr/bin", "TERM": "xterm", "OPENCODE_CONFIG_CONTENT": content, "KEEP": "1"}
+        tk = bench.run_env(bench.open_scratch(self.tk, live=self.live), Path("/w"), dict(base), live=self.live, nonce="n1")
+        plain = bench.run_env(bench.open_scratch(self.plain, live=self.live), Path("/w"), dict(base), live=self.live, nonce="n1")
+        own = {"HOME", "XDG_CONFIG_HOME", "AGENTGRAPH_HOME", "USERPROFILE", "OPENCODE_CONFIG_CONTENT"}
+        self.assertEqual({k: v for k, v in tk.items() if k not in own}, {k: v for k, v in plain.items() if k not in own})
+        # the routing headers and the app's plugin reach the plain run as they reach the toolkit run; only toolkit keys are gone
+        got = json.loads(plain["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(got["providers"], self.APP_CONTENT["providers"])
+        self.assertEqual(got["plugins"], ["/store/app/plugin"])
+        for key in ("experimental", "share", "autoupdate"):
+            self.assertEqual(got[key], self.APP_CONTENT[key])
+        self.assertEqual(sorted(got), sorted(["providers", "experimental", "share", "autoupdate", "plugins", "model"]))
+        self.assertEqual(json.loads(tk["OPENCODE_CONFIG_CONTENT"]), self.APP_CONTENT)
+
+    def test_a_plugin_entry_inside_the_toolkit_folders_is_dropped_for_the_plain_arm_only(self):
+        inside = str(self.live / "plugins" / "mode-plugin")
+        external = ["/store/app/plugin", {"package": "/store/other"}, ["/store/third", {}], 5]
+        content = json.dumps({"plugins": [*external, inside, {"package": inside}, [inside, {}],
+                                           [(self.live / "with spaces").as_uri() + "?v=1", {}]]})
+        plain = bench.run_env(bench.open_scratch(self.plain, live=self.live), Path("/w"), {"OPENCODE_CONFIG_CONTENT": content}, live=self.live)
+        self.assertEqual(json.loads(plain["OPENCODE_CONFIG_CONTENT"])["plugins"], external)
+        tk = bench.run_env(bench.open_scratch(self.tk, live=self.live), Path("/w"), {"OPENCODE_CONFIG_CONTENT": content}, live=self.live)
+        self.assertEqual(tk["OPENCODE_CONFIG_CONTENT"], content)
+
+    def tools_event(self, tools):
+        return "const e = {system: [{text: 'sys'}], tools: " + tools + "}; "
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_plugin_makes_the_tool_list_cold_through_the_first_tool_only(self):
+        got = self.run_plugin(self.REGISTER + self.tools_event("{a: {description: 'first', input: {x: 1}}, b: {description: 'second', input: {}}}")
+                              + "await hooks.context(e); out(e);")
+        self.assertEqual(got["tools"], {"a": {"description": "bench run abc123\n\nfirst", "input": {"x": 1}}, "b": {"description": "second", "input": {}}})
+        self.assertEqual(got["system"], [{"text": "bench run abc123\n\nsys"}])
+        again = self.run_plugin(self.REGISTER + self.tools_event("{a: {description: 'first', input: {}}}") + "await hooks.context(e); await hooks.context(e); out(e);")
+        self.assertEqual(again["tools"]["a"]["description"], "bench run abc123\n\nfirst")    # once
+        none = self.run_plugin(self.REGISTER + "out(Object.keys(hooks));", nonce=None)
+        self.assertEqual(none, [])                                          # no nonce, no hook, so tools and system stay as they are
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_tool_hook_never_throws_and_changes_nothing_it_cannot_change(self):
+        for tools, same in (("undefined", True), ("null", True), ("{}", True), ("[]", True), ("'x'", True), ("{a: null}", True), ("{a: {description: 5}}", True),
+                            ("{a: {}}", True), ("Object.freeze({a: {description: 'f'}})", False), ("{a: Object.freeze({description: 'f'})}", False)):
+            with self.subTest(tools=tools):
+                got = self.run_plugin(self.REGISTER + self.tools_event(tools) + "const before = JSON.stringify(e.tools); await hooks.context(e); "
+                                      "out({same: JSON.stringify(e.tools) === before, system: e.system[0].text});")
+                self.assertEqual(got["system"], "bench run abc123\n\nsys")     # a bad tool list never stops the system block
+                if same:
+                    self.assertTrue(got["same"])
+        got = self.run_plugin(self.REGISTER + self.tools_event("{a: Object.freeze({description: 'f', input: {}})}") + "await hooks.context(e); out(e.tools);")
+        self.assertEqual(got, {"a": {"description": "bench run abc123\n\nf", "input": {}}})     # a frozen tool is replaced, not edited
+
+    def test_the_command_line_defaults_to_cold_for_run_and_suite(self):
+        for argv, name in ((["run", "t1", "--label", "L", "--config", "x"], "run_scenarios"),
+                           (["suite", "one", "--setup", "A=a", "--setup", "B=b"], "run_suite")):
+            for extra, want in (([], "cold"), (["--cache-start", "none"], "none")):
+                with self.subTest(command=argv[0], extra=extra), unittest.mock.patch.object(bench, name, return_value=[] if name == "run_scenarios" else
+                                                                                         {"rows": [], "spent": 0, "stopped": None, "reason": None}) as fn, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    bench.main(argv + extra + ["--no-sandbox"])
+                    self.assertEqual(fn.call_args.kwargs["cache_start"], want)
 
 
 class SuiteTests(Base):
@@ -865,6 +1413,51 @@ class SuiteTests(Base):
         self.assertIn("== t1   reps 2 / 2", text)
         self.assertIn("== t2   reps 2 / 2", text)
 
+    def test_saved_token_coverage_selects_dollars_or_weighted_tokens_on_import(self):
+        from agentgraph import benchcard, improve
+
+        first = message(1, 10, cost=0.05)
+        unmeasured = '{"cost":0.05}'
+        zero = '{"cost":0.05,"tokens":{"input":0,"output":0,"cache":{"read":0,"write":0}}}'
+        arms = {"base": [message(100, 10, cost=0.1)], "missing": [first, unmeasured], "zero": [first, zero],
+                "full": [first, message(99, 10, cost=0.05)], "nocache": [unmeasured, first]}
+        provider, model = MODEL.split("/")
+        self.db = self.base / "coverage.db"
+        make_db(self.db, [(f"ses_{label}", None, "build", "x", 0.1, 1) for label in arms],
+                [(f"ses_{label}", "assistant", json.dumps(dict(json.loads(msg), model={"providerID": provider, "id": model})))
+                 for label, messages in arms.items() for msg in messages])
+
+        def spawn(cmd, *args, **kwargs):
+            label = cmd[cmd.index("--title") + 1].split()[-2]
+            event = json.dumps({"type": "step_start", "sessionID": f"ses_{label}"})
+            return dict(stdout=event, stderr="", seconds=1, code=0, timed_out=False, interrupted=False)
+
+        check = dict(passed=True, visible_passed=True, hidden_passed=True, detail="ok")
+        with unittest.mock.patch.object(bench, "_git"), unittest.mock.patch.object(bench, "_spawn", side_effect=spawn), \
+                unittest.mock.patch.object(bench, "run_check_split", return_value=check):
+            result = self.suite([(arm, self.tk if arm == "base" else self.plain) for arm in arms], reps=6, budget=6)
+        self.assertEqual((result["spent"], result["reason"]), (6, None))
+        self.assertFalse(result.get("cost_incomplete"))
+        home = self.base / "ledger"
+        before = benchcard.load_runs("base", self.results, "pair")
+        for label, weighted, unit, verdict in [("missing", None, "dollars", "no clear difference"),
+                                               ("zero", 51, "weighted tokens", "cheaper"),
+                                               ("full", 200, "weighted tokens", "dearer"),
+                                               ("nocache", None, None, "uncontrolled cache")]:
+            with self.subTest(label=label):
+                proposal = improve.propose(home, self.live, label, "test", [("AGENTS.md", "test")])["id"]
+                for phase, arm in (("before", "base"), ("after", label)):
+                    saved, count = improve.import_bench(home, proposal, phase, arm, self.results)
+                    self.assertEqual(count, 12)
+                summary = improve.summary(saved["evaluation"])
+                self.assertEqual((summary["cost"]["unit"], summary["ranking"]["result"]), (unit, verdict))
+                row = bench.read_rows(label, self.results)[0]
+                self.assertEqual((row["cost"], row["turns"], bool(row.get("tokens_incomplete"))), (0.1, 2, weighted is None))
+                self.assertEqual(bench.weighted_tokens(row), weighted)
+                card = benchcard.build_card(before, benchcard.load_runs(label, self.results, "pair"), suite="pair")
+                self.assertEqual(card["value"]["status"], "uncontrolled" if label == "nocache" else "not shown")
+                self.assertEqual(card["cost_per_solved"]["difference"]["value"], 0)
+
     def test_the_markers_agent_replaces_the_scenarios_agent(self):
         self.suite()
         agents = {c["args"][c["args"].index("--title") + 1].split()[-2]: c["args"][c["args"].index("--agent") + 1] for c in self.calls()}
@@ -915,6 +1508,80 @@ class SuiteTests(Base):
         self.assertEqual(result["reason"], "budget")
         self.assertIn("stopped before t1 r2", result["stopped"])
         self.assertEqual(sorted(r["label"] for r in result["rows"]), ["A", "B", "C"])
+
+    def test_the_billed_total_counts_even_without_a_message_price(self):
+        self.db = self.base / "billed.db"
+        make_db(self.db, [("ses_root", None, "build", "x", 0.5, 1)],
+                [("ses_root", "assistant", '{"tokens":{"input":10}}')])
+        result = self.suite(budget=0.15, reps=3)
+        self.assertEqual((len(self.calls()), result["spent"], result["reason"]), (2, 1.0, "budget"))
+        self.assertIsNone(result["rows"][0]["first_turn_cache_read"])
+
+    def test_small_known_charges_are_not_rounded_to_free(self):
+        self.db = self.base / "small.db"
+        make_db(self.db, [("ses_root", None, "build", "x", 0.0000001, 1)],
+                [("ses_root", "assistant", message(i=1, cost=0.0000001))])
+        result = self.suite(budget=0.0000002)
+        self.assertEqual((len(self.calls()), result["spent"], result["reason"]), (2, 0.0000002, "budget"))
+
+    def test_tiny_bill_survives_storage_and_human_reports(self):
+        self.db = self.base / "tiny.db"
+        make_db(self.db, [("ses_root", None, "build", "x", 1e-7, 1)], [])
+        out = io.StringIO()
+        self.suite(budget=2e-7, out=out)
+        row, = bench.read_rows("A", self.results)
+        with self.subTest(saved=True):
+            self.assertEqual(row["cost_sessions"], 1e-7)
+        with self.subTest(summary=True):
+            self.assertIn("cost $0.0000001", out.getvalue())
+            self.assertIn("spent $0.0000002 of the $0.0000002 budget", out.getvalue())
+        with self.subTest(report=True):
+            self.assertIn("0.0000001", bench.report("A", results=self.results))
+
+    def test_decimal_spend_stops_between_complete_rounds(self):
+        with unittest.mock.patch.object(bench, "_run_one", return_value={"cost": 0.1, "sessions": 1}) as run:
+            result = self.suite(reps=7, budget=1)
+        self.assertEqual((run.call_count, result["spent"], result["reason"]), (10, 1, "budget"))
+        json.dumps(result)
+
+    def test_stream_root_discrepancy_stops_even_when_the_child_bill_is_larger(self):
+        self.db = self.base / "stream.db"
+        make_db(self.db, [("ses_root", None, "build", "x", 0, 1), ("ses_child", "ses_root", "work", "y", 0.4, 2)],
+                [("ses_root", "assistant", message()), ("ses_child", "assistant", message(cost=0.4))])
+        event = json.dumps({"type": "step_finish", "sessionID": "ses_root", "part": {"cost": 0.3}})
+        fake = {"stdout": event, "stderr": "", "seconds": 1, "code": 0, "timed_out": False, "interrupted": False}
+        with unittest.mock.patch.object(bench, "_spawn", return_value=fake) as spawn:
+            result = self.suite(budget=1)
+        self.assertEqual((spawn.call_count, result["spent"], result["reason"]), (1, 0.7, "unrecorded"))
+        row, = bench.read_rows("A", self.results)
+        self.assertEqual((row["cost"], row["cost_sessions"], row.get("cost_incomplete")), (0.7, 0.4, True))
+
+    def test_price_floor_of_one_extra_step_stops_a_budgeted_suite_mid_round(self):
+        self.db = self.base / "increment.db"
+        make_db(self.db, [("ses_root", None, "build", "x", 2, 1), ("ses_child", "ses_root", "work", "y", 0.4, 2)],
+                [("ses_root", "assistant", message(cost=2)), ("ses_child", "assistant", message(cost=0.4))])
+        steps = [("ses_root", 1), ("ses_child", 0.4), ("ses_root", 1), ("ses_root", 1e-9)]
+        output = "\n".join(json.dumps({"type": "step_finish", "sessionID": sid, "part": {"id": f"step{i}", "cost": cost}})
+                           for i, (sid, cost) in enumerate(steps))
+        fake = {"stdout": output, "stderr": "", "seconds": 1, "code": 0, "timed_out": False, "interrupted": False}
+        with unittest.mock.patch.object(bench, "_spawn", return_value=fake) as spawn:
+            result = self.suite(budget=4.800000002, reps=3)
+        self.assertEqual((spawn.call_count, result["spent"], result["reason"]), (1, 2.400000001, "unrecorded"))
+        row, = bench.read_rows("A", self.results)
+        self.assertEqual((row["cost"], row.get("cost_incomplete")), (2.400000001, True))
+
+    def test_an_untrackable_budget_stops_even_mid_round_and_keeps_the_subtotal(self):
+        self.db = self.base / "partial.db"
+        make_db(self.db, [("ses_root", None, "build", "x", None, 1)],
+                [("ses_root", "assistant", message(i=1, cost=0.2)), ("ses_root", "assistant", '{"tokens":{"input":10}}')])
+        out = io.StringIO()
+        result = self.suite(budget=10, reps=2, out=out)
+        self.assertEqual((self.titles(), result["spent"], result["reason"]), (["t1 A r1"], 0.2, "unrecorded"))
+        row, = bench.read_rows("A", self.results)
+        self.assertEqual(row["cost"], 0.2)
+        self.assertTrue(row.get("cost_incomplete"))
+        self.assertIn("at least $0.2000", out.getvalue())
+        self.assertIsNone(bench.summarize([row])["cost"])  # the report must not compare a lower bound as a price
 
     def test_two_runs_in_a_row_without_a_session_stop_the_suite(self):
         make_db(self.base / "empty.db", [], [])
@@ -979,6 +1646,22 @@ class ReportTests(Base):
         for row in rows:
             bench.append_row(row, self.base / "res")
 
+    def test_incomplete_usage_does_not_become_a_whole_run_median(self):
+        rows = self.rows("a", "s1", [(0, 0, True), (1, 40, True)], first_turn_tokens={"main": 10})
+        for change in ({"tokens_incomplete": True}, {"tokens": {"input": 1}}, {"tokens": None}):
+            with self.subTest(change=change):
+                summary = bench.summarize([rows[0], dict(rows[1], **change)])
+                for key in ("input", "output", "reasoning", "cache_read", "cache_write", "max_context"):
+                    self.assertIsNone(summary[key], key)
+                self.assertEqual(summary["first_turn"], {})
+                self.assertEqual((summary["cost"], summary["wall_seconds"]), (0.5, 15))
+                if change.get("tokens_incomplete"):
+                    self.assertIsNone(summary["turns"])
+        self.assertEqual(bench.summarize(rows)["cache_read"], 20)
+        self.assertEqual(bench.summarize([rows[0], dict(rows[1], first_turn_tokens={})])["first_turn"], {})
+        self.write("a", [rows[0], dict(rows[1], tokens_incomplete=True)])
+        self.assertNotIn("cache read", bench.report("a", results=self.base / "res"))
+
     def test_summaries_are_medians_and_percent_changes_are_right(self):
         self.write("a", self.rows("a", "s1", [(1.0, 100_000, True), (3.0, 300_000, True), (2.0, 200_000, False)]))
         self.write("b", self.rows("b", "s1", [(1.0, 50_000, True), (1.0, 150_000, True), (1.0, 100_000, True)]))
@@ -1031,6 +1714,18 @@ class ScenarioTests(unittest.TestCase):
 
 
 class WeightedTokensTests(unittest.TestCase):
+    def test_invalid_counts_do_not_produce_corrected_usage(self):
+        tokens = {"input": 1, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}
+        for key in tokens:
+            for invalid in (float("nan"), float("inf"), -1, False, None, 0.5):
+                with self.subTest(key=key, invalid=invalid):
+                    self.assertIsNone(bench.weighted_tokens({"tokens": {**tokens, key: invalid}}))
+
+    def test_historical_rows_without_a_coverage_flag_or_reasoning_count_still_work(self):
+        row = {"tokens": {"input": 1, "output": 10, "cache_read": 0, "cache_write": 0}}
+        self.assertEqual(bench.weighted_tokens(row), 51)
+        self.assertIsNone(bench.weighted_tokens(dict(row, tokens_incomplete=True)))
+
     def test_cache_reads_are_cheap_writes_dear_and_reasoning_counts_as_output(self):
         row = {"tokens": {"input": 10, "cache_read": 1000, "cache_write": 8, "output": 3, "reasoning": 1}}
         self.assertEqual(bench.weighted_tokens(row), 10 + 100 + 10 + 20)

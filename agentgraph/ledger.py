@@ -6,19 +6,21 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
+import stat
 import statistics
 import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
 
-from . import check, cost, harvest, osfs, outputs, sources
+from . import check, cost, harvest, osfs, outputs, sources, strategy
 from .contract import FAILURE_KINDS, VERDICTS, TaskGraph, objective_coverage
 
 DUE_RUNS = 5
@@ -343,7 +345,7 @@ def _session_costs(db_path: Path, graphs: list[TaskGraph]) -> dict[str, float]:
             sessions = sources._read_sessions(db_path)
         except Exception:  # Match sources.load_sessions on an unreadable database.
             pass
-    costs = {s.id: s.cost for s in sessions if s.id in ids and _number(s.cost)}
+    costs = {s.id: s.cost for s in sessions if s.id in ids and _number(s.cost) and s.cost >= 0}
     if not costs:
         return costs
     # The session view normalizes NULL costs to zero. Distinguish missing
@@ -377,6 +379,7 @@ def _summary(graph: TaskGraph, now: float, costs: dict[str, float], outcome: str
         "events": dict(Counter(event.event for event in graph.events)),
         "worker_cost": cost if _number(cost) else None,
         "worker_cost_sessions": {"referenced": len(session_ids), "known": len(cost_ids)},
+        "observation": strategy.observe(graph, costs),
         "nodes": [
             {"id": n.id, "type": n.type, "agent": n.agent, "status": n.status,
              "attempts": n.attempts, "tiers": n.tiers, "escalated": len(_tiers(n.tiers)) > 1,
@@ -441,6 +444,14 @@ def _upsert(rows: list[_Row], recorded: list[dict], notes: list[str]) -> tuple[l
             coverage = old.get("worker_cost_sessions")
             if same_update and coverage and coverage["referenced"] == run["worker_cost_sessions"]["referenced"]:
                 run["worker_cost_sessions"] = coverage
+                # Losing the session database alone must not erase observations
+                # or make an otherwise identical snapshot pending again.
+                previous = old.get("observation")
+                if isinstance(previous, dict):
+                    priced = {k: previous.get(k) for k in ("known_node_cost", "known_verifier_cost",
+                                                           "node_cost_incomplete", "verifier_cost_incomplete")}
+                    if {**run["observation"], **priced} == previous and _evidence({**run, "observation": previous}) == _evidence(old):
+                        run["observation"] = previous
         if _evidence(run) == _evidence(old):
             notes.append(f"not recorded {_shown(run['task'])}: unchanged")
             merged.append((raw, old))
@@ -541,7 +552,42 @@ def record(
         if saved:
             _replace(home / _RUNS, rows)
         added = _capture_cases(home, selected, when, notes)
+    if any(run.get("outcome") == "passed" for run in saved):   # an abandoned call stores only abandoned runs
+        _mark_task_closed(when)
     return _RecordResult(saved, warnings, notes, 2 if warnings or refused else code, due, added)
+
+
+_CLOSED_KEEP = 86_400   # seconds a task-close marker is kept when no rollover plugin reads it
+_CLOSED_TEMP = re.compile(r"tmp[a-z0-9_]{8}")   # the names tempfile gives by default: what `_replace` leaves if it is cut short
+
+
+def _mark_task_closed(when: float) -> None:
+    """Tell the rollover plugin that the chat running this command has just recorded a task as passed: the file
+    `<rollover home>/closed/<session>.json` holds the time in milliseconds and nothing else. The session is
+    `OPENCODE_SESSION_ID` (OpenCode sets it for its shell tool); a missing or malformed one writes nothing. Markers and
+    leftover temporary files older than a day are removed on the way: plain files with those names only (never a link or a
+    folder, nothing else in the folder). Best effort: it never changes what `record` prints or returns."""
+    try:
+        from . import handoff
+
+        def is_session(value: str) -> bool:
+            return len(value) > 4 and value.startswith("ses_") and bool(handoff.SESSION.fullmatch(value))
+        session = os.environ.get("OPENCODE_SESSION_ID", "")
+        if not is_session(session):
+            return
+        folder = handoff.rollover_home() / "closed"
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in folder.iterdir():
+            name = old.name
+            if not ((name.endswith(".json") and is_session(name[:-5])) or _CLOSED_TEMP.fullmatch(name)):
+                continue
+            with suppress(OSError):
+                st = old.lstat()
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < when - _CLOSED_KEEP:
+                    old.unlink()
+        _replace(folder / f"{session}.json", [(_line({"t": round(when * 1000)}), None)])
+    except Exception:   # noqa: BLE001 - the marker is best effort
+        pass
 
 
 def _verifier_summary(home: Path, graph: TaskGraph, notes: list[dict]) -> dict | None:
@@ -1089,6 +1135,7 @@ def signals(home: Path, now: float | None, *, all_items: bool = False, cost_db: 
         "agents": _agent_stats(nodes), "attribution": _attribution(nodes),
         "gates": {verdict: verdicts[verdict] for verdict in VERDICTS},
         "outcomes": {"passed": outcomes["passed"], "abandoned": outcomes["abandoned"], "unknown": outcomes[None]},
+        "strategies": strategy.signal(scope),
         "escalations": _escalations(scope),
         "amendments": sum(run["amendments"] for run in scope), "trend": trend, "improvements": improvements,
         "bloat": _bloat(home),
@@ -1210,6 +1257,8 @@ def _print_report(report: dict) -> None:
             print(f"  - {_shown(item['task'])}/{_shown(item['node'])}: {tiers} ({item['attempts']} attempts{suffix})")
     print("Gates: " + ", ".join(f"{key}={value}" for key, value in report["gates"].items()))
     print("Outcomes: " + ", ".join(f"{key}={value}" for key, value in report["outcomes"].items()))
+    for line in strategy.signal_lines(report.get("strategies") or {}):
+        print(line)
     print(f"Amendments: {report['amendments']}")
     if report["trend"] is None:
         print("Trend: no improvement recorded")

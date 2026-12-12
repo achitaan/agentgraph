@@ -7,8 +7,8 @@ description: "Use when the user wants to run, install, configure or understand o
 
 ## Local OpenCode setup
 
-- Installed CLI: `/Users/achita.anantachina/.codex/bin/ralph` (runs Bun from `~/.codex/tools/bun`; `ralph` and `bun` are not on PATH, so call it by full path).
-- Always run with the OpenCode agent, never Codex: `/Users/achita.anantachina/.codex/bin/ralph --agent opencode --max-iterations 5 --no-allow-all --no-commit "<prompt>"`. Later CLI options can override these defaults.
+- Installed CLI: `~/.codex/bin/ralph` (runs Bun from `~/.codex/tools/bun`; `ralph` and `bun` are not on PATH, so call it by full path).
+- Always run with the OpenCode agent, never Codex: `~/.codex/bin/ralph --agent opencode --max-iterations 5 --no-allow-all --no-commit "<prompt>"`. Later CLI options can override these defaults.
 - `opencode` must be on PATH for the loop to start. If it is not found, find its full path first (`which opencode` in the user's terminal) and fix PATH before launching.
 - Start a loop only when the user explicitly requests running Ralph on a concrete task. For small tasks, work directly in the session. Only the orchestrator starts a Ralph loop (it starts separate agent processes); a worker does not, and reports the need under `Discovered` in its loop report.
 - Preserve the user's selected model; omit the outdated example model names below. For larger runs, use a scoped task file with acceptance checks and an explicit finite iteration limit.

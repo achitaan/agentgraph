@@ -177,6 +177,73 @@ class Edit(unittest.TestCase):
         self.assertEqual(self.raw()["status"], "passed")
         self.assertEqual(self.check()[0], 0, self.check()[1])
 
+    def test_completion_waits_for_a_fresh_gate_and_a_closed_graph_can_reopen(self):
+        for i in ("n1", "n2", "n3", "n4"):
+            more = ("--verdict", "confirmed") if i == "n3" else ()
+            self.assertEqual(self.dispatch_pass(i, "+1", "tests pass", *more)[0], 0, i)
+        self.assertEqual(self.run_cli("set", "t", "n2", "--invalidate", "--note", "bug found")[0], 0)
+        self.assertEqual(self.dispatch_pass("n2", "+1", "reworked")[0], 0)
+        out = self.refused("event", "t", "completed", "--note", "all passed")  # n3 checked the old n2
+        self.assertIn("n3", out)
+        code, text = self.check()
+        self.assertEqual(code, 0, text)  # a warning, so graphs closed before this rule still pass
+        self.assertIn("warning: n3: its check predates later work", text)
+        self.assertEqual(self.run_cli("set", "t", "n3", "--invalidate", "--note", "recheck the rework")[0], 0)
+        self.assertEqual(self.dispatch_pass("n3", "+1", "rechecked", "--verdict", "confirmed")[0], 0)
+        self.assertNotIn("predates", self.check()[1])
+        self.assertEqual(self.run_cli("event", "t", "completed", "--note", "all passed")[0], 0)
+        self.assertEqual(self.raw()["status"], "passed")
+        self.assertEqual(self.run_cli("event", "t", "invalidated", "--note", "follow-up found")[0], 0)
+        self.assertEqual(self.raw()["status"], "running")
+        self.assertEqual(self.node("n3")["status"], "passed")  # reopening the graph reopens no node
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+        self.assertEqual(self.run_cli("event", "t", "completed", "--note", "closed again")[0], 0)
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+
+    def test_retry_cannot_reuse_failed_evidence_or_a_gate_verdict(self):
+        self.dispatch_pass("n1")
+        self.run_cli("set", "t", "n2", "--status", "running", "--attempts", "+1")
+        self.run_cli("set", "t", "n2", "--status", "failed", "--evidence", "red")
+        self.run_cli("set", "t", "n2", "--status", "running", "--attempts", "+1")
+        self.refused("set", "t", "n2", "--status", "passed")
+        self.assertEqual(self.run_cli("set", "t", "n2", "--status", "passed", "--evidence", "fresh result")[0], 0)
+        self.assertEqual(self.dispatch_pass("n3", "+1", "independent check", "--verdict", "confirmed")[0], 0)
+        self.assertEqual(self.run_cli("set", "t", "n3", "--invalidate", "--note", "implementation changed")[0], 0)
+        self.assertFalse(self.node("n3").get("verdict"))
+        self.assertFalse(self.node("n3").get("evidence"))
+
+    def test_closed_loop_records_one_lesson_and_cause_without_rewriting_the_prompt(self):
+        from agentgraph import ledger, check
+
+        def step(*args):
+            rc, log = self.run_cli(*args)
+            self.assertEqual(rc, 0, log)
+            self.assertEqual(self.check()[0], 0, self.check()[1])
+
+        self.dispatch_pass("n1")
+        step("set", "t", "n2", "--status", "running", "--attempts", "+1")
+        step("set", "t", "n2", "--status", "failed", "--failure-kind", "code", "--evidence", "off by one")
+        self.refused("event", "t", "completed", "--lesson", "not verified")
+        self.assertEqual(self.raw()["lessons"], [])
+        step("set", "t", "n2", "--status", "running", "--attempts", "+1")
+        step("set", "t", "n2", "--status", "returned", "--note", "fixed boundary")
+        step("set", "t", "n2", "--status", "passed", "--evidence", "boundary check passed")
+        self.assertEqual(self.dispatch_pass("n3", "+1", "second check", "--verdict", "confirmed")[0], 0)
+        self.assertEqual(self.dispatch_pass("n4")[0], 0)
+        lesson = "Check both sides of a boundary before accepting a fix."
+        step("event", "t", "completed", "--lesson", lesson)
+        home = Path(self.tmp.name) / "memory-normal"
+        db = home / "absent.db"
+        for _ in range(2):
+            result = ledger.record(home, None, self.dir, task="t", db_path=db, rules=check.default_rules(Path(self.tmp.name) / "s", home))
+            self.assertEqual(result.code, 0, result.notes)
+        report = ledger.signals(home, None, cost_db=db, settings_log=home / "absent.jsonl")
+        self.assertEqual(report["pending"]["runs"], 1)
+        self.assertEqual(report["lessons"], [{"task": "t", "text": lesson}])
+        self.assertEqual(report["attribution"]["by_agent"]["impl-hard"]["failure_kinds"], {"code": 1})
+        self.assertEqual(self.node("n2")["attempts"], 2)
+        self.assertEqual(report["improvements"], [])
+
     def test_evidence_file_and_stalled(self):
         evidence = Path(self.tmp.name) / "evidence.txt"
         evidence.write_text("long evidence\n", encoding="utf-8")

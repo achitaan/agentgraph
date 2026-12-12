@@ -1,30 +1,30 @@
 ---
 name: project-interview
-description: "Load BEFORE starting any new task, feature, refactor or project, to gauge how much of it is being made up on a whim and to interview the user thoroughly until the full breakdown is settled. Asks far more than a normal assistant: scope, cut line, experience, data, constraints, verification. Skip only for a tiny explicit edit, Auto mode, or when the user says not to ask."
+description: "Plan a new task with the user before implementing it in Ask mode. Resolve open decisions about scope, experience, constraints and verification. A steer updates an active plan; it does not start a second interview. Auto and explicit no-questions requests proceed directly."
 ---
 
 # Project interview
 
-Before building, find out how much of the idea is real. Interview the user in rounds until every load-bearing decision is settled, then freeze the breakdown. Ask more than you normally would: a missed decision costs more than one extra question.
+In Ask, plan each new task together. A new task has its own outcome and acceptance check. A steer corrects, narrows or extends the current outcome, even if delivered as a new message. Continue that plan without re-interviewing. Confirm only changes to agreed objectives or permissions. Answer information requests directly. Auto or explicit "don't ask": plan internally and proceed; safety and approval boundaries still apply.
 
-## Step 1: Gauge the whim (0 to 3), before asking or coding
+## Step 1: Scale the plan to the uncertainty
 
 | Level | What it looks like | What you do |
 |---|---|---|
-| **0** Explicit micro-edit or command | A tiny mechanical edit, a one-line bug with the exact location, a git push, or the user says "don't ask" / "just do it", or Auto mode is on | Skip the interview and act. |
-| **1** Mostly specified | A clear goal in a known codebase; only the edges are open | **One thorough round**: 4 to 6 targeted questions on edge cases, non-goals, interfaces and UX, failure handling, verification. |
-| **2** Half-baked | A direction with major gaps: a feature or refactor with open design | **2 to 3 deep rounds** walking the whole design tree. |
-| **3** Pure whim | A brand-new project, a napkin pitch, a spontaneous idea | **A full deep-dive, 3 to 5+ rounds.** Push much deeper than usual and pull out every detail the user has not thought through. |
+| **0** Explicit edit | Exact location and change | One sentence: change, check, approval. |
+| **1** Mostly specified | A clear goal with a few open edges | Propose defaults and ask about consequential choices. |
+| **2** Open design | Several plausible outcomes | Compare alternatives before agreeing on scope. |
+| **3** New project | Unclear user, workflow or cut line | Explore purpose, constraints and risks until there is a testable plan. |
 
-Say the level you chose in one line, with the reason, so the user can correct it ("treating this as level 3: new project, nothing specified").
+Do not turn these levels into a questionnaire or ask for information already supplied.
 
 ## Step 2: Look up facts first; never ask what you can check
 
-Inspect the repo, files, configs and docs yourself. If you are the orchestrator and the recon is non-trivial, dispatch `explorer` and keep going with the questions that do not depend on it. A worker does not start agents: it does the lookup itself or lists it under `Discovered`. Ask the user only about **decisions, intent, taste, constraints and trade-offs**.
+Inspect relevant files and docs yourself. Before approval keep discovery read-only and local; no dispatch. Ask the user only about **decisions, intent, taste, constraints and trade-offs**.
 
 ## Step 3: Interview the design tree in rounds
 
-Cover every branch that fits the whim level:
+Cover relevant branches, not a fixed number of rounds:
 
 1. **Core intent and trigger.** Who uses it, in which exact moment or workflow, why now, and what success looks like in a live demo.
 2. **Scope and a brutal cut line.** The v1 must-haves, the explicit non-goals, and a v2 parking lot.
@@ -35,7 +35,7 @@ Cover every branch that fits the whim level:
 
 How to run a round:
 
-- Ask **4 to 6 numbered questions** per round (or use the `question` tool where selectable options fit). Do not settle for two surface questions.
+- Ask the fewest questions that settle the next decision. If the plan is clear, go straight to approval.
 - Give each question a **bold recommended default**, worded so "yes" accepts it. The user can answer "defaults except Q2 and Q5" or diverge freely.
 - Watch for whim signals: "idk", "maybe", "whatever feels right", "something like X". When you see one, put **concrete options with trade-offs** on the unexamined branch instead of guessing silently.
 - After each round, recompute the frontier: the decisions whose prerequisites are now settled. A question that depends on an open one waits for a later round. Keep going until every load-bearing branch is settled and nothing is silently assumed.

@@ -69,6 +69,7 @@ import secrets
 import shutil
 import stat
 import sys
+import time
 
 from . import agentfiles, flowcommands, names, osfs, paths, skillset, sources
 from .snapshot_json import STRUCTURE_DIR
@@ -139,7 +140,7 @@ def _path(w: Where, key: str) -> Path:
     return {"agents": w.agents_dir, "structure": w.structure, "commands": w.commands_dir}[root] / rest
 
 
-def _read_bytes(path: Path, label: str):
+def _read_bytes(path: Path, label: str, limit=FILE_LIMIT):
     """(bytes, mode) of a regular file read without following a symlink; None when there is no such file."""
     try:
         fd = osfs.open(path, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK)
@@ -153,9 +154,9 @@ def _read_bytes(path: Path, label: str):
         info = osfs.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise SetupError(f"{label} must be a regular file, not a symlink or special file")
-        if info.st_size > FILE_LIMIT:
-            raise SetupError(f"{label} is too large to copy ({info.st_size} bytes; at most {FILE_LIMIT})")
-        return handle.read(FILE_LIMIT + 1), stat.S_IMODE(info.st_mode)
+        if info.st_size > limit:
+            raise SetupError(f"{label} is too large to copy ({info.st_size} bytes; at most {limit})")
+        return handle.read(limit + 1), stat.S_IMODE(info.st_mode)
 
 
 def _entries(folder: Path):
@@ -580,9 +581,39 @@ def _jsonc(text: str) -> str:
     return "".join(out)
 
 
-def _project_preset(project, env) -> str | None:
+def _strict_layer(path: Path):
+    """A project config layer that must be unambiguous, or None when nothing is at `path` (SetupError otherwise)."""
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise SetupError(f"cannot inspect a project config: {exc.strerror}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise SetupError("a project config must be a regular file, not a folder, symlink or special file")
+    try:
+        found = _read_bytes(path, "a project config")
+    except OSError as exc:
+        raise SetupError(f"cannot read a project config: {exc.strerror}") from exc
+    if found is None:
+        raise SetupError("a project config disappeared while being read")
+    try:
+        layer = json.loads(_jsonc(found[0].decode("utf-8")), object_pairs_hook=skillset._unique,
+                           parse_constant=skillset._invalid_constant)
+    except (ValueError, RecursionError) as exc:  # UnicodeDecodeError is a ValueError
+        raise SetupError("a project config is not valid unambiguous JSONC") from exc
+    if not isinstance(layer, dict) or ("preset" in layer and not (
+            isinstance(layer["preset"], str) and layer["preset"].strip())):
+        raise SetupError("a project config sets no usable preset name")
+    return layer
+
+
+def _project_preset(project, env, strict=False) -> str | None:
     """The preset a project config sets (the deepest folder wins; the plugin's own search: each folder from the
-    project up to the root, `.opencode/oh-my-opencode-slim.jsonc`, else `.json`), or None."""
+    project up to the root, `.opencode/oh-my-opencode-slim.jsonc`, else `.json`), or None.
+
+    `strict` (an authorization read): a config that cannot be read, is not a regular file, repeats a key or does not
+    parse raises SetupError instead of being skipped, so a lenient parser can never choose the roster."""
     if (env.get("OPENCODE_DISABLE_PROJECT_CONFIG") or "").lower() in ("true", "1"):
         return None
     folder = Path(os.path.abspath(project if project is not None else Path.cwd()))
@@ -591,27 +622,32 @@ def _project_preset(project, env) -> str | None:
     for base in reversed(chain):
         for suffix in (".jsonc", ".json"):
             path = base / ".opencode" / f"oh-my-opencode-slim{suffix}"
-            if not path.is_file():
+            if strict:
+                layer = _strict_layer(path)
+                if layer is None:
+                    continue
+            elif not path.is_file():
                 continue
-            try:
-                found = _read_bytes(path, "a project config")
-                layer = json.loads(_jsonc(found[0].decode("utf-8"))) if found else None
-            except (SetupError, ValueError, UnicodeDecodeError, RecursionError):
-                layer = None
+            else:
+                try:
+                    found = _read_bytes(path, "a project config")
+                    layer = json.loads(_jsonc(found[0].decode("utf-8"))) if found else None
+                except (SetupError, ValueError, UnicodeDecodeError, RecursionError):
+                    layer = None
             if isinstance(layer, dict) and isinstance(layer.get("preset"), str) and layer["preset"].strip():
                 value = layer["preset"].strip()
             break
     return value
 
 
-def _override(project, env):
+def _override(project, env, strict=False):
     """(kind, preset name) of what takes precedence over the user file: ("env", name), ("project", name) or
-    (None, None). Only the name of the preset it sets is kept."""
+    (None, None). Only the name of the preset it sets is kept. `strict`: see _project_preset."""
     env = os.environ if env is None else env
     value = (env.get(ENV) or "").strip()
     if value:
         return "env", value
-    value = _project_preset(project, env)
+    value = _project_preset(project, env, strict)
     return ("project", value) if value else (None, None)
 
 
@@ -1472,7 +1508,7 @@ def _read_team_state(path: Path) -> dict:
     return presets
 
 
-def _write_team_state(path: Path, presets: dict) -> None:
+def _write_preset_state(path: Path, presets: dict) -> None:
     """Replace the state file whole (or remove it when nothing is kept), staged beside it and renamed."""
     kept = {name: leads for name, leads in presets.items() if leads}
     if not kept:
@@ -1480,6 +1516,10 @@ def _write_team_state(path: Path, presets: dict) -> None:
             osfs.unlink(path)
         return
     data = (json.dumps({"version": 1, "presets": kept}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _replace_state(path, data)
+
+
+def _replace_state(path: Path, data: bytes) -> None:
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
     try:
         _write_file(temporary, data)
@@ -1619,12 +1659,12 @@ def sync_team_permissions(groups, **paths) -> dict:
         clean = {name: held for name, held in new_state.items() if held}
         record = None
         if clean != {name: held for name, held in state.items() if held}:
-            _write_team_state(state_path, clean)
+            _write_preset_state(state_path, clean)
         if new_text != text:
             try:
                 record = _write_config(w, text, mode, new_text, dirs)["record"]
             except BaseException:
-                _write_team_state(state_path, state)
+                _write_preset_state(state_path, state)
                 raise
     changed = record is not None
     return {"changed": changed, "leads": set_in, "reverted": reverted, "notes": notes, "record": record,
@@ -1659,6 +1699,133 @@ def _council(w: Where) -> dict:
                                         for key, spec in (group or {}).items() if _spec_text(spec)]}
 
 
+POLICY_FILE = "agentgraph-orchestration.json"
+SESSION_POLICIES = "agentgraph-session-policies"
+PROFILES = ("standard", "solo", "minimal", "adaptive", "saver")
+
+
+def _policies(path: Path) -> dict:
+    """One private mapping beside the model presets. Never replace a damaged record."""
+    found = _read_bytes(path, "orchestration policies", 65536)
+    if found is None:
+        return {}
+    try:
+        doc = json.loads(found[0].decode("utf-8")) if len(found[0]) <= 65536 else None
+        entries = doc.get("presets") if isinstance(doc, dict) and type(doc.get("version")) is int and doc["version"] == 1 else None
+        if isinstance(entries, dict) and all(v in PROFILES for v in entries.values()):
+            return entries
+    except (ValueError, RecursionError):
+        pass
+    raise SetupError(f"{POLICY_FILE} is invalid or too large; nothing was changed")
+
+
+def _session_file(folder, sid):
+    if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,127}", sid):
+        raise SetupError("invalid orchestration session")
+    directory = folder / SESSION_POLICIES
+    if os.path.lexists(directory) and not _is_plain_dir(directory):
+        raise SetupError("invalid session policy directory")
+    return directory / (_sha(sid.encode()) + ".json")
+
+
+def _policy(preset, entries, file=None):
+    default = entries.get(preset, "standard")
+    if file is None:
+        return {"preset": preset, "profile": default, "rev": agentfiles.rev(preset, default), "scope": "preset"}
+    raw = _read_bytes(file, "session policy", 4096)
+    profile = None
+    if raw is not None:
+        try:
+            row = json.loads(raw[0].decode("utf-8"))
+            if (not isinstance(row, dict) or type(row.get("version")) is not int or row["version"] != 1
+                    or row.get("profile") not in PROFILES):
+                raise ValueError
+            profile = row["profile"]
+        except (ValueError, RecursionError):
+            raise SetupError("Unreadable session policy.") from None
+    return {"preset": preset, "profile": profile or default, "default": default,
+            "scope": "session" if profile else "preset", "rev": agentfiles.rev(file.stem, preset, default, profile)}
+
+
+def _route_for_view(document, folder, preset):
+    """Runtime observations are optional. They never grant permission to start work."""
+    sid = (document.get("root") or {}).get("id")
+    try:
+        session_file = _session_file(folder, sid) if sid else None
+        info = _policy(preset, _policies(folder / POLICY_FILE), session_file)
+    except (SetupError, OSError):
+        return {"preset": preset, "profile": "solo", "error": "Unreadable orchestration policy. Check the session and preset files."}
+    if info["profile"] == "standard":
+        return info
+    if isinstance(sid, str) and sid:
+        key = _sha(sid.encode())
+        directory = folder / "agentgraph-routing"
+        try:
+            private = info["scope"] == "session"
+            file = directory / ((key if private else key[:2]) + ".json")
+            if not _is_plain_dir(directory):
+                return info
+            modified = file.lstat().st_mtime
+            source = session_file if private else folder / POLICY_FILE
+            if modified < source.lstat().st_mtime or not -60 <= time.time() - modified <= 86400:
+                return info
+            stamp = _read_bytes(file, "route", 4096)
+            row = json.loads(stamp[0]) if stamp and len(stamp[0]) < 4096 else None
+            limits = {"minimal": (0, 1), "solo": (0,), "adaptive": (0, 1, 3), "saver": (0, 1)}
+            if (isinstance(row, dict) and row.get("key") == key and row.get("preset") == preset
+                    and row.get("profile") == info["profile"] and type(row.get("limit")) is int
+                    and type(row.get("used")) is int and row["limit"] in limits[info["profile"]] and 0 <= row["used"] <= row["limit"]):
+                info.update(limit=row["limit"], used=row["used"])
+        except (OSError, ValueError, SetupError, RecursionError):
+            pass
+    return info
+
+
+def orchestration(profile=None, *, preset=None, session=None, project=None, env=None, expect=None, **paths) -> dict:
+    """A chat override is independent of preset defaults, including an explicit Standard."""
+    if profile is not None and profile not in PROFILES and not (session and profile == "inherit"):
+        raise SetupError("unknown orchestration profile; choose " + ", ".join(PROFILES))
+    if not agentfiles.expect_ok(expect):
+        raise SetupError("invalid orchestration revision")
+    w = _where(paths)
+    file = w.config.with_name(POLICY_FILE)
+    with skillset._locked(w.config):
+        shown = show_preset(project=project, env=env, **paths)
+        name = shown["effective"] if preset is None else preset
+        if name not in shown["presets"]:
+            raise SetupError("unknown preset")
+        if session is not None and name != shown["effective"]:
+            raise SetupError("the active preset changed; refresh before editing this chat")
+        entries = _policies(file)
+        private = _session_file(file.parent, session) if session is not None else None
+        current = _policy(name, entries, private)
+        if expect is not None and current["rev"] != expect:
+            raise agentfiles.StaleError("Orchestration", current["rev"])
+        changed = profile is not None and profile != current["profile"]
+        if private is not None:
+            existing = current["profile"] if current["scope"] == "session" else "inherit"
+            changed = profile is not None and profile != existing
+            if changed and profile == "inherit":
+                osfs.unlink(private)
+            elif changed:
+                private.parent.mkdir(mode=0o700, exist_ok=True)
+                if not _is_plain_dir(private.parent):
+                    raise SetupError("invalid session policy directory")
+                _replace_state(private, json.dumps({"version": 1, "profile": profile}).encode())
+        elif changed:
+            if profile == "standard":
+                entries.pop(name, None)
+            else:
+                entries[name] = profile
+            if len(json.dumps({"version": 1, "presets": entries}, indent=2)) + 1 > 65536:
+                raise SetupError("too many orchestration profiles")
+            _write_preset_state(file, entries)
+        info = _policy(name, entries, private)
+        target = "This chat" if private else f"Preset {name}"
+        return {"ok": True, **info, "changed": changed,
+                "message": f"{target}: {info['profile']} orchestration." + (" Applies on the next turn." if changed else "")}
+
+
 def annotate(document: dict, *, project=None, env=None, **paths) -> dict:
     """Add `setup` to a snapshot document: `{"preset", "presets", "override", "saved": [{"name", "saved", "preset",
     "rev"}], "undo", "models", "agent_models", "council"}` (`undo`: the newest undo record, or None; `models`: the distinct
@@ -1672,6 +1839,7 @@ def annotate(document: dict, *, project=None, env=None, **paths) -> dict:
         try:
             shown = show_preset(project=project, env=env, **paths)
             setup.update(preset=shown["preset"], presets=shown["presets"], override=shown["override"])
+            document["orchestration"] = _route_for_view(document, w.config.parent, shown["effective"])
         except (SetupError, OSError, ValueError, KeyError) as exc:
             setup["error"] = f"The preset file could not be read: {exc}"
         try:
@@ -1713,6 +1881,12 @@ def _parser():
     groups = parser.add_subparsers(dest="group", required=True)
     preset = groups.add_parser("preset", allow_abbrev=False).add_subparsers(dest="op", required=True)
     preset.add_parser("show", parents=[common], allow_abbrev=False)
+    policy = preset.add_parser("orchestration", parents=[common], allow_abbrev=False,
+                               help="show or change delegation for a preset (independent of Ask/Auto)")
+    policy.add_argument("profile", nargs="?", choices=(*PROFILES, "inherit"))
+    policy.add_argument("--preset", help="explicit shared default unless --session is also provided")
+    policy.add_argument("--session", help="only this chat (default in chat: OPENCODE_SESSION_ID); inherit clears its override")
+    policy.add_argument("--expect", help="refuse if that preset's orchestration has changed")
     preset.add_parser("switch", parents=[common], allow_abbrev=False).add_argument("name")
     preset.add_parser("restore", parents=[common], allow_abbrev=False).add_argument("record")
     adding = preset.add_parser("add", parents=[common], allow_abbrev=False)
@@ -1810,6 +1984,13 @@ def main(argv=None) -> int:
         if args.group == "preset":
             if args.op == "show":
                 result = show_preset(project=args.dir, **paths)
+            elif args.op == "orchestration":
+                session = args.session
+                if session is None and args.preset is None:
+                    session = os.environ.get("OPENCODE_SESSION_ID") or None
+                    if args.profile and not session:
+                        raise SetupError("choose --session ID for one chat or --preset NAME for a shared default")
+                result = orchestration(args.profile, preset=args.preset, session=session, project=args.dir, **paths, **extra)
             elif args.op == "switch":
                 result = switch_preset(args.name, project=args.dir, **paths)
             elif args.op == "add":

@@ -6,6 +6,7 @@
     node status --task T --node N [--dir D]
     node wait   --task T --node N [--timeout S] [--dir D]
     node cancel --task T --node N [--dir D]
+    node accept-pair --task T --node N --run RUN --evidence TEXT [--dir D]
 
 `run` makes a loop of the node in memory (the worker is the node's agent, the rounds are the loop's attempts) and hands it to the loop
 controller (agentgraph.looprun), which runs the check itself in the project folder, sends the tail of a failing check back to the same
@@ -40,7 +41,8 @@ limit; later turns of that agent keep the model that worked. The agent's own mod
 (setups.show_preset: an environment or project override first; else a provider/model the error names). Only an executor that builds a
 command line (OpenCode) can swap; a Claude Code turn only records the reason. Each failure and swap is a line of `model-fallback.jsonl`
 in the run folder (agent, failed model, reason, fallback) and the report's "Model fallbacks" section; the turn's result carries
-`actual_model`, `fallback_from` and `model_failure_reason`, and its cost is the sum of every send.
+`actual_model`, `fallback_from` and `model_failure_reason`, and its cost is the sum of the known charges over every send
+(`cost_incomplete` if any send's price is unknown).
 """
 from __future__ import annotations
 
@@ -55,11 +57,13 @@ import subprocess
 import sys
 import threading
 import time
+from decimal import Decimal
 from pathlib import Path
 
 from . import brief as briefs
 from . import fallback as fallbacks
-from . import graphedit, hosts, looprun, osproc, outputs, paths, sources, transitions
+from . import graphedit, hosts, looprun, osproc, outputs, pairedrun, paths, sources, transitions
+from .pairedrun import NodeRefused
 
 DEFAULT_ATTEMPTS = 3
 DEFAULT_ATTEMPT_SECONDS = 1800
@@ -82,10 +86,6 @@ _DROP = object()  # in `extra`: take the field out of the node
 MAX_FALLBACKS = 2  # model swaps in one turn
 FALLBACK_LOG = "model-fallback.jsonl"
 _NAMED_MODEL = re.compile(r"\b(?:anthropic|openai|google)/[A-Za-z0-9._-]+")
-
-
-class NodeRefused(Exception):
-    """A node that cannot be run, or a run that cannot be asked: the message is plain words for the person."""
 
 
 class WaitTimeout(NodeRefused):
@@ -116,7 +116,7 @@ def _locate(task: str, directory) -> tuple[Path, Path]:
 
 def _read(path: Path) -> dict:
     try:
-        return outputs._parse(path.read_bytes(), path.name)
+        return outputs._parse(sources.retry_refused(path.read_bytes), path.name)
     except (OSError, outputs.OutputError) as exc:
         raise NodeRefused(f"cannot read {path.name}: {exc}") from None
 
@@ -129,7 +129,7 @@ def _node_of(raw: dict, node_id: str) -> dict:
 
 
 def _edit(path: Path, node_id: str, change: dict, extra: dict | None = None, guard=None, now: float | None = None,
-          amendment: dict | None = None) -> str:
+          amendment: dict | None = None, *, strict=False, companion=None) -> str:
     """`graphedit.edit` with the fields graphedit does not know (`extra`: field -> value, or _DROP), a `guard(raw, node)` that runs under
     the graph's lock before anything changes, and an `amendment` ({"event": text for the amended event, "line": a line for the graph's
     amendments, which also takes the revision up, or None}). The same lock, the same rules: a write that would add a problem to the graph is
@@ -139,14 +139,18 @@ def _edit(path: Path, node_id: str, change: dict, extra: dict | None = None, gua
     with outputs._GraphFolder(path.parent) as folder:
         def make(current: bytes) -> bytes:
             raw = outputs._parse(current, path.name)
-            if guard is not None:
-                guard(raw, _node_of(raw, node_id))
             try:
                 previous = transitions.load_state(folder, path.stem)
             except transitions.HistoryError:
+                if strict:
+                    raise NodeRefused("the graph history cannot be verified") from None
                 previous = None
             before_state = previous if previous is not None else transitions.state_of(raw)
             before = graphedit._problems(raw, path, previous)
+            if strict and before:
+                raise NodeRefused(f"the pair requires a valid graph: {before[0]}")
+            if guard is not None:
+                guard(raw, _node_of(raw, node_id))
             new = json.loads(json.dumps(raw))
             result["line"] = graphedit.apply(new, node_id, change, now)
             node = _node_of(new, node_id)
@@ -162,6 +166,8 @@ def _edit(path: Path, node_id: str, change: dict, extra: dict | None = None, gua
                     if not isinstance(new.get("amendments"), list):
                         new["amendments"] = []
                     new["amendments"].append(amendment["line"])
+            if companion:
+                companion(new, now)
             after = graphedit._problems(new, path, before_state)
             added = [problem for problem in after if problem not in before]
             if added:
@@ -269,7 +275,7 @@ def _settle(path: Path, project: Path, task: str, node_id: str, raw: dict, node:
     extra = {**({"spent": spent} if spent is not None else {}), "unpriced": unpriced if unpriced else _DROP}
     _edit(path, node_id, {"attempts": str(attempts), "note": f"loop run {run} ({was}) was cancelled before a new run"}, extra)
     said = f"node {node_id}: the earlier loop run {run} was {was} and is now cancelled (attempts {attempts}, " + (
-        f"spent ${spent:.4f}" if spent is not None else "spent unknown") + (f", {unpriced} turn(s) with no known cost" if unpriced else "") + ")"
+        f"spent {_money(spent)}" if spent is not None else "spent unknown") + (f", {unpriced} turn(s) with no known cost" if unpriced else "") + ")"
     if stopped:
         said += f"; {stopped} leftover agent process{'es' if stopped != 1 else ''} stopped"
     if spared:
@@ -352,22 +358,25 @@ def _plan(raw: dict, node: dict, project: Path, *, check, verify, attempts, cost
     limit_attempts = attempts if attempts is not None else (stored_attempts if stored_attempts is not None else DEFAULT_ATTEMPTS)
     if limit_cost is None:
         raise NodeRefused("a run needs a spend limit: give --cost DOLLARS, or put a budget cost in the node")
+    if not _number(limit_cost) or limit_cost <= 0 or type(limit_attempts) is not int or limit_attempts < 1:
+        raise NodeRefused("the cost and attempt limits must be positive finite numbers, with whole attempts")
     used = node.get("attempts") if type(node.get("attempts")) is int else 0
     spent = node.get("spent") if _number(node.get("spent")) else None
     unpriced = node.get("unpriced") if type(node.get("unpriced")) is int else 0
     how = f"agentgraph node run --task {task} --node {name} --raise-budget --cost DOLLARS --attempts K"
     if raise_budget and cost is not None and spent is not None and cost < spent:
-        raise NodeRefused(f"node {name} has already spent ${spent:.4f}, so a budget of ${cost:g} is below what is spent: give a cost above it")
+        raise NodeRefused(f"node {name} has already spent {_money(spent)}, so a budget of ${cost:g} is below what is spent: give a cost above it")
     if raise_budget and attempts is not None and attempts < used:
         raise NodeRefused(f"node {name} has already used {used} attempts, so a budget of {attempts} is below what is used: give a number above it")
     if limit_attempts - used <= 0:
         raise NodeRefused(f"node {name} has used {used} of its {limit_attempts} attempts, so another run has none left. To go on, raise the "
                           f"budget by an explicit amendment: {how}")
-    if limit_cost - (spent or 0.0) <= 0:
-        raise NodeRefused(f"node {name} has spent ${spent or 0.0:.4f} of its ${limit_cost:g} budget, so another run has nothing left. To go on, "
+    cost_left = Decimal(str(limit_cost)) - Decimal(str(spent or 0))
+    if cost_left <= 0:
+        raise NodeRefused(f"node {name} has spent {_money(spent or 0)} of its ${limit_cost:g} budget, so another run has nothing left. To go on, "
                           f"raise the budget by an explicit amendment: {how}")
     if unpriced and not (raise_budget or accept_unpriced):
-        known = f"at least ${spent:.4f}" if spent is not None else "an unknown amount"
+        known = f"at least {_money(spent)}" if spent is not None else "an unknown amount"
         raise NodeRefused(f"node {name} had {unpriced} turn{'s' if unpriced != 1 else ''} with no known cost, so it spent {known} and what is left of its "
                           f"${limit_cost:g} budget cannot be known. To go on knowing that, add --accept-unpriced (or --raise-budget with a limit you "
                           f"trust): agentgraph node run --task {task} --node {name} --accept-unpriced")
@@ -393,7 +402,7 @@ def _plan(raw: dict, node: dict, project: Path, *, check, verify, attempts, cost
         lines.append(line)
     amendment = {"event": "; ".join(notes), "line": "; ".join(lines) or None} if notes else None
     return {"command": command, "verifier": verifier, "budget": budget,
-            "cost_left": round(limit_cost - (spent or 0.0), 8), "attempts_left": limit_attempts - used, "before": used, "spent": spent,
+            "cost_left": float(cost_left), "attempts_left": limit_attempts - used, "before": used, "spent": spent,
             "unpriced": unpriced, "amendment": amendment}
 
 
@@ -468,11 +477,21 @@ def run(task: str, node_id: str, *, directory=None, check=None, verify=None, att
         amend_check: bool = False, accept_unpriced: bool = False) -> tuple[str, str]:
     """Claim the node, write the loop run and start it (detached, or here with `wait`). Returns (run id, status line). NodeRefused (nothing
     changed) when the node cannot be run."""
+    if hosts.nested_refusal():
+        raise NodeRefused(hosts.nested_refusal())
     path, project = _locate(task, directory)
     raw = _read(path)
     node = _node_of(raw, node_id)
     _typed(raw, node)
-    raw, node = _settle(path, project, task, node_id, raw, node)
+    gate = pairedrun.companion(raw, node)
+    if gate:
+        if verify and verify != gate["agent"] or check and node.get("check") and check != node["check"]:
+            raise NodeRefused("a paired dispatch cannot replace the declared check or verifier")
+        verify = gate["agent"]
+    if verify or node.get("verify"):
+        pairedrun.previous(project, task, node)
+    else:
+        raw, node = _settle(path, project, task, node_id, raw, node)
     given = {"check": check, "verify": verify, "attempts": attempts, "cost": cost, "raise_budget": raise_budget, "amend_check": amend_check,
              "accept_unpriced": accept_unpriced}
     plan = _plan(raw, node, project, **given)
@@ -482,17 +501,34 @@ def run(task: str, node_id: str, *, directory=None, check=None, verify=None, att
         raise NodeRefused(f"the verifier must be a different agent from the worker ({worker})")
     if verifier and not AGENT.fullmatch(verifier):
         raise NodeRefused(f"{verifier!r} is not an agent name")
+    if verifier:
+        if not command.strip() or node.get("unpriced"):
+            raise NodeRefused("a pair needs an executable check and known prior spend")
+        if not outputs._inside(task, report_path(task, node_id, "run")) or not outputs._component(node_id) or "\\" in node_id:
+            raise NodeRefused("the task and worker must identify a report in this project")
+        issues = graphedit._problems(raw, path, None)
+        if issues:
+            raise NodeRefused(f"the pair requires a valid graph: {issues[0]}")
+        policy = pairedrun.authorize(raw, project, [worker, verifier])
     pins = briefs.resolve_pins(raw, node)  # frozen for this attempt in definition.json: a rollover keeps them
     refusal = briefs.dispatch_refusal(raw, node, pins, project)
     if refusal:
         raise NodeRefused(refusal)
     text = _goal(raw, node, _read_brief(brief), project, pins)
+    if verifier and "[... cut here" in text:
+        raise NodeRefused("the paired criteria do not fit in the goal")
+    if gate:
+        text += (f"\n\nIndependent gate {gate['id']}: {gate['goal']}\nGate passes when: {gate['done_when']}"
+                 "\nDo not delegate. The verifier inspects the files independently and must not change them.")
+        for item in briefs.resolve_pins(raw, gate):
+            text += f"\nGate evidence: {item['artifact']} r{item['revision']}: {item['path']}"
     flow = _flow_id(task, node_id)
     # the controller is given what is left of the budget, not the whole of it
     limits = {"attempts": plan["attempts_left"], "attempt_seconds": attempt_seconds if attempt_seconds is not None else DEFAULT_ATTEMPT_SECONDS,
               "cost": plan["cost_left"]}
     try:
         settings = looprun.validate({"version": looprun.VERSION, "flow": flow, "goal": text, "limits": limits, "session": "reuse",
+                                     **({"steps": {verifier: {"session": "reuse"}}} if verifier else {}),
                                      "check": {"command": command, **({"timeout": check_timeout} if check_timeout else {})}},
                                     f"the run of node {node_id}")
         loop_path = [worker, verifier, worker] if verifier else [worker, worker]
@@ -503,6 +539,12 @@ def run(task: str, node_id: str, *, directory=None, check=None, verify=None, att
         executor_spec = executor.spec()
     elif executor_spec is None:
         executor_spec = _executor_spec(args)
+    if verifier:
+        if executor_spec.get("scratch"):
+            raise NodeRefused("the active pair policy cannot authorize a different scratch configuration")
+        refusal = hosts.agent_refusal(executor or looprun.make_executor(executor_spec), loop_path)
+        if refusal:
+            raise NodeRefused(refusal)
     run_id, folder = looprun._new_run_folder(project)
     now = round(time.time(), 3)
     before = plan["before"]  # the graph counts rounds over every run of the node
@@ -513,21 +555,39 @@ def run(task: str, node_id: str, *, directory=None, check=None, verify=None, att
                   "node": {"task": task, "node": node_id, "graph": str(path), "before": before, "retry": retry, "scope": list(node.get("scope") or []),
                            "check_sha256": _sha(command), "spent_before": plan["spent"], "unpriced_before": plan["unpriced"]}}
     try:
+        def claim(current, item):
+            _guard(current, item, project, given, pins)
+            if (item != node or current.get("task") != task or pairedrun.companion(current, item) != gate
+                    or (verifier and (pin(current, item) != bound
+                                      or pairedrun.authorize(current, project, [worker, verifier]) != policy))):
+                raise NodeRefused("the task, worker, gate, policy or inputs changed during claim")
+
+        if verifier:
+            def pin(current, item):
+                claimed = dict(item, verify=verifier, check=command, budget=plan["budget"], started=now, loop_run=run_id)
+                return pairedrun.binding(current, claimed, gate, project)
+
+            bound = pin(raw, node)
+            definition["node"].update(pair_gate=gate["id"] if gate else None, policy=policy,
+                                      pair_binding=bound[0], pair_inputs_sha256=bound[1])
         (folder / "definition.json").write_bytes(looprun._json(definition))
         state = {"version": looprun.VERSION, "run": run_id, "flow": flow, "status": "queued", "reason": None, "goal": text, "workdir": str(project),
                  "pid": None, "heartbeat": now, "created": now, "sessions": [], "attempts": [], "limits": settings["limits"],
                  "totals": {"cost": None, "seconds": 0, "sessions": None, "attempts": 0, "cost_unknown_steps": 0}, "trial": False,
                  "settings_sha256": definition["settings_sha256"], "steps_sha256": definition["steps_sha256"], "cursor": None,
-                 "recoveries": [], "session_costs": {}}
+                  "recoveries": [], "session_costs": {}}
+        if verifier:
+            state["pair_sha256"] = pairedrun.digest(definition)
         looprun._write_atomic(folder / "run.json", looprun._json(state))
         looprun._event(folder, attempt=0, step="-", outcome="queued", route="-")
         extra = {"loop_run": run_id, "check": command, "started": now, "ended": _DROP, "failure_kind": _DROP,
                  "budget": plan["budget"], **({"verify": verifier} if verifier else {})}
-        _edit(path, node_id, {"status": "running", "attempts": str(before + retry), "stalled": False, "note": f"loop run {run_id}", "session": ""}, extra,
-              guard=lambda current, item: _guard(current, item, project, given, pins), amendment=plan["amendment"])
+        note = pairedrun.claim_note(state) if verifier else f"loop run {run_id}"
+        _edit(path, node_id, {"status": "running", "attempts": str(before + retry), "stalled": False, "note": note, "session": ""}, extra,
+              guard=claim, amendment=plan["amendment"], strict=bool(verifier))
     except BaseException as exc:
         shutil.rmtree(folder, ignore_errors=True)  # nothing ran: the folder was never the node's run
-        if isinstance(exc, (graphedit.Refused, outputs.OutputError)):
+        if isinstance(exc, (graphedit.Refused, outputs.OutputError, OSError)):
             raise NodeRefused(str(exc)) from None
         raise
     if wait:
@@ -645,10 +705,14 @@ def _with_model(cmd: list[str], model: str) -> list[str]:
     return cmd
 
 
+def _send_cost(result: dict) -> float | None:
+    cost = result.get("cost")
+    return cost if _number(cost) and cost >= 0 else None
+
+
 def _merged(before: dict, after: dict) -> dict:
-    """One turn's result over its sends: the last send's outcome, every send's cost, tokens and seconds. A send whose cost is not known
-    adds nothing (a model that refused the turn billed nothing); the cost is unknown only when no send's is known."""
-    costs = [r.get("cost") for r in (before, after) if isinstance(r.get("cost"), (int, float)) and not isinstance(r.get("cost"), bool)]
+    """Keep the last outcome and every known charge. A refusal is free only if it was priced at zero."""
+    costs = [cost for cost in (_send_cost(before), _send_cost(after)) if cost is not None]
     tokens = None
     for part in (before.get("tokens"), after.get("tokens")):
         if isinstance(part, dict):
@@ -656,8 +720,13 @@ def _merged(before: dict, after: dict) -> dict:
             for name, value in part.items():
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     tokens[name] = tokens.get(name, 0) + value
-    return {**after, "cost": round(sum(costs), 8) if costs else None, "tokens": tokens,
-            "seconds": (before.get("seconds") or 0) + (after.get("seconds") or 0), "sessions": after.get("sessions") or before.get("sessions")}
+    # Add the reported decimal amounts without rounding a small known charge down to zero on each retry.
+    total = float(sum(Decimal(str(cost)) for cost in costs)) if costs else None
+    result = {**after, "cost": total, "tokens": tokens,
+              "seconds": (before.get("seconds") or 0) + (after.get("seconds") or 0), "sessions": after.get("sessions") or before.get("sessions")}
+    if len(costs) < 2 or before.get("cost_incomplete") or after.get("cost_incomplete"):
+        result["cost_incomplete"] = True
+    return result
 
 
 class ModelFallback:
@@ -667,8 +736,12 @@ class ModelFallback:
     def __init__(self, inner, folder=None, *, cost_left=None, model_of=None, limit: int = MAX_FALLBACKS, spent=0.0):
         self.inner, self.folder, self.cost_left, self.limit = inner, Path(folder) if folder else None, cost_left, limit
         self.model_of = model_of or agent_model
-        self.spent = float(spent) if isinstance(spent, (int, float)) and not isinstance(spent, bool) and spent > 0 else 0.0
+        self._spent = Decimal(str(spent)) if _number(spent) and spent > 0 else Decimal(0)
         self.sticky: dict[str, dict] = {}  # agent -> {"model", "from", "reason", "exclude"} once a swap worked or was made
+
+    @property
+    def spent(self) -> float:
+        return float(self._spent)
 
     def __getattr__(self, name):
         inner = self.__dict__.get("inner")
@@ -717,9 +790,9 @@ class ModelFallback:
         return found if isinstance(found, str) and found else None
 
     def _count(self, result: dict) -> None:
-        cost = result.get("cost")
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-            self.spent += float(cost)
+        cost = _send_cost(result)
+        if cost is not None:
+            self._spent += Decimal(str(cost))
 
     def attempt(self, **kw) -> dict:
         agent = kw.get("agent")
@@ -753,7 +826,7 @@ class ModelFallback:
             stop = ("the turn already swapped models MAX_FALLBACKS times" if swaps >= self.limit
                     else "the executor cannot choose the model" if not self.can_swap()
                     else "the turn has no time left" if left is not None and left <= 1
-                    else "the run's cost limit is spent" if isinstance(self.cost_left, (int, float)) and self.spent >= self.cost_left
+                    else "the run's cost limit is spent" if _number(self.cost_left) and self._spent >= Decimal(str(self.cost_left))
                     else "no same-tier model is left" if not candidates
                     else "the turn was cancelled" if callable(poll) and poll() else "")
             if stop:
@@ -775,6 +848,10 @@ def _with_fallback(folder: Path, executor):
     definition = looprun.read_definition(folder)
     if executor is None:
         executor = looprun.make_executor(definition["executor"])
+    # A provider error does not prove that an agent did nothing. A paired run has one pinned
+    # roster and one admission per turn: another send requires a known outcome and spend.
+    if "pair_binding" in (definition.get("node") or {}):
+        return executor
     limits = (definition.get("settings") or {}).get("limits") or {}
     try:  # a resumed run has spent some of its limit already
         spent = (looprun.read_run(folder).get("totals") or {}).get("cost")
@@ -856,7 +933,7 @@ def _progress(state: dict, definition: dict) -> dict:
     session = next((s.get("session") for a in attempts for s in a.get("steps") or [] if s.get("role") == "work" and s.get("session")), None)
     totals = state.get("totals") or {}
     cost, prior = totals.get("cost"), info.get("spent_before")
-    spent = prior if cost is None else round((prior or 0.0) + cost, 8)
+    spent = prior if cost is None else float(Decimal(str(prior or 0)) + Decimal(str(cost)))
     return {"attempts": _counted(state, definition), "session": session, "spent": spent,
             "unpriced": (info.get("unpriced_before") or 0) + (totals.get("cost_unknown_steps") or 0)}
 
@@ -892,11 +969,15 @@ def _follow(folder: Path, path: Path, node_id: str, stop: threading.Event) -> No
             if not _differs(item, now):
                 continue
             change = {"attempts": str(now["attempts"])}
+            if state.get("pair_sha256") and item.get("attempts", 0) != now["attempts"]:
+                change["note"] = pairedrun.claim_note(state)
             if now["session"]:
                 change["session"] = now["session"]
 
             def guard(raw, current):
                 _owns(current, folder.name)
+                if state.get("pair_sha256") and not pairedrun.owns_progress(raw, current, state, definition):
+                    raise _Lost("the pair no longer owns its recorded session or charges")
                 if not _differs(current, now):
                     raise _Same()
             _edit(path, node_id, change, _money_fields(now), guard=guard)
@@ -1018,7 +1099,7 @@ def _active_scopes(folder: Path, raw: dict, node_id: str, began: float, ended: f
     return scopes
 
 
-def _assess(folder: Path, project: Path, definition: dict, path: Path, node_id: str) -> dict:
+def _assess(folder: Path, project: Path, definition: dict, path: Path, node_id: str, *, refresh=False) -> dict:
     """What changed in the project while the run went, and whether that makes a passing check suspect. Worked out once, when the run is over
     (`assessment.json` in the run folder keeps it): `inside` (files in the node's scope), `elsewhere` (the rest: may be other work), `deleted`,
     `complete` (False when the file count hit FILE_LIMIT: the lists are then incomplete and no deletion is reported), `no_scope` (the node has
@@ -1027,10 +1108,11 @@ def _assess(folder: Path, project: Path, definition: dict, path: Path, node_id: 
     a changed file lies outside the node's scope (the node has one), is in the scope of no other node that was running meanwhile, and is not
     ignored by git. Everything else is listed, without a flag."""
     cache = folder / "assessment.json"
-    try:
-        return json.loads(cache.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        pass
+    if not refresh:
+        try:
+            return json.loads(cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
     info = definition.get("node") or {}
     command = _command(definition)
     try:
@@ -1089,7 +1171,7 @@ def _assess(folder: Path, project: Path, definition: dict, path: Path, node_id: 
     except (OSError, ValueError, KeyError, TypeError, NodeRefused):
         pass
     try:
-        cache.write_text(json.dumps(result), encoding="utf-8")
+        looprun._write_atomic(cache, looprun._json(result))
     except OSError:
         pass
     return result
@@ -1105,7 +1187,7 @@ def _money(cost, unknown: int = 0) -> str:
     """The dollars of a run: exact, `at least` when some turns have no known cost, `unknown` when none has."""
     if cost is None:
         return "unknown"
-    text = f"${cost:.4f}"
+    text = f"${Decimal(str(cost)):f}" if 0 < cost < 0.0001 else f"${cost:.4f}"
     return f"at least {text} ({unknown} turn{'s' if unknown != 1 else ''} with no known cost)" if unknown else text
 
 
@@ -1145,14 +1227,19 @@ def _report(folder: Path, definition: dict, state: dict, task: str, node_id: str
         lines.append(f"### Round {attempt.get('n')}")
         for entry in attempt.get("steps") or []:
             if entry.get("kind") == "check":
-                lines += [f"- check: exit {entry.get('exit')} ({entry.get('outcome')})", "", "```",
-                          _tail(folder, (attempt.get("check") or {}).get("output")) or "(no output)", "```"]
+                output = (attempt.get("check") or {}).get("output")
+                lines.append(f"- check: exit {entry.get('exit')} ({entry.get('outcome')})")
+                if state.get("pair_sha256"):
+                    lines.append(f"  - .opencode/loops/{folder.name}/{output}")
+                else:
+                    lines += ["", "```", _tail(folder, output) or "(no output)", "```"]
             elif entry.get("role") == "judge":
-                finding = _tail(folder, entry.get("findings"), 3)
-                lines.append(f"- verifier {entry.get('agent')}: {entry.get('outcome')}" + (f" - {finding.splitlines()[0][:200]}" if finding else ""))
+                lines.append(f"- verifier {entry.get('agent')}: {entry.get('outcome')}")
+                if entry.get("findings"):
+                    lines.append(f"  - .opencode/loops/{folder.name}/{entry['findings']}")
             else:
                 lines.append(f"- worker {entry.get('agent')}: {entry.get('outcome')}"
-                             + (f", ${entry['cost']:.4f}" if entry.get("cost") is not None else ", cost unknown") + f", session {entry.get('session')}")
+                             + (f", {_money(entry['cost'])}" if entry.get("cost") is not None else ", cost unknown") + f", session {entry.get('session')}")
         lines.append("")
     lines += ["## Files changed", ""]
     if assessment.get("no_scope"):
@@ -1224,11 +1311,12 @@ def reconcile(path, task: str, node_id: str) -> str:
 def _publish(path: Path, project: Path, folder: Path, state: dict, task: str, node_id: str, run_id: str) -> tuple[str, dict]:
     """The report of a run that is over: written to the artifacts folder; (its path below the project, the assessment)."""
     definition = looprun.read_definition(folder)
-    assessment = _assess(folder, project, definition, path, node_id)
+    assessment = _assess(folder, project, definition, path, node_id, refresh=bool(state.get("pair_sha256")))
     relative = report_path(task, node_id, run_id)
     target = project / relative
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(_report(folder, definition, state, task, node_id, assessment), encoding="utf-8")
+    if state.get("pair_sha256") and target.parent.resolve() != (project.resolve() / relative).parent:
+        raise NodeRefused("the paired report cannot be published through a linked folder")
+    looprun._write_atomic(target, _report(folder, definition, state, task, node_id, assessment).encode("utf-8"))
     return relative, assessment
 
 
@@ -1241,6 +1329,10 @@ def _finish(path: Path, project: Path, folder: Path, state: dict, task: str, nod
     counted = max(held if type(held) is int else 0, _counted(state, definition))
     change = {"status": {"passed-check": "returned", "passed-check-flagged": "returned", "failed": "failed", "limit": "failed"}.get(word, "blocked"),
               "evidence": _evidence(state, relative, definition, assessment), "attempts": str(counted), "note": f"loop run {run_id}: {word}"}
+    if state.get("stalled"):
+        change["stalled"] = True
+    if state.get("pair_sha256") and word == "passed-check":
+        change["evidence"] += "; pair " + pairedrun.receipt(project, relative, definition, state, assessment)
     now = _progress(state, definition)
     if now["session"]:
         change["session"] = now["session"]
@@ -1251,21 +1343,57 @@ def _finish(path: Path, project: Path, folder: Path, state: dict, task: str, nod
         extra["failure_kind"] = "code"
     elif status in ("check_error", "agent_error"):
         extra["failure_kind"] = "environment"
+
+    def guard(raw, item):
+        _owns(item, run_id)
+        if state.get("pair_sha256") and not pairedrun.owns_progress(raw, item, state, definition):
+            raise _Lost("the pair no longer owns its recorded session or charges")
+
     try:
         try:
-            _edit(path, node_id, change, extra, guard=lambda raw, item: _owns(item, run_id))
+            _edit(path, node_id, change, extra, guard=guard)
         except graphedit.Refused as exc:
             if change["status"] == "blocked":
                 raise
             # the graph will not take the result: the node must not stay `running`, so it is blocked, with the refusal as the reason
             change = {"status": "blocked", "note": f"loop run {run_id}: {word}, result refused",
                       "evidence": f"the run ended {word} (report {relative}), but the graph refused the node's result: {str(exc)[:300]}"}
-            _edit(path, node_id, change, {"ended": extra["ended"], "failure_kind": "environment"}, guard=lambda raw, item: _owns(item, run_id))
+            _edit(path, node_id, change, {"ended": extra["ended"], "failure_kind": "environment"}, guard=guard)
     except NodeRefused:
         pass  # somebody already brought the node up to date, or took it for another run
     except graphedit.Refused as exc:
         print(f"the node could not be updated: {exc}", file=sys.stderr)
         raise NodeRefused(f"the run is over but the node could not be updated: {exc}") from None
+
+
+def accept_pair(task: str, node_id: str, run_id: str, evidence: str, directory=None) -> str:
+    """One validated graph change after inspection, with no execution or report generation."""
+    if hosts.nested_refusal() or not evidence.strip():
+        raise NodeRefused("a pair must be accepted outside the loop with inspection evidence")
+    path, project = _locate(task, directory)
+    note = f"accepted pair {run_id}"
+    change = {"status": "passed", "note": note}
+    gate, count = None, 0
+
+    def validate(raw, node):
+        nonlocal gate, count
+        if raw.get("task") != task or node.get("loop_run") != run_id or node.get("status") != "returned":
+            raise NodeRefused("this is not the requested worker's current return")
+        folder = looprun.run_dir(project, run_id)
+        gate, count = pairedrun.validate_return(raw, node, path, project, folder)
+        change["evidence"] = f"{node['evidence']}; accepted: {evidence.strip()}"
+
+    def confirm(new, now):
+        if gate:
+            graphedit._append(new, "attempt", gate["id"], f"{count} verdict(s) in {run_id}", now)
+            graphedit.apply(new, gate["id"], {**change, "verdict": "confirmed", "attempts": str(count)}, now)
+
+    try:
+        return _edit(path, node_id, change, guard=validate, strict=True, companion=confirm)
+    except NodeRefused:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError, looprun.LoopError):
+        raise NodeRefused("cannot verify the original pair records and evidence; nothing accepted") from None
 
 
 # ---- status, wait, cancel ----
@@ -1430,7 +1558,7 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="work the node in rounds until its check passes or a limit is reached")
     common(p)
     p.add_argument("--check", metavar="CMD", help="the command that decides (default: the node's check)")
-    p.add_argument("--verify", metavar="AGENT", help="an agent that judges once the check passes (default: the node's verify)")
+    p.add_argument("--verify", metavar="AGENT", help="judge once the check passes (default: the dedicated verifier gate or the node's verify)")
     p.add_argument("--attempts", type=int, metavar="K", help=f"rounds at most (default: the node's budget, else {DEFAULT_ATTEMPTS})")
     p.add_argument("--cost", type=float, metavar="DOLLARS", help="spend limit (required here or as the node's budget cost)")
     p.add_argument("--raise-budget", action="store_true", help="change the node's budget on purpose (without it --cost and --attempts only set a budget the node lacks)")
@@ -1445,6 +1573,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--executable", metavar="PATH")
     p.add_argument("--db", metavar="FILE")
     p.add_argument("--host", choices=hosts.HOSTS, default=None, help="the host that runs the agent turns (default: AGENTGRAPH_HOST, else claude inside Claude Code, else opencode)")
+    p = sub.add_parser("accept-pair", help="accept the current verified return and its dedicated gate after inspection")
+    common(p)
+    p.add_argument("--run", required=True)
+    p.add_argument("--evidence", required=True)
     for name, text in (("status", "one line: how the run stands"), ("wait", "wait for the run to end, then the same line"),
                        ("cancel", "stop the run")):
         p = sub.add_parser(name, help=text)
@@ -1475,6 +1607,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
                 return exit_code(line)
             print(f"run {run_id} started: agentgraph node status --task {args.task} --node {args.node}")
+            return 0
+        if args.command == "accept-pair":
+            print(accept_pair(args.task, args.node, args.run, args.evidence, args.dir))
             return 0
         if args.command == "status":
             line = status(args.task, args.node, args.dir)

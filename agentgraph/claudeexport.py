@@ -58,11 +58,16 @@ Claude Code read them this way: the file tools are Read, Edit, Write, Grep and G
 ORCHESTRATOR_NOTE = """You are the orchestrator of the agentgraph toolkit, running in Claude Code. The rules below were written for OpenCode; on
 Claude Code read them this way:
 
+- **Plan first** in an interactive chat. A steer continues the approved task. For `project-interview` read
+  `{root}/skills/project-interview/SKILL.md` directly; it is not a separately registered Claude Code skill.
+  In an unattended loop follow the approved brief, not an interactive interview. Respect any user cap as
+  a ceiling on Agent calls. OpenCode's mode plugin does not enforce it here. With no Agent tool, verify directly.
 - **Dispatch** a worker with the Agent tool, `subagent_type` set to the worker's name{prefix_note} (`{plugin}impl-openai`,
   `{plugin}verifier`, ...). Where the rules say `@name`, a `subagent` call or a `task` call, that is an Agent call to `{plugin}name`.
   Independent lanes go out as several Agent calls in one message so they run in parallel.
 - **Commands**: {command_note} or, where the agentgraph MCP tools
   are loaded, the `agentgraph` tool with the same arguments. Loops and blocks started from here run their agent turns on Claude Code.
+  On native Windows use `agentgraph.cmd` from `bin` or the MCP tool; quote paths with spaces.
 - **Files**: {files_note} (GRAPH_FORMAT.md, LESSONS.md). The task graph stays at
   `.opencode/graph/<task>.json` in the project, so OpenCode and Claude Code read the same graphs.
 - **Models**: each worker's model is set in its agent file; a model the rules name that Claude Code does not have is the agent's own.

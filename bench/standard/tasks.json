@@ -1,0 +1,16 @@
+{
+  "zone-fares": {
+    "class": "coupled",
+    "spec": "Import stop/line/fare triples into two indexes. Preserve existing journeys. Resolve a fare in cents by looking up the stop's line, then looking up that line in fares.",
+    "initial": {"lines": {"North": "red"}, "fares": {"red": 250}},
+    "records": [["River", "silver", 300], ["Quay", "blue", 0]],
+    "visible": {"lines": {"River": "silver"}, "fares": {"silver": 300}}
+  },
+  "branch-directory": {
+    "class": "separable",
+    "spec": "Extend the room directory (branch to room) and the separate hours directory (day to opening time). Keep existing entries, room codes and leading zeros.",
+    "initial": {"rooms": {"Hill": "12B"}, "hours": {"Sun": "10:00"}},
+    "records": {"rooms": [["Oak", "5A"], ["West", "02"]], "hours": [["Fri", "09:00"], ["Sat", "08:30"]]},
+    "visible": {"rooms": {"Oak": "5A"}, "hours": {"Fri": "09:00"}}
+  }
+}

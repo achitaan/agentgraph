@@ -7,7 +7,7 @@ no model writes it. The lane keeps its session id and carries on with the next s
 
 ## What it does
 
-1. **Ask** (`ask_at`, default 115,000 tokens). At the first step end where the context is at or above `ask_at` and the lane's notes do not
+1. **Ask** (`ask_at`, default 150,000 tokens). At the first step end where the context is at or above `ask_at` and the lane's notes do not
    cover it, the plugin sends the lane one steering message. It says: finish the tool call you are in, write the notes NOW, read and
    start nothing else first, because the context is replaced right after the notes are saved and anything done after writing them is
    lost. It names the notes file (`<work folder>/.opencode/handoff/<session id>.md`), says what to put in it (the task, decisions, what
@@ -53,7 +53,7 @@ no model writes it. The lane keeps its session id and carries on with the next s
    block, notes), and `build` leaves the marker line out of it (the marker is a signal, not content; notes that hold only the marker are exit 3).
    Notes without a marker follow `ask_at` exactly as before. Lanes only: a root chat in `chat_agents` ignores the marker. `boundary_min: 0`
    turns it off; any other value must be 20,000 or more (a value from 1 to 19,999, or not a number, gives the default and a `settings_invalid` line). The lane is told to write the marker by its brief or prompt; the plugin never asks for it (it asks for notes only at `ask_at`).
-5. **Give up** (`hard_at`, default 160,000). If the notes still do not cover the context, the plugin logs why once and goes on asking
+5. **Give up** (`hard_at`, default 600,000). If the notes still do not cover the context, the plugin logs why once and goes on asking
    (up to `max_asks`); notes that arrive late are still used. OpenCode's own compaction is the backstop.
 
 **One rule for "the notes cover the context".** The notes cover it when they were written after the previous step ended (never merely
@@ -117,7 +117,7 @@ is now rolled with a code summary instead, so it was left out.
 `gave_up` line in the log) until a compaction ends well. A failed `compact` call is treated the same, never retried on every step.
 
 **Where it acts.** Only on sessions that have a parent, that is, lanes started by another agent (`workers_only`), whose agent is not
-in `skip_agents` (default: `orchestrator`, `build`, `plan`, `side-chat`, `council`: the root agents and the council of this setup; the
+in `skip_agents` (default: `orchestrator`, `build`, `plan`, `side-chat`, `council`, `reviewer`, `verifier`, `researcher`, `oracle`, `oracle-lite`: the root agents, the council and the read-only agents of this setup; the
 names come from the config layout, not from reading `opencode.json`), is not a lead that runs child sessions of its own (see below) and, when `only_agents` is not empty, is in `only_agents`. A session whose agent is
 not known is left alone when either list is not empty, and so is a session that cannot be looked up (retried at most every 60 s).
 
@@ -135,7 +135,8 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
   `.opencode/` are listed.)
 - **Everything else** (per-session state `state/<session id>.json`, and the decision log `rollover.log`): one folder outside every
   project, `<data home>/agentgraph/rollover/`, where the data home is `$XDG_DATA_HOME` or `~/.local/share`
-  (`AGENTGRAPH_ROLLOVER_HOME` or the `state_dir` setting replaces the whole folder). State files older than 30 days are deleted when
+  (`AGENTGRAPH_ROLLOVER_HOME` or the `state_dir` setting replaces the whole folder; `state_dir` does not move the task-close markers, see
+  [Task close](#task-close-chat_task_min)). State files older than 30 days are deleted when
   the plugin starts, and a `rollover.log` over 5 MB is cut to its last 1 MB (from a whole line; one `log_cut` line says so); a session's file goes when OpenCode reports the session deleted.
 - **Nothing at all is written for a session the plugin does not act on** (a root session, a skipped agent, an unknown session): no
   state, no log line, no folder, no `.gitignore`.
@@ -144,19 +145,20 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 
 ## Settings
 
-`rollover.json` beside the plugin; a missing file means these defaults. Edits are picked up without a restart.
+The defaults live in the plugin's code, so the `rollover.json` that ships beside it is empty (`{}`) on purpose: put in it only the keys you want to change; a missing file means these defaults. Edits are picked up without a restart. A key can also come from the optional shared file, `agentgraph-plugins.json` (section `rollover`; see "One settings file for all four" in [config/PLUGINS.md](../config/PLUGINS.md#one-settings-file-for-all-four)): per key the order is the `AGENTGRAPH_ROLLOVER*` variable, then `rollover.json`, then the shared file, then the default. An older install whose `rollover.json` still lists every key keeps those values until the keys are removed.
 
 | key | default | meaning |
 |---|---|---|
 | `enabled` | `true` | `false` turns it all off |
-| `ask_at`, `hard_at` | 150000, 600000 (code fallback 115000, 160000) | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
+| `ask_at`, `hard_at` | 150000, 600000 | tokens of context (plain input + cache read + cache write of the last step); each at least 20,000 and `ask_at < hard_at`. `ask_at` is where the ask goes out and the first step end where a rollover can start. `roll_at` of earlier versions is ignored with one log line |
 | `boundary_min` | 35000 | tokens of context from which fresh notes with the subtask-boundary marker (see "Subtask boundary") roll the lane over below `ask_at`; `0` is off, otherwise 20,000 or more. Can be set per family |
 | `families` | `{}` | overrides per model family, e.g. `{"opus": {"ask_at": 140000, "hard_at": 170000}}` (`opus`, `sonnet`, `other`) |
-| `skip_agents` | orchestrator, build, plan, side-chat, council | agent names never touched. The shipped `rollover.json` adds the read-only agents (reviewer, verifier, researcher, oracle, oracle-lite): they cannot write handoff notes, so an ask would only interrupt them |
+| `skip_agents` | orchestrator, build, plan, side-chat, council, reviewer, verifier, researcher, oracle, oracle-lite | agent names never touched. The last five are the read-only agents: they cannot write handoff notes, so an ask would only interrupt them |
 | `skip_leads` | `true` | also skip the hubs, council leads and team leads that `agentgraph handoff leads` prints (read once at start) |
 | `only_agents` | `[]` | when not empty, act only on these agents |
 | `chat_agents` | `[]` | agents whose **root chat** is covered too (see "Main chats"); empty means root chats stay untouched. Their child sessions follow the rules above |
 | `chat_ask_at` | `null` | `ask_at` for those chats (`null` = `ask_at`; ignored when it is not below `hard_at`) |
+| `chat_task_min` | 100000 | tokens of context from which such a chat that has just recorded a task as closed is asked and rolled over below `ask_at` (see "Task close"); `0` is off, otherwise 20,000 or more. Can be set per family |
 | `chat_message_chars`, `chat_user_chars` | 4000, 12000 | the chat summary carries the user's messages word for word: at most this many characters of one message (the middle is cut) and in all (the first and the newest are kept) |
 | `workers_only` | `true` | only sessions that have a parent; `false` also acts on a top-level session |
 | `notes_gap` | 10000 | the notes cover the context (roll and pause) when it grew at most this much since they were written |
@@ -168,11 +170,13 @@ one line (`leads_unreadable`) and only `skip_agents` applies. `skip_leads: false
 | `structure_dir` | found | absolute path of the structure folder the lead names are read from |
 | `build_timeout_ms` | 15000 | how long `handoff build` may take |
 | `agentgraph_bin` | found | path of `bin/agentgraph`; found beside the plugin or in `<config>/orchestration/bin` |
-| `state_dir` | `<data home>/agentgraph/rollover` | where the state and the log live |
+| `state_dir` | `<data home>/agentgraph/rollover` | where the state and the log live (not the task-close markers) |
 
 **A bad value never breaks it.** A key that is not a number in its range (a string, null, too small), a malformed `rollover.json`, a
 bad family override, or thresholds that are not in order give the defaults (both thresholds, `ask_at` and `hard_at`, when the order is wrong) and one
-`settings_invalid` line in the log that names the keys.
+`settings_invalid` line in the log that names the keys. One setting that is valid but cannot work as meant gets a warning on the same line and is kept as
+written: `chat_task_min` above 0 and at or above the chat's ask threshold (`chat_ask_at` when it is below `hard_at`, else `ask_at`) while `chat_agents`
+is not empty, since every task close would then be dropped.
 
 ## Install and turn off
 
@@ -197,7 +201,7 @@ left alone (the context right after a rollover was about 9,000 tokens, most of i
 files are not deleted; delete `.opencode/handoff/` when you want them gone.
 
 **Audit a rollover.** `agentgraph handoff log` prints the decision log as a table (`--session ID` for one session, `--last N`):
-asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, compaction_skipped, gave_up, settings_invalid, state_reloaded, instance_replaced, leads_unreadable, log_cut, error; each with the
+asked, rolled, compacted (someone else's), fell back, skipped, compaction_failed, compaction_skipped, gave_up, task_closed, task_close_renewed, task_close_dropped, settings_invalid, state_reloaded, instance_replaced, leads_unreadable, log_cut, error; each with the
 session, the context size, the time and a reason, never message text. `agentgraph handoff check --session ID` says whether a lane's
 notes are fresh; `handoff path` and `handoff build` are what the plugin calls. To see exactly what a rollover put into the lane,
 read `<project>/.opencode/handoff/<session id>.md` (the lane's own words) and run `handoff build` by hand for the same session
@@ -275,6 +279,81 @@ about 24,000 tokens and OpenCode started its own compaction before the chat had 
 ($0.43) was made. A chat that reads big files in one step needs `chat_ask_at` lower: at 90,000 both runs got code summaries and no model summary, at the
 price of one more roll. On this short chat the plugin is only level with the plugin off (-1.4% and -0.9% weighted tokens, one run each at 90,000 against one off run);
 what it removes is the model summary and the dependence on what that summary keeps. A longer chat is not measured.
+
+### Task close (`chat_task_min`)
+
+A listed chat would otherwise carry every finished task until `chat_ask_at`. When `agentgraph record` (the ledger command the orchestrator runs
+when it closes a task graph), run in the chat's own shell, stores a passed run, it leaves a marker file; at the chat's next step end the plugin
+reads it and notes the time of that close (`taskClosedAt` in the state file; `task_closed` in the log, with the session and nothing else). The
+size is decided at that same step end, the one that reads the marker: with the context at or above `chat_task_min` (default 100,000) and still
+below `ask_at`, the chat gets the usual chat ask with one sentence in front saying a task was just recorded as closed; with the context below
+`chat_task_min`, the close is dropped right there (`task_close_dropped`), so a small chat is never asked for it and a close does not wait for the
+chat to grow. Once asked, at the first step end where its notes cover the context the compaction is requested (reason `task closed <context>`)
+through the same path, guards and `handoff build --chat` summary as any chat rollover. The chat keeps its session. At or above `ask_at` a pending
+close is ignored and the chat is asked and rolled exactly as before.
+
+- **What counts.** One `agentgraph record` call that stores at least one run with the outcome `passed`. Nothing stored (`skipped <task>:
+  unfinished`, `not recorded <task>: unchanged`, a graph `check` rejects, no graph found), a run stored with `--abandoned`, `--help` or a failed
+  call writes no marker. A call that stores one passed graph and rejects another (exit code 1) writes one: a task did close. The plugin never sees
+  a command or its output.
+- **The marker.** `<rollover home>/closed/<session>.json`, holding `{"t": <time in ms>}` and nothing else, written atomically. The session is the
+  shell's `OPENCODE_SESSION_ID` (OpenCode sets it for its shell tool); a missing one, or one that is not `ses_` followed by letters, digits, `_` or
+  `-` (at most 100 characters in all), writes nothing. Writing it is best effort: it never changes what `agentgraph record` prints or its exit
+  code. The folder is fixed by one rule on both sides: `AGENTGRAPH_ROLLOVER_HOME` when it is set to an absolute path, else
+  `<data home>/agentgraph/rollover` (the data home is `$XDG_DATA_HOME` when absolute, else `~/.local/share`), then `closed/`. Absolute means a
+  leading `/`; on Windows exactly two forms: a drive letter followed by `\` or `/` (`C:\x`, `C:/x`), or two separators (`\` or `/`, mixed or not)
+  followed by any character that is not one (`\\server\share`, `//server/share`, and so also `\\server` alone, `\\?\C:\x` and `\\.\x`). Anything
+  else counts as not set on both sides, whatever the Python version: a path rooted without a drive (`\x`, `/x`), a drive without a separator
+  (`C:x`), three separators (`\\\x`). The same rule picks the folder of the state files and
+  the log when `state_dir` is not set. The plugin's
+  `state_dir` setting moves the state files and the log only and has no effect on where markers are written or looked for. Each write removes markers and leftover temporary files (`tmp` and eight letters, digits or `_`, as an
+  interrupted write leaves them) older than a day, for chats that never had another step end: plain files with those names only, never a link, a
+  folder or any other file in the folder. The test suites clear `OPENCODE_SESSION_ID`, so a
+  test run from a chat's shell marks nothing.
+- **Reading it.** At every step end of a listed chat with `chat_task_min` above 0 (and only by the plugin instance whose location owns the session)
+  the plugin opens the file: one failed open, nothing more, when there is none. A lane, an unlisted chat or `chat_task_min: 0` never looks, and its
+  marker stays until the next write sweeps it. A marker whose time is within 10 minutes of now arms the close; the state is saved before the file is
+  removed. The ten minutes run from the `record` to the end of the step it ran in: a step that runs on for more than ten minutes after the
+  `record` drops the close with `marker_stale`. Everything is decided on that one handle, and no path is checked
+  first: the open does not wait for a pipe and, on POSIX, refuses a link (Windows has neither flag; a link is followed there, and only a time is
+  ever taken from the file); the handle must be a plain file of at most 4 KB, and at most 4 KB and one byte is read from it. A marker that is
+  stale (its time more than 10 minutes from now, either way), unreadable (its content is not a marker: not a plain file, a link on POSIX, over
+  4 KB from the start or grown past it, not JSON, no positive `t`) or no newer than the last rollover (that rollover already covered the task) is
+  removed with one `task_close_dropped` row whose reason is `marker_stale`, `marker_unreadable`, `marker_before_rollover` or `marker_not_later`. An I/O error while
+  opening, checking or reading it (`EMFILE`, `EIO`, `EACCES` and anything else that is not about its content) is not `marker_unreadable`: the
+  file is left, nothing is armed, and it is tried again at the next step end; the first such error writes one `error` row per plugin instance,
+  later ones none. So that a marker that can never be read does not stay, one whose modification time is more than 10 minutes from now is then
+  removed as `marker_stale`. A drop row is written only once the marker is gone (one already gone when it is removed counts): a
+  marker that cannot be removed writes none. On the content paths such a marker is acted on once per process; on the I/O path its removal is
+  tried again, silently, at each step end. A marker that armed a close never arms another, in any process or after a restart: the state file keeps
+  the time of the last marker that armed one (`markerTaken`), which no drop, rollover or reset clears, and only a later time (a later `record`) arms
+  again. A marker whose time is not later is removed with one `task_close_dropped` row, reason `marker_not_later`, with the marker's time
+  (`marker`) and the armed one (`armed`). Expected failures are handled where they happen;
+  an unexpected throw anywhere in the marker check (for example the home folder cannot be found) writes one `error` row, and the step end goes
+  on as if there were no marker.
+- **What the host needs.** The shell that runs `agentgraph record` must carry `OPENCODE_SESSION_ID`, and it must have the same
+  `AGENTGRAPH_ROLLOVER_HOME` and `XDG_DATA_HOME` as the OpenCode server (both unset is the same), since those two decide the marker folder on
+  each side.
+  **How to tell it is not working:** an `agentgraph record` that recorded a task in a listed chat, and no `task_closed` row for that chat at its next
+  step end (`agentgraph handoff log --session ID`); then check the two points above and `ls <rollover home>/closed/`. With `state_dir` set (and
+  `AGENTGRAPH_ROLLOVER_HOME` not), the log is `<state_dir>/rollover.log`, which `handoff log` does not find by itself: add `--home <state_dir>`.
+- **Rows.** `task_closed` (a close armed), `task_close_renewed` (a marker while a close was pending: only its time moved), `task_close_dropped`
+  (reason `marker_stale`, `marker_unreadable`, `marker_before_rollover`, `marker_not_later`, `window_passed`, or the `chat_task_min` / off text). Each has the usual
+  fields; the reason is a fixed text.
+- **Its own budget, and the close expires.** Task-close asks have their own budget and do not count toward `max_asks`: one ask with the lead
+  sentence, then one more (the thin-notes text, without the lead) only if the notes that come back are thin. If the notes do not cover the
+  context within 4 step ends after the last task-close ask, the close is dropped (`task_close_dropped`, reason `window_passed`) and all its state is
+  cleared; it is also cleared by a rollover and dropped at a step end below `chat_task_min`. A second close while one is pending only moves its time;
+  a close after a drop is a new one with a fresh budget.
+- Lanes are never affected (a lane that runs the same command is left as it is); with `chat_agents` empty nothing changes. Several processes share the
+  pending close through the state file, and the existing rules (an ask and a request are saved before they are sent) keep it from being acted on twice.
+- **Known limits.** A bare `agentgraph record` stores every changed passed graph (an old graph with refreshed cost fields, another chat's graph in
+  the same project), so it can mark a close that is not the chat's current work; the presets run `agentgraph record --task <task>`, which limits it
+  to that task. The feature relies on OpenCode giving each session's shell its own `OPENCODE_SESSION_ID`: if a subagent's shell carried the root
+  chat's id, a team lead recording its own sub-graph would roll the chat over in the middle of a task (to check on a host: the value in a
+  subagent's shell differs from the root chat's). Two processes that own one location can both read a marker before either removes it, and both
+  ask. A clock stepped back after a close was armed hides the next close until the clock passes the armed marker's time: its marker is dropped
+  (`marker_not_later`, both times in the row), so the loss shows in the log.
 
 ## `handoff build`: exit codes and size
 

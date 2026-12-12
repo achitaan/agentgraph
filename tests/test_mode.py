@@ -22,6 +22,15 @@ class ModeTests(unittest.TestCase):
     def test_a_missing_file_is_ask(self):
         self.assertEqual(mode.read_mode(self.file), {"mode": "ask", "updated": None})
 
+    def test_shared_auto_is_visible_until_an_own_mode_overrides_it(self):
+        shared = self.dir / "agentgraph-plugins.json"
+        shared.write_text('{"mode":{"mode":"auto"}}', encoding="utf-8")
+        self.assertEqual(mode.annotate({}, self.file)["mode"]["mode"], "auto")
+        self.file.write_text('{"mode":"ask"}' + ' ' * 5000, encoding="utf-8")
+        self.assertEqual(mode.read_mode(self.file)["mode"], "auto")
+        self.assertEqual(mode.set_mode("ask", self.file)["previous"], "auto")
+        self.assertEqual(mode.read_mode(self.file)["mode"], "ask")
+
     def test_set_and_read_round_trip(self):
         result = mode.set_mode("auto", self.file)
         self.assertEqual((result["ok"], result["mode"], result["previous"]), (True, "auto", "ask"))

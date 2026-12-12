@@ -70,10 +70,20 @@ After parallel `implement` or `design` nodes pass, run a `join` node yourself. C
 
 ## 8. Keep the graph file current
 
+Use `graph set TASK NODE --status failed --failure-kind code --evidence "…"` for a reproduced defect.
+Classify a bad check, broken environment, missing input or exhausted budget as `evaluation`, `environment`,
+`input` or `limit`. Retry the same node with `--status running --attempts +1`; past results remain in events,
+not as proof of the new attempt. A gate must reach a fresh verdict. If dispatch is unavailable, run checks
+directly and label them as your own; an independent gate you cannot run remains unverified.
+
 Write the whole file as valid JSON at every status change: status, attempt count, the deciding evidence in one or two lines, and one `attempt` event per work/check pass a worker reports. The file is the checkpoint. After a restart or a compacted context, read it, run the check, and look at every node still marked `running`: find out whether its session is still alive and what it already changed before you dispatch it again. If the file cannot be read, report that; never overwrite it with a new graph. Change one node with `agentgraph graph set <task> <node> --status <s> [--session ID] [--attempts +1] [--evidence TEXT]` and record an event with `agentgraph graph event`; both refuse a change `check` would reject. Edit the file whole only to add, split or reshape nodes. Flows drawn in the structure folder (`agentgraph structure flows`) are binding: start a matching task from `agentgraph flow scaffold <path> --task <task>`, and do not retype or reassign a node to get around a flow; `check` rejects it.
 
 ## 9. Finish
 
-The task is complete when every node has passed, every objective is delivered by passed nodes, and the final check passes. Write one or two `lessons` in the graph file about what to do differently next time, add the useful ones to `~/.config/opencode/orchestration/LESSONS.md` (keep that file under 50 lines), set the graph `status` to `passed`, and run `agentgraph record --home <this preset's memory home> --task <short-task-name>` from the project. It records only graphs that are marked passed and pass `check`. When the user abandons a task, run `agentgraph record --home <this preset's memory home> --task <short-task-name> --abandoned` instead, so its failures are still learned from, and end with a short report of the graph and its results.
+After every node, objective and final check passes, run `agentgraph graph event TASK completed`. Add
+`--lesson "trigger → verified remedy"` when the evidence supports reuse. Do not turn a one-off workaround
+into a standing rule. Run `agentgraph check --task TASK`, then `agentgraph record --home <this preset's memory home> --task TASK`.
+If the user abandons the task, record it with `--abandoned` rather than marking it complete. Consult relevant
+past lessons on similar tasks and test whether they still apply. Never apply a self-improvement proposal without approval.
 
 The user can watch any graph live with `~/.config/opencode/orchestration/bin/agentgraph`, run from the project directory.

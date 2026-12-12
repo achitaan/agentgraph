@@ -130,6 +130,85 @@ class Scratch(unittest.TestCase):
 
 
 class PresetTest(Scratch):
+    def test_same_preset_two_chats_have_private_overrides_and_distinct_revisions(self):
+        def view(sid):
+            return setups.annotate({"root": {"id": sid}}, **self.calls())["orchestration"]
+        setups.orchestration("adaptive", **self.calls())
+        shared = (self.root / setups.POLICY_FILE).read_bytes()
+        a, b = view("chat_a"), view("chat_b")
+        self.assertNotEqual(a["rev"], b["rev"])
+        with self.assertRaises(agentfiles.StaleError):
+            setups.orchestration("solo", session="chat_b", expect=a["rev"], **self.calls())
+        for profile in ("solo", "minimal", "saver", "standard"):
+            current = view("chat_a")
+            setups.orchestration(profile, session="chat_a", expect=current["rev"], **self.calls())
+            self.assertEqual(view("chat_a")["profile"], profile)
+            self.assertEqual(view("chat_a")["scope"], "session")
+            self.assertEqual(view("chat_b"), b)
+            self.assertEqual((self.root / setups.POLICY_FILE).read_bytes(), shared)
+        setups.orchestration("solo", session="chat_b", **self.calls())
+        self.assertEqual(view("chat_a")["profile"], "standard")
+        setups.orchestration("inherit", session="chat_a", **self.calls())
+        self.assertEqual(view("chat_a"), a)
+        self.assertEqual(view("chat_b")["profile"], "solo")
+        files = list((self.root / setups.SESSION_POLICIES).glob("*.json"))
+        self.assertEqual(len(files), 1)
+        self.assertNotIn("chat_b", files[0].name + files[0].read_text())
+        files[0].write_bytes(b"{")
+        self.assertIn("error", view("chat_b"))
+        self.assertEqual(view("chat_a"), a)
+        for sid in ("", "../session", None):
+            with self.assertRaises(setups.SetupError):
+                setups.orchestration("inherit", session=sid, **self.calls())
+
+    def test_orchestration_is_per_effective_preset_and_does_not_rewrite_models(self):
+        def policy(value=None, **opts):
+            return setups.orchestration(value, **{**self.calls(), **opts})
+        self.assertEqual(policy()["profile"], "standard")
+        policy("solo")
+        policy("minimal", preset="fast")
+        self.assertEqual(policy()["profile"], "solo")
+        override = {"OH_MY_OPENCODE_SLIM_PRESET": "fast"}
+        self.assertEqual(policy(env=override)["profile"], "minimal")
+        self.assertEqual(setups.annotate({}, **self.calls())["orchestration"]["profile"], "solo")
+        policy("adaptive", preset="fast")
+        policy("saver", preset="cheap")
+        self.assertEqual(policy(env=override)["profile"], "adaptive")
+        self.assertEqual(policy("standard")["profile"], "standard")
+        self.assertEqual(policy(preset="cheap")["profile"], "saver")
+        self.assertEqual(self.config.read_bytes(), PRESET)
+
+    def test_invalid_or_stale_policy_writes_do_not_change_a_preset(self):
+        before = self.managed()
+        for profile, preset in (("auto", "normal"), ("solo", "missing"), ("solo", "../fast")):
+            with self.assertRaises(setups.SetupError):
+                setups.orchestration(profile, preset=preset, **self.calls())
+        self.assertEqual(self.managed(), before)
+        setups.orchestration("minimal", **self.calls())
+        with self.assertRaises(setups.SetupError):
+            setups.orchestration("standard", expect="solo", **self.calls())
+        self.assertEqual(setups.orchestration(**self.calls())["profile"], "minimal")
+
+    def test_decisions_are_session_and_preset_scoped_and_do_not_grant_permissions(self):
+        setups.orchestration("adaptive", **self.calls())
+        key = hashlib.sha256(b"session-example").hexdigest()
+        folder = self.root / "agentgraph-routing"
+        folder.mkdir()
+        record = {"key": key, "preset": "normal", "profile": "adaptive", "limit": 3, "used": 2}
+        def seen():
+            (folder / (key[:2] + ".json")).write_text(json.dumps(record), encoding="utf-8")
+            doc = setups.annotate({"root": {"id": "session-example"}}, **self.calls())
+            return doc["orchestration"]
+        self.assertEqual(seen()["used"], 2)
+        for field, value in (("key", "other"), ("preset", "cheap"), ("profile", "solo"), ("limit", 99), ("limit", 2), ("limit", 1)):
+            with patch.dict(record, {field: value}):
+                self.assertNotIn("limit", seen())
+        with patch.object(setups.time, "time", return_value=0):
+            self.assertNotIn("limit", seen())
+        (self.root / setups.POLICY_FILE).write_bytes(b"{")
+        self.assertIn("error", seen())
+        self.assertEqual(seen()["profile"], "solo")
+
     def test_show(self):
         self.assertEqual(setups.show_preset(**self.calls()),
                          {"preset": "normal", "presets": ["normal", "fast", "cheap"], "override": None,
@@ -152,6 +231,73 @@ class PresetTest(Scratch):
         # the environment wins over a project config
         shown = setups.show_preset(**{**self.calls(), "env": {"OH_MY_OPENCODE_SLIM_PRESET": "cheap"}})
         self.assertEqual((shown["override"], shown["effective"]), ("env", "cheap"))
+
+    def test_strict_project_preset_refuses_ambiguity_and_keeps_ordinary_reads(self):
+        folder = self.project / ".opencode"
+        folder.mkdir()
+        jsonc, plain = folder / "oh-my-opencode-slim.jsonc", folder / "oh-my-opencode-slim.json"
+        cases = [(plain, b'{"preset": "nope", "preset": "fast"}', ("project", "fast")),
+                 (jsonc, b'{\n // one\n "preset": "nope",\n /* two */ "preset": "fast",\n}\n', ("project", "fast")),
+                 (plain, b'{"preset": "fast", "x": NaN}', ("project", "fast")),
+                 (plain, b'{"preset": "fast",', (None, None)),
+                 (plain, b'{"preset": "fast"}\n[]', (None, None)),
+                 (plain, b'["fast"]', (None, None)),
+                 (plain, b'{"preset": 7}', (None, None)),
+                 (plain, b'{"preset": "  "}', (None, None)),
+                 (plain, b'{"preset": "f\xffast"}', (None, None))]
+        for path, text, ordinary in cases:
+            with self.subTest(text=text):
+                path.write_bytes(text)
+                try:
+                    self.assertEqual(setups._override(self.project, {}), ordinary)
+                    with self.assertRaises(setups.SetupError):
+                        setups._override(self.project, {}, strict=True)
+                    # the environment wins and a disabled project config is not read at all
+                    self.assertEqual(setups._override(self.project, {setups.ENV: "cheap"}, strict=True), ("env", "cheap"))
+                    self.assertEqual(setups._override(self.project, {"OPENCODE_DISABLE_PROJECT_CONFIG": "1"}, strict=True),
+                                     (None, None))
+                finally:
+                    path.unlink()
+        # a folder or a symlink in the config's place is not silently skipped
+        plain.mkdir()
+        with self.assertRaises(setups.SetupError):
+            setups._override(self.project, {}, strict=True)
+        self.assertEqual(setups._override(self.project, {}), (None, None))
+        plain.rmdir()
+        if hasattr(os, "symlink") and os.name != "nt":
+            target = self.root / "elsewhere.json"
+            target.write_text('{"preset": "fast"}')
+            plain.symlink_to(target)
+            with self.assertRaises(setups.SetupError):
+                setups._override(self.project, {}, strict=True)
+            plain.unlink()
+            if os.geteuid() != 0:
+                plain.write_text('{"preset": "fast"}')
+                plain.chmod(0)
+                try:
+                    with self.assertRaises(setups.SetupError):
+                        setups._override(self.project, {}, strict=True)
+                finally:
+                    plain.chmod(0o600)
+                    plain.unlink()
+        # controls: absent, a valid JSONC (.jsonc read before .json), a deeper folder, a layer with no preset
+        self.assertEqual(setups._override(self.project, {}, strict=True), (None, None))
+        jsonc.write_text('{\n // comment\n "preset": "fast", "other": {"preset": 1},\n}\n')
+        plain.write_text("not read: the .jsonc in the same folder wins")
+        self.assertEqual(setups._override(self.project, {}, strict=True), ("project", "fast"))
+        deeper = self.project / "a" / ".opencode"
+        deeper.mkdir(parents=True)
+        (deeper / "oh-my-opencode-slim.json").write_text('{"other": true}')
+        self.assertEqual(setups._override(deeper.parent, {}, strict=True), ("project", "fast"))
+        (deeper / "oh-my-opencode-slim.json").write_text('{"preset": "cheap"}')
+        self.assertEqual(setups._override(deeper.parent, {}, strict=True), ("project", "cheap"))
+        (deeper / "oh-my-opencode-slim.json").write_text('{"preset": "cheap", "preset": "cheap"}')
+        with self.assertRaises(setups.SetupError):  # a shallower valid layer never hides a deeper ambiguous one
+            setups._override(deeper.parent, {}, strict=True)
+        (deeper / "oh-my-opencode-slim.json").write_text('{"preset": "cheap"}')
+        jsonc.write_text('{"preset": "fast", "preset": "fast"}')
+        with self.assertRaises(setups.SetupError):  # nor a deeper valid layer a shallower one
+            setups._override(deeper.parent, {}, strict=True)
 
     def test_switch_changes_only_the_one_value(self):
         before = self.config.read_bytes()
@@ -533,6 +679,19 @@ class SetupTest(Scratch):
 
 
 class Commands(Scratch):
+    def test_orchestration_targets_chat_unless_preset_explicitly_named(self):
+        def run(*args, sid="chat_a"):
+            code, out, _ = self.run_main("preset", "orchestration", *args, "--json", env={"OPENCODE_SESSION_ID": sid})
+            self.assertEqual(code, 0)
+            return json.loads(out)["profile"]
+        self.assertEqual(run("solo"), "solo")
+        self.assertEqual(run(sid="chat_b"), "standard")
+        self.assertEqual(run("minimal", "--preset", "normal"), "minimal")
+        self.assertEqual(run(), "solo")
+        self.assertEqual(run("--session", "chat_b"), "minimal")
+        self.assertEqual(run("inherit"), "minimal")
+        self.assertNotEqual(self.run_main("preset", "orchestration", "solo", env={"OPENCODE_SESSION_ID": ""})[0], 0)
+
     def run_main(self, *argv, env=None):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err), patch.dict(os.environ, env or {}, clear=False):
@@ -693,6 +852,29 @@ class Protections(Served):
 
 
 class Route(Served):
+    def test_orchestration_roundtrip_and_stale_refusal(self):
+        snap = demo.demo_snapshot(1000)
+        snap.root.id = "root"
+        with patch.dict(os.environ, {"OH_MY_OPENCODE_SLIM_PRESET": ""}), patch.object(server, "build_snapshot", return_value=snap):
+            def get():
+                return self.call({}, method="GET", path="/api/snapshot")[1]["orchestration"]
+            first = get()
+            change = {"op": "preset-orchestration", "preset": "normal", "name": "solo", "session": "root", "expect": first["rev"]}
+            self.assertEqual(self.call({**change, "session": "other"})[0], 400)
+            self.assertEqual(self.call({k: v for k, v in change.items() if k != "session"})[0], 400)
+            self.assertEqual(self.ok(change)["profile"], "solo")
+            self.assertEqual(get()["profile"], "solo")
+            self.assertFalse((self.root / setups.POLICY_FILE).exists())
+            snap.root.id = "other"
+            self.assertEqual(get()["profile"], "standard")
+            self.assertEqual(self.call(change)[0], 400)
+            snap.root.id = "root"
+            self.assertEqual(self.call({**change, "name": "standard"})[0], 409)
+            self.assertEqual(self.call({**change, "extra": True})[0], 400)
+            self.assertEqual(self.call(change, port=self.serve(demo=True).server_port)[0], 403)
+            self.assertEqual(get()["profile"], "solo")
+            self.assertEqual(self.config.read_bytes(), PRESET)
+
     def test_every_op(self):
         switched = self.ok({"op": "preset-switch", "name": "fast"})
         self.assertEqual((switched["preset"], switched["changed"]), ("fast", True))

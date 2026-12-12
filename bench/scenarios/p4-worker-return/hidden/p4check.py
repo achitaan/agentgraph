@@ -51,15 +51,30 @@ def tree():
         return {"root": root, "sessions": found}
 
 
+def assistant_parts(db, sid, reverse=False):
+    """Legacy inline content and V2 part rows can coexist, even in one session."""
+    separate = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part'").fetchone()
+    columns = "seq, data, id" if separate else "seq, data, NULL"
+    order = "DESC" if reverse else "ASC"
+    rows = db.execute(f"SELECT {columns} FROM session_message WHERE session_id=? AND type='assistant' ORDER BY seq {order}", (sid,))
+    for seq, data, mid in rows:
+        try:
+            parts = json.loads(data).get("content") or []
+        except (ValueError, AttributeError, TypeError):
+            parts = []
+        if separate and not parts:
+            for (raw,) in db.execute("SELECT data FROM session_part WHERE session_id=? AND message_id=? ORDER BY ordinal", (sid, mid)):
+                try:
+                    parts.append(json.loads(raw))
+                except (TypeError, ValueError):
+                    continue
+        yield seq, parts
+
+
 def final_text(sid):
     """The text of the last assistant message of a session that has any text."""
     with connect() as db:
-        rows = db.execute("SELECT data FROM session_message WHERE session_id=? AND type='assistant' ORDER BY seq DESC", (sid,))
-        for (data,) in rows:
-            try:
-                parts = json.loads(data).get("content") or []
-            except ValueError:
-                continue
+        for _, parts in assistant_parts(db, sid, reverse=True):
             text = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text")
             if text.strip():
                 return text
@@ -101,11 +116,7 @@ def tool_parts(sid):
     on every update, so the file is born again each time.)"""
     out = []
     with connect() as db:
-        for seq, data in db.execute("SELECT seq, data FROM session_message WHERE session_id=? AND type='assistant' ORDER BY seq", (sid,)):
-            try:
-                parts = json.loads(data).get("content") or []
-            except ValueError:
-                continue
+        for seq, parts in assistant_parts(db, sid):
             for i, p in enumerate(parts):
                 if isinstance(p, dict) and p.get("type") == "tool":
                     state = p.get("state") if isinstance(p.get("state"), dict) else {}

@@ -28,6 +28,7 @@
   const STATES = { pending: 'Waiting', waiting: 'Waiting', running: 'Working', returned: 'Returned', passed: 'Passed', failed: 'Failed', blocked: 'Blocked' };
   const LOOP_STATES = { working: 'Revising', checking: 'In review', sent_back: 'Sent back', closed: 'Done', idle: 'Idle' };
   const WORK_LOOP_STATES = { working: 'Working', waiting: 'Waiting', stuck: 'Stuck', closed: 'Done', idle: 'Idle' };
+  const PAIR_PHASES = { queued: 'Queued', working: 'Working', checking: 'Checking', verifying: 'Verifying', repairing: 'Repairing', returned: 'Awaiting acceptance', passed: 'Passed', blocked: 'Blocked', paused: 'Paused', failed: 'Failed', stalled: 'Stalled' };
   function el(tag, className, text) {
     const item = document.createElement(tag);
     if (className) item.className = className;
@@ -66,7 +67,8 @@
     if (!ceiling) return null;
     return { share: Math.min(1, info.context / ceiling), level: hard && info.context >= hard * .9 ? 'hard' : ask && info.context >= ask * .85 ? 'ask' : 'ok', context: info.context, ceiling };
   }
-  function contextRing() { const ring = svg('g', { class: 'ag-hub-context', 'aria-hidden': 'true', transform: 'rotate(-90)' }); ring.append(svg('circle', { class: 'ag-ctx-track' }), svg('circle', { class: 'ag-ctx-fill' })); return ring; }
+  // (n_cost: a tick where the main chat is asked to roll over, and a thin band round the arc whose hover text says how far it is)
+  function contextRing() { const ring = svg('g', { class: 'ag-hub-context', 'aria-hidden': 'true', transform: 'rotate(-90)' }), hit = svg('circle', { class: 'ag-ctx-hit' }); hit.append(svg('title')); ring.append(svg('circle', { class: 'ag-ctx-track' }), svg('circle', { class: 'ag-ctx-fill' }), svg('line', { class: 'ag-ctx-tick' }), hit); return ring; }
   function plural(count, one, many) { return count + ' ' + (count === 1 ? one : many); }
   function wearTip(info) {
     const wear = info.wear, turns = Math.max(0, Math.floor(Number(wear.turns) || 0));
@@ -457,7 +459,79 @@
     return size < 1024 ? size + ' B' : size < 1048576 ? (size / 1024).toFixed(size < 10240 ? 1 : 0) + ' KB' : (size / 1048576).toFixed(1) + ' MB';
   }
 
+  // ---- n_cost: the cost signals (snapshot.cache, snapshot.rollover, snapshot.cost_check, snapshot.store_found) ----
+  const COLD_FROM = 100000, NO_STORE = 'No live OpenCode session found: showing task graphs only.';
+  // Where the main chat is asked to roll over (snapshot.rollover.threshold, tokens), or 0 when the snapshot does not say or
+  // the rollover does not cover the main chat (rollover.covered: its agent is not in chat_agents, or the plugin is off).
+  function rolloverAt(data) { const at = Number(data?.rollover?.threshold); return data?.rollover?.covered === true && Number.isFinite(at) && at > 0 ? at : 0; }
+  function kTokens(count) { return Math.round(Math.max(0, Number(count) || 0) / 1000) + 'k'; }
+  // The main chat's prompt cache at `nowSeconds` (the server's clock): {state: 'warm' | 'amber' | 'cold', text}, or null for
+  // nothing (busy, no figures, or cold under COLD_FROM tokens). The server sends absolute times only; the countdown is made here.
+  function cacheLineOf(data, nowSeconds) {
+    const found = data && typeof data.cache === 'object' && data.cache && !Array.isArray(data.cache) ? data.cache : null;
+    // (busy: the server's word, cache.busy; for a live source it is the root session's busy at the same build.)
+    if (!found || found.busy === true || found.last_turn_end == null) return null;
+    const last = Number(found.last_turn_end), span = Number(found.cache_seconds);
+    if (!Number.isFinite(last) || !Number.isFinite(span) || span <= 0 || !Number.isFinite(nowSeconds)) return null;
+    const left = Math.ceil(last + span - nowSeconds);
+    if (left > 0) return { state: left < 60 ? 'amber' : 'warm', text: 'cache warm · ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') };
+    if (!(Number(found.context) >= COLD_FROM)) return null;
+    const price = found.cold_cost == null ? NaN : Number(found.cold_cost);
+    return { state: 'cold', text: 'cache cold' + (Number.isFinite(price) && price > 0 ? ' · next turn ≈ ' + cost(price) : '') };
+  }
+  // The cost check summary (snapshot.cost_check), checked: {verdict, outliers: [{label, verdict, line}] (two at most), checked}, or null.
+  function costCheckOf(data) {
+    const found = data && typeof data.cost_check === 'object' && data.cost_check && !Array.isArray(data.cost_check) ? data.cost_check : null;
+    const verdicts = ['better', 'same', 'worse', 'not enough data'];
+    if (!found || !verdicts.includes(found.verdict)) return null;
+    const words = value => (typeof value === 'string' ? value : '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const outliers = (Array.isArray(found.outliers) ? found.outliers : []).filter(row => row && typeof row === 'object' && verdicts.includes(row.verdict) && words(row.label))
+      .slice(0, 2).map(row => ({ label: words(row.label).slice(0, 80), verdict: row.verdict, line: words(row.line).slice(0, 200) }));
+    const checked = Number(found.checked);
+    return { verdict: found.verdict, outliers, checked: Number.isFinite(checked) && checked > 0 ? checked : null };
+  }
+  // ---- the snapshot as a conditional GET (WEB_API.md §3): the last ETag goes out as If-None-Match; a 304 keeps the document,
+  // with the values of its X-Agentgraph-Clock header written in (the clock fields only), and hands back the same object, marked
+  // unchanged (NOT_MODIFIED), so the view redraws only what those fields drive; a 200 replaces the document and the tag. ----
+  const CLOCK_PATHS = [['generated'], ['loop_health', 'age_seconds'], ['loop_health', 'summary'], ['learning', 'harvest', 'age_seconds']];
+  const NOT_MODIFIED = new WeakSet();
+  function applyClock(doc, clock) {
+    const plain = value => value && typeof value === 'object' && !Array.isArray(value);
+    if (!plain(doc) || !plain(clock)) return doc;
+    CLOCK_PATHS.forEach(path => {
+      let from = clock, into = doc;
+      for (const key of path.slice(0, -1)) { from = plain(from) ? from[key] : undefined; into = plain(into) ? into[key] : undefined; }
+      const key = path[path.length - 1];
+      if (plain(from) && Object.prototype.hasOwnProperty.call(from, key) && plain(into)) into[key] = from[key];
+    });
+    return doc;
+  }
+  function snapshotFetcher(url, fetchImpl) {
+    let tag = '', last = null;
+    const failed = (message, status) => Object.assign(new Error(message + ' (' + status + ')'), { responseError: true });
+    return async () => {
+      const go = typeof fetchImpl === 'function' ? fetchImpl : (...args) => window.fetch(...args);
+      const response = await go(url, { cache: 'no-store', headers: tag && last ? { 'If-None-Match': tag } : {} });
+      if (response.status === 304) {
+        if (!last) throw failed('Snapshot request failed', 304);
+        let clock = null;
+        try { clock = JSON.parse(response.headers?.get?.('X-Agentgraph-Clock') || 'null'); } catch (_) { clock = null; }
+        tag = response.headers?.get?.('ETag') || tag;
+        NOT_MODIFIED.add(last);
+        return applyClock(last, clock);
+      }
+      const body = await response.text();
+      let data;
+      try { data = JSON.parse(body); } catch (_) { throw failed(response.ok ? 'Snapshot response was not valid JSON' : 'Snapshot request failed', response.status); }
+      if (!response.ok) throw Object.assign(new Error(data?.error || 'Snapshot request failed (' + response.status + ')'), { responseError: true });
+      tag = response.headers?.get?.('ETag') || ''; last = data && typeof data === 'object' ? data : null;
+      return data;
+    };
+  }
+
   function mount(root, options) {
+    // A page may give the snapshot's URL instead of its own fetch: the conditional GET above is used then.
+    if (options && typeof options.fetchSnapshot !== 'function' && typeof options.snapshotUrl === 'string') options = { ...options, fetchSnapshot: snapshotFetcher(options.snapshotUrl) };
     if (!root || !options || typeof options.fetchSnapshot !== 'function') throw new Error('A root and fetchSnapshot are required');
     let READABLE = readableFor(root.clientWidth); // the smallest scale the automatic view uses; follows the panel's width
     let alive = true, snapshot = null, pending = null, selected = null, selectedOrigin = null;
@@ -532,7 +606,7 @@
     let layoutSignature = '', layoutFrame = null, resizeFrame = null, generation = 0, renderStamp = '', layoutChange = { changed: [], steady: false };
     let arrangement = root.clientWidth > 0 && root.clientWidth <= 650 ? 'compact' : 'wide';
     let agentsByName = new Map(), stepsByAgent = new Map(), stepsById = new Map(), nodeOwners = new Map(), shownAgents = new Map();
-    let visibleAgents = [], hubName = '', activeTeam = 'main';
+    let teamAgents = [], visibleAgents = [], hubName = '', activeTeam = 'main';
     let teamChoice = null;
     const teamViews = new Map();
     let teamChoices = [];
@@ -635,7 +709,10 @@
     stage.append(flareLayer, edgeLayer, edgeHitLayer, teamLayer, loopLayer, routeLayer, trailLayer, wire, sideBack, senateLayer, nodeLayer, sideLayer, chipLayer, draftLayer); drawing.append(defs, stage);
     const teamLines = new Map(); // "id\nmember" -> { group, hit, line, team, member }
     const empty = el('div', 'ag-empty', 'Loading');
-    viewport.append(drawing, empty);
+    // (n_cost) No OpenCode data store where the server looked (snapshot.store_found false): said once, quietly, in the canvas.
+    const noStore = el('p', 'ag-nostore');
+    noStore.hidden = true;
+    viewport.append(drawing, empty, noStore);
     const panCue = el('button', 'ag-pan-cue');
     panCue.type = 'button'; panCue.hidden = true;
     viewport.append(panCue);
@@ -681,17 +758,15 @@
     // The execution mode's quiet pill: drawn only while the mode is Auto (nothing in Ask); it opens the run details at the mode.
     const modePill = el('button', 'ag-mode-pill', 'Auto');
     modePill.type = 'button'; modePill.hidden = true; modePill.dataset.modePill = 'auto';
-    modePill.setAttribute('aria-label', 'Auto mode is on: open the run details'); modePill.title = 'Auto mode: agents do not pause to ask questions';
+    modePill.setAttribute('aria-label', 'Auto mode is on: open the run details'); modePill.title = 'Auto asks agents to proceed without routine questions. Host permissions still apply.';
     // The freshness pill: drawn only while the host has stopped answering (see paintFresh); it says how old the picture is.
     const freshness = el('span', 'ag-freshness');
     freshness.hidden = true; freshness.setAttribute('role', 'status');
     status.append(activity, attention, modePill, freshness, statusNote);
-    // The shortcut list (the ? key): keys and two-word labels, no prose. Built once, shown and hidden in place.
+    // The shortcut list (the ? key and the ? button): a small popover under the button, drawn each time it opens (keysFill), so it lists
+    // only the keys that act in this host. Keys and short labels, no prose.
     const keysSheet = el('div', 'ag-keys-sheet');
-    keysSheet.hidden = true; keysSheet.tabIndex = -1; keysSheet.setAttribute('role', 'dialog'); keysSheet.setAttribute('aria-label', 'Keyboard shortcuts');
-    [['!', 'Next issue'], ['[ ]', 'Previous / next'], ['d', '2D / 3D'], ['f', 'Spotlight'], ['Ctrl K', 'Commands'], ['r', 'Reset 3D'], ['Ctrl Z', 'Undo'], ['Esc', 'Close'], ['?', 'This list']].forEach(([key, label]) => {
-      const row = el('div', 'ag-keys-row'); row.append(el('kbd', '', key), el('span', '', label)); keysSheet.append(row);
-    });
+    keysSheet.hidden = true; keysSheet.tabIndex = -1; keysSheet.id = 'ag-keys-' + uid; keysSheet.setAttribute('role', 'dialog'); keysSheet.setAttribute('aria-label', 'Keyboard shortcuts');
     const USAGE_OPEN = 'Open usage & telemetry', usage = el('button', 'ag-usage');
     // The usage figures are a control: one press opens the Usage view (even where the dock's own button is hidden).
     usage.type = 'button'; usage.hidden = true; usage.tabIndex = 0; usage.setAttribute('role', 'button'); usage.setAttribute('aria-label', USAGE_OPEN);
@@ -716,7 +791,140 @@
     // The pending path, for assistive technology only: nothing is written in the graph area.
     const trailStatus = el('div', 'ag-sr-only');
     trailStatus.setAttribute('role', 'status'); trailStatus.setAttribute('aria-live', 'polite');
-    network.append(status, usage, viewport, controls, addMenu, mcpPanel, keysSheet, trailStatus);
+    // ---- The top bar's right side: which host this is, Commands, ?, then the figures ----
+    // The host is known from what the view is given, the same thing it checks before it falls back to "Copy run message": the OpenCode
+    // Desktop panel passes actions.run (and onOpenSession); the plain page passes neither. Claude Code opens the same page and sends
+    // nothing that tells it apart, so it has no tag of its own here.
+    const hostDesktop = !!runAction || typeof options.onOpenSession === 'function';
+    const HOST_WEB = { long: 'Web \u00b7 monitor & config', short: 'Web', why: 'Steering, stopping and side-chat input need OpenCode Desktop. Here, Run copies the run message.' };
+    const tools = el('div', 'ag-tools'); tools.hidden = true;
+    // A plain text tag with a dot, not a button to look at: only a dotted underline says there is more to read. It is a real button underneath
+    // so the keyboard and a touch reach the note (Enter or a tap keeps it open, Escape closes it).
+    const hostTag = el('button', 'ag-host');
+    hostTag.type = 'button'; hostTag.hidden = hostDesktop; hostTag.setAttribute('aria-label', HOST_WEB.long);
+    const hostDot = el('i', 'ag-host-dot'); hostDot.setAttribute('aria-hidden', 'true');
+    hostTag.append(hostDot, el('span', 'ag-host-long', HOST_WEB.long), el('span', 'ag-host-short', HOST_WEB.short));
+    const hostTip = el('div', 'ag-tip', HOST_WEB.why);
+    hostTip.hidden = true; hostTip.id = 'ag-host-tip-' + uid; hostTip.setAttribute('role', 'tooltip'); hostTag.setAttribute('aria-describedby', hostTip.id);
+    const macKeys = /Mac|iPhone|iPad|iPod/i.test(String((typeof navigator === 'object' && navigator && (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent)) || ''));
+    const cmdKey = macKeys ? '\u2318K' : 'Ctrl K', undoKey = macKeys ? '\u2318Z' : 'Ctrl Z';
+    const commandsButton = el('button', 'ag-tool ag-commands');
+    commandsButton.type = 'button'; commandsButton.setAttribute('aria-label', 'Commands'); commandsButton.title = 'Commands \u00b7 ' + cmdKey;
+    commandsButton.setAttribute('aria-haspopup', 'dialog'); commandsButton.setAttribute('aria-keyshortcuts', macKeys ? 'Meta+K' : 'Control+K');
+    commandsButton.append(el('span', 'ag-tool-word', 'Commands'), el('span', 'ag-tool-key ag-key-long', cmdKey), el('span', 'ag-tool-key ag-key-short', macKeys ? '\u2318K' : 'K'));
+    const helpButton = el('button', 'ag-tool ag-help', '?');
+    helpButton.type = 'button'; helpButton.setAttribute('aria-label', 'Keyboard shortcuts'); helpButton.title = 'Keyboard shortcuts \u00b7 ?';
+    helpButton.setAttribute('aria-haspopup', 'dialog'); helpButton.setAttribute('aria-expanded', 'false'); helpButton.setAttribute('aria-controls', keysSheet.id); helpButton.setAttribute('aria-keyshortcuts', '?');
+    tools.append(hostTag, commandsButton, helpButton, usage);
+    // The demo tour (see renderTour): one line under the top bar, only while the data is the staged demo run.
+    const tourStrip = el('div', 'ag-tour');
+    tourStrip.hidden = true; tourStrip.setAttribute('role', 'region'); tourStrip.setAttribute('aria-label', 'Demo tour');
+    // The graph's lane diagrams have their own space above the camera. Two lanes can share both
+    // planets: drawing more curves on the same coordinates would hide one behind the other.
+    const pairBand = el('div', 'ag-pair-band');
+    pairBand.hidden = true; pairBand.setAttribute('role', 'group'); pairBand.setAttribute('aria-label', 'Worker and verifier loops');
+    network.append(status, tools, tourStrip, pairBand, viewport, controls, addMenu, mcpPanel, keysSheet, hostTip, trailStatus);
+    // ---- The host tag's note: shown on hover and on focus, kept open by Enter or a tap, closed by Escape ----
+    const hostNote = { pinned: false, timer: null };
+    function tipPlace() {
+      const pane = network.getBoundingClientRect(), anchor = hostTag.getBoundingClientRect();
+      if (pane.width <= 0) return;
+      const width = Math.max(120, Math.min(250, pane.width - 16));
+      hostTip.style.width = width + 'px';
+      hostTip.style.left = clamp(anchor.left - pane.left, 8, Math.max(8, pane.width - width - 8)) + 'px';
+      hostTip.style.top = Math.max(8, anchor.bottom - pane.top + 6) + 'px';
+    }
+    function tipShow() {
+      clearTimeout(hostNote.timer);
+      if (!hostTag.getClientRects().length || !keysSheet.hidden) return;
+      hostTip.hidden = false; tipPlace();
+    }
+    function tipHide(force) {
+      clearTimeout(hostNote.timer);
+      if (!force && hostNote.pinned) return;
+      hostNote.pinned = false; hostTip.hidden = true;
+    }
+    // A short wait before it goes, so the pointer can cross the gap into the note and read it.
+    function tipLater() { clearTimeout(hostNote.timer); hostNote.timer = later(() => { if (!hostTip.matches(':hover') && !(document.activeElement === hostTag && hostTag.matches(':focus-visible'))) tipHide(); }, 200); }
+    listen(hostTag, 'pointerenter', event => { if (event.pointerType !== 'touch') tipShow(); });
+    listen(hostTag, 'pointerleave', tipLater);
+    listen(hostTip, 'pointerleave', tipLater);
+    listen(hostTag, 'focus', tipShow);
+    listen(hostTag, 'blur', () => tipHide(true));
+    listen(hostTag, 'click', () => { if (hostNote.pinned && !hostTip.hidden) tipHide(true); else { tipShow(); hostNote.pinned = !hostTip.hidden; } });
+    listen(document, 'pointerdown', event => { if (!hostTip.hidden && !hostTag.contains(event.target) && !hostTip.contains(event.target)) tipHide(true); }, true);
+    listen(document, 'keydown', event => {
+      if (event.key !== 'Escape' || hostTip.hidden) return;
+      tipHide(true);
+      if (document.activeElement === hostTag) { event.preventDefault(); event.stopPropagation(); }
+    }, true);
+    cleanups.push(() => clearTimeout(hostNote.timer));
+    // ---- The demo tour ----
+    // Only for the staged run (snapshot.source "demo"), and only for the stops that exist in the data. Each action is the same call a click on
+    // that thing makes (focusStep, select): there is no second way in. Dismissed for good where the browser keeps it, for the session where not.
+    const TOUR_KEY = 'agentgraph.tour.v1';
+    const tour = { gone: false, visited: new Set(), sig: '', items: new Map(), sentence: null };
+    function tourStore() { try { return typeof localStorage === 'undefined' ? null : localStorage; } catch (_) { return null; } }
+    function tourDismissed() {
+      if (tour.gone) return true;
+      try { if (new URLSearchParams(location.search).get('tour') === '1') return false; } catch (_) { /* no address to read */ }
+      try { return tourStore()?.getItem(TOUR_KEY) === 'dismissed'; } catch (_) { return false; }
+    }
+    function tourTargets() {
+      if (!snapshot || snapshot.source !== 'demo') return [];
+      const list = [];
+      if (stepsById.has('n6')) list.push({ id: 'n6', long: 'Stalled lane', short: 'n6', name: 'Stalled lane, n6', go: () => focusStep('n6') });
+      if (stepsById.has('n9')) list.push({ id: 'n9', long: 'Refuted review', short: 'n9', name: 'Refuted review, n9', go: () => focusStep('n9') });
+      if (sideInfo()) list.push({ id: 'chat', long: 'Side chat', short: 'Chat', name: 'Side chat', go: button => select('sidechat', '', button) });
+      return list;
+    }
+    function tourDismiss() {
+      tour.gone = true;
+      try { tourStore()?.setItem(TOUR_KEY, 'dismissed'); } catch (_) { /* kept for this session only */ }
+      const had = tourStrip.contains(document.activeElement);
+      renderTour();
+      if (had) viewport.focus({ preventScroll: true });
+    }
+    function tourBuild(targets) {
+      tourStrip.textContent = ''; tour.items = new Map();
+      tour.sentence = el('span', 'ag-tour-say'); tour.sentence.setAttribute('aria-live', 'polite');
+      const dismiss = el('button', 'ag-close ag-tour-x', '\u00d7'); dismiss.type = 'button'; dismiss.setAttribute('aria-label', 'Dismiss tour'); dismiss.title = 'Dismiss tour';
+      listen(dismiss, 'click', tourDismiss);
+      tourStrip.append(el('span', 'ag-flag ag-tour-tag', 'Demo'), tour.sentence);
+      targets.forEach(target => {
+        const button = el('button', 'ag-text-button ag-tour-go'); button.type = 'button';
+        const mark = el('span', 'ag-tour-mark'); mark.setAttribute('aria-hidden', 'true');
+        button.append(mark, el('span', 'ag-tour-long', target.long), el('span', 'ag-tour-short', target.short));
+        listen(button, 'click', () => { tour.visited.add(target.id); tourMarks(); target.go(button); });
+        tour.items.set(target.id, { button, mark, target });
+        tourStrip.append(button);
+      });
+      tourStrip.append(dismiss);
+    }
+    function tourMarks() {
+      let n = 0, all = tour.items.size > 0;
+      tour.items.forEach(({ button, mark, target }) => {
+        const seen = tour.visited.has(target.id); n++;
+        mark.textContent = seen ? '\u2713' : String(n); all = all && seen;
+        button.setAttribute('aria-label', target.name + (seen ? ', visited' : '')); button.dataset.visited = String(seen);
+      });
+      const text = all ? 'That is the tour. Press ? for shortcuts.' : 'A staged run. Start here:';
+      if (tour.sentence.textContent !== text) tour.sentence.textContent = text;
+      tourStrip.dataset.done = String(all);
+    }
+    function tourSizing() { network.dataset.tour = tourStrip.hidden ? '' : 'on'; if (tourStrip.hidden) delete network.dataset.tour; }
+    function renderTour() {
+      const targets = tourDismissed() ? [] : tourTargets();
+      const was = tourStrip.hidden;
+      tourStrip.hidden = !targets.length;
+      if (targets.length) {
+        const sig = targets.map(target => target.id).join('|');
+        if (sig !== tour.sig) { tour.sig = sig; tourBuild(targets); }
+        tourMarks();
+      }
+      tourSizing();
+      if (was !== tourStrip.hidden) scheduleResize();
+    }
     const detail = el('aside', 'ag-detail');
     detail.hidden = true; detail.setAttribute('aria-label', 'Details');
     const detailHeader = el('div', 'ag-detail-header');
@@ -745,6 +953,7 @@
       const said = alerts === 1 ? '1 agent needs attention' : alerts + ' agents need attention';
       attention.setAttribute('aria-label', alerts ? said + ': show only what is blocked' : 'Needs attention'); attention.title = alerts ? said : '';
       renderModePill();
+      tools.hidden = !snapshot; renderTour();
       usage.hidden = !snapshot;
       if (!snapshot) return;
       usageCost.textContent = cost(snapshot.totals?.cost);
@@ -762,18 +971,21 @@
       fitFigures();
     }
     // The figures keep one row in the pane the details leave (beside or above them), never overlapping: what does not
-    // fit goes, least important first: the summary dots, the token figure, the context bar, the working count. The
+    // fit goes, least important first: the summary dots, the token figure, the host tag's words (its dot stays, the note stays), the context bar, the working count. The
     // cost and the red "! N" always stay. Measured, because the pane (not the whole view) is what has to hold them.
-    const FIGURE_DROPS = ['ag-drop-dots', 'ag-drop-tokens', 'ag-drop-context', 'ag-drop-counts'];
+    const FIGURE_DROPS = ['ag-drop-dots', 'ag-drop-tokens', 'ag-drop-host', 'ag-drop-context', 'ag-drop-counts'];
     function figuresFit() {
       const pane = network.getBoundingClientRect();
-      if (pane.width <= 0 || usage.hidden || !usage.getClientRects().length) return true;
-      const box = usage.getBoundingClientRect();
+      if (pane.width <= 0 || tools.hidden || !tools.getClientRects().length) return true;
+      const box = tools.getBoundingClientRect();
       const left = [...status.children].filter(item => !item.hidden && item.getClientRects().length).map(item => item.getBoundingClientRect().right);
       return box.left >= pane.left + 4 && (!left.length || Math.max(...left) + 8 <= box.left);
     }
     function fitFigures() {
       if (!alive) return;
+      // In a pane of 440 px or less the top bar's Commands and ? buttons are icon-sized, the host tag and the demo tour use their short words.
+      const bar = network.clientWidth > 0 && network.clientWidth <= 440 ? 'short' : 'full';
+      if (network.dataset.bar !== bar) network.dataset.bar = bar;
       network.classList.remove(...FIGURE_DROPS);
       for (const drop of FIGURE_DROPS) { if (figuresFit()) return; network.classList.add(drop); }
     }
@@ -803,13 +1015,14 @@
       const found = new Map();
       (snapshot?.graph?.nodes || []).forEach(node => {
         const quiet = quietOf(node);
+        if (pastReview(node)) return;
         if (!['failed', 'blocked'].includes(node.status) && !node.stalled && !quiet) return;
         const owner = nodeOwners.get(node.id);
         if (owner && shownAgents.has(owner) && !found.has(owner)) found.set(owner, node.stalled ? 'Stuck' : quiet ? quiet.words : state(node.status));
       });
       canvasWorkLoops().forEach(loop => { if (loop.state === 'stuck' && !found.has(loop.agent)) found.set(loop.agent, 'Stuck'); });
       implLoops().forEach(loop => { if (loop.state === 'stuck' && shownAgents.has(loop.planet) && !found.has(loop.planet)) found.set(loop.planet, 'Stuck'); });
-      canvasLoops().forEach(loop => { if (loop.state === 'sent_back' && !found.has(loop.worker)) found.set(loop.worker, 'Sent back'); });
+      canvasLoops().forEach(loop => { if (loop.state === 'sent_back' && !pairedReview(loop) && !found.has(loop.worker)) found.set(loop.worker, 'Sent back'); });
       return found;
     }
     function usageOf(sessions) {
@@ -825,8 +1038,10 @@
       parent.append(grid);
     }
     function showEmpty() {
+      const missing = snapshot?.store_found === false && root.dataset.state !== 'loading' && root.dataset.state !== 'error';
       empty.hidden = visibleAgents.length > 0;
-      empty.textContent = root.dataset.state === 'loading' ? 'Loading' : root.dataset.state === 'error' ? 'Unavailable' : 'No agents';
+      empty.textContent = root.dataset.state === 'loading' ? 'Loading' : root.dataset.state === 'error' ? 'Unavailable' : missing ? NO_STORE : 'No agents';
+      noStore.hidden = !(missing && visibleAgents.length > 0); noStore.textContent = noStore.hidden ? '' : NO_STORE;
     }
 
     // Names kept inside the canvas depend on where the camera is: when it moves they are placed again (narrow panels, implementers' names).
@@ -919,6 +1134,7 @@
     }
     // The cost and context figures and the status line float over the top of the canvas, the controls over its
     // lower corner (canvas coordinates, with a 2 px margin). The graph is placed clear of them wherever panning can.
+    // (The top bar's tag and buttons share the band above the figures, which every graph keeps clear: the figures stand for the whole row.)
     function coverRects() {
       const view = viewport.getBoundingClientRect();
       return [usage, status, controls, orbitDock].filter(item => !item.hidden && item.getClientRects().length).map(item => {
@@ -980,6 +1196,18 @@
     // Zooming out (wheel, pinch, keys) stops before names go under 11 px (agent names are 12 px in the drawing), the
     // floor Fit keeps too: the user's rule is that names are never drawn smaller.
     const nameFloor = () => READABLE;
+    // One wheel event, in pixels whatever the device: a mouse notch is 100 to 150 px on Windows (3 lines in Firefox), about 4
+    // on a Mac mouse, a trackpad sends many small ones. deltaMode 1 (lines) and 2 (pages) are converted to pixels.
+    const WHEEL_LINE_PX = 16, WHEEL_ZOOM_PER_PX = .007, WHEEL_ZOOM_CAP = .13;
+    function wheelPixels(event) {
+      const unit = event.deltaMode === 1 ? WHEEL_LINE_PX : event.deltaMode === 2 ? Math.max(1, viewport.clientHeight) : 1;
+      return { x: (Number(event.deltaX) || 0) * unit, y: (Number(event.deltaY) || 0) * unit };
+    }
+    // The zoom one wheel event asks for: small deltas keep their feel (7 % per 10 px), and one event is capped at e^.13
+    // (about x1.14 in or out), so one Windows mouse notch is a step, not a jump of two or three times.
+    function wheelZoomFactor(pixels) { return Math.exp(-clamp(pixels * WHEEL_ZOOM_PER_PX, -WHEEL_ZOOM_CAP, WHEEL_ZOOM_CAP)); }
+    // Shift+wheel and a sideways wheel (a tilt wheel, a trackpad swipe) pan instead of zooming: a mouse user can move the canvas.
+    function wheelSideways(event, pixels) { return !event.ctrlKey && !event.metaKey && (event.shiftKey || Math.abs(pixels.x) > Math.abs(pixels.y)); }
     function zoomAt(next, x, y) {
       const rect = viewport.getBoundingClientRect();
       x = x === undefined ? rect.width / 2 : x; y = y === undefined ? rect.height / 2 : y;
@@ -1055,7 +1283,7 @@
         camera.y = rect.height / 2 - (bounds.top + bounds.bottom) / 2 * camera.scale;
         clampPan();
       } else {
-        const fitWith = pad => clamp(Math.min((rect.width - pad * 2) / (bounds.right - bounds.left), (rect.height - pad * 2) / (bounds.bottom - bounds.top), arrangement === 'compact' ? 1 : 1.3), .05, 3);
+        const fitWith = pad => clamp(Math.min((rect.width - pad * 2) / (bounds.right - bounds.left), (rect.height - pad * 2) / (bounds.bottom - bounds.top), 1), .05, 3);
         camera.scale = fitWith(arrangement === 'compact' ? 6 : 26);
         // The automatic wide view keeps names readable: a narrower margin first, then the floor (and the graph pans).
         // Names stay readable, the user's Fit included: a narrower margin first, then the floor (and the graph pans).
@@ -1208,9 +1436,31 @@
     }
     function connectionKey(from, to) { return JSON.stringify([from, to].sort()); }
     function agentTeam(agent) { return agent.team !== undefined ? agent.team : 'main'; }
+    // Project the roster, never mutate it: every refresh and team switch must
+    // be reversible. Running work and the parents of live seats stay visible.
+    function policyRoster(agents, policy, graph, teams) {
+      if (!policy || policy.profile === 'standard') return agents;
+      const active = new Set((graph?.nodes || []).filter(n => n.busy || n.status === 'running').map(n => n.agent));
+      const working = a => a.busy > 0 || active.has(a.name);
+      const show = new Set(agents.filter(a => a.group === 'hub' || working(a) || a.sessions?.length).map(a => a.name));
+      for (const name of show) {
+        const parent = agents.find(a => a.name === name)?.parent;
+        if (parent) show.add(parent);
+        for (const team of teams || []) if (team.members?.includes(name)) show.add(team.lead);
+      }
+      const cap = policy.profile === 'solo' ? 0 : policy.limit ?? (policy.profile === 'minimal' ? 1 : 0);
+      const occupied = agents.filter(a => a.group !== 'hub' && working(a)).length;
+      // Standby is a real configured role, never a fabricated working session.
+      const idle = agents.filter(a => !show.has(a.name) && !a.parent && !a.name.startsWith('councillor-') && a.name !== 'council' && !a.loop && a.configured !== false);
+      const order = ['impl-openai', 'explorer', 'verifier', 'reviewer'];
+      const rank = a => order.includes(a.name) ? order.indexOf(a.name) : order.length;
+      idle.sort((a, b) => rank(a) - rank(b)).slice(0, Math.max(0, cap - Math.max(policy.used || 0, occupied))).forEach(a => show.add(a.name));
+      return agents.filter(a => show.has(a.name));
+    }
     function prepareRoster(data) {
       const rootTeam = data.team !== undefined ? data.team : 'main';
-      const agents = data.agents.map(agent => {
+      const history = (data.past_agents || []).filter(a => !data.agents.some(b => a.name === b.name)).map(a => ({...a, archived:true}));
+      const agents = data.agents.concat(history).map(agent => {
         const team = agentTeam(agent), group = agent.group;
         const parent = agent.parent || '';
         return { ...agent, team, group, parent };
@@ -1224,7 +1474,9 @@
         return { team, label: (hub?.name || team) + ' · ' + roster.length };
       });
       root.dataset.team = activeTeam;
-      visibleAgents = agents.filter(a => a.team === activeTeam && !a.hidden);
+      root.dataset.orchestration = data.orchestration?.profile || 'standard';
+      teamAgents = agents.filter(a => a.team === activeTeam && !a.hidden);
+      visibleAgents = policyRoster(teamAgents, data.orchestration, data.graph, data.structure?.teams);
       shownAgents = new Map(visibleAgents.map(a => [a.name, a]));
       hubName = (visibleAgents.find(a => a.group === 'hub' && a.name === data.root?.agent) || visibleAgents.find(a => a.group === 'hub'))?.name || '';
       return agents;
@@ -1266,7 +1518,7 @@
     // The agent a step of a flow stands for: a council seat stands for its council.
     function standIn(name) {
       const agent = shownAgents.get(name);
-      if (!agent) return '';
+      if (!agent || agent.archived) return '';
       return isSeatAgent(agent) && agent.parent && shownAgents.has(agent.parent) ? agent.parent : name;
     }
     function later(fn, ms) {
@@ -1290,8 +1542,8 @@
     function teamLedBy(name) { return structureTeams().find(team => team.lead === name) || null; }
     // An agent that can lead a group or sit in one: not the hub, not the council or one of its seats.
     function ordinaryAgent(name) {
-      const agent = shownAgents.get(name);
-      return !!agent && name !== hubName && agent.group !== 'hub' && !isSeatAgent(agent) && !visibleAgents.some(other => other.parent === name);
+      const agent = teamAgents.find(other => other.name === name);
+      return !!agent && !agent.archived && name !== hubName && agent.group !== 'hub' && !isSeatAgent(agent) && !teamAgents.some(other => other.parent === name);
     }
     // Members drawn round their lead (member -> lead): ordinary agents that lead no group, each in the first group
     // that has it. Any other member keeps its place and is still joined to its lead.
@@ -1370,14 +1622,14 @@
       // (Agents the user put somewhere are left out of the room's measure: dropping or dragging one moves no loop, n114;
       // a loop still keeps clear of them.)
       const own = targets.filter(target => !target.pinned), area = extent((own.length ? own : targets).map(target => shapeOf(target))), shapes = targets.filter(target => !movers.has(target.name)).map(target => shapeOf(target));
-      // A wide canvas shows the picture at up to 1.3 times, with the details open and closed: the room is what both show.
+      // A wide canvas shows the picture at up to 1:1 (a wide window never enlarges it), with the details open and closed: the room is what both show.
       const across = area.right - area.left || 1, high = area.bottom - area.top || 1;
       let half = Infinity, halfY = Infinity;
       // A narrow one as its fit shows it with the details open: as small as names stay readable (n114: the fit counts the
       // loops, so it zooms out that far for them), keeping 2 px each side and 8 px top and bottom.
       (canvas.wide ? [canvas.width, canvas.width + detailWidth()] : [canvas.width]).forEach(w => {
         const side = canvas.wide ? EDGE : 2, top = canvas.wide ? EDGE + 44 : 8;
-        const s = canvas.wide ? clamp(Math.min((w - 2 * side) / across, (canvas.height - 2 * top) / high), READABLE, 1.3) : READABLE;
+        const s = canvas.wide ? clamp(Math.min((w - 2 * side) / across, (canvas.height - 2 * top) / high), READABLE, 1) : READABLE;
         // Less the room the view keeps round each circle and name when it brings one into view (extentOf).
         half = Math.min(half, (w / 2 - side) / s - 14); halfY = Math.min(halfY, (canvas.height / 2 - top) / s - 22);
       });
@@ -1416,7 +1668,7 @@
             const apart = Math.hypot(sx - s.x, sy - s.y);
             // Nearly touching at the agent's centre is best: the two lines then leave it side by side and draw apart
             // fast, so a click a few px off one is nearer that one (n114); crossing there near its edge keeps them close.
-            // A narrow canvas draws at about 11/12 (a wide one up to 1.3): there they must nearly touch.
+            // A narrow canvas draws at about 11/12 (a wide one up to 1:1): there they must nearly touch.
             bad += Math.max(0, apart - (byName.get(shared).r + 10)) + .3 * Math.max(0, apart - 6) + Math.max(0, .9 * (radius + band.r) - d) + 1000 * ((canvas.wide ? 0 : Math.max(0, apart - 12)) + Math.max(0, .75 * (radius + band.r) - d));
           });
           return bad;
@@ -1989,13 +2241,121 @@
       const sessionOwners = new Map();
       stepsByAgent = new Map(snapshot.agents.map(a => [a.name, []])); nodeOwners = new Map();
       stepsById = new Map();
-      snapshot.agents.forEach(a => a.sessions.forEach(s => sessionOwners.set(s.id, a.name)));
+      snapshot.agents.forEach(a => a.sessions.forEach(s => { if (s.id && !a.archived) sessionOwners.set(s.id, a.name); }));
       (snapshot.graph?.nodes || []).forEach(node => {
         stepsById.set(node.id, node);
         const owner = sessionOwners.get(node.session) || (agentsByName.has(node.agent) ? node.agent : null);
         if (owner) { stepsByAgent.get(owner).push(node); nodeOwners.set(node.id, owner); }
       });
+      indexPairs(snapshot.graph?.loop_pairs);
     }
+    // Pair membership and stage come only from the snapshot. In particular, a judge in a controller
+    // need not own a graph step, and a failed step need not describe what its pair is doing now.
+    const pairs = new Map(), pairOf = new Map(), pairButtons = new Map();
+    let pressedPair = null;
+    function indexPairs(list) {
+      pairs.clear(); pairOf.clear();
+      if (!Array.isArray(list)) return;
+      for (const pair of list) {
+        if (!pair || typeof pair.id !== 'string' || !pair.id || pair.id !== pair.worker || !stepsById.has(pair.worker) || pairOf.has(pair.worker)
+            || (pair.verifier !== null && (!stepsById.has(pair.verifier) || pair.verifier === pair.worker || pairOf.has(pair.verifier)))
+            || !['controller', 'orchestrated'].includes(pair.mode) || !Object.hasOwn(PAIR_PHASES, pair.phase)
+            || !Number.isSafeInteger(pair.round) || pair.round < 1) continue;
+        pairs.set(pair.id, pair); pairOf.set(pair.worker, pair);
+        if (pair.verifier !== null) pairOf.set(pair.verifier, pair);
+      }
+    }
+    function pairedReview(loop) {
+      return pairs.size && loop.pairs?.length && loop.pairs.every(([worker, gate]) => pairs.get(worker)?.verifier === gate);
+    }
+    function pairedWork(loop) { return pairs.size && loop.nodes?.length && loop.nodes.every(id => pairOf.has(id)); }
+    function pairLive(pair) { return ['working', 'checking', 'verifying', 'repairing'].includes(pair.phase); }
+    function pastReview(step) {
+      const pair = pairOf.get(step.id);
+      if (pair?.verifier !== step.id || step.stalled || quietOf(step) || step.status === 'blocked') return false;
+      if (pairLive(pair)) return step.status === 'failed' || step.verdict === 'refuted';
+      // Pausing or handing back a repair doesn't turn its last refutation into a new failure.
+      // Keep unrelated gate errors visible, and let a transition to failed raise its own alert.
+      return ['paused', 'returned'].includes(pair.phase) && pair.last_verdict === 'refuted' && step.verdict === 'refuted';
+    }
+    // A verifier can already be running its next check while the last verdict is still refuted.
+    function stepState(step) { return step.status === 'failed' && pastReview(step) ? 'history' : step.status; }
+    function pairPhase(pair) { return PAIR_PHASES[pair.phase] + ' · Round ' + pair.round; }
+    function pairTitle(worker) { return cut(worker.goal || worker.id, 56); }
+    function autoRepair(pair) { return pair.phase === 'repairing' && pair.mode === 'controller'; }
+    function pairAgent(pair, role) {
+      return nodeOwners.get(pair[role]) || pair[role + '_agent'] || (role === 'worker' ? 'Worker' : 'Verifier');
+    }
+    function pairInfo(pair) {
+      const gate = stepsById.get(pair.verifier);
+      const verdict = pair.last_verdict === 'refuted' || (gate && pastReview(gate)) ? 'Last review failed'
+        : pair.last_verdict === 'confirmed' ? 'Last review confirmed' : '';
+      return [autoRepair(pair) ? 'Automatic repair' : '', verdict].filter(Boolean).join(' · ');
+    }
+    // The upper arc leads to review; the lower one brings feedback to the same worker.
+    function pairMark(pair) {
+      const mark = svg('svg', { class: 'ag-pair-mark', viewBox: '0 0 70 34', 'aria-hidden': 'true', focusable: 'false' });
+      const side = pair.phase === 'verifying' ? 'verifier' : ['repairing', 'working'].includes(pair.phase) ? 'worker' : '';
+      mark.append(svg('path', { 'data-arc': 'out', d: 'M20 9 Q35 -3 50 9 l-5 -.5 M50 9 l-1.5 -5' }),
+        svg('path', { 'data-arc': 'return', d: 'M50 25 Q35 37 20 25 l5 .5 M20 25 l1.5 5' }));
+      for (const [role, x] of [['worker', 12], ['verifier', 58]]) {
+        const group = svg('g', { 'data-pair-role': role, 'data-active': side === role, transform: 'translate(' + x + ' 17)' });
+        if (side === role) group.append(svg('circle', { class: 'ag-pair-halo', r: 11.3 }));
+        group.append(svg('circle', { class: 'ag-pair-disc', r: 9 }));
+        if (role === 'worker') group.append(svg('path', { d: 'M-3 -2.5 L-5.5 0 -3 2.5 M3 -2.5 L5.5 0 3 2.5 M1 -4 L-1 4' }));
+        else group.append(svg('circle', { cx: -1, cy: -1, r: 3.5 }), svg('path', { d: 'M1.5 1.5 L5 5' }));
+        mark.append(group);
+      }
+      return mark;
+    }
+    function pairButton(pair, button = el('button', 'ag-pair'), compact = false) {
+      const goal = stepsById.get(pair.worker).goal, phase = pairPhase(pair);
+      const label = [pair.id, goal !== pair.id && goal, 'Worker: ' + pairAgent(pair, 'worker'), 'Verifier: ' + pairAgent(pair, 'verifier'), phase, pairInfo(pair)].filter(Boolean).join(' · ');
+      button.type = 'button'; button.dataset.pair = pair.id;
+      if (button.getAttribute('aria-label') !== label) {
+        button.setAttribute('aria-label', label); button.title = label;
+        button.dataset.phase = pair.phase;
+        const title = el('span', 'ag-pair-title');
+        // Keep the end visible: ids often differ only in the final few characters.
+        const id = el('strong'), chars = Array.from(pair.id);
+        if (chars.length > 10) id.append(el('bdi', '', chars.slice(0, -5).join('')), chars.slice(-5).join(''));
+        else id.textContent = pair.id;
+        title.append(id);
+        if (goal && goal !== pair.id) title.append(el('span', 'ag-pair-goal', goal));
+        if (autoRepair(pair)) title.append(el('span', 'ag-pair-auto', 'Auto'));
+        const stage = compact ? PAIR_PHASES[pair.phase] + ' · R' + pair.round : phase;
+        button.replaceChildren(pairMark(pair), title, el('span', 'ag-pair-phase', stage));
+      }
+      return button;
+    }
+    function drawPairs() {
+      pairButtons.forEach((button, id) => {
+        if (!pairs.has(id)) { button.remove(); pairButtons.delete(id); }
+      });
+      for (const [id, pair] of pairs) {
+        if (!pairButtons.has(id)) {
+          const button = el('button', 'ag-pair');
+          button.setAttribute('aria-pressed', 'false');
+          pairBand.append(button); pairButtons.set(id, button);
+        }
+        pairButton(pair, pairButtons.get(id), true);
+      }
+      pairBand.hidden = !pairs.size;
+      network.toggleAttribute('data-paired', !!pairs.size);
+    }
+    function revealPair(button) {
+      if (pairBand.scrollWidth > pairBand.clientWidth) button.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
+    }
+    function openPair(event) {
+      const id = event.target.closest('button[data-pair]')?.dataset.pair;
+      if (!pairs.has(id)) return;
+      select('pair', id, pairButtons.get(id)); detailScroll.scrollTop = 0;
+      revealPair(pairButtons.get(id));
+    }
+    // Tab can focus a switch that's only partly in view without scrolling the strip.
+    listen(pairBand, 'focusin', event => revealPair(event.target));
+    listen(pairBand, 'click', openPair);
+    listen(detailScroll, 'click', openPair);
     function stepsFor(agent) {
       return stepsByAgent.get(agent.name) || [];
     }
@@ -2003,7 +2363,7 @@
     function sessionToOpen(agent) {
       if (typeof options.onOpenSession !== 'function' || !agent?.busy) return '';
       const own = agent.name === hubName;
-      const pool = own ? visibleAgents.filter(other => other.name !== hubName).flatMap(other => other.sessions) : agent.sessions;
+      const pool = own ? teamAgents.filter(other => other.name !== hubName).flatMap(other => other.sessions) : agent.sessions;
       const newest = pool.filter(session => session.busy && session.id !== snapshot?.root?.id).reduce((latest, session) => !latest || Number(session.updated || session.created || 0) > Number(latest.updated || latest.created || 0) ? session : latest, null);
       return newest?.id || (own && snapshot?.root?.id) || '';
     }
@@ -2209,6 +2569,15 @@
     // to the right of the name whose centre is at x and whose width is `width`.
     const COST_GAP = 4;
     const costSizes = new Map();
+    // (n_cost) The orchestrator's cache line sits one line under its name, in 2D (the 3D view leaves it out).
+    const CACHE_DY = 14, cacheSizes = new Map();
+    function cacheTagOf(node) { const tag = node?.querySelector(':scope > .ag-hub-cache'); return tag && tag.dataset.state ? tag : null; }
+    function cacheWidth(tag) {
+      const key = tag.textContent.replace(/\d/g, '0');
+      let width = cacheSizes.get(key);
+      if (width === undefined) { width = tag.getBBox().width; if (!(width > 0)) return 0; if (cacheSizes.size > 50) cacheSizes.clear(); cacheSizes.set(key, width); }
+      return width;
+    }
     function costExtra(node) {
       const label = node.querySelector(':scope > .ag-agent-cost'), words = label ? label.textContent : '';
       if (!words) return 0;
@@ -2294,7 +2663,7 @@
       const k = camera.scale || 1;
       return { left: -camera.x / k - LABEL_PAD, top: -camera.y / k - LABEL_PAD, right: (viewport.clientWidth - camera.x) / k + LABEL_PAD, bottom: (viewport.clientHeight - camera.y) / k + LABEL_PAD };
     }
-    function labelsPlace() {
+    function labelsPlace(frame) {
       if (!snapshot || !nodes.size) return;
       const now = performance.now(), in3d = !!(orbit.shown && orbit.view), calm = reducedMotion();
       // In a panel narrower than 360 px the 3D names are drawn at the size they have in 2D (the camera's scale, never under the width's
@@ -2351,8 +2720,8 @@
         const seat = !!p.parent && t.id !== hubName;
         const tier = t.id === hubName ? 0 : needs ? 1 : node.dataset.iloop ? 1.5 : busy ? 2 : chosen ? 3 : seat ? 5 : 4;
         const core = ((Number(p.r) || 0) + (node.dataset.iloop ? IMPL_REACH - 25 : 0)) * s, extra = costExtra(node);
-        const ls = flat3d ? 1 : s;
-        return { id: t.id, extra, w: (size.w + extra + 2 * LABEL_PAD) * ls, h: (size.h + LABEL_PAD) * ls, asc: (size.asc + LABEL_PAD / 2) * ls, cx: p.x, cy: p.y, r: core + (t.id === hubName ? 0 : (node.dataset.iloop ? 1 : 4) * s), cr: core, z: t.z, tier, forced: chosen || (needs && !node.dataset.iloop && !(in3d && root.clientWidth < 520)), asked: chosen, claim: t.id === hubName, dx: (Number(p.labelShift) || 0) * ls,
+        const ls = flat3d ? 1 : s, cacheTag = t.id === hubName && !in3d ? cacheTagOf(node) : null, cacheW = cacheTag ? cacheWidth(cacheTag) : 0;
+        return { id: t.id, extra, w: (Math.max(size.w + extra, cacheW) + 2 * LABEL_PAD) * ls, h: (size.h + LABEL_PAD + (cacheW ? CACHE_DY : 0)) * ls, asc: (size.asc + LABEL_PAD / 2) * ls, cx: p.x, cy: p.y, r: core + (t.id === hubName ? 0 : (node.dataset.iloop ? 1 : 4) * s), cr: core, z: t.z, tier, forced: chosen || (needs && !node.dataset.iloop && !(in3d && root.clientWidth < 520)), asked: chosen, claim: t.id === hubName, dx: (Number(p.labelShift) || 0) * ls,
           // The orchestrator's name has the spot under it. A seat above its lead has its name above it first (in 2D, where that is where the layout put it).
           places: t.id === hubName ? ['below'] : !in3d && p.labelUp ? labelOrder(['above', 'below', 'right', 'left']) : node.dataset.iloop ? ['below', ...LABEL_SLIDES] : undefined, prev: labelState.get(t.id), size,
           // An implementer's name is long: in a view wide enough for no bounds it still stays inside the canvas sideways.
@@ -2365,10 +2734,14 @@
           places: !in3d && pose.y < hubY ? labelOrder(['above', 'below', 'right', 'left']) : undefined, prev: labelState.get(SIDE_KEY), size });
       }
       // In 3D a name stays inside the canvas (the fit leaves room for it below its planet, not beside it).
-      const k = camera.scale || 1, bounds = (in3d || narrowBounds()) && viewport.clientWidth > 0 ? { left: -camera.x / k - LABEL_PAD, top: -camera.y / k - LABEL_PAD, right: (viewport.clientWidth - camera.x) / k + LABEL_PAD, bottom: (viewport.clientHeight - camera.y) / k + LABEL_PAD } : null;
+      const width = frame?.width ?? viewport.clientWidth, height = frame?.height ?? viewport.clientHeight;
+      const k = camera.scale || 1, bounds = (in3d || narrowBounds()) && width > 0 ? { left: -camera.x / k - LABEL_PAD, top: -camera.y / k - LABEL_PAD, right: (width - camera.x) / k + LABEL_PAD, bottom: (height - camera.y) / k + LABEL_PAD } : null;
       // What lies over the canvas (the figures on top, the controls) is an obstacle to an implementer's name as the chip is.
-      const kk = camera.scale || 1, over = viewport.clientWidth > 0 ? coverRects().map(c => ({ left: (c.left - 4 - camera.x) / kk, right: (c.right + 4 - camera.x) / kk, top: (c.top - 4 - camera.y) / kk, bottom: (c.bottom + 4 - camera.y) / kk })) : [];
-      items.forEach(item => { if (things.find(t => t.id === item.id)?.node.dataset.iloop) item.avoid = over; });
+      const loopLabels = items.filter(item => nodes.get(item.id)?.dataset.iloop);
+      if (width > 0 && loopLabels.length) {
+        const over = (frame?.covers ?? coverRects()).map(c => ({ left: (c.left - 4 - camera.x) / k, right: (c.right + 4 - camera.x) / k, top: (c.top - 4 - camera.y) / k, bottom: (c.bottom + 4 - camera.y) / k }));
+        loopLabels.forEach(item => { item.avoid = over; });
+      }
       const result = placeLabels(items, { now, hold: LABEL_HOLD, gap: LABEL_GAP, depth: in3d, chips, bounds });
       const seen = new Set();
       items.forEach(item => {
@@ -2385,6 +2758,13 @@
         if (label.getAttribute('x') !== fx) label.setAttribute('x', fx);
         if (label.getAttribute('y') !== fy) label.setAttribute('y', fy);
         if (extra) costPlace(thing.node, x, item.size.w);
+        const cacheTag = item.id === hubName ? thing.node.querySelector(':scope > .ag-hub-cache') : null;
+        if (cacheTag) {
+          const cx = (((found.x + found.w / 2) - p.x) / ls).toFixed(2), cy = (y + CACHE_DY).toFixed(2), hide = in3d ? 'none' : '';
+          if (cacheTag.getAttribute('x') !== cx) cacheTag.setAttribute('x', cx);
+          if (cacheTag.getAttribute('y') !== cy) cacheTag.setAttribute('y', cy);
+          if (cacheTag.style.display !== hide) cacheTag.style.display = hide;
+        }
         const counter = flat ? 'scale(' + (1 / s).toFixed(4) + ')' : '';
         if (counter) { if (label.getAttribute('transform') !== counter) label.setAttribute('transform', counter); label.dataset.flat = '1'; } else if (label.hasAttribute('transform')) { label.removeAttribute('transform'); delete label.dataset.flat; }
         const shown = found.shown;
@@ -2456,6 +2836,8 @@
           nodes.set(agent.name, node); nodeLayer.append(node);
         }
         const active = busySteps(agent), isHub = agent.name === hubName;
+        const historical = !isHub && !busy && !active.length && agent.sessions?.length > 0;
+        node.dataset.history = String(historical);
         // The task is in the accessible name and the details only, never drawn on the canvas.
         const work = busy && active.length ? text(active[0].goal || active[0].id) + (active.length > 1 ? ', and ' + (active.length - 1) + ' more' : '') : '';
         node.dataset.busy = String(busy); node.dataset.group = agent.group;
@@ -2555,6 +2937,17 @@
           ctxRing.querySelector('.ag-ctx-fill').setAttribute('stroke-dasharray', (aroundCtx * ctxArc.share).toFixed(2) + ' ' + aroundCtx.toFixed(2));
           ctxRing.dataset.level = ctxArc.level; node.dataset.contextShare = ctxArc.share.toFixed(3);
         } else delete node.dataset.contextShare;
+        // The rollover tick (only inside the arc's ceiling) and the hover text, on the orchestrator only.
+        const rollAt = ctxArc ? rolloverAt(snapshot) : 0, tick = ctxRing.querySelector('.ag-ctx-tick'), ctxHit = ctxRing.querySelector('.ag-ctx-hit');
+        tick.dataset.shown = String(!!rollAt && rollAt < ctxArc.ceiling); ctxHit.dataset.shown = String(!!rollAt);
+        if (rollAt) {
+          const reachCtx = p.r + 34, angle = 2 * Math.PI * Math.min(1, rollAt / ctxArc.ceiling), cos = Math.cos(angle), sin = Math.sin(angle);
+          tick.setAttribute('x1', ((reachCtx - 3.5) * cos).toFixed(2)); tick.setAttribute('y1', ((reachCtx - 3.5) * sin).toFixed(2));
+          tick.setAttribute('x2', ((reachCtx + 3.5) * cos).toFixed(2)); tick.setAttribute('y2', ((reachCtx + 3.5) * sin).toFixed(2));
+          const said = kTokens(ctxArc.context) + ' of ' + kTokens(rollAt) + ' before the chat rolls over', tip = ctxHit.querySelector('title');
+          if (tip.textContent !== said) tip.textContent = said;
+          node.dataset.rollover = String(rollAt);
+        } else { delete node.dataset.rollover; const tip = ctxHit.querySelector('title'); if (tip.textContent) tip.textContent = ''; }
         p.labelUp = !!p.parent && p.dy < -1;
         node.querySelector('.ag-agent-name').setAttribute('y', p.labelUp ? -p.r - 8 : p.r + 20);
         const badge = node.querySelector('.ag-busy-count'), corner = (p.r + 10) * Math.SQRT1_2;
@@ -2571,13 +2964,13 @@
         // Beside its name a planet dims what it has spent (an implementer's stage, round and spend are in its details only).
         const loopNow = implLoopOf(agent.name), spent = loopNow || isHub ? '' : liveSpent(agent), costLabel = node.querySelector(':scope > .ag-agent-cost');
         if (costLabel.textContent !== '· ' + spent && (spent || costLabel.textContent)) costLabel.textContent = spent ? '· ' + spent : '';
-        node.querySelector(':scope > title').textContent = flowErrors.get(agent.name) || fullName(agent);
+        node.querySelector(':scope > title').textContent = flowErrors.get(agent.name) || fullName(agent) + (historical ? ' · Previous work in this chat' : '');
         node.dataset.armed = String(!trailPending && trail.at(-1) === agent.name);
         node.dataset.trail = String(trail.includes(agent.name));
         const writes = (rosterAction ? (canAddAgent() ? ' N' : '') + (removableOf(agent.name).ok ? ' Delete' : '') : '');
         if (flowAction) node.setAttribute('aria-keyshortcuts', 'Enter Shift+Enter I Shift+F10 ContextMenu C L R Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight Backspace Escape' + writes);
         else if (writes) node.setAttribute('aria-keyshortcuts', writes.trim()); else node.removeAttribute('aria-keyshortcuts');
-        node.setAttribute('aria-label', fullName(agent) + (busy ? ', working' + (work ? ', ' + work : '') + (live ? ', ' + (isHub ? live.line : liveNow(live)) : '') : ', idle') + (alerts.has(agent.name) ? ', ' + alerts.get(agent.name) : ''));
+        node.setAttribute('aria-label', fullName(agent) + (busy ? ', working' + (work ? ', ' + work : '') + (live ? ', ' + (isHub ? live.line : liveNow(live)) : '') : ', idle') + (historical ? ', previous work in this chat' : '') + (alerts.has(agent.name) ? ', ' + alerts.get(agent.name) : ''));
         paintImplLoop(node, agent);
         positionNode(agent.name);
         labelsChanged = measureLabels(node, p) || labelsChanged;
@@ -2635,9 +3028,9 @@
         else { flareLayer.dataset.state = 'dying'; flareTimer = later(() => { flareTimer = null; if (flareLayer.dataset.state === 'dying') flareLayer.dataset.state = ''; }, FLARE_DYING_MS); }
       } else if (!was) flareLayer.dataset.state = '';
     }
-    function updateEdges() {
+    function updateEdges(frame) {
       if (!snapshot) return;
-      labelsPlace();
+      labelsPlace(frame);
       const workFlows = canvasFlows();
       const explained = new Set([...workFlows.filter(f => f.active).flatMap(f => [f.from, f.to]), ...canvasLoops().filter(loop => loop.active).flatMap(loop => [loop.worker, loop.evaluator])]);
       // Work that passes through the orchestrator travels along its spoke.
@@ -2864,7 +3257,7 @@
           path.dataset.loopState = loop.state;
           path.setAttribute('marker-end', 'url(#' + uid + (loop.active && path.dataset.loopHalf === liveHalf ? '-loop-live' : '-loop') + ')');
         });
-        if (loop.rounds >= 2 && counted.get(loop.worker) !== loop.rounds) {
+        if (!pairedReview(loop) && loop.rounds >= 2 && counted.get(loop.worker) !== loop.rounds) {
           if (!view.count) { view.count = svg('text', { class: 'ag-loop-count', 'data-loop-count': loop.id, 'text-anchor': 'middle', 'dominant-baseline': 'central' }); view.group.append(view.count); }
           view.count.textContent = '×' + loop.rounds;
           view.count.setAttribute('x', geometry.count.x); view.count.setAttribute('y', geometry.count.y);
@@ -2968,13 +3361,16 @@
       });
       return taken;
     }
+    const LANE_GAP = 10;
     // The sideways offset of the `index`-th of `count` flow steps on a pair, and the side a return bows to.
     // Alone on a pair, steps are spread round the middle; next to anything else, they go beside it, on the
     // side nearer the middle, so a flow is never drawn on top of a line or a loop.
+    // (The lanes are 10 apart: the hit area of a step is 16 px wide, and at the 1:1 a wide window now stops at (it used to draw
+    // 1.3 times larger, 10.4 px apart) 8 apart would put the middle of one lane inside the hit area of the next.)
     function laneOf(band, index, count) {
-      if (!band) { const offset = (index - (count - 1) / 2) * 8; return { offset, side: offset < 0 ? -1 : 1 }; }
+      if (!band) { const offset = (index - (count - 1) / 2) * LANE_GAP; return { offset, side: offset < 0 ? -1 : 1 }; }
       const side = band.hi + 6 <= -(band.lo - 6) ? 1 : -1;
-      return { offset: side > 0 ? band.hi + 6 + index * 8 : band.lo - 6 - index * 8, side };
+      return { offset: side > 0 ? band.hi + 6 + index * LANE_GAP : band.lo - 6 - index * LANE_GAP, side };
     }
     // A forward step: straight, offset sideways in the pair's own frame (bendLines may bend it round an agent).
     // The room between a step and the circle it starts or ends at (`gap`); a senate's small seat has a smaller one.
@@ -3093,8 +3489,15 @@
     }
     function highlight() {
       paintLens(); paintSpotlight();
+      const pair = selected?.type === 'pair' ? pairs.get(selected.key) : null;
+      const partners = pair ? [pairAgent(pair, 'worker'), pairAgent(pair, 'verifier')] : [];
+      const pressed = pair ? pairButtons.get(pair.id) : null;
+      if (pressed !== pressedPair) {
+        pressedPair?.setAttribute('aria-pressed', 'false'); pressed?.setAttribute('aria-pressed', 'true');
+        pressedPair = pressed;
+      }
       // With flow drawing the pressed state is the newest step of the pending path.
-      nodes.forEach((node, key) => { const active = !!selected && ['agent', 'work-loop'].includes(selected.type) && selected.key === key; node.dataset.selected = String(active); node.setAttribute('aria-pressed', String(flowAction ? !trailPending && trail.at(-1) === key : active)); });
+      nodes.forEach((node, key) => { const active = partners.includes(key) || (!!selected && ['agent', 'work-loop'].includes(selected.type) && selected.key === key); node.dataset.selected = String(active); node.setAttribute('aria-pressed', String(flowAction ? !trailPending && trail.at(-1) === key : active)); });
       const selecting = !!selected && ['agent', 'work-loop'].includes(selected.type);
       const chosenFlow = selected?.type === 'flow' ? selected.key : '';
       if (pickedFlow && !routeById(pickedFlow)) pickedFlow = '';
@@ -3113,7 +3516,8 @@
       });
       loopLayer.dataset.selecting = String(!!selected && !['run', 'learning', 'telemetry', 'stream'].includes(selected.type));
       loopViews.forEach((view, id) => {
-        const related = selected?.type === 'loop' ? selected.key === id : selecting && [view.loop.worker, view.loop.evaluator].includes(selected.key);
+        const related = pair ? view.loop.pairs?.some(([worker, gate]) => pair.worker === worker && pair.verifier === gate)
+          : selected?.type === 'loop' ? selected.key === id : selecting && [view.loop.worker, view.loop.evaluator].includes(selected.key);
         view.group.dataset.related = String(!!related);
         view.group.setAttribute('aria-pressed', String(selected?.type === 'loop' && selected.key === id));
       });
@@ -3125,7 +3529,7 @@
       });
       workLoopViews.forEach((view, agent) => {
         const review = selected?.type === 'loop' ? loopViews.get(selected.key)?.loop : null;
-        const related = selecting ? selected.key === agent : selected?.type === 'iloop' ? selected.key === agent : !!review && [review.worker, review.evaluator].includes(agent);
+        const related = pair ? view.loop.nodes?.includes(pair.worker) : selecting ? selected.key === agent : selected?.type === 'iloop' ? selected.key === agent : !!review && [review.worker, review.evaluator].includes(agent);
         view.group.dataset.related = String(related); view.group.setAttribute('aria-pressed', String(selected?.type === (view.mine ? 'iloop' : 'work-loop') && selected.key === agent));
       });
     }
@@ -3521,8 +3925,8 @@
     // Whether Delete can turn an agent off, and why not. The orchestrator, the council and its seats never go.
     function removableOf(name) {
       const agent = agentsByName.get(name);
-      if (!rosterAction || !agent || !shownAgents.has(name)) return { ok: false, why: '' };
-      const fixed = name === hubName || agent.group === 'hub' ? 'The orchestrator cannot be deleted.' : isSeatAgent(agent) ? 'A council seat cannot be deleted.' : visibleAgents.some(other => other.parent === name) ? 'The council cannot be deleted.' : '';
+      if (!rosterAction || !agent || agent.archived || !shownAgents.has(name)) return { ok: false, why: '' };
+      const fixed = name === hubName || agent.group === 'hub' ? 'The orchestrator cannot be deleted.' : isSeatAgent(agent) ? 'A council seat cannot be deleted.' : teamAgents.some(other => other.parent === name) ? 'The council cannot be deleted.' : '';
       const value = agent.removable, own = value && typeof value === 'object' ? value : null;
       const said = text((own && (own.why || own.reason)) || agent.removable_reason || agent.removable_why || '');
       const ok = !fixed && rosterInfo().editable && (own ? own.ok === true || own.removable === true || own.value === true : value === true);
@@ -3559,7 +3963,7 @@
         if (selected?.type === 'agent' && selected.key === name) forceDetail(); else select('agent', name, nodes.get(name));
       });
     }
-    function eligibleMembers(lead, taken = []) { return visibleAgents.map(agent => agent.name).filter(name => name !== lead && ordinaryAgent(name) && !taken.includes(name)).sort(); }
+    function eligibleMembers(lead, taken = []) { return teamAgents.map(agent => agent.name).filter(name => name !== lead && ordinaryAgent(name) && !taken.includes(name)).sort(); }
     function formError(form, said) {
       const line = form.querySelector('[data-form-error]');
       if (line) { line.textContent = said; line.hidden = !said; }
@@ -4113,7 +4517,10 @@
     // The flags of a step: what it blocks, how long it has waited to start.
     function stepFlags(step) {
       const flags = [], blocks = blocksOf(step), lag = lagOf(step);
-      if (blocks > 0) { const flag = el('span', 'ag-flag ag-blocks', 'blocks ' + blocks); flag.dataset.blocks = String(blocks); flag.title = 'Holds up ' + plural(blocks, 'step', 'steps') + ' that wait on it'; flags.push(flag); }
+      if (blocks > 0) {
+        const history = pastReview(step), flag = el('span', history ? 'ag-flag' : 'ag-flag ag-blocks', history ? blocks + ' waiting' : 'blocks ' + blocks);
+        flag.dataset.blocks = String(blocks); flag.title = 'Holds up ' + plural(blocks, 'step', 'steps') + ' that wait on it'; flags.push(flag);
+      }
       if (lag > 0) { const flag = el('span', 'ag-flag ag-lag', 'Waiting to start · ' + lag + 'm'); flag.dataset.lag = String(lag); flag.title = 'Everything it needs passed ' + lag + ' min ago, and it has not started'; flags.push(flag); }
       return flags;
     }
@@ -4138,7 +4545,7 @@
         item.style.left = Math.min(at(from), 100 - width).toFixed(2) + '%'; item.style.width = width.toFixed(2) + '%';
       };
       const track = el('span', 'ag-step-bar'), run = el('i', 'ag-step-run'), idle = Number(step.idle_since);
-      track.dataset.status = step.status; track.setAttribute('aria-hidden', 'true'); place(run, started, end); track.append(run);
+      track.dataset.status = stepState(step); track.setAttribute('aria-hidden', 'true'); place(run, started, end); track.append(run);
       if (idle >= started && idle < end) { const tail = el('i', 'ag-step-idle'); place(tail, idle, end); track.append(tail); }
       return track;
     }
@@ -4146,8 +4553,17 @@
       const row = el('details', 'ag-step' + (compact ? ' ag-step-compact' : '')); row.dataset.step = step.id; row.dataset.status = step.status; if (step.liveness) row.dataset.liveness = step.liveness;
       row.dataset.highlighted = String(step.id === highlightedStep); row.open = openSteps.has(step.id);
       const summary = el('summary');
-      const meta = el('span', 'ag-step-meta'); meta.append(el('span', '', step.id), el('span', 'ag-status', liveWords(step, snapshot?.generated) || state(step.status)));
-      summary.append(meta, el('span', 'ag-step-goal', step.goal || step.id));
+      const pair = pairOf.get(step.id), inPair = selected?.type === 'pair';
+      const meta = el('span', 'ag-step-meta'), status = liveWords(step, snapshot?.generated) || state(step.status);
+      const role = pair && (step.id === pair.worker ? 'Worker' : 'Verifier');
+      meta.append(el('span', '', !role ? step.id : inPair ? role + ' · ' + step.id : step.id + ' · ' + role));
+      if (pair && !inPair) {
+        row.dataset.pair = pair.id; row.dataset.phase = pair.phase;
+        meta.prepend(pairMark(pair)); meta.append(el('span', 'ag-pair-phase', pairPhase(pair)));
+      } else if (stepState(step) === 'history') meta.append(el('span', '', 'Last result: ' + status));
+      else meta.append(el('span', 'ag-status', status));
+      summary.append(meta);
+      if (!inPair || step.id !== pair?.worker) summary.append(el('span', 'ag-step-goal', step.goal || step.id));
       const flags = stepFlags(step);
       if (flags.length) { const line = el('span', 'ag-step-flags'); line.append(...flags); summary.append(line); }
       const bar = stepBar(step); if (bar) summary.append(bar);
@@ -4157,7 +4573,15 @@
         if (built) return;
         built = true;
         const body = el('div', 'ag-step-body');
+        if (pair && !inPair) {
+          const info = pairInfo(pair);
+          const line = el('div', 'ag-pair-note'), go = el('button', 'ag-text-button', 'View pair');
+          go.type = 'button'; go.dataset.pair = pair.id;
+          line.append(el('span', '', [info, stepState(step) !== 'history' && 'Step: ' + status].filter(Boolean).join(' · ')), go);
+          body.append(line);
+        }
         body.append(el('p', 'ag-loop-meta', (step.attempts || 0) + ((step.attempts || 0) === 1 ? ' try' : ' tries') + (step.stalled ? ' · Stalled' : '') + (step.pattern ? ' · ' + step.pattern : '')));
+        if (inPair && step.id === pair?.worker && step.goal && step.goal !== pairTitle(step)) section(body, 'Goal', step.goal);
         { const ask = askSideButton('step', step.id); if (ask) { const line = el('div', 'ag-ask-row'); line.append(ask); body.append(line); } }
         section(body, 'Passes when', step.done_when, true);
         section(body, 'Agent trail', step.tiers?.length ? step.tiers : step.agent);
@@ -4177,6 +4601,23 @@
       lazySteps.set(row, build);
       if (row.open) build();
       parent.append(row);
+    }
+    function pairDetail(pair) {
+      eyebrow.textContent = 'Loop pair';
+      const worker = stepsById.get(pair.worker), gate = stepsById.get(pair.verifier);
+      detailScroll.append(el('h2', 'ag-detail-title', pairTitle(worker)));
+      const card = el('div', 'ag-pair-detail'), copy = el('div'), agents = el('div', 'ag-pair-agents');
+      card.dataset.pair = pair.id; card.dataset.phase = pair.phase;
+      agents.append(el('bdi', '', pairAgent(pair, 'worker')), ' ↔ ', el('bdi', '', pairAgent(pair, 'verifier')));
+      agents.setAttribute('role', 'group');
+      agents.setAttribute('aria-label', 'Worker: ' + pairAgent(pair, 'worker') + ', Verifier: ' + pairAgent(pair, 'verifier'));
+      copy.append(el('strong', 'ag-pair-phase', pairPhase(pair)), agents);
+      // Don't repeat the result when the gate just below already shows it as history.
+      const info = gate && stepState(gate) === 'history' ? autoRepair(pair) && 'Automatic repair' : pairInfo(pair);
+      if (info) copy.append(el('span', 'ag-pair-history', info));
+      card.append(pairMark(pair), copy); detailScroll.append(card);
+      stepRow(detailScroll, worker);
+      if (gate) stepRow(detailScroll, gate);
     }
     // An empty block is one short row: its name on the left, a quiet None on the right (data-empty; style.css).
     function runNone(block) { block.dataset.empty = 'true'; block.append(el('p', 'ag-run-empty', 'None')); }
@@ -4384,10 +4825,21 @@
       }
       block.append(head);
       if (found.state !== 'none') { const bar = el('span', 'ag-limit-bar'), fill = el('i'); bar.dataset.limit = found.state; fill.style.width = (found.share * 100).toFixed(1) + '%'; bar.append(fill); block.append(bar); }
-      // The rate (over the last 30 minutes) and the chat-against-workers split, on one short muted line.
+      // One compact muted line under the limit: the rate (over the last 30 minutes), the main chat against the workers, and the
+      // cost check's verdict (checked on the server at most once a minute; a check that could not run leaves it out). The check's
+      // details (its outliers, since when) are the hover text. The Usage view has the chat/workers bar.
       const facts = el('p', 'ag-wear-fact ag-spend-facts');
       if (figures.rate != null && Number.isFinite(Number(figures.rate))) { const rate = el('span', '', cost(figures.rate) + '/hr'); rate.dataset.spendRate = ''; rate.title = 'Spend rate over the last 30 minutes'; facts.append(rate, ' · '); }
-      const split = el('span', '', 'chat ' + cost(figures.chat) + ' · workers ' + cost(figures.workers)); split.dataset.spendSplit = ''; facts.append(split); block.append(facts);
+      const split = el('span', '', 'main ' + cost(figures.chat) + ' · workers ' + cost(figures.workers)); split.dataset.spendSplit = ''; split.title = 'The main chat against the workers'; facts.append(split);
+      const check = costCheckOf(snapshot);
+      if (check) {
+        const said = el('span', 'ag-cost-check', 'check: '), verdict = el('span', 'ag-cost-verdict', check.verdict);
+        said.dataset.costCheck = ''; said.dataset.verdict = check.verdict; said.append(verdict);
+        const when = check.checked ? new Date(check.checked * 1000) : null, pad = n => String(n).padStart(2, '0');
+        said.title = ['Cost check against the earlier price per task', ...check.outliers.map(row => row.line || row.label + ' ' + row.verdict), when ? 'Since ' + pad(when.getHours()) + ':' + pad(when.getMinutes()) : ''].filter(Boolean).join('\n');
+        facts.append(' · ', said);
+      }
+      block.append(facts);
       if (!spendAction) return;
       if (!limitOpen) { setupSaid(block, 'limit'); return; }
       const field = el('label', 'ag-field ag-limit-field'), box = el('input', 'ag-input'); box.type = 'text'; box.inputMode = 'decimal'; box.autocomplete = 'off'; box.maxLength = 12;
@@ -4415,8 +4867,8 @@
       setupSaid(block, 'limit');
     }
     // ---- the execution mode: Ask (asks before non-trivial plans, changes and unclear choices) or Auto (runs through) ----
-    const MODE_WORDS = { ask: 'Asks before non-trivial plans, changes, or ambiguous choices.', auto: 'Runs end-to-end without pausing to ask questions (stops only for destructive actions or blockers).' };
-    const MODE_SAID = { ask: 'Ask mode on — agents ask before non-trivial plans, changes or unclear choices.', auto: 'Auto mode on — agents will not pause to ask questions.' };
+    const MODE_WORDS = { ask: 'Plan each new task together before work starts. Steers continue the current task. Applies across chats.', auto: 'Instructs agents to work without pausing to ask questions. Host permissions still apply. Applies across chats.' };
+    const MODE_SAID = { ask: 'Ask mode on — plan new tasks together.', auto: 'Auto mode on — host permissions still apply.' };
     function modeNow() { return snapshot?.mode && typeof snapshot.mode === 'object' && snapshot.mode.mode === 'auto' ? 'auto' : 'ask'; }
     function renderModePill() { modePill.hidden = !snapshot || modeNow() !== 'auto'; }
     function pickMode(mode) {
@@ -4654,6 +5106,48 @@
         });
       });
     }
+    function renderOrchestration() {
+      const p = snapshot?.orchestration;
+      if (!p?.preset) return;
+      const session = snapshot.root?.id;
+      const block = runSection('Orchestration', 'orchestration'), row = el('div', 'ag-preset-head');
+      const select = el('select', 'ag-preset-select');
+      const choices = {
+        standard: ['Standard', 'Use the full preset roster.'],
+        solo: ['Solo', 'Main chat only. No new helpers.'],
+        minimal: ['Minimal', 'At most one helper per request.'],
+        adaptive: ['Adaptive', 'Up to three helpers, based on task scope.'],
+        saver: ['Adaptive · Save', 'Stay solo unless the task is broad. One helper at most.']
+      };
+      if (p.default && choices[p.default]) {
+        const inherit = el('option', '', 'Use preset');
+        inherit.value = 'inherit'; select.append(inherit);
+      }
+      for (const [key, [label]] of Object.entries(choices)) {
+        const option = el('option', '', label); option.value = key; select.append(option);
+      }
+      select.dataset.orchestration = '';
+      select.setAttribute('aria-label', 'Orchestration for this chat only');
+      const value = p.scope === 'preset' && p.default ? 'inherit' : p.profile;
+      select.value = value;
+      select.disabled = !session || !setupAction || !p.rev || setupBusy.size > 0;
+      select.addEventListener('change', () => {
+        const name = select.value; select.value = value;
+        if (!session || session !== snapshot.root?.id || name === value || setupBusy.size || !setupAction || orbitLooking()) return;
+        select.disabled = true;
+        setupRefocus = () => detailScroll.querySelector('[data-orchestration]');
+        setupWrite(setupAction, {op: 'preset-orchestration', preset: p.preset, session, name, expect: p.rev}, 'orchestration', () => {});
+      });
+      row.append(block.querySelector('h3'), select); block.append(row);
+      const scope = value === 'inherit' ? 'This chat · ' + choices[p.profile][0] : 'This chat only';
+      const info = el('p', 'ag-wear-fact', session ? scope + ' · ' + (p.error || choices[p.profile]?.[1] || 'Policy unavailable.') : 'Open a chat to change orchestration.');
+      if (Number.isInteger(p.limit)) info.textContent += p.limit ? ` Last request: ${p.used} of ${p.limit} used.` : ' Last request: solo.';
+      else if (p.profile !== 'standard' && !p.error) info.textContent += ' Awaiting mode plugin.';
+      if (p.profile === 'solo' && visibleAgents.some(a => a.busy && a.group !== 'hub')) info.textContent += ' Existing work is still running.';
+      if (visibleAgents.some(a => a.group !== 'hub' && !a.busy && a.sessions?.length)) info.textContent += ' Dashed: previous work.';
+      block.append(info);
+      setupSaid(block, 'orchestration');
+    }
     function renderPresetBlock() {
       const setup = setupOf(); if (!setup) return;
       const block = runSection('Preset', 'preset'), active = typeof setup.preset === 'string' ? setup.preset : '';
@@ -4858,7 +5352,7 @@
       });
     }
     // The blocks, below the totals of the run details. Not drawn without the snapshot's field or the host's action.
-    function renderSetupPlace() { renderModeBlock(); renderLimitBlock(); renderPresetBlock(); renderModelsFold(); renderFilesFold(); renderSavedBlock(); }
+    function renderSetupPlace() { renderModeBlock(); renderLimitBlock(); renderPresetBlock(); renderOrchestration(); renderModelsFold(); renderFilesFold(); renderSavedBlock(); }
     // ---- end n10 ----
     // ---- files: a read-only browser of the toolkit's and the project's files (actions.files), in the run details ----
     // Reading only (so it works in 3D too): { op: 'list', root, path } and { op: 'read', root, path }. A folder opens to its
@@ -4994,13 +5488,14 @@
     // the history and the actions its state allows. Everything shown is what the back end last said: a write's answer is
     // the proposal as it now is, a refusal is said in plain words beside the buttons, and the row is read again after it.
     // The host's action takes `{ op: 'read' }` (the list), `{ op: 'read', id }` (one, with its diffs) and
-    // `{ op: 'approve' | 'reject' | 'reopen' | 'revert', id, note? }` (WEB_API.md, /api/improve). No timer, no motion.
+    // `{ op: 'approve' | 'reject' | 'reopen' | 'revert', id, note?, confirm? }` (WEB_API.md, /api/improve): an approve and a revert carry
+    // `confirm: 'approve:ID'` / `'revert:ID'`, which the page sends only after its own second click (the server refuses them without it). No timer, no motion.
     // The page (index.html) passes no `improve` action: on http(s) with a writing host it reads and writes /api/improve itself.
     const improveFetch = async request => {
       const path = typeof options.improveUrl === 'string' && options.improveUrl ? options.improveUrl : '/api/improve';
       const read = request.op === 'read';
       const response = await fetch(read ? path + (request.id ? '?id=' + encodeURIComponent(request.id) : '') : path, read ? { cache: 'no-store' }
-        : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: request.op, id: request.id, ...(request.note ? { note: request.note } : {}) }) });
+        : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: request.op, id: request.id, ...(request.note ? { note: request.note } : {}), ...(typeof request.confirm === 'string' && request.confirm ? { confirm: request.confirm } : {}) }) });
       let data = null;
       try { data = await response.json(); } catch (_) { /* the status says it */ }
       if (!response.ok || !data || data.error) throw Object.assign(new Error(data?.error || 'The proposals could not be read or changed (' + response.status + ')'), { status: response.status });
@@ -5010,6 +5505,7 @@
     const PROPOSAL_FRESH_MS = 10000, DIFF_LINES = 300;
     const proposals = { list: null, at: 0, loading: false, error: '' };
     const proposalFull = new Map(), proposalNotes = new Map(), proposalDraft = new Map(), proposalReading = new Set(), proposalBusy = new Set();
+    const PROPOSAL_CONFIRM_GUARD_MS = 300;
     let proposalOpen = '', proposalAsking = null, proposalWanted = '';
     const proposalWaiting = item => item.state === 'drafted' || item.state === 'evaluated';
     const waitingProposals = () => (proposals.list || []).filter(proposalWaiting).length;
@@ -5056,7 +5552,8 @@
       proposalBusy.add(id); proposalNotes.delete(id);
       let wanted = id + ':head';
       proposalRedraw(wanted);
-      ask(improveAction, { op, id, ...(note ? { note } : {}) }).then(async reply => {
+      // The confirmation names the action and the proposal; it is sent only from the second click of Approve or Revert.
+      ask(improveAction, { op, id, ...(note ? { note } : {}), ...(op === 'approve' || op === 'revert' ? { confirm: op + ':' + id } : {}) }).then(async reply => {
         if (!alive) return;
         proposalTake(reply); proposalAsking = null; proposalDraft.delete(id);
         proposalNotes.set(id, { kind: 'ok', text: said(reply) });
@@ -5115,6 +5612,8 @@
       table.append(el('thead'), body); table.firstChild.append(head);
       return table;
     }
+    // The tail of the id after its last dash (`ab12` of `20261210-101500-ab12`), else its last 8 characters: enough to name the proposal in a button.
+    const proposalShort = id => { const tail = text(id).split('-').pop(); return tail.length >= 3 && tail.length <= 12 ? tail : text(id).slice(-8); };
     function proposalControl(label, id, kind, onPress, className = 'ag-form-submit') {
       const button = setupButton(label, { proposalControl: id + ':' + kind, proposalAction: kind }, onPress, className);
       if (proposalBusy.has(id)) button.setAttribute('aria-disabled', 'true');
@@ -5124,8 +5623,11 @@
       const id = full.id, state = full.state, busy = () => proposalBusy.size > 0;
       const box = el('div', 'ag-proposal-actions'); body.append(box);
       const writes = (full.files || []).map(file => text(file.path));
-      const open = kind => { if (busy()) return; proposalAsking = { id, kind }; proposalNotes.delete(id); proposalRedraw(id + ':' + (kind === 'approve' ? 'confirm' : 'reason')); };
+      const open = kind => { if (busy()) return; proposalAsking = { id, kind, at: Date.now() }; proposalNotes.delete(id); proposalRedraw(id + ':' + (kind === 'reject' ? 'reason' : 'confirm')); };
       const asking = proposalAsking && proposalAsking.id === id ? proposalAsking.kind : '';
+      // A double-click on Approve or Revert must not also confirm: the confirm button (it takes the first button's place) ignores clicks
+      // for a moment after the question appeared. (The question keeps the time it was asked, so a redraw does not restart it.)
+      const confirmReady = () => Date.now() - (proposalAsking?.at || 0) >= PROPOSAL_CONFIRM_GUARD_MS;
       const done = (kind, reply) => kind === 'approve' ? 'Approved. ' + plural(writes.length, 'file was', 'files were') + ' written' + (reply.applications?.length ? '; the backup is in ' + text(reply.applications[reply.applications.length - 1].backup) + '.' : '.')
         : kind === 'reject' ? 'Rejected. No file was changed. Reopen puts it back.' : kind === 'revert' ? 'Reverted. The files are as they were before it was applied. Approve again puts it back.'
         : 'Reopened: it is ' + text(reply.state) + ' again.';
@@ -5133,8 +5635,16 @@
         const dialog = el('div', 'ag-proposal-ask'); dialog.setAttribute('role', 'group'); dialog.setAttribute('aria-label', 'Confirm approval');
         dialog.append(el('p', '', 'Approve this? It writes ' + (writes.length === 1 ? 'this file' : 'these ' + writes.length + ' files') + ': ' + writes.join(', ') + '. A backup of each existing file is made first; Revert puts the originals back.'));
         const buttons = el('span', 'ag-form-buttons');
-        buttons.append(proposalControl('Approve and write', id, 'confirm', () => proposalWrite(id, 'approve', '', reply => done('approve', reply))),
+        buttons.append(proposalControl('Approve ' + proposalShort(id) + '?', id, 'confirm', () => { if (!confirmReady()) return; proposalWrite(id, 'approve', '', reply => done('approve', reply)); }),
           proposalControl('Cancel', id, 'cancel', () => { proposalAsking = null; proposalRedraw(id + ':approve'); }, 'ag-text-button'));
+        dialog.append(buttons); box.append(dialog); return;
+      }
+      if (asking === 'revert' && state === 'applied') {
+        const dialog = el('div', 'ag-proposal-ask'); dialog.setAttribute('role', 'group'); dialog.setAttribute('aria-label', 'Confirm revert');
+        dialog.append(el('p', '', 'Revert this? It puts back ' + (writes.length === 1 ? 'this file' : 'these ' + writes.length + ' files') + ' as the backup has ' + (writes.length === 1 ? 'it' : 'them') + ': ' + writes.join(', ') + '.'));
+        const buttons = el('span', 'ag-form-buttons');
+        buttons.append(proposalControl('Revert ' + proposalShort(id) + '?', id, 'confirm', () => { if (!confirmReady()) return; proposalWrite(id, 'revert', '', reply => done('revert', reply)); }),
+          proposalControl('Cancel', id, 'cancel', () => { proposalAsking = null; proposalRedraw(id + ':revert'); }, 'ag-text-button'));
         dialog.append(buttons); box.append(dialog); return;
       }
       if (asking === 'reject' && (state === 'drafted' || state === 'evaluated')) {
@@ -5156,7 +5666,7 @@
       if (state === 'drafted' || state === 'evaluated' || state === 'reverted') {
         buttons.append(proposalControl(state === 'reverted' ? 'Approve again' : 'Approve', id, 'approve', () => open('approve')));
         if (state !== 'reverted') buttons.append(proposalControl('Reject', id, 'reject', () => open('reject')));
-      } else if (state === 'applied') buttons.append(proposalControl('Revert', id, 'revert', () => proposalWrite(id, 'revert', '', reply => done('revert', reply))));
+      } else if (state === 'applied') buttons.append(proposalControl('Revert', id, 'revert', () => open('revert')));
       else if (state === 'rejected') buttons.append(proposalControl('Reopen', id, 'reopen', () => proposalWrite(id, 'reopen', '', reply => done('reopen', reply))));
       box.append(buttons);
     }
@@ -5255,7 +5765,7 @@
         : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request) });
       let data = null;
       try { data = await response.json(); } catch (_) { /* the status says it */ }
-      if (!response.ok || !data || data.error) throw Object.assign(new Error(data?.error || 'The loops could not be read or changed (' + response.status + ')'), { status: response.status, ...(typeof data?.rev === 'string' ? { rev: data.rev } : {}) });
+      if (!response.ok || !data || data.error) throw Object.assign(new Error(data?.error || 'The loops could not be read or changed (' + response.status + ')'), { status: response.status, ...(typeof data?.rev === 'string' ? { rev: data.rev } : {}), ...(typeof data?.live === 'boolean' ? { live: data.live } : {}) });
       return data;
     };
     const lcAction = action('loops') || (options.actions && typeof fetch === 'function' && /^https?:$/.test(typeof location === 'object' ? location.protocol : '') ? lcFetch : null);
@@ -5276,6 +5786,7 @@
     let lcAnswer = null, lcInspect = null; // the answer being confirmed ({ run, kind, note }); the step whose history is open ({ run, step })
     const lcCompare = { mode: '', runs: [], run: '', attempts: [] }, lcBoxes = new Set(); // what is picked to compare; the <details> left open (by flow)
     const LC_STATUS = { queued: 'Queued', waiting: 'Waiting for an answer', paused: 'Paused', running: 'Running', passed: 'Passed', failed: 'Failed', limit: 'Stopped at a limit', invalid: 'Not started', check_error: 'Check could not run', inconclusive: 'Check inconclusive', stalled: 'Stalled', agent_error: 'Agent error', cancelled: 'Cancelled', interrupted: 'Interrupted' };
+    const LC_PICKED_UP = 'A controller picked the run up since this page read it, so it goes on by itself. There is nothing to resume.';
     const LC_GLOSS = {
       queued: 'It is about to start.', waiting: 'It is waiting for an answer.', paused: 'It is paused.',
       running: 'The loop is working now.', passed: 'The check exited 0.', failed: 'Every attempt was used and the last check failed.', limit: 'A time or spend limit was reached, so no new attempt began.',
@@ -5508,7 +6019,9 @@
       ask(lcAction, request).then(reply => { if (alive) { lcWrites++; done(reply); } }, error => {
         if (!alive) return;
         lcWrites++;
-        lcNotes.set(id, { kind: 'error', text: sentence(lcPlain(text(error?.message))) || 'Not changed.', ...(runId ? { run: runId } : {}) });
+        // A refused resume that says `live: true`: a controller holds the run now (it started since the page read), which is not "the run was not started".
+        if (request.op === 'resume' && error?.live === true) lcNotes.set(id, { kind: 'ok', text: LC_PICKED_UP, ...(runId ? { run: runId } : {}) });
+        else lcNotes.set(id, { kind: 'error', text: sentence(lcPlain(text(error?.message))) || 'Not changed.', ...(runId ? { run: runId } : {}) });
         const draft = lcDrafts.get(id); if (draft && isStale(error) && typeof error.rev === 'string') draft.rev = error.rev;
       }).then(() => { lcBusy.delete(id); if (alive) { lcRedraw(wanted); lcLoad(true); } });
     }
@@ -6026,28 +6539,27 @@
       const box = el('div', 'ag-loop-waiting'); box.dataset.loopWaiting = '';
       const who = wait.step ? lcStepName(wait.step, path) + ' ' + lcStepOutcome({ step: wait.step, outcome: wait.outcome, role: String(wait.step).startsWith('judge:') ? 'judge' : '', kind: wait.step === 'check' ? 'check' : 'agent' }) : 'The run';
       box.append(el('p', 'ag-loop-waiting-q', who + (wait.outcome === 'pass' ? '. Nothing counts as passed until you answer.' : '. The run is waiting for you.')));
-      // v7 r3: a run that says it waits but has no controller reads no answer: the page says so, and an answer is followed by a resume.
-      // `answered` is the run record's: an answer is saved and not taken yet. Without it (an older server) only a 409 from an answer tells.
+      // v7 r3, release 11: the buttons are drawn only while the run is `waiting` and its answer is not saved (`answered` false), live or not; once an answer is
+      // saved (the field, or this page's own answer a moment ago: `lcAnswered`) there are none, and Resume is offered only when nothing is running the run.
       const alone = (typeof info.live === 'boolean' ? info.live : run.live) === false, key = lcQuestion(run, info, wait);
       if (lcAnswered.has(id) && lcAnswered.get(id) !== key) lcAnswered.delete(id);
       const field = typeof info.answered === 'boolean' ? info.answered : typeof run.answered === 'boolean' ? run.answered : null;
-      const saved = alone && (field !== null ? field : lcAnswered.has(id));
-      if (alone) {
-        const gone = el('p', 'ag-loop-waiting-alone', (saved ? 'Your answer is saved. Nothing is running the run. Resume starts it so it can read the answer.' : 'The run is waiting for your answer, but nothing is running it.') + (saved ? '' : ' Your answer is saved and the run is started again with it.')); gone.dataset.loopAlone = '';
-        box.append(gone);
-      }
+      const saved = lcAnswered.has(id) || field === true;
       if (saved) {
-        const buttons = el('span', 'ag-form-buttons');
-        buttons.append(setupButton('Resume', { loopControl: 'resume:' + id }, () => lcRunOp(run, { op: 'resume', run: id }, 'Resumed. The run goes on.', 'c:resume:' + id), 'ag-form-submit'));
-        box.append(buttons); body.append(box); return;
+        const line = el('p', 'ag-loop-waiting-alone', alone ? 'Your answer is saved. Nothing is running the run. Resume starts it so it can read the answer.' : 'Your answer is saved. The run\'s controller takes it.');
+        line.dataset.loopSaved = ''; if (alone) line.dataset.loopAlone = '';
+        box.append(line);
+        if (alone) { const buttons = el('span', 'ag-form-buttons'); buttons.append(setupButton('Resume', { loopControl: 'resume:' + id }, () => lcRunOp(run, { op: 'resume', run: id }, 'Resumed. The run goes on.', 'c:resume:' + id), 'ag-form-submit')); box.append(buttons); }
+        body.append(box); return;
       }
+      if (alone) { const gone = el('p', 'ag-loop-waiting-alone', 'The run is waiting for your answer, but nothing is running it. Your answer is saved and the run is started again with it.'); gone.dataset.loopAlone = ''; box.append(gone); }
       box.append(el('p', 'ag-loop-hint', 'Approve carries on. Send back returns the work to ' + worker + ', with a note if you write one. Stop ends the run.'));
       const send = (answer, said) => () => {
         if (!lcFree(run.flow, 'c:confirm-' + answer + ':' + id, id)) return;
         const note = answer === 'reject' ? text(lcAnswer?.note).trim() : '';
         lcAnswer = null;
         const request = { op: 'answer', run: id, answer, ...(note ? { note } : {}) };
-        if (alone) lcAnswerAlone(run, request, 'c:' + answer + ':' + id, key); else lcRunOp(run, request, said, 'c:' + answer + ':' + id);
+        lcAnswerRun(run, request, 'c:' + answer + ':' + id, key, alone, said);
       };
       if (lcAnswer?.run === id) {
         const kind = lcAnswer.kind, dialog = el('div', 'ag-loop-ask'); dialog.dataset.loopAsk = kind; dialog.setAttribute('role', 'group'); dialog.setAttribute('aria-label', 'Confirm your answer');
@@ -6094,33 +6606,37 @@
         if (request.op === 'resume') { lcAnswered.delete(run.run); lcResumed.set(run.run, { flow: run.flow, at: Date.now(), from: lcSaid(run) }); }
       }, wanted, run.run);
     }
-    // An answer to a run nothing is running: it is written, then the run is resumed so it reads it (one confirm, two posts under one busy hold).
-    // When the resume is refused the answer stays saved: the page says so and offers Resume alone.
-    function lcAnswerAlone(run, request, wanted, key) {
+    // An answer: it is saved, and the buttons go at once (the reply says `answered`, so nothing waits for the next read). The reply's `live` decides the rest: true, a
+    // controller holds the run and takes the answer itself (no resume); false, nothing runs it, so the run is resumed (one confirm, two posts under one busy hold).
+    // A server that sends no `live` falls back to what the page read. When the resume is refused with `live: true` a controller picked the run up in between; with
+    // anything else the answer stays saved and Resume alone is offered.
+    function lcAnswerRun(run, request, wanted, key, alone, said) {
       const flow = run.flow;
       if (!lcAction || lcBusy.has(flow)) return;
       lcBusy.add(flow); lcNotes.delete(flow); lcRedraw(wanted);
       const refused = error => sentence(plainWords(text(error?.message))) || 'It was refused.';
-      ask(lcAction, request).then(() => {
+      ask(lcAction, request).then(reply => {
         if (!alive) return;
-        lcWrites++;
+        lcWrites++; lcAnswered.set(run.run, key);
+        if (typeof reply?.live === 'boolean' ? reply.live : !alone) { lcNotes.set(flow, { kind: 'ok', text: said, run: run.run }); return; }
         return ask(lcAction, { op: 'resume', run: run.run }).then(() => {
           if (!alive) return;
-          lcWrites++; lcAnswered.delete(run.run);
+          lcWrites++;
           lcNotes.set(flow, { kind: 'ok', text: 'Answered. The run was started again and goes on.', run: run.run, resumed: true });
           lcResumed.set(run.run, { flow, at: Date.now(), from: lcSaid(run) });
         }, error => {
           if (!alive) return;
-          lcWrites++; lcAnswered.set(run.run, key);
-          lcNotes.set(flow, { kind: 'error', text: 'Your answer is saved, but the run was not started: ' + refused(error) + ' Press Resume to try again.', run: run.run });
+          lcWrites++;
+          if (error?.live === true) lcNotes.set(flow, { kind: 'ok', text: 'Your answer is saved. ' + LC_PICKED_UP, run: run.run });
+          else lcNotes.set(flow, { kind: 'error', text: 'Your answer is saved, but the run was not started: ' + refused(error) + ' Press Resume to try again.', run: run.run });
         });
       }, error => {
         if (!alive) return;
         lcWrites++;
-        // v7 r4: "already has an answer" means one is saved and nothing took it: Resume is the way on, so it is offered (never a dead end).
+        // v7 r4: "already has an answer" means one is saved and nothing took it: with no controller Resume is the way on, so it is offered (never a dead end).
         const held = /already has an answer/i.test(text(error?.message));
         if (held) lcAnswered.set(run.run, key);
-        lcNotes.set(flow, { kind: 'error', text: (sentence(plainWords(text(error?.message))) || 'Not changed.') + (held ? ' Nothing is running the run: press Resume so it can read that answer.' : ''), run: run.run });
+        lcNotes.set(flow, { kind: 'error', text: (sentence(plainWords(text(error?.message))) || 'Not changed.') + (held && alone ? ' Nothing is running the run: press Resume so it can read that answer.' : ''), run: run.run });
       })
         .then(() => { lcBusy.delete(flow); if (alive) { lcRedraw(wanted); lcLoad(true); } });
     }
@@ -6400,9 +6916,10 @@
     }
     // ---- end v4 ----
     // ---- blocks: a loop body built from control blocks (agentgraph.blocks; GET/POST /api/blocks, GET /api/blocks/run) ----
-    // Under a flow's Loop section: the flow's saved blocks drawn as nested blocks (a C-shaped block holds the blocks it runs), a
-    // palette that adds a block to the end of the body, the body as JSON to edit, Save / Remove / Start from the drawing, Run with a
-    // goal, and the flow's runs. Everything shown is what the back end last said; a refusal is its own words beside the form.
+    // Under a flow's Loop section: the flow's blocks as a tree edited in place (a container's arms nested under it; on each card
+    // move up, move down, duplicate and remove; "+ Add to <arm>" at the end of every arm opens the palette for that arm; undo with
+    // Ctrl/Cmd+Z), the problems the page can see before Save, the body as JSON (the escape hatch, in step with the tree), Save /
+    // Remove / Start from the drawing, Run with a goal, and the flow's runs. Everything shown is what the back end last said; a refusal is its own words beside the form.
     const bkFetch = async request => {
       const read = request.op === 'read';
       const response = await fetch(read ? (request.run ? '/api/blocks/run?id=' + encodeURIComponent(request.run) : '/api/blocks') : '/api/blocks', read ? { cache: 'no-store' }
@@ -6414,7 +6931,11 @@
     };
     const bkAction = action('blocks') || (options.actions && typeof fetch === 'function' && /^https?:$/.test(typeof location === 'object' ? location.protocol : '') ? bkFetch : null);
     const bk = { data: null, at: 0, loading: false, error: '' }, bkDrafts = new Map(), bkNotes = new Map(), bkGoals = new Map(), bkRuns = new Map();
-    let bkOpen = '', bkTimer = null;
+    // The revision the JSON box's text is based on, per flow: the one it was last drawn from with no draft, or the one this page's
+    // own write returned. A background read never changes it, so a change made elsewhere meanwhile is refused (409), not overwritten.
+    const bkBase = new Map();
+    const bkGood = new Map(), bkFolds = new Map(); // flow -> the last draft that parsed; flow -> keys of folded containers
+    let bkOpen = '', bkTimer = null, bkScope = null, bkNoteSeq = 0; // bkScope: the arm whose palette is open, {flow, arm}
     const BK_TEMPLATES = {
       agent: () => ({ kind: 'agent', agent: '', task: 'Work toward the goal: {goal}' }),
       judge: () => ({ kind: 'agent', agent: '', task: 'Judge the work against the goal from the files themselves.', verdict: true, session: 'fresh' }),
@@ -6444,36 +6965,109 @@
     function bkReadRun(run) {
       ask(bkAction, { op: 'read', run }).then(reply => { bkRuns.set(run, reply); }, error => { bkRuns.set(run, { error: sentence(text(error?.message)) }); }).then(() => lcRedraw('', false));
     }
+    // The status line under the JSON box, drawn with the section and repainted in place, since the section is held while the box has the focus.
+    function bkPaintNote(line, note) {
+      line.hidden = !note; line.textContent = note ? note.text : '';
+      line.className = note?.kind === 'error' ? 'ag-form-error' : 'ag-form-reason';
+      line.setAttribute('role', note?.kind === 'error' ? 'alert' : 'status');
+    }
+    function bkNoteNow(flow) {
+      const line = detailScroll.querySelector('[data-blocks-for="' + flow + '"] [data-bk-note]');
+      if (line) bkPaintNote(line, bkNotes.get(flow));
+    }
     function bkWrite(flow, request, said) {
-      bkNotes.set(flow, { kind: 'info', text: 'Working…' }); lcRedraw('', true);
+      const sent = bkDrafts.has(flow) ? bkDrafts.get(flow) : null; // the draft as it was when the request left
+      bkNotes.set(flow, { kind: 'info', text: 'Working…' }); lcRedraw('', true); bkNoteNow(flow);
       ask(bkAction, request).then(reply => {
-        bkNotes.set(flow, { kind: 'info', text: said(reply) });
-        if (request.op !== 'start') bkDrafts.delete(flow);
+        // Saved (or replaced, or removed): the draft goes, and so do the steps that led to it, so undo never brings one back.
+        // JSON typed while the request was on its way stays a draft on top of the new version, to be saved next.
+        const typed = request.op !== 'start' && (bkDrafts.has(flow) ? bkDrafts.get(flow) : null) !== sent;
+        bkNotes.set(flow, { kind: 'info', text: said(reply) + (typed ? ' What you typed meanwhile is kept as an edit: Save again to keep it.' : '') });
+        if (request.op !== 'start') { if (!typed) bkDrafts.delete(flow); bkForget(flow); if (typeof reply?.rev === 'string') bkBase.set(flow, reply.rev); }
         if (request.op === 'start' && reply.run) bkOpen = reply.run;
       }, error => {
-        bkNotes.set(flow, { kind: 'error', text: sentence(text(error?.message) || 'The change was refused') + (error?.status === 409 ? ' ' + STALE_SAID : '') });
-      }).then(() => bkLoad(true));
+        // Changed elsewhere with an edit open: the edit stays and is now based on that version, so Save again replaces it, having been told.
+        const kept = isStale(error) && bkDrafts.has(flow) && typeof error?.rev === 'string';
+        if (kept) bkBase.set(flow, error.rev);
+        bkNotes.set(flow, { kind: 'error', text: sentence(text(error?.message) || 'The change was refused') + (kept ? ' ' + BK_KEPT_SAID : isStale(error) ? ' ' + STALE_SAID : '') });
+      }).then(() => { bkNoteNow(flow); bkLoad(true); });
     }
-    // One block as the page draws it: a coloured strip with what it does; a block that holds others draws them inside it.
-    function bkBlock(block) {
-      const kind = block?.kind === 'agent' && block.verdict ? 'judge' : text(block?.kind);
-      const box = el('div', 'ag-bk-block ag-bk-' + kind.replace(/[^a-z_]/g, '')), head = el('div', 'ag-bk-head');
-      head.append(el('span', 'ag-bk-kind', BK_WORDS[kind] || kind));
-      const what = kind === 'agent' || kind === 'judge' ? text(block.agent) + ': ' + text(block.task).split('\n')[0]
-        : kind === 'check' ? text(block.command) : kind === 'call' ? text(block.flow) + (block.goal ? ' · ' + text(block.goal) : '')
-        : kind === 'branch' ? 'if ' + (block.if?.last ? 'the last block ' + (block.if.last === 'pass' ? 'passed' : 'failed') : text(block.if?.block) + ' ' + (block.if?.is === 'pass' ? 'passed' : 'failed'))
-        : kind === 'parallel' ? 'join ' + text(block.join || 'all') : kind === 'for_each' ? text(block.as || 'item') + ' in ' + (Array.isArray(block.items) ? block.items.map(text).join(', ') : '')
-        : '';
-      if (what) head.append(el('span', 'ag-bk-what', Array.from(what).slice(0, 140).join('')));
-      if (block?.id) head.append(el('span', 'ag-bk-id', '#' + text(block.id)));
-      if (block?.keep_going) head.append(el('span', 'ag-bk-id', 'keeps going'));
-      box.append(head);
-      const mouth = (label, blocks) => { const inner = el('div', 'ag-bk-mouth'); if (label) inner.append(el('p', 'ag-bk-label', label)); (Array.isArray(blocks) ? blocks : []).slice(0, 60).forEach(child => inner.append(bkBlock(child))); if (!blocks?.length) inner.append(el('p', 'ag-bk-empty', 'empty')); box.append(inner); };
-      if (kind === 'branch') { mouth('then', block.then); mouth('else', block.else); }
-      else if (kind === 'parallel') (block.lanes || []).forEach((lane, i) => mouth('lane ' + (i + 1), lane));
-      else if (kind === 'for_each') mouth('', block.body);
-      else if (kind === 'escalate') (block.ladder || []).forEach(rung => mouth('from attempt ' + ((Number(rung.after) || 0) + 1), rung.body));
-      return box;
+    const BK_KEPT_SAID = 'Your edit is kept: Discard edits to see the other version, or Save again to replace it with yours.';
+    // A place in the body is a key, the property names and indexes from the top: an arm (a list of blocks) is "body",
+    // "body.1.then", "body.1.lanes.0", "body.2.body" or "body.3.ladder.1.body"; a block is its arm's key and its index there.
+    const bkPath = key => key.split('.').map(part => /^\d+$/.test(part) ? Number(part) : part);
+    const bkAt = (doc, key) => bkPath(key).reduce((at, part) => at !== null && typeof at === 'object' ? at[part] : undefined, doc);
+    const bkArmOf = key => key.slice(0, key.lastIndexOf('.'));
+    const bkIndexOf = key => Number(key.slice(key.lastIndexOf('.') + 1));
+    const bkKind = block => block?.kind === 'agent' && block.verdict ? 'judge' : text(block?.kind);
+    const bkWord = block => BK_WORDS[bkKind(block)] || text(block?.kind) || 'block';
+    const BK_MOST = 8; // lanes of a parallel, rungs of a ladder (agentgraph/blocks.py)
+    // The arms of a container: where its blocks are (from the container), the plain word shown above them, and whether a saved
+    // file needs a block there (agentgraph/blocks.py: a lane, a for-each body and a rung do; a branch needs one in then or else).
+    function bkArms(block) {
+      if (!block || typeof block !== 'object') return [];
+      if (block.kind === 'branch') return [{ at: 'then', word: 'then', label: 'then' }, { at: 'else', word: 'else', label: 'else' }];
+      if (block.kind === 'parallel') return (Array.isArray(block.lanes) ? block.lanes : []).map((_, i) => ({ at: 'lanes.' + i, word: 'lane ' + (i + 1), label: 'lane ' + (i + 1), needed: true }));
+      if (block.kind === 'for_each') return [{ at: 'body', word: 'each', label: 'each', needed: true }];
+      if (block.kind === 'escalate') return (Array.isArray(block.ladder) ? block.ladder : []).map((rung, i) => ({ at: 'ladder.' + i + '.body', word: 'rung ' + (i + 1), label: 'rung ' + (i + 1) + ' · from attempt ' + ((Number(rung?.after) || 0) + 1), needed: true }));
+      return [];
+    }
+    // Every block of a list and of the lists inside it, in the order the page draws them.
+    function bkEach(list, key, fn) {
+      (Array.isArray(list) ? list : []).forEach((block, i) => { const at = key + '.' + i; fn(block, at); bkArms(block).forEach(arm => bkEach(bkAt(block, arm.at), at + '.' + arm.at, fn)); });
+    }
+    // The rules of agentgraph/blocks.py that editing the tree can break, checked as it checks them: an id used twice, a branch that
+    // names a block it cannot see (none has that id, a sibling lane, the other arm, another rung, later or inside it), an empty lane,
+    // for-each body or rung, a branch with both arms empty. Answers block key -> short lines; the server still has the last word.
+    function bkCheck(doc) {
+      const lines = new Map(), add = (key, line) => { if (!lines.has(key)) lines.set(key, []); lines.get(key).push(line); };
+      const first = new Map(), seen = new Set();
+      bkEach(doc?.body, 'body', (block, key) => { if (typeof block?.id === 'string' && block.id && !first.has(block.id)) first.set(block.id, { key, block }); });
+      const why = (from, id) => {
+        const target = first.get(id);
+        if (!target) return 'Names #' + id + ', but no block has that id';
+        const name = bkWord(target.block) + ' #' + id, a = bkPath(from), b = bkPath(target.key);
+        let n = 0; while (n < a.length && n < b.length && a[n] === b[n]) n++;
+        if (n === a.length) return 'Names ' + name + ', which is inside it';
+        if (a[n - 1] === 'lanes') return 'Names ' + name + ', in a sibling lane';
+        if (a[n - 1] === 'ladder') return 'Names ' + name + ', in another rung';
+        if ((a[n] === 'then' || a[n] === 'else') && (b[n] === 'then' || b[n] === 'else')) return 'Names ' + name + ', in the other arm';
+        return 'Names ' + name + ', which comes after it';
+      };
+      const one = (block, key, visible, names) => {
+        const ids = [];
+        if (!block || typeof block !== 'object') return ids;
+        if (typeof block.id === 'string' && block.id) {
+          if (seen.has(block.id)) add(key, '#' + block.id + ' is also the id of the ' + bkWord(first.get(block.id).block) + ' above');
+          else { seen.add(block.id); ids.push(block.id); }
+        }
+        if (block.kind === 'branch' && block.if && typeof block.if === 'object' && typeof block.if.block === 'string' && !visible.has(block.if.block)) add(key, why(key, block.if.block));
+        bkArms(block).forEach(arm => {
+          const list = bkAt(block, arm.at);
+          if (arm.needed && Array.isArray(list) && !list.length) add(key, arm.word + ' needs a block');
+          ids.push(...seq(list, key + '.' + arm.at, visible, block.kind === 'for_each' ? new Set([...names, text(block.as || 'item')]) : names));
+        });
+        const empty = name => !Array.isArray(block[name]) || !block[name].length;
+        if (block.kind === 'branch' && empty('then') && empty('else')) add(key, 'then or else needs a block');
+        if (block.kind === 'for_each' && names.has(text(block.as || 'item'))) add(key, 'Uses the name ' + text(block.as || 'item') + ' of the for each around it: rename it in the JSON');
+        if (block.kind === 'for_each' && empty('items')) add(key, 'Needs items: list them in the JSON');
+        if (block.kind === 'check' && !text(block.command).trim()) add(key, 'Needs a command: write it in the JSON');
+        if (block.kind === 'call' && !text(block.flow).trim()) add(key, 'Needs a flow id: write it in the JSON');
+        return ids;
+      };
+      const seq = (list, key, visible, names) => {
+        const known = new Set(visible), ids = [];
+        (Array.isArray(list) ? list : []).forEach((block, i) => { const got = one(block, key + '.' + i, known, names); got.forEach(id => known.add(id)); ids.push(...got); });
+        return ids;
+      };
+      seq(doc?.body, 'body', new Set(), new Set());
+      const order = []; bkEach(doc?.body, 'body', (_, key) => { if (lines.has(key)) order.push(key); });
+      return { lines, order, count: order.reduce((sum, key) => sum + lines.get(key).length, 0) };
+    }
+    // A copy's id: the id with its "-N" ending (if any) dropped, then "-2", "-3", ... until no block has it.
+    function bkFreshId(id, taken) {
+      const stem = Array.from(id.replace(/-\d+$/, '') || 'block').slice(0, 72).join('');
+      for (let n = 2; ; n++) if (!taken.has(stem + '-' + n)) { taken.add(stem + '-' + n); return stem + '-' + n; }
     }
     function bkDraftOf(entry) {
       if (bkDrafts.has(entry.flow)) return bkDrafts.get(entry.flow);
@@ -6481,6 +7075,188 @@
       if (saved) { delete saved.version; delete saved.flow; }
       return saved ? JSON.stringify(saved, null, 2) : '';
     }
+    // The details drawn again, the focus on the control named (its data-loop-control), as a redraw of the Loop section does.
+    function bkRedraw(wanted) { if (!alive || selected?.type !== 'flow') return; lcWanted = wanted ? 'c:' + wanted : ''; forceDetail(); }
+    // One edit of the tree: the draft parsed, changed by `change` (which answers the control that takes the focus, or false when
+    // nothing changed), written back as the JSON and remembered for undo (Ctrl/Cmd+Z), one step per edit. Folded containers stay
+    // folded wherever the edit moved them.
+    function bkEdit(flow, entry, change) {
+      const draft = bkDraftOf(entry);
+      let doc = null;
+      try { doc = draft.trim() ? JSON.parse(draft) : null; } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'Fix the JSON before changing the blocks.' }); bkRedraw(''); return; }
+      doc = doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : { repeat: { attempts: 5, until: 'body' }, body: [] };
+      if (!Array.isArray(doc.body)) doc.body = [];
+      const folds = bkFolds.get(flow.id) || new Set(), held = new Set([...folds].map(key => bkAt(doc, key)).filter(item => item && typeof item === 'object'));
+      const focus = change(doc);
+      if (focus === false) return;
+      const focused = detailScroll.contains(document.activeElement) ? document.activeElement.closest('[data-loop-control]')?.dataset.loopControl || '' : '';
+      remember({ op: 'blocks', flow: flow.id, before: bkDrafts.has(flow.id) ? bkDrafts.get(flow.id) : null, base: bkBase.get(flow.id), folds: [...folds], focus: focused });
+      bkDrafts.set(flow.id, JSON.stringify(doc, null, 2));
+      const kept = new Set(); bkEach(doc.body, 'body', (block, key) => { if (held.has(block)) kept.add(key); }); bkFolds.set(flow.id, kept);
+      bkScope = null;
+      bkRedraw(focus);
+    }
+    // Undo puts back the draft from before the step, with the revision that draft was based on (a refusal since may have moved
+    // the base on; the older draft keeps its own, so its Save is refused too). With no draft, the box is drawn from the latest read.
+    // JSON typed after a tree action is a step of its own (bkTyped), so undo takes back the typing first and the tree action next.
+    function bkUndo(last) {
+      if (last.before === null) bkDrafts.delete(last.flow); else bkDrafts.set(last.flow, last.before);
+      if (typeof last.base === 'string') bkBase.set(last.flow, last.base);
+      bkFolds.set(last.flow, new Set(last.folds)); bkScope = null;
+      const here = detailScroll.contains(document.activeElement) ? document.activeElement.closest('[data-loop-control]')?.dataset.loopControl || '' : '';
+      if (selected?.type === 'flow' && selected.key === last.flow) bkRedraw(last.typed ? here : last.focus);
+    }
+    // The first keystroke in the JSON box after a tree action of this flow opens one typing step (what the box held before it);
+    // more typing joins that step until the next tree action.
+    function bkTyped(flow, before) {
+      const top = flowHistory.at(-1);
+      if (top?.op === 'blocks' && top.flow === flow && !top.typed) remember({ op: 'blocks', flow, typed: true, before, base: bkBase.get(flow), folds: [...(bkFolds.get(flow) || [])], focus: '' });
+    }
+    function bkForget(flow) { for (let i = flowHistory.length - 1; i >= 0; i--) if (flowHistory[i].op === 'blocks' && flowHistory[i].flow === flow) flowHistory.splice(i, 1); }
+    // Move up or down among its siblings in the same arm, never into or out of a container. The focus follows the block.
+    const bkMove = (ctx, key, step, how) => bkEdit(ctx.flow, ctx.entry, doc => {
+      const arm = bkArmOf(key), list = bkAt(doc, arm), i = bkIndexOf(key), j = i + step;
+      if (!Array.isArray(list) || j < 0 || j >= list.length) return false;
+      [list[i], list[j]] = [list[j], list[i]];
+      // From a button, the focus stays on that button of the moved card, or on the card once the button is disabled at an end.
+      const end = (how === 'up' && j === 0) || (how === 'down' && j === list.length - 1);
+      return 'bk:' + arm + '.' + j + (how && !end ? ':' + how : '');
+    });
+    // A copy directly below, its ids new and the names inside it of blocks inside it following them to their copies.
+    const bkCopy = (ctx, key) => bkEdit(ctx.flow, ctx.entry, doc => {
+      const arm = bkArmOf(key), list = bkAt(doc, arm), i = bkIndexOf(key);
+      if (!Array.isArray(list) || !list[i]) return false;
+      const copy = JSON.parse(JSON.stringify(list[i])), taken = new Set(), renamed = new Map();
+      bkEach(doc.body, 'body', block => { if (typeof block?.id === 'string') taken.add(block.id); });
+      bkEach([copy], 'copy', block => { if (typeof block?.id === 'string' && block.id) { const id = bkFreshId(block.id, taken); renamed.set(block.id, id); block.id = id; } });
+      bkEach([copy], 'copy', block => { if (block?.kind === 'branch' && block.if && typeof block.if === 'object' && renamed.has(block.if.block)) block.if.block = renamed.get(block.if.block); });
+      list.splice(i + 1, 0, copy);
+      return 'bk:' + arm + '.' + (i + 1);
+    });
+    // Removing the last block of an arm leaves the arm, empty, with its slot.
+    const bkRemove = (ctx, key) => bkEdit(ctx.flow, ctx.entry, doc => {
+      const arm = bkArmOf(key), list = bkAt(doc, arm), i = bkIndexOf(key);
+      if (!Array.isArray(list) || i >= list.length) return false;
+      list.splice(i, 1);
+      return list.length ? 'bk:' + arm + '.' + Math.min(i, list.length - 1) : 'bk:slot:' + arm;
+    });
+    // The palette's block appended to an arm (a branch's missing then or else is made).
+    const bkInsert = (ctx, arm, kind) => bkEdit(ctx.flow, ctx.entry, doc => {
+      let list = bkAt(doc, arm);
+      if (!Array.isArray(list)) {
+        const owner = bkAt(doc, bkArmOf(arm)), name = arm.slice(arm.lastIndexOf('.') + 1);
+        if (!owner || typeof owner !== 'object' || Array.isArray(owner) || list !== undefined) return false;
+        list = owner[name] = [];
+      }
+      const block = BK_TEMPLATES[kind](); if ('agent' in block) block.agent = text(ctx.flow.path[0]);
+      list.push(block);
+      return 'bk:' + arm + '.' + (list.length - 1);
+    });
+    // A new lane (empty) or a new rung (empty, two attempts after the last one) at the container's own level.
+    const bkGrow = (ctx, key) => bkEdit(ctx.flow, ctx.entry, doc => {
+      const block = bkAt(doc, key);
+      if (block?.kind === 'parallel' && Array.isArray(block.lanes) && block.lanes.length < BK_MOST) { block.lanes.push([]); return 'bk:slot:' + key + '.lanes.' + (block.lanes.length - 1); }
+      if (block?.kind === 'escalate' && Array.isArray(block.ladder) && block.ladder.length < BK_MOST) {
+        const last = Number(block.ladder.at(-1)?.after) || 0;
+        if (last >= 50) return false;
+        block.ladder.push({ after: Math.min(50, last + 2), body: [] }); return 'bk:slot:' + key + '.ladder.' + (block.ladder.length - 1) + '.body';
+      }
+      return false;
+    });
+    const BK_ICONS = { up: 'M6 9.5v-7M3 5.5l3-3 3 3', down: 'M6 2.5v7M3 6.5l3 3 3-3', copy: 'M4.5 4.5h5v5h-5zM7.5 2.5h-5v5', remove: 'M3 3l6 6M9 3l-6 6' };
+    function bkIcon(name) {
+      const icon = svg('svg', { viewBox: '0 0 12 12', width: 12, height: 12, 'aria-hidden': 'true', focusable: 'false' });
+      icon.append(svg('path', { d: BK_ICONS[name], fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+      return icon;
+    }
+    // One line of what a block does, as the card shows it.
+    function bkWhat(block, kind) {
+      return kind === 'agent' || kind === 'judge' ? text(block.agent) + ': ' + text(block.task).split('\n')[0]
+        : kind === 'check' ? text(block.command) : kind === 'call' ? text(block.flow) + (block.goal ? ' · ' + text(block.goal) : '')
+        : kind === 'branch' ? 'if ' + (block.if?.last ? 'the last block ' + (block.if.last === 'pass' ? 'passed' : 'failed') : text(block.if?.block) + ' ' + (block.if?.is === 'pass' ? 'passed' : 'failed'))
+        : kind === 'parallel' ? 'join ' + text(block.join || 'all') : kind === 'for_each' ? text(block.as || 'item') + ' in ' + (Array.isArray(block.items) ? block.items.map(text).join(', ') : '')
+        : '';
+    }
+    // One block as a card: a coloured strip with what it does and, at its right edge, move up, move down, duplicate and remove. A
+    // container's arms sit under it, tabbed in with a guide line per level, each with its label and its "+ Add to <arm>" slot; a
+    // container folds to one line that counts what is inside.
+    function bkNode(ctx, block, key, index, siblings) {
+      const kind = bkKind(block), node = el('div', 'ag-bk-node'), card = el('div', 'ag-bk-block ag-bk-' + kind.replace(/[^a-z_]/g, ''));
+      const arms = bkArms(block), folded = arms.length > 0 && ctx.folds.has(key), said = ctx.check?.lines.get(key) || [];
+      node.dataset.bkKey = key; card.tabIndex = 0; card.dataset.loopControl = 'bk:' + key; card.setAttribute('role', 'group');
+      card.setAttribute('aria-label', bkWord(block) + (block?.id ? ' #' + text(block.id) : '') + ', ' + (index + 1) + ' of ' + siblings);
+      if (ctx.live) card.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
+      const row = el('div', 'ag-bk-row'), head = el('div', 'ag-bk-head');
+      if (arms.length) {
+        const fold = el('button', 'ag-bk-fold'); fold.type = 'button'; fold.dataset.loopControl = 'bk:' + key + ':fold';
+        fold.setAttribute('aria-expanded', String(!folded)); fold.setAttribute('aria-label', folded ? 'Expand' : 'Collapse'); fold.title = folded ? 'Expand' : 'Collapse';
+        fold.append(el('span', '', folded ? '▸' : '▾')); fold.firstChild.setAttribute('aria-hidden', 'true');
+        fold.addEventListener('click', () => { const set = bkFolds.get(ctx.flow.id) || new Set(); if (folded) set.delete(key); else set.add(key); bkFolds.set(ctx.flow.id, set); bkRedraw('bk:' + key + ':fold'); });
+        row.append(fold);
+      }
+      head.append(el('span', 'ag-bk-kind', BK_WORDS[kind] || kind));
+      const what = bkWhat(block || {}, kind);
+      if (what) head.append(el('span', 'ag-bk-what', Array.from(what).slice(0, 140).join('')));
+      if (block?.id) head.append(el('span', 'ag-bk-id', '#' + text(block.id)));
+      if (block?.keep_going) head.append(el('span', 'ag-bk-id', 'keeps going'));
+      const tools = el('div', 'ag-bk-tools');
+      [['up', 'Move up', index === 0, () => bkMove(ctx, key, -1, 'up')], ['down', 'Move down', index === siblings - 1, () => bkMove(ctx, key, 1, 'down')],
+        ['copy', 'Duplicate', false, () => bkCopy(ctx, key)], ['remove', 'Remove', false, () => bkRemove(ctx, key)]].forEach(([act, label, end, run]) => {
+        const button = el('button', 'ag-bk-tool'); button.type = 'button'; button.dataset.bkAct = act; button.dataset.loopControl = 'bk:' + key + ':' + act;
+        button.setAttribute('aria-label', label); button.title = label; button.disabled = !ctx.live || end; button.append(bkIcon(act));
+        button.addEventListener('click', run); tools.append(button);
+      });
+      row.append(head, tools); card.append(row);
+      const ids = [];
+      said.forEach(line => { const note = el('p', 'ag-bk-problem', line); note.id = 'ag-bk-note-' + (++bkNoteSeq); ids.push(note.id); card.append(note); });
+      if (ids.length) { card.setAttribute('aria-describedby', ids.join(' ')); card.dataset.bkProblem = String(ids.length); }
+      if (folded) {
+        let inside = 0, troubled = 0;
+        arms.forEach(arm => bkEach(bkAt(block, arm.at), key + '.' + arm.at, (_, at) => { inside++; troubled += ctx.check?.lines.get(at)?.length || 0; }));
+        const parts = [block.kind === 'parallel' ? plural(arms.length, 'lane', 'lanes') : block.kind === 'escalate' ? plural(arms.length, 'rung', 'rungs') : '', inside ? plural(inside, 'block', 'blocks') + ' inside' : 'empty', troubled ? plural(troubled, 'problem', 'problems') + ' inside' : ''];
+        card.append(el('p', 'ag-bk-count', parts.filter(Boolean).join(' · ')));
+      }
+      card.addEventListener('keydown', event => {
+        if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+        event.preventDefault(); event.stopPropagation();
+        if (ctx.live) bkMove(ctx, key, event.key === 'ArrowUp' ? -1 : 1, '');
+      });
+      node.append(card);
+      if (arms.length && !folded) {
+        const box = el('div', 'ag-bk-arms'), owner = bkWord(block) + (block.id ? ' #' + text(block.id) : '');
+        arms.forEach(arm => box.append(bkArm(ctx, bkAt(block, arm.at), key + '.' + arm.at, { ...arm, owner })));
+        if (block.kind === 'parallel' || block.kind === 'escalate') {
+          const lanes = block.kind === 'parallel', full = arms.length >= BK_MOST || (!lanes && (Number(block.ladder.at(-1)?.after) || 0) >= 50);
+          const grow = setupButton(lanes ? '+ Add lane' : '+ Add rung', { loopControl: 'bk:grow:' + key, bkGrow: lanes ? 'lane' : 'rung' }, () => bkGrow(ctx, key), 'ag-bk-slot ag-bk-slot-compact ag-bk-grow');
+          grow.setAttribute('aria-label', (lanes ? 'Add lane to ' : 'Add rung to ') + owner); grow.disabled = !ctx.live || full; if (full) grow.title = lanes ? 'At most ' + BK_MOST + ' lanes' : 'At most ' + BK_MOST + ' rungs, the last after at most 50 attempts';
+          box.append(grow);
+        }
+        node.append(box);
+      }
+      return node;
+    }
+    // An arm: its label (plain text), its blocks, and the dashed slot that opens the palette for it, named after the arm: as tall
+    // as a card while the arm is empty (it is all the arm holds), compact (24 px, quieter) once the arm has a block.
+    function bkArm(ctx, list, armKey, arm) {
+      const box = el('div', 'ag-bk-arm'); box.dataset.bkArm = armKey;
+      if (arm) box.append(el('p', 'ag-bk-label', arm.label));
+      const blocks = Array.isArray(list) ? list : [];
+      blocks.forEach((block, i) => box.append(bkNode(ctx, block, armKey + '.' + i, i, blocks.length)));
+      box.append(...bkSlot(ctx, armKey, arm ? 'Add to ' + arm.word : 'Add block', arm ? 'Add to ' + arm.word + ' of ' + arm.owner : 'Add a block at the end of the body', blocks.length > 0));
+      return box;
+    }
+    function bkSlot(ctx, armKey, label, name, compact) {
+      const open = bkScope?.flow === ctx.flow.id && bkScope.arm === armKey;
+      const slot = setupButton('+ ' + label, { loopControl: 'bk:slot:' + armKey, bkSlot: armKey }, () => { bkScope = open ? null : { flow: ctx.flow.id, arm: armKey }; bkRedraw(open ? 'bk:slot:' + armKey : 'bk:add:agent'); }, compact ? 'ag-bk-slot ag-bk-slot-compact' : 'ag-bk-slot');
+      slot.setAttribute('aria-expanded', String(open)); slot.setAttribute('aria-label', name); slot.disabled = !ctx.live;
+      if (!open || !ctx.live) return [slot];
+      const palette = el('div', 'ag-bk-palette'); palette.setAttribute('role', 'group'); palette.setAttribute('aria-label', 'Blocks to add');
+      Object.keys(BK_TEMPLATES).forEach(kind => palette.append(setupButton('+ ' + BK_WORDS[kind], { blocksAdd: kind, loopControl: 'bk:add:' + kind }, () => bkInsert(ctx, armKey, kind), 'ag-text-button ag-bk-add')));
+      palette.addEventListener('keydown', event => { if (event.key !== 'Escape') return; event.preventDefault(); event.stopPropagation(); bkScope = null; bkRedraw('bk:slot:' + armKey); });
+      return [slot, palette];
+    }
+    // The flow's blocks: the tree (Repeat, then the body), the JSON (the escape hatch, in step with the tree both ways), Save with
+    // the problems the page can see, the drawing, Run and the runs.
     function bkSection(flow) {
       if (!bkAction) return null;
       bkLoad(false);
@@ -6491,44 +7267,71 @@
       if (bk.error) { const line = el('p', 'ag-form-error', bk.error); line.setAttribute('role', 'alert'); item.append(line); }
       if (!entry) { item.append(el('p', 'ag-run-empty', bk.data ? 'This flow is not in the list yet.' : 'Reading the blocks…')); return item; }
       if (entry.problem) item.append(el('p', 'ag-form-error', 'The saved blocks cannot be used: ' + sentence(text(entry.problem))));
-      const draft = bkDraftOf(entry);
-      let parsed = null, parseError = '';
-      if (draft.trim()) { try { parsed = JSON.parse(draft); } catch (error) { parseError = 'Not valid JSON yet: ' + text(error.message); } }
-      if (parsed && typeof parsed === 'object') {
-        const top = el('div', 'ag-bk-tree'), repeat = parsed.repeat || {};
-        const loopHead = el('div', 'ag-bk-block ag-bk-repeat'), head = el('div', 'ag-bk-head');
-        head.append(el('span', 'ag-bk-kind', 'Repeat'), el('span', 'ag-bk-what', 'up to ' + text(repeat.attempts ?? '?') + ' attempts until ' + ((repeat.until || (parsed.check ? 'check' : 'body')) === 'check' ? 'the check passes: ' + text(parsed.check?.command) : 'the body passes')));
-        loopHead.append(head);
-        const inner = el('div', 'ag-bk-mouth'); (Array.isArray(parsed.body) ? parsed.body : []).slice(0, 60).forEach(block => inner.append(bkBlock(block)));
-        if (!parsed.body?.length) inner.append(el('p', 'ag-bk-empty', 'Add blocks from the palette below.'));
-        loopHead.append(inner); top.append(loopHead); item.append(top);
-      } else if (!draft.trim()) item.append(el('p', 'ag-run-empty', 'No blocks yet. Start from the drawing, or add blocks from the palette.'));
-      const palette = el('div', 'ag-bk-palette');
-      Object.keys(BK_TEMPLATES).forEach(kind => palette.append(setupButton('+ ' + BK_WORDS[kind], { blocksAdd: kind }, () => {
-        let doc = null; try { doc = draft.trim() ? JSON.parse(draft) : null; } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'Fix the JSON before adding a block.' }); lcRedraw('', true); return; }
-        doc = doc && typeof doc === 'object' ? doc : { repeat: { attempts: 5, until: 'body' }, body: [] };
-        if (!Array.isArray(doc.body)) doc.body = [];
-        const block = BK_TEMPLATES[kind](); if ('agent' in block) block.agent = text(flow.path[0]);
-        doc.body.push(block); bkDrafts.set(flow.id, JSON.stringify(doc, null, 2)); lcRedraw('', true);
-      }, 'ag-text-button ag-bk-add')));
-      item.append(palette);
-      const box = el('textarea', 'ag-route-text ag-bk-json'); box.value = draft; box.rows = 14; box.spellcheck = false; box.dataset.loopField = 'blocks';
-      box.setAttribute('aria-label', 'Blocks as JSON');
-      box.addEventListener('input', () => bkDrafts.set(flow.id, box.value));
-      item.append(box);
-      if (parseError) item.append(el('p', 'ag-form-error', parseError));
+      const host = el('div', 'ag-bk-editor'), box = el('textarea', 'ag-route-text ag-bk-json'), jsonNote = el('p', 'ag-form-error ag-bk-json-note');
       const buttons = el('div', 'ag-route-actions');
-      buttons.append(setupButton('Save', { blocksControl: 'save' }, () => {
-        let doc; try { doc = JSON.parse(bkDraftOf(entry)); } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'The blocks are not valid JSON.' }); lcRedraw('', true); return; }
-        bkWrite(flow.id, { op: 'save', flow: flow.id, blocks: doc, rev: text(entry.rev) }, () => 'Saved.');
-      }, 'ag-form-submit'));
+      const baseOf = () => bkBase.has(flow.id) ? bkBase.get(flow.id) : text(entry.rev);
+      const save = setupButton('Save', { blocksControl: 'save' }, () => {
+        if (save.dataset.problems) return;
+        // What the box shows now, with the revision that text is based on (never one a background read brought in meanwhile).
+        let doc; try { doc = JSON.parse(box.value); } catch (_) { bkNotes.set(flow.id, { kind: 'error', text: 'The blocks are not valid JSON.' }); lcRedraw('', true); return; }
+        bkWrite(flow.id, { op: 'save', flow: flow.id, blocks: doc, rev: baseOf() }, () => 'Saved.');
+      }, 'ag-form-submit');
+      let firstProblem = '';
+      const count = setupButton('', { loopControl: 'bk:problems' }, () => {
+        if (!firstProblem) return;
+        const set = bkFolds.get(flow.id); if (set) [...set].forEach(key => { if (firstProblem.startsWith(key + '.')) set.delete(key); });
+        bkRedraw('bk:' + firstProblem);
+        detailScroll.querySelector('[data-loop-control="bk:' + firstProblem + '"]')?.scrollIntoView?.({ block: 'nearest' });
+      }, 'ag-text-button ag-bk-problems');
+      const discard = setupButton('Discard edits', { blocksControl: 'discard' }, () => { bkDrafts.delete(flow.id); bkForget(flow.id); bkNotes.delete(flow.id); lcRedraw('', true); });
+      // Drawn at first and again on each keystroke in the JSON: the tree follows valid JSON and keeps its last good state otherwise.
+      const paint = () => {
+        const draft = bkDraftOf(entry);
+        let parsed = null, parseError = '';
+        if (draft.trim()) {
+          try { parsed = JSON.parse(draft); } catch (error) { parseError = 'Not valid JSON yet: ' + text(error.message); }
+          if (!parseError && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) { parsed = null; parseError = 'Not valid blocks yet: the JSON must be an object.'; }
+        }
+        if (parsed) bkGood.set(flow.id, draft);
+        let doc = parsed;
+        if (parseError && bkGood.has(flow.id)) { try { doc = JSON.parse(bkGood.get(flow.id)); } catch (_) { doc = null; } }
+        const live = !parseError, check = live && doc ? bkCheck(doc) : null;
+        const ctx = { flow, entry, live, check, folds: bkFolds.get(flow.id) || new Set() };
+        host.replaceChildren();
+        if (doc) {
+          const top = el('div', 'ag-bk-tree'), repeat = doc.repeat || {}, loopHead = el('div', 'ag-bk-top ag-bk-repeat'), head = el('div', 'ag-bk-head');
+          if (!live) top.dataset.stale = 'true';
+          head.append(el('span', 'ag-bk-kind', 'Repeat'), el('span', 'ag-bk-what', 'up to ' + text(repeat.attempts ?? '?') + ' attempts until ' + ((repeat.until || (doc.check ? 'check' : 'body')) === 'check' ? 'the check passes: ' + text(doc.check?.command) : 'the body passes')));
+          loopHead.append(head); top.append(loopHead);
+          const body = bkArm(ctx, doc.body, 'body', null);
+          if (!Array.isArray(doc.body) || !doc.body.length) body.prepend(el('p', 'ag-bk-empty', 'No blocks in the body yet.'));
+          top.append(body); host.append(top);
+        } else {
+          host.append(el('p', 'ag-run-empty', 'No blocks yet. Start from the drawing, or add a block.'));
+          if (live) host.append(...bkSlot(ctx, 'body', 'Add block', 'Add a block at the end of the body'));
+        }
+        jsonNote.hidden = !parseError; jsonNote.textContent = parseError ? parseError + (doc ? ' The blocks above are the last valid version.' : '') : '';
+        const problems = check?.count || 0;
+        firstProblem = check?.order[0] || '';
+        save.disabled = problems > 0; if (problems) save.dataset.problems = String(problems); else delete save.dataset.problems;
+        count.hidden = !problems; count.textContent = plural(problems, 'problem', 'problems'); count.setAttribute('aria-label', plural(problems, 'problem', 'problems') + ': go to the first');
+        discard.hidden = !bkDrafts.has(flow.id);
+      };
+      paint();
+      item.append(host);
+      if (!bkDrafts.has(flow.id) || !bkBase.has(flow.id)) bkBase.set(flow.id, text(entry.rev)); // drawn from this revision
+      box.value = bkDraftOf(entry); box.rows = 14; box.spellcheck = false; box.dataset.loopField = 'blocks';
+      box.setAttribute('aria-label', 'Blocks as JSON');
+      box.addEventListener('input', () => { bkTyped(flow.id, bkDrafts.has(flow.id) ? bkDrafts.get(flow.id) : null); bkDrafts.set(flow.id, box.value); paint(); });
+      item.append(box, jsonNote);
+      buttons.append(save, count);
       buttons.append(setupButton(entry.blocks ? 'Replace with the drawing' : 'Start from the drawing', { blocksControl: 'init' }, () =>
-        bkWrite(flow.id, { op: 'init', flow: flow.id, rev: text(entry.rev) }, () => 'Blocks drawn from ' + flow.path.join(' → ') + '. Add a check to repeat until it passes.')));
-      if (entry.blocks) buttons.append(setupButton('Remove', { blocksControl: 'remove' }, () => bkWrite(flow.id, { op: 'remove', flow: flow.id, rev: text(entry.rev) }, () => 'Removed.')));
-      if (bkDrafts.has(flow.id)) buttons.append(setupButton('Discard edits', { blocksControl: 'discard' }, () => { bkDrafts.delete(flow.id); lcRedraw('', true); }));
+        bkWrite(flow.id, { op: 'init', flow: flow.id, rev: baseOf() }, () => 'Blocks drawn from ' + flow.path.join(' → ') + '. Add a check to repeat until it passes.')));
+      if (entry.blocks) buttons.append(setupButton('Remove', { blocksControl: 'remove' }, () => bkWrite(flow.id, { op: 'remove', flow: flow.id, rev: baseOf() }, () => 'Removed.')));
+      buttons.append(discard);
       item.append(buttons);
       const note = bkNotes.get(flow.id);
-      if (note) { const line = el('p', note.kind === 'error' ? 'ag-form-error' : 'ag-form-reason', note.text); line.setAttribute('role', note.kind === 'error' ? 'alert' : 'status'); item.append(line); }
+      const noteLine = el('p'); noteLine.dataset.bkNote = ''; bkPaintNote(noteLine, note); item.append(noteLine);
       if (entry.blocks) {
         const runRow = el('div', 'ag-loop-runrow'), goal = el('input', 'ag-input ag-bk-goal'); goal.type = 'text'; goal.autocomplete = 'off'; goal.placeholder = entry.blocks.goal ? 'Goal (saved: ' + Array.from(text(entry.blocks.goal)).slice(0, 40).join('') + ')' : 'Goal';
         goal.value = bkGoals.get(flow.id) || ''; goal.dataset.loopField = 'blocks-goal'; goal.setAttribute('aria-label', 'Goal of the run');
@@ -6548,7 +7351,7 @@
           row.append(setupButton((open ? '▾ ' : '▸ ') + text(run.run) + ' · ' + lcWord(run.status) + (run.reason && !/^(the check exited 0|the body passed)$/.test(run.reason) ? ' · ' + text(run.reason) : ''), { blocksRun: run.run }, () => {
             bkOpen = open ? '' : run.run; if (bkOpen) bkReadRun(bkOpen); else lcRedraw('', true);
           }));
-          if (run.status === 'queued' || run.status === 'running') row.append(setupButton('Cancel', { blocksCancel: run.run }, () => bkWrite(flow.id, { op: 'cancel', run: run.run }, () => 'Cancel requested.')));
+          if (run.status === 'queued' || run.status === 'running') row.append(setupButton('Cancel', { blocksCancel: run.run }, () => bkWrite(flow.id, { op: 'cancel', run: run.run }, reply => reply?.result === 'cancelled' ? 'The run is cancelled.' : 'Cancel requested.')));
           if (open) {
             const detail = bkRuns.get(run.run), steps = el('ol', 'ag-bk-steps');
             if (detail?.error) row.append(el('p', 'ag-form-error', detail.error));
@@ -6811,11 +7614,12 @@
       cells(split, [['Input', figure(known(totals.tokens_in))], ['Output', figure(known(totals.tokens_out))], ['Cache read', figure(cacheOf('cache_read'))], ['Cache write', figure(cacheOf('cache_write'))]]);
       detailScroll.append(split);
       const agentsBox = el('section', 'ag-detail-section ag-tele ag-tele-agents'); agentsBox.dataset.tele = 'agents'; agentsBox.append(el('h3', '', 'By agent'));
-      const spenders = safely(() => visibleAgents.map(agent => ({ name: agent.name, used: usageOf(agent.sessions || []) })).filter(item => item.used.cost > 0).sort((a, b) => b.used.cost - a.used.cost).slice(0, 8), []);
+      const spenders = safely(() => teamAgents.map(agent => ({ name: agent.name, used: usageOf(agent.sessions || []) })).filter(item => item.used.cost > 0).sort((a, b) => b.used.cost - a.used.cost).slice(0, 8), []);
       const most = spenders[0]?.used.cost || 1, byAgent = harvest && harvest.agents && typeof harvest.agents === 'object' ? harvest.agents : {};
       if (!spenders.length) agentsBox.append(el('p', 'ag-run-empty', '—'));
       spenders.forEach(item => {
         const row = el('button', 'ag-spend-row'); row.type = 'button'; row.dataset.flowPeer = item.name;
+        row.disabled = !shownAgents.has(item.name);
         const bar = el('span', 'ag-spend-bar'), fill = el('i'); fill.style.width = Math.max(2, item.used.cost / most * 100) + '%'; bar.append(fill);
         const share = known(byAgent[item.name]?.avg_cache_share), turns = countOf(byAgent[item.name]?.sessions);
         const tail = [cost(item.used.cost), share === null ? '' : percent(Math.min(1, Math.max(0, share > 1 ? share / 100 : share)))].filter(Boolean).join(' · ');
@@ -6853,6 +7657,20 @@
       detailScroll.append(health);
     }
     // ---- end usage & telemetry ----
+    function runLoops() {
+      const circuits = runSection('Loops', 'loops');
+      pairs.forEach(pair => circuits.append(pairButton(pair)));
+      // The old work rings and review edges still open on the canvas. Only include them here
+      // when they also cover other steps: never list the same pair a second or third time.
+      const work = canvasWorkLoops().filter(loop => !pairedWork(loop)).map(loop => ({
+        title: loop.agent, detail: 'Work · ' + named(WORK_LOOP_STATES, loop.state), meta: plural(loop.rounds, 'round', 'rounds'), work: loop.agent, active: loop.active
+      }));
+      const review = canvasLoops().filter(loop => !pairedReview(loop)).map(loop => ({
+        title: loop.worker + ' ↔ ' + loop.evaluator, detail: 'Review · ' + named(LOOP_STATES, loop.state), meta: plural(loop.rounds, 'round', 'rounds'), review: loop.id, active: loop.active
+      }));
+      if (!pairs.size && !work.length && !review.length) runNone(circuits);
+      appendList(circuits, work.concat(review).sort((a, b) => Number(b.active) - Number(a.active)), item => runRow(circuits, item));
+    }
     function renderRunDetail(graph) {
       eyebrow.textContent = '';
       { const head = el('div', 'ag-run-head'); head.append(el('h2', 'ag-detail-title ag-run-title', 'Run'), runTools()); detailScroll.append(head); }
@@ -6864,6 +7682,7 @@
       }
       stats(detailScroll, { cost: snapshot.totals?.cost, sent: snapshot.totals?.tokens_in, received: snapshot.totals?.tokens_out, context: snapshot.root?.context || 0 });
       renderLiveness(graph);
+      if (pairs.size) runLoops();
       renderSetupPlace(); // n10: the spend limit, the preset and the saved setups
       const wearInfo = wearOf(snapshot.root);
       if (wearInfo) renderWearDetail(wearInfo);
@@ -6882,17 +7701,19 @@
         const notices = graph.problems.length + snapshot.warnings.length;
         if (notices) { const link = el('button', 'ag-text-button ag-run-notices', notices + (notices === 1 ? ' notice' : ' notices')); link.type = 'button'; link.dataset.runOpenFold = 'advice'; detailScroll.append(link); }
 
-        const trouble = graph.nodes.filter(node => ['failed', 'blocked'].includes(node.status) || node.stalled || node.verdict === 'refuted' || quietOf(node));
+        const trouble = graph.nodes.filter(node => !pastReview(node) && (['failed', 'blocked'].includes(node.status) || node.stalled || node.verdict === 'refuted' || quietOf(node)));
         const troubleIDs = new Set(trouble.map(node => node.id));
         const issues = trouble.map(node => ({ title: nodeOwners.get(node.id) || node.agent, detail: node.goal, meta: node.stalled ? 'Stuck' : node.verdict === 'refuted' ? 'Sent back' : quietOf(node) && !['failed', 'blocked'].includes(node.status) ? quietOf(node).words : state(node.status), step: node.id }));
-        canvasLoops().filter(loop => loop.state === 'sent_back' && !loop.pairs.some(pair => troubleIDs.has(pair[1]))).forEach(loop => issues.push({ title: loop.worker, detail: loop.evaluator, meta: 'Sent back · ' + loop.rounds, review: loop.id }));
+        canvasLoops().filter(loop => loop.state === 'sent_back' && !pairedReview(loop) && !loop.pairs.some(pair => troubleIDs.has(pair[1]))).forEach(loop => issues.push({ title: loop.worker, detail: loop.evaluator, meta: 'Sent back · ' + loop.rounds, review: loop.id }));
         canvasWorkLoops().filter(loop => loop.state === 'stuck' && !loop.nodes.some(id => troubleIDs.has(id))).forEach(loop => issues.push({ title: loop.agent, detail: 'Work loop', meta: 'Stuck · ' + loop.rounds, work: loop.agent }));
         const drawWorking = () => {
           const running = runSection('Working now', 'working');
           const busy = graph.nodes.filter(node => node.busy), busyAgents = new Set(busy.map(node => nodeOwners.get(node.id) || node.agent));
-          const live = busy.map(node => ({ title: nodeOwners.get(node.id) || node.agent, detail: node.goal, meta: node.id, step: node.id }));
+          const live = busy.filter(node => !pairOf.has(node.id)).map(node => ({ title: nodeOwners.get(node.id) || node.agent, detail: node.goal, meta: node.id, step: node.id }));
+          const active = [...pairs.values()].filter(pairLive);
           visibleAgents.filter(agent => agent.busy && !busyAgents.has(agent.name)).forEach(agent => live.push({ title: agent.name, meta: 'Working' }));
-          if (!live.length) runNone(running);
+          if (active.length) running.append(el('p', 'ag-run-empty', plural(active.length, 'loop pair', 'loop pairs')));
+          else if (!live.length) runNone(running);
           appendList(running, live, item => runRow(running, item));
         };
         const drawAttention = () => {
@@ -6905,19 +7726,17 @@
         if (issues.length) { drawAttention(); drawWorking(); } else { drawWorking(); drawAttention(); }
 
         const spend = runSection('Spend', 'spend');
-        const spenders = visibleAgents.map(agent => ({ name: agent.name, used: usageOf(agent.sessions) })).filter(item => item.used.cost > 0).sort((a, b) => b.used.cost - a.used.cost);
+        const spenders = teamAgents.map(agent => ({ name: agent.name, used: usageOf(agent.sessions) })).filter(item => item.used.cost > 0).sort((a, b) => b.used.cost - a.used.cost);
         const most = spenders[0]?.used.cost || 1;
         if (!spenders.length) runNone(spend);
         appendList(spend, spenders, item => {
           const row = el('button', 'ag-spend-row'); row.type = 'button'; row.dataset.flowPeer = item.name;
+          row.disabled = !shownAgents.has(item.name);
           const bar = el('span', 'ag-spend-bar'), fill = el('i'); fill.style.width = Math.max(2, item.used.cost / most * 100) + '%'; bar.append(fill);
           row.append(el('span', 'ag-spend-name', item.name), bar, el('span', 'ag-spend-cost', cost(item.used.cost))); spend.append(row);
         });
 
-        const circuits = runSection('Loops', 'loops');
-        const loopItems = [...canvasWorkLoops().map(loop => ({ title: loop.agent, detail: 'Work · ' + named(WORK_LOOP_STATES, loop.state), meta: loop.rounds + (loop.rounds === 1 ? ' round' : ' rounds'), work: loop.agent, active: loop.active })), ...canvasLoops().map(loop => ({ title: loop.worker + ' ↔ ' + loop.evaluator, detail: 'Review · ' + named(LOOP_STATES, loop.state), meta: loop.rounds + (loop.rounds === 1 ? ' round' : ' rounds'), review: loop.id, active: loop.active }))].sort((a, b) => Number(b.active) - Number(a.active));
-        if (!loopItems.length) runNone(circuits);
-        appendList(circuits, loopItems, item => runRow(circuits, item));
+        if (!pairs.size) runLoops();
 
         const objectives = runSection('Objectives', 'objectives'), list = el('ul', 'ag-objectives'); objectives.append(list);
         if (!graph.objectives.length) runNone(objectives);
@@ -6927,8 +7746,8 @@
           item.append(el('span', 'ag-objective-mark', objective.delivered ? '✓' : '○'), el('span', '', objective.text)); list.append(item);
         });
 
-        const states = ['In progress', 'Reported running', 'Ready for review', 'Needs attention', 'Waiting', 'Passed'];
-        const groupOf = node => unconfirmed(node) ? states[1] : node.status === 'running' ? states[0] : node.status === 'returned' ? states[2] : ['failed', 'blocked'].includes(node.status) ? states[3] : node.status === 'passed' ? states[5] : states[4];
+        const states = ['In progress', 'Reported running', 'Ready for review', 'Needs attention', 'Waiting', 'Passed', 'Previous reviews'];
+        const groupOf = node => stepState(node) === 'history' ? states[6] : unconfirmed(node) ? states[1] : node.status === 'running' ? states[0] : node.status === 'returned' ? states[2] : ['failed', 'blocked'].includes(node.status) ? states[3] : node.status === 'passed' ? states[5] : states[4];
         const ordered = [...graph.nodes].sort((a, b) => states.indexOf(groupOf(a)) - states.indexOf(groupOf(b)));
         const highlighted = ordered.findIndex(node => node.id === highlightedStep);
         if (highlighted >= LIST_LIMIT) ordered.unshift(...ordered.splice(highlighted, 1));
@@ -6948,7 +7767,7 @@
       }
       const catalogue = snapshot.skills || [];
       if (catalogue.length) runFold('Skills', 'skills', catalogue.length, body => appendList(body, catalogue, skill => {
-        const users = visibleAgents.filter(agent => (agent.skills || []).includes(skill.name)).map(agent => agent.name);
+        const users = teamAgents.filter(agent => (agent.skills || []).includes(skill.name)).map(agent => agent.name);
         const row = el('div', 'ag-skill-row'); row.dataset.skill = text(skill.name);
         row.append(el('span', 'ag-skill-name', text(skill.name)), el('span', 'ag-skill-users', users.join(' · ') || '—'), el('span', 'ag-skill-about', text(skill.description)));
         row.title = text(skill.description); body.append(row);
@@ -7114,7 +7933,7 @@
     function openAddMenu(fromKey) {
       if (!canAddAgent()) return;
       const item = (label, kind, source) => { const button = el('button', 'ag-add-item', label); button.type = 'button'; button.setAttribute('role', 'menuitem'); button.tabIndex = -1; button.dataset.addKind = kind; if (source) button.dataset.addSource = source; return button; };
-      const copies = visibleAgents.filter(agent => ordinaryAgent(agent.name)).map(agent => agent.name).sort();
+      const copies = teamAgents.filter(agent => ordinaryAgent(agent.name)).map(agent => agent.name).sort();
       const parts = [item('Blank agent', 'blank'), item('Verifier', 'verifier')];
       if (copies.length) { const head = el('div', 'ag-add-head', 'Copy of'); head.setAttribute('role', 'presentation'); parts.push(head, ...copies.map(name => item(name, 'copy', name))); }
       addMenu.replaceChildren(...parts);
@@ -7448,7 +8267,7 @@
       }
       if (selected?.type !== 'agent') return null;
       const agent = agentsByName.get(selected.key);
-      if (!agent) return null;
+      if (!agent || agent.archived) return null;
       const list = (Array.isArray(agent.sessions) ? agent.sessions : []).filter(session => session && typeof session.id === 'string' && session.id);
       const own = agent.name === hubName;
       const session = list.find(item => item.id === chat.choice.get(agent.name)) || (own && list.find(item => item.id === snapshot.root?.id)) || list[0] || null;
@@ -7840,6 +8659,7 @@
       const focused = document.activeElement;
       const focusedChat = chat.el.contains(focused) || side.el.contains(focused) ? focused : null;
       const focusedStep = detailScroll.contains(focused) ? focused.closest('[data-step]')?.dataset.step : null;
+      const focusedPair = detailScroll.contains(focused) ? focused.closest('button[data-pair]')?.dataset.pair : null;
       // A skill control with focus gets it back after the rebuild (the same control of the same skill).
       const focusedSkill = detailScroll.contains(focused) ? SKILL_CONTROLS.find(key => key in focused.dataset) : null, focusedValue = focusedSkill ? focused.dataset[focusedSkill] : null;
       const focusedProposal = detailScroll.contains(focused) ? focused.closest('[data-proposal-control]')?.dataset.proposalControl : '';
@@ -7897,6 +8717,7 @@
       else if (selected.type === 'telemetry') renderTelemetry();
       else if (selected.type === 'stream') renderStream();
       else if (selected.type === 'edge') renderEdgeDetail();
+      else if (selected.type === 'pair') pairDetail(pairs.get(selected.key));
       else if (selected.type === 'work-loop') {
         eyebrow.textContent = 'Loop';
         detailScroll.append(el('h2', 'ag-detail-title', workLoop ? workLoop.agent : 'Unavailable'));
@@ -7980,7 +8801,7 @@
         detailScroll.append(el('p', 'ag-detail-intro', (planet ? agent.role + ' · ' : '') + (agent.model || '—')));
         if (planetLoop) detailScroll.append(el('p', 'ag-detail-activity ag-iloop-line', 'Loop: ' + implLoopLine(planetLoop) + ' · implement → debug → verify'));
         const badges = el('div', 'ag-detail-badges');
-        badges.append(el('span', 'ag-badge', agent.busy ? agent.busy + ' active' : 'Idle'));
+        badges.append(el('span', 'ag-badge', agent.busy ? agent.busy + ' active' : agent.sessions?.length && agent.name !== hubName ? 'Previous work' : 'Idle'));
         if (agent.effort) badges.append(el('span', 'ag-badge', agent.effort + ' effort'));
         if (agent.pool) badges.append(el('span', 'ag-badge', 'Pool of ' + agent.pool));
         detailScroll.append(badges);
@@ -7989,7 +8810,7 @@
         const trouble = attentionAgents().get(agent.name);
         if (trouble) { const line = el('p', 'ag-agent-note ag-attention-note', 'Needs attention: ' + trouble + '.'); line.title = 'The red dot on its circle, counted in the “! N” above the graph.'; line.dataset.kind = 'error'; detailScroll.append(line); }
         // Group and council first, right under the header: who leads whom is what a person comes here to change.
-        if (!planet) teamSection(agent);
+        if (!planet && !agent.archived) teamSection(agent);
         const children = snapshot.agents.filter(a => a.parent === agent.name);
         if (children.length || agent.parent) {
           const family = section(detailScroll, agent.parent ? 'Council lead' : 'Council seats'); family.classList.add('ag-group-block');
@@ -8003,18 +8824,20 @@
           });
           if (!agent.parent && children.some(isSeatAgent)) seatAddBlock(family);
         }
-        if (!planet) { modelSection(agent); seatRemoveSection(agent); }
+        if (!planet && !agent.archived) { modelSection(agent); seatRemoveSection(agent); }
         stats(detailScroll, usageOf(agent.sessions));
-        instrSection(detailScroll, chatTarget()?.session?.id || '', 'Instructions', true);
-        detailScroll.append(chat.el);
+        if (!agent.archived) {
+          instrSection(detailScroll, chatTarget()?.session?.id || '', 'Instructions', true);
+          detailScroll.append(chat.el);
+        }
         if (sessionToOpen(agent)) { const opener = el('button', 'ag-open-session', 'Open session'); opener.type = 'button'; opener.dataset.openSession = agent.name; detailScroll.append(opener); }
-        if (!planet) { agentActions(agent); agentTextSection(agent); skillSection(agent); mcpSection(agent); }
+        if (!planet && !agent.archived) { agentActions(agent); agentTextSection(agent); skillSection(agent); mcpSection(agent); }
         const record = !planet && snapshot.learning?.agents && Object.hasOwn(snapshot.learning.agents, agent.name) ? snapshot.learning.agents[agent.name] : null;
         if (record) {
           const past = section(detailScroll, 'Track record');
           cells(past, [['Steps', text(record.steps)], ['First pass', record.first_pass_rate == null ? '—' : Math.round(record.first_pass_rate * 100) + '%'], ['Rounds', record.mean_attempts == null ? '—' : Number(record.mean_attempts).toFixed(1)]]);
         }
-        flowSection(agent, true, relevant); flowSection(agent, false, relevant);
+        if (!agent.archived) { flowSection(agent, true, relevant); flowSection(agent, false, relevant); }
         const work = section(detailScroll, 'Steps in this run' + (steps.length ? ' · ' + steps.length : ''));
         if (!steps.length) work.append(el('p', '', 'None'));
         appendList(work, steps, step => stepRow(work, step));
@@ -8028,7 +8851,8 @@
         if (said.length) notes(section(detailScroll, 'From you'), said);
         const sessions = section(detailScroll, 'Sessions · ' + agent.sessions.length);
         if (!agent.sessions.length) sessions.append(el('p', '', 'None'));
-        appendList(sessions, agent.sessions, session => {
+        if (agent.archived) sessions.append(el('p', 'ag-wear-fact', 'Previous role · usage only'));
+        else appendList(sessions, agent.sessions, session => {
           const row = el('div', 'ag-session');
           row.dataset.session = session.id;
           if (pickedSession && pickedSession.agent === agent.name && pickedSession.id === session.id) row.dataset.picked = 'true';
@@ -8045,6 +8869,7 @@
       { const wanted = lcWanted || focusedLoop; lcWanted = ''; if (wanted) Array.from(detailScroll.querySelectorAll('[data-loop-control], [data-loop-field]')).find(item => (item.dataset.loopControl ? 'c:' + item.dataset.loopControl : 'f:' + item.dataset.loopField) === wanted)?.focus({ preventScroll: true }); }
       { const wanted = proposalWanted || focusedProposal; proposalWanted = ''; if (wanted) Array.from(detailScroll.querySelectorAll('[data-proposal-control]')).find(item => item.dataset.proposalControl === wanted)?.focus({ preventScroll: true }); }
       if (focusedStep) Array.from(detailScroll.querySelectorAll('[data-step]')).find(row => row.dataset.step === focusedStep)?.querySelector('summary').focus({ preventScroll: true });
+      if (focusedPair) Array.from(detailScroll.querySelectorAll('button[data-pair]')).find(button => button.dataset.pair === focusedPair)?.focus({ preventScroll: true });
       if (focusedSkill && !detailScroll.contains(document.activeElement)) Array.from(detailScroll.querySelectorAll('button, textarea')).find(item => item.dataset[focusedSkill] === focusedValue)?.focus({ preventScroll: true });
       // Its control gone (a skill deleted, a row taken away): the first control of the same section.
       if (focusedSection && !detailScroll.contains(document.activeElement)) Array.from(detailScroll.querySelectorAll('.ag-detail-section')).find(item => headingOf(item) === focusedSection)?.querySelector('button:not([disabled]), summary')?.focus({ preventScroll: true });
@@ -8698,6 +9523,7 @@
     function undoFlow() {
       const last = flowHistory.pop();
       if (!last) return;
+      if (last.op === 'blocks') { bkUndo(last); return; }
       if (last.op === 'skill') { undoSkill(last); return; }
       if (last.op === 'move') { applyMoves(last.layout, last.before, false); return; }
       if (undoOther(last)) return;
@@ -8918,8 +9744,7 @@
       sky.timers.add(id);
     }
     // The sky for this frame: built for the view's size, shifted with the turn and the tilt, faded with the morph.
-    function skyDraw() {
-      const W = viewport.clientWidth, H = viewport.clientHeight;
+    function skyDraw(W, H) {
       if (W <= 0 || H <= 0) return;
       // The terminal's skyPlace: V = max(view, 2 PI x the near side's movement per radian x PARALLAX); shifted toward
       // the far side by V a full turn, and up as the camera rises by PARALLAX of the figure's movement.
@@ -9586,7 +10411,8 @@
       for (const [name, p] of positions) {
         if (name === skip || !nodes.has(name)) continue;
         const d = orbit.depth.get(name); if (!d || !(d.z > minZ)) continue;
-        if (Math.hypot(x - p.x, y - p.y) < (Number(p.r) || 0) * d.s + 2) return true;
+        const r = (Number(p.r) || 0) * d.s + 2, dx = x - p.x, dy = y - p.y;
+        if (dx * dx + dy * dy < r * r) return true;
       }
       return false;
     }
@@ -9626,12 +10452,16 @@
     }
     function orbitDraw() {
       const started = performance.now();
+      // Read the viewport before painting the SVG. A second layout in the
+      // middle of every frame is expensive on software-rendered panels.
+      const frame = { width: viewport.clientWidth, height: viewport.clientHeight,
+        covers: implLoops().length ? coverRects() : [] };
       const project = orbitProject();
-      skyDraw();
+      skyDraw(frame.width, frame.height);
       nodes.forEach((_, name) => positionNode(name));
       orbitOrder(true);
       orbitRings(project);
-      updateEdges();
+      updateEdges(frame);
       const wireFrom = flowAction && trail.length && !trailPending && positions.get(trail.at(-1));
       if (wireFrom && wire.style.display !== 'none') { wire.setAttribute('x1', wireFrom.x); wire.setAttribute('y1', wireFrom.y); }
       root.dataset.agCameraElevation = orbit.view.elevation.toFixed(4);
@@ -9839,8 +10669,10 @@
     listen(viewport, 'wheel', event => {
       if (!orbit.shown) return;
       event.preventDefault(); event.stopImmediatePropagation();
-      const rect = viewport.getBoundingClientRect();
-      zoomAt(camera.scale * Math.exp(-clamp(event.deltaY, -160, 160) * .007), event.clientX - rect.left, event.clientY - rect.top);
+      const rect = viewport.getBoundingClientRect(), pixels = wheelPixels(event);
+      // 3D turns on a drag and never pans: a sideways wheel (or Shift) does nothing there, it does not zoom either.
+      if (wheelSideways(event, pixels) || !pixels.y) return;
+      zoomAt(camera.scale * wheelZoomFactor(pixels.y), event.clientX - rect.left, event.clientY - rect.top);
     }, { passive: false, capture: true });
     // A drag in 3D, on empty space or starting on an agent, turns the system (past the same MOVE_PX as every drag);
     // it never moves an agent or pans. Two pointers still pinch to zoom.
@@ -10112,7 +10944,7 @@
     // The agent's own step in trouble (the first), so its evidence opens with it.
     function troubledStep(name) {
       const agent = agentsByName.get(name), list = agent ? stepsFor(agent) : [];
-      return (list.find(node => ['failed', 'blocked'].includes(node.status) || node.stalled) || list.find(node => quietOf(node)) || {}).id || '';
+      return (list.find(node => !pastReview(node) && (['failed', 'blocked'].includes(node.status) || node.stalled)) || list.find(node => quietOf(node)) || {}).id || '';
     }
     function showAgent(name, stepId) {
       if (!name || !agentsByName.has(name)) return;
@@ -10325,12 +11157,12 @@
         const group = el('div', 'ag-tl-wave'); group.dataset.wave = String(w);
         const head = el('div', 'ag-tl-wave-head', 'Wave ' + (w + 1)); head.append(el('span', '', String(waves.get(w).length))); group.append(head);
         waves.get(w).forEach(step => {
-          const row = el('button', 'ag-tl-row'); row.type = 'button'; row.dataset.tlStep = step.id; row.dataset.status = step.status;
+          const row = el('button', 'ag-tl-row'); row.type = 'button'; row.dataset.tlStep = step.id; row.dataset.status = stepState(step);
           if (step.stalled) row.dataset.stalled = 'true';
           if (inCritical.has(step.id)) row.dataset.critical = 'true';
           row.dataset.highlighted = String(step.id === highlightedStep);
           const track = el('span', 'ag-tl-track'); track.setAttribute('aria-hidden', 'true');
-          let words = step.id + ' · ' + oneLine(step.goal || step.id, 80) + ' · ' + state(step.status);
+          let words = step.id + ' · ' + oneLine(step.goal || step.id, 80) + ' · ' + (pairOf.has(step.id) ? pairPhase(pairOf.get(step.id)) : state(step.status));
           if (timed) {
             const from = startOf(step), to = endOf(step) || t1;
             if (from > 0) {
@@ -10605,17 +11437,19 @@
     }
     // What a step's flags were and are: only a change from the one before shows a toast. The first snapshot (and a different graph) only sets the baseline.
     const toastFlags = step => ({
-      failed: step.status === 'failed' || step.verdict === 'refuted',
+      failed: !pastReview(step) && (step.status === 'failed' || step.verdict === 'refuted'),
       stalled: step.stalled === true && step.status !== 'passed',
       stuck: step.stuck_streaming === true && step.status === 'running',
       needs: step.type === 'human' && !['passed', 'failed', 'blocked'].includes(step.status) && !step.verdict && (Array.isArray(step.depends_on) ? step.depends_on : []).every(id => stepsById.get(id)?.status === 'passed')
     });
     function toastScan() {
       const graph = snapshot?.graph;
+      if (!graph || toastMem?.task !== graph.task) toasts.slice().forEach(toastDrop);
       if (!graph) { toastMem = null; return; }
       const flags = new Map(graph.nodes.map(step => [step.id, toastFlags(step)])), before = toastMem;
       toastMem = { task: graph.task, passed: graph.status === 'passed', flags };
       if (!before || before.task !== graph.task) return;
+      toasts.filter(toast => toast.kind === 'failed' && pairOf.has(toast.id) && !flags.get(toast.id).failed).forEach(toastDrop);
       graph.nodes.forEach(step => {
         const was = before.flags.get(step.id) || {}, now = flags.get(step.id);
         if (now.failed && !was.failed) toastPush('failed', step.id, step.id + ' failed');
@@ -10736,11 +11570,13 @@
     const paletteKey = event => (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (event.key === 'k' || event.key === 'K');
     listen(root, 'keydown', event => {
       if (!alive || !snapshot || !paletteKey(event) || event.defaultPrevented) return;
+      // Not from a text field (a side chat box, an instruction editor): the keys there are the field's own. The palette's own box still closes it.
+      if (!palette.open && event.target.closest?.(FIELD)) return;
       event.preventDefault(); event.stopPropagation();
       if (palette.open) paletteClose(true); else paletteOpen();
     });
     if (options.autofocus === true) listen(document, 'keydown', event => {
-      if (!alive || !snapshot || !paletteKey(event) || event.defaultPrevented || root.contains(event.target)) return;
+      if (!alive || !snapshot || !paletteKey(event) || event.defaultPrevented || root.contains(event.target) || event.target.closest?.(FIELD)) return;
       event.preventDefault(); paletteOpen();
     });
 
@@ -11107,16 +11943,52 @@
       block.title = 'A soft tone for a stall, a failure or a gate that needs you. Off until you turn it on.'; block.append(seg);
     }
     // ==== end Desktop UI Pack v4 ================================================================================================
+    // The list is drawn each time it opens, so it names only the keys that act here (no 3D keys in 2D, no editing keys where nothing can be edited).
+    function keysFill() {
+      keysSheet.textContent = '';
+      const editing = !!(flowAction || skillAction || rosterAction || teamAction || skillfileAction), looking = orbit.shown;
+      const groups = [
+        ['Anywhere', [[cmdKey, 'Commands'], ['d', '2D / 3D'], ['f', 'Spotlight'], ['!', 'Next issue'], ['[ ]', 'Previous / next'], ['?', 'This list'], ['Esc', 'Close']]],
+        ['On the canvas', [['+ -', 'Zoom'], ['Arrows', looking ? 'Turn' : 'Pan'], ['r', looking ? 'Reset angle' : 'Reset layout'], ['i', 'Open details']]]
+      ];
+      if (editing) groups.push(['Editing', [...(canAddAgent() ? [['n', 'Add an agent']] : []), ['c', 'Start a path'], ['Del', 'Remove'], [undoKey, 'Undo']]]);
+      groups.forEach(([heading, rows]) => {
+        const group = el('div', 'ag-keys-group'); group.setAttribute('role', 'group'); group.setAttribute('aria-label', heading);
+        group.append(el('div', 'ag-keys-head', heading));
+        rows.forEach(([key, label]) => { const row = el('div', 'ag-keys-row'); row.append(el('kbd', '', key), el('span', '', label)); group.append(row); });
+        keysSheet.append(group);
+      });
+    }
+    // Under the ? button, inside the pane (the button's right edge is the sheet's right edge when there is room).
+    function keysPlace() {
+      const pane = network.getBoundingClientRect(), anchor = helpButton.getBoundingClientRect();
+      if (pane.width <= 0) return;
+      const width = Math.max(120, Math.min(264, pane.width - 16));
+      const left = clamp(anchor.right - pane.left - width, 8, Math.max(8, pane.width - width - 8));
+      const top = Math.max(8, anchor.bottom - pane.top + 6);
+      keysSheet.style.width = width + 'px'; keysSheet.style.left = left + 'px'; keysSheet.style.top = top + 'px';
+      keysSheet.style.maxHeight = Math.max(80, pane.height - top - 8) + 'px';
+    }
     function keysClose(refocus) {
       if (keysSheet.hidden) return;
-      keysSheet.hidden = true;
+      keysSheet.hidden = true; helpButton.setAttribute('aria-expanded', 'false');
       if (refocus) (lastKeysOrigin?.isConnected ? lastKeysOrigin : viewport).focus({ preventScroll: true });
     }
-    function keysOpen() { lastKeysOrigin = document.activeElement; keysSheet.hidden = false; keysSheet.focus({ preventScroll: true }); }
+    function keysOpen(origin) {
+      // From a key the focus goes back to where it was; from the button, to the button.
+      lastKeysOrigin = origin || document.activeElement;
+      tipHide(true); keysFill(); keysSheet.hidden = false; keysPlace(); helpButton.setAttribute('aria-expanded', 'true');
+      keysSheet.focus({ preventScroll: true });
+    }
+    listen(helpButton, 'click', () => { if (keysSheet.hidden) keysOpen(helpButton); else keysClose(true); });
+    listen(commandsButton, 'click', () => { if (typeof paletteOpen === 'function') paletteOpen(); });
+    listen(keysSheet, 'focusout', event => { if (!keysSheet.hidden && event.relatedTarget && !keysSheet.contains(event.relatedTarget) && event.relatedTarget !== helpButton) keysClose(false); });
+    // A text field, in this page or in the view (a side chat box, an instruction editor), keeps every key to itself.
+    const FIELD = 'textarea, input, select, [contenteditable]:not([contenteditable="false"])';
     // The keys only act outside a field, never with Ctrl, Cmd or Alt, and never over another key's own handling.
     listen(root, 'keydown', event => {
       if (!alive || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !snapshot) return;
-      if (event.target.closest?.('textarea, input, select, [contenteditable="true"]')) return;
+      if (event.target.closest?.(FIELD)) return;
       if (event.key === '?') { event.preventDefault(); if (keysSheet.hidden) keysOpen(); else keysClose(true); return; }
       if (event.key === 'f' || event.key === 'F') { event.preventDefault(); toggleSpotlight(); return; }
       if (event.key === '!') { if (nextAttention(1)) event.preventDefault(); return; }
@@ -11126,7 +11998,7 @@
       if (event.key !== 'Escape' || keysSheet.hidden) return;
       event.preventDefault(); event.stopPropagation(); keysClose(true);
     }, true);
-    listen(document, 'pointerdown', event => { if (!keysSheet.hidden && !keysSheet.contains(event.target)) keysClose(false); }, true);
+    listen(document, 'pointerdown', event => { if (!keysSheet.hidden && !keysSheet.contains(event.target) && !helpButton.contains(event.target)) keysClose(false); }, true);
     listen(detailScroll, 'change', event => { if (event.target.matches('[data-run-team]')) switchTeam(event.target.value); });
     listen(detailScroll, 'click', event => {
       const liveLink = event.target.closest('[data-beat-row]');
@@ -11318,9 +12190,17 @@
       camera.touched = true; camera.own = true; clampPan(); transform();
     });
     listen(viewport, 'wheel', event => {
-      event.preventDefault(); const rect = viewport.getBoundingClientRect();
-      // A plain wheel zooms at every width, as Ctrl+wheel and a pinch do (n114: one gesture, one meaning); a drag pans.
-      zoomAt(camera.scale * Math.exp(-clamp(event.deltaY, -160, 160) * .007), event.clientX - rect.left, event.clientY - rect.top);
+      event.preventDefault(); const rect = viewport.getBoundingClientRect(), pixels = wheelPixels(event);
+      // A plain wheel zooms at every width, as Ctrl+wheel and a pinch do (n114: one gesture, one meaning); a drag pans, and so
+      // do Shift+wheel and a sideways wheel (Shift turns a plain wheel sideways: its vertical delta moves the canvas across).
+      if (wheelSideways(event, pixels)) {
+        const across = event.shiftKey && !pixels.x ? pixels.y : pixels.x, down = event.shiftKey ? 0 : pixels.y;
+        if (!across && !down) return;
+        camera.x -= across; camera.y -= down;
+        camera.touched = true; camera.own = true; clampPan(); transform();
+        return;
+      }
+      if (pixels.y) zoomAt(camera.scale * wheelZoomFactor(pixels.y), event.clientX - rect.left, event.clientY - rect.top);
     }, { passive: false });
     listen(nodeLayer, 'click', event => {
       const ring = learningRingHit(event);
@@ -11572,11 +12452,13 @@
       const plain = value => value && typeof value === 'object' && !Array.isArray(value) ? value : null;
       const beat = plain(data.loop_health) ? { ...data.loop_health, age_seconds: 0 } : data.loop_health;
       const learned = plain(data.learning) ? { ...data.learning, harvest: plain(data.learning.harvest) ? { ...data.learning.harvest, age_seconds: 0 } : data.learning.harvest } : data.learning;
-      const stamp = JSON.stringify([data.agents, data.graph, data.warnings, data.totals, data.escalation, data.root?.wear, data.structure, data.skill_warnings, data.skills, data.roster, data.mcp, data.sidechat, data.spend, data.setup, beat, learned, data.implementer_loops]);
-      if (stamp !== renderStamp) { renderStamp = stamp; renderRevision++; }
+      const stamp = JSON.stringify([data.agents, data.graph, data.warnings, data.totals, data.escalation, data.root?.wear, data.structure, data.skill_warnings, data.skills, data.roster, data.mcp, data.sidechat, data.spend, data.setup, data.mode, data.orchestration, beat, learned, data.implementer_loops, data.cache, data.rollover, data.cost_check, data.store_found]);
+      const displayStamp = stamp + JSON.stringify([data.root?.id, data.past_agents]);
+      if (displayStamp !== renderStamp) { renderStamp = displayStamp; renderRevision++; }
       // The host's answer stands for an agent's skills only until a snapshot shows the same list.
       skillOverride.forEach((list, name) => { const agent = (data.agents || []).find(item => item?.name === name); if (!agent || JSON.stringify(agent.skills) === JSON.stringify(list)) skillOverride.delete(name); });
       indexSteps();
+      drawPairs();
       burnSample();
       chatSync();
       sideSync();
@@ -11599,6 +12481,7 @@
       }
       root.dataset.state = visibleAgents.length || graph ? 'ready' : 'empty';
       showEmpty();
+      paintCache();
       if (initialSelection) {
         const key = initialSelection, step = graph?.nodes.find(n => n.id === key);
         initialSelection = '';
@@ -11607,7 +12490,8 @@
         else if (step) select('run', '', runDetails, step.id);
       }
       // A flow removed elsewhere closes its details; one this view is changing waits for the answer.
-      if (selected?.type === 'flow' && !routeById(selected.key) && !busyFlows) closeDetails();
+      if (selected?.type === 'pair' && !pairs.has(selected.key)) closeDetails();
+      else if (selected?.type === 'flow' && !routeById(selected.key) && !busyFlows) closeDetails();
       else renderDetail();
       highlight();
       keepFocus();
@@ -11690,10 +12574,28 @@
     // the picture is marked stale (root data-stale), every animation holds still (style.css), and a pill in the top bar
     // says how old it is. The next good snapshot clears all of it.
     const STALE_MISSES = 2, STALE_MS = 15000;
-    let lastFreshAt = 0, pollMisses = 0;
+    let lastFreshAt = 0, pollMisses = 0, lastDocument = null;
     function ageWords(ms) {
       const seconds = Math.max(1, Math.round(ms / 1000));
       return seconds < 60 ? seconds + 's' : seconds < 3600 ? Math.floor(seconds / 60) + 'm' : Math.floor(seconds / 3600) + 'h';
+    }
+    // (n_cost) The server's clock, as far as the last snapshot (or 304) says: the cache countdown is made against it.
+    let clockSkew = 0, cacheGroup = '', cacheNode = null;
+    function takeClock(data) { const at = Number(data?.generated); if (Number.isFinite(at) && at > 0) clockSkew = at - Date.now() / 1000; }
+    function paintCache() {
+      if (!alive) return;
+      const hubNode = hubName && snapshot ? nodes.get(hubName) : null;
+      nodes.forEach((node, name) => { if (name !== hubName) node.querySelector(':scope > .ag-hub-cache')?.remove(); });
+      const line = hubNode ? cacheLineOf(snapshot, Date.now() / 1000 + clockSkew) : null;
+      let tag = hubNode ? hubNode.querySelector(':scope > .ag-hub-cache') : null;
+      if (!tag && line) { tag = svg('text', { class: 'ag-hub-cache', 'text-anchor': 'middle' }); hubNode.append(tag); }
+      const state = line ? line.state : '', words = line ? line.text : '';
+      if (tag) {
+        if (tag.textContent !== words) tag.textContent = words;
+        if ((tag.dataset.state || '') !== state) tag.dataset.state = state;
+      }
+      const group = state === 'amber' ? 'warm' : state;
+      if (group !== cacheGroup || tag !== cacheNode) { cacheGroup = group; cacheNode = tag; labelsPlace(); }
     }
     function paintFresh() {
       if (!alive) return;
@@ -11721,6 +12623,15 @@
           throw error;
         }
         lastFreshAt = Date.now(); pollMisses = 0;
+        // A 304 (snapshotFetcher): the same document with its clock fields written in. Only what they drive is drawn again
+        // (the cache countdown, the freshness pill, the details as a 200 with the same content would); the graph stays as it is.
+        const unchanged = NOT_MODIFIED.has(data); NOT_MODIFIED.delete(data);
+        if (unchanged && snapshot && data === lastDocument && root.dataset.state !== 'error') {
+          renderedFetch = number; snapshot = { ...data, agents: snapshot.agents }; takeClock(data);
+          renderDetail(); paintCache(); notice.hidden = true; paintFresh();
+          return;
+        }
+        lastDocument = data; takeClock(data);
         renderedFetch = number; render(data); notice.hidden = true; paintFresh();
       }).catch(error => {
         if (!alive || requestGeneration !== generation) return;
@@ -11754,6 +12665,7 @@
       arrangement = root.clientWidth > 0 && root.clientWidth <= 650 ? 'compact' : 'wide';
       visibleAgents = []; hubName = ''; openSteps.clear(); openFolds.clear(); teamViews.clear(); positions.clear(); nodes.clear(); lines.clear(); loopViews.clear(); workLoopViews.clear();
       agentsByName.clear(); stepsByAgent.clear(); stepsById.clear(); nodeOwners.clear(); shownAgents.clear();
+      indexPairs(); drawPairs(); pressedPair = null;
       nodeLayer.replaceChildren(); spokeLayer.replaceChildren(); escalationLayer.replaceChildren(); flowLayer.replaceChildren(); edgeHitLayer.replaceChildren(); loopLayer.replaceChildren(); routeLayer.replaceChildren(); teamLayer.replaceChildren(); trailLayer.replaceChildren();
       detailScroll.replaceChildren(); detail.hidden = true; root.classList.remove('ag-details-open'); telemetryPaint(); chat.choice.clear(); chat.drafts.clear(); chatSync();
       root.style.removeProperty('--ag-sheet-height');
@@ -11767,7 +12679,7 @@
     const timer = setInterval(() => { if (!document.hidden) refresh(); }, Math.max(250, Number(options.intervalMs) || 1500));
     listen(document, 'visibilitychange', () => { if (!document.hidden) refresh(); });
     // The age on the pill moves between polls; checked each second (not while the page is hidden, when nothing polls).
-    const freshTimer = setInterval(() => { if (!document.hidden) paintFresh(); }, 1000);
+    const freshTimer = setInterval(() => { if (!document.hidden) { paintFresh(); paintCache(); } }, 1000);
     refresh();
     return { refresh, reset, asciiGraph, spotlight: setSpotlight, openPalette: paletteOpen, destroy() {
       if (!alive) return;
@@ -11776,5 +12688,5 @@
       pointers.clear(); teamViews.clear(); root.replaceChildren(); root.classList.remove('agentgraph', 'ag-compact', 'ag-canvas-compact', 'ag-details-open'); root.style.removeProperty('--ag-sheet-height'); root.style.removeProperty('--ag-detail-width'); root.style.removeProperty('--ag-header-height'); delete root.dataset.state; delete root.dataset.stale; delete root.dataset.blockerLens; delete root.dataset.team; delete root.dataset.agScheme; delete root.dataset.agSchemeSource; delete root.dataset.agMotion; delete root.dataset.agFlows; delete root.dataset.agTrail;
     } };
   }
-  window.AgentGraph = { mount, placeLabels, placeChip, labelOrder };
+  window.AgentGraph = { mount, placeLabels, placeChip, labelOrder, snapshotFetcher };
 })();

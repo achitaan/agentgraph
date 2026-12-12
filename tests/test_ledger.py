@@ -7,11 +7,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agentgraph import ledger, osfs
+from agentgraph import handoff, ledger, osfs
 from tests.winskip import needs_symlinks
 
 
@@ -30,7 +31,7 @@ def graph(task, **overrides):
     }
 
 
-class Ledger(unittest.TestCase):
+class LedgerFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -67,6 +68,16 @@ class Ledger(unittest.TestCase):
     def records(self, filename):
         return [json.loads(line) for line in (self.home / filename).read_text(encoding="utf-8").splitlines()]
 
+    def make_db(self, *rows):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("""CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, model TEXT, title TEXT, directory TEXT,
+                cost REAL, tokens_input INTEGER, tokens_output INTEGER, time_created INTEGER,
+                time_updated INTEGER, time_busy INTEGER, time_idle INTEGER)""")
+            conn.executemany("INSERT INTO session_v2 (id, parent_id, cost) VALUES (?, ?, ?)", rows)
+
+
+class Ledger(LedgerFixture):
     def test_record_upserts_by_absolute_path_and_keeps_summary(self):
         first = self.write_graph(
             "first", revision=2, amendments=["Evaluation clarified"], lessons=["Check the baseline"],
@@ -90,6 +101,11 @@ class Ledger(unittest.TestCase):
             "objectives_total": 1, "amendments": 1, "lessons": ["Check the baseline"],
             "discovered": ["A follow-up"], "events": {"discovered": 1, "attempt": 2}, "worker_cost": None,
             "worker_cost_sessions": {"referenced": 1, "known": 0},
+            "observation": {"task_type": "single_work", "strategy": "worker", "declared_pairs": 0,
+                            "controller_pairs": 0, "graph_pairs": 0, "judge_turns": 0, "judge_refusals": 0,
+                            "verifier_rounds": None, "verifier_rounds_incomplete": True,
+                            "known_node_cost": None, "known_verifier_cost": None, "unpriced_turns": 0,
+                            "node_cost_incomplete": True, "verifier_cost_incomplete": True},
             "nodes": [{"id": "n1", "type": "implement", "agent": "fixer", "status": "passed", "attempts": 1,
                        "tiers": ["fixer", "fixer-opus"], "escalated": True, "stalled": False,
                        "failure_kind": "", "verdict": ""}],
@@ -188,6 +204,225 @@ class Ledger(unittest.TestCase):
         self.assertEqual({run["task"]: run["outcome"] for run in self.records("runs.jsonl")},
                          {"running": "abandoned", "finished": "passed"})
         self.assertEqual(self.report()["outcomes"], {"abandoned": 1, "passed": 1, "unknown": 0})
+
+    def test_record_output_lines_for_a_recorded_and_a_skipped_task(self):
+        # A run that records nothing also exits 0: only these lines tell a recorded task from a skipped one, for
+        # whoever reads the output (the chat that runs the command).
+        self.write_graph("finished")
+        self.write_graph("running", status="running")
+        code, output, _ = self.record()
+        self.assertEqual(code, 0)
+        self.assertRegex(output, r"(?m)^recorded finished: \d+/\d+ nodes passed \(")
+        self.assertRegex(output, r"(?m)^skipped running: unfinished \(running\)$")
+        code, output, _ = self.record("--task", "running")
+        self.assertEqual(code, 0)
+        self.assertRegex(output, r"(?m)^skipped running: unfinished \(running\)$")
+        self.assertNotRegex(output, r"(?m)^[ \t]*recorded ")
+
+    # ---- the task-close marker for the rollover plugin: <rollover home>/closed/<session>.json, a time only ----
+    def chat(self, session="ses_chatABC123"):
+        """The environment of a chat's shell: its session id and a rollover home of this test's own."""
+        return patch.dict(os.environ, {"OPENCODE_SESSION_ID": session, "AGENTGRAPH_ROLLOVER_HOME": str(self.project / "rollover")})
+
+    def markers(self):
+        folder = self.project / "rollover" / "closed"
+        return sorted(path.name for path in folder.iterdir()) if folder.is_dir() else []
+
+    def test_record_that_stores_a_passed_run_writes_the_chat_session_marker_with_a_time_only(self):
+        self.write_graph("finished")
+        with self.chat():
+            code, output, errors = self.record(now=1_800_000_000.2507)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(self.markers(), ["ses_chatABC123.json"])
+        marker = self.project / "rollover" / "closed" / "ses_chatABC123.json"
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), {"t": 1_800_000_000_251}, "the time in whole milliseconds, rounded")
+        self.assertNotIn("finished", marker.read_text(encoding="utf-8"), "no task name in the marker")
+        # the output is the same as a run with no session id (in a fresh ledger home, so the same task is recorded again)
+        self.home = self.project / "ledger-plain"
+        plain = self.record(now=1_800_000_000.2507)
+        self.assertEqual((code, output, errors), plain)
+
+    def test_record_writes_no_marker_when_nothing_passed_is_stored_or_the_session_id_is_missing_or_malformed(self):
+        self.write_graph("running", status="running")
+        with self.chat():
+            self.assertEqual(self.record("--task", "running")[0], 0)                      # skipped: unfinished
+            self.assertEqual(self.record("--abandoned", "--task", "running")[0], 0)       # stored, but abandoned
+            self.assertEqual(self.record("--task", "nothing")[0], 2)                      # no graph matches
+        self.assertEqual(self.markers(), [])
+        self.write_graph("finished")
+        with self.chat():
+            self.assertEqual(self.record("--task", "finished")[0], 0)
+        (self.project / "rollover" / "closed" / "ses_chatABC123.json").unlink()
+        with self.chat():
+            code, output, _ = self.record("--task", "finished")                          # stored before: unchanged
+        self.assertEqual(code, 0)
+        self.assertIn("not recorded finished: unchanged", output)
+        self.assertEqual(self.markers(), [], "a run that stores nothing writes no marker")
+        bad = ("", "abc", "CON", "chatABC123", "sesxABCDE", "ses_", "ses_a.b", "ses_a/b", "ses_a\\b", "../ses_x", "ses_" + "a" * 97, "ses_a b", "ses_\u00e9", "ses_a\n")
+        for updated, session in enumerate(bad, start=10):
+            with self.subTest(session=session), self.chat(session):
+                self.write_graph("finished", updated=updated)       # a new version each time, so a run is stored
+                code, output, _ = self.record("--task", "finished")
+                self.assertEqual(code, 0)
+                self.assertIn("recorded finished:", output)
+                self.assertEqual(self.markers(), [], session)
+        with patch.dict(os.environ, {"AGENTGRAPH_ROLLOVER_HOME": str(self.project / "rollover")}):
+            os.environ.pop("OPENCODE_SESSION_ID", None)
+            self.write_graph("finished", updated=500)
+            self.assertEqual(self.record("--task", "finished")[0], 0)
+        self.assertEqual(self.markers(), [], "no session id: nothing")
+        for updated, session in enumerate(("ses_a", "ses_" + "a" * 96), start=600):     # the shortest and the longest that count (5 and 100 characters)
+            with self.subTest(session=session), self.chat(session):
+                self.write_graph("finished", updated=updated)
+                self.assertEqual(self.record("--task", "finished")[0], 0)
+                self.assertIn(f"{session}.json", self.markers())
+
+    def test_a_graph_check_rejects_writes_no_marker_and_a_call_that_also_records_a_passed_graph_writes_one(self):
+        self.write_graph("rejected", nodes=[node(status="failed", evidence="Tests failed")])
+        with self.chat():
+            code, output, _ = self.record()
+        self.assertEqual(code, 1)
+        self.assertRegex(output, r"not recorded rejected: [1-9]\d* problems \(run agentgraph check\)")
+        self.assertEqual(self.markers(), [], "nothing stored: no marker")
+        self.write_graph("good")
+        with self.chat():
+            code, output, _ = self.record()
+        self.assertEqual(code, 1, "one graph is still rejected")
+        self.assertRegex(output, r"(?m)^recorded good:")
+        self.assertEqual(self.markers(), ["ses_chatABC123.json"], "a task did close: one marker")
+
+    def test_a_marker_that_cannot_be_written_changes_neither_the_exit_code_nor_the_output(self):
+        self.write_graph("finished")
+        expected = self.record()
+        self.home = self.project / "ledger-2"
+        (self.project / "rollover").mkdir()
+        (self.project / "rollover" / "closed").write_text("a file where the folder should be", encoding="utf-8")
+        with self.chat():
+            self.assertEqual(self.record(), expected)
+        self.home = self.project / "ledger-3"
+        real = ledger._replace
+
+        def full_disk_for_markers(path, rows):
+            if path.parent.name == "closed":
+                raise OSError("disk full")
+            real(path, rows)
+        with self.chat(), patch.object(ledger, "_replace", side_effect=full_disk_for_markers):
+            self.assertEqual(self.record(), expected)
+        self.assertTrue((self.home / "runs.jsonl").is_file())
+
+    @unittest.skipIf(os.name == "nt", "the write is cut short by RLIMIT_FSIZE, which Windows does not have")
+    def test_a_marker_write_cut_short_leaves_no_partial_marker_and_no_temporary_file(self):
+        import resource
+        import signal
+        folder = self.project / "rollover" / "closed"
+        old = folder / "ses_chatABC123.json"
+
+        def cut_short(when):
+            """`_mark_task_closed` with every file write stopped after 8 bytes, as a full disk would (the marker line is 22 bytes)."""
+            limits, handler = resource.getrlimit(resource.RLIMIT_FSIZE), signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8, limits[1]))
+            try:
+                ledger._mark_task_closed(when)
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+                signal.signal(signal.SIGXFSZ, handler)
+        when = round(time.time())      # the files' own times, so the day-old sweep leaves the marker alone
+        with self.chat():
+            cut_short(when)
+            self.assertEqual(self.markers(), [], "no marker, partial or whole, and no temporary file")
+            ledger._mark_task_closed(when)
+            whole = old.read_bytes()
+            self.assertEqual(json.loads(whole), {"t": when * 1000})
+            cut_short(when + 1)
+        self.assertEqual(self.markers(), ["ses_chatABC123.json"], "no temporary file left beside it")
+        self.assertEqual(old.read_bytes(), whole, "the marker that was there is still whole")
+
+    def test_writing_a_marker_removes_markers_older_than_a_day(self):
+        folder = self.project / "rollover" / "closed"
+        folder.mkdir(parents=True)
+        now = 1_800_000_000.0
+        for name, age in (("ses_old.json", 86_401), ("tmpleftover", 90_000), ("ses_young.json", 86_000), ("ses_day.json", 86_400)):
+            (folder / name).write_text('{"t": 1}', encoding="utf-8")
+            os.utime(folder / name, (now - age, now - age))
+        (folder / "ses_folder").mkdir()                     # an old entry that cannot be unlinked is passed over
+        os.utime(folder / "ses_folder", (now - 90_000, now - 90_000))
+        self.write_graph("finished")
+        with self.chat():
+            self.assertEqual(self.record(now=now)[0], 0)
+        self.assertEqual(self.markers(), ["ses_chatABC123.json", "ses_day.json", "ses_folder", "ses_young.json"], "exactly a day old stays")
+
+    @needs_symlinks
+    def test_the_day_old_clean_up_removes_only_old_markers_and_leftover_temporary_files(self):
+        folder = self.project / "rollover" / "closed"
+        folder.mkdir(parents=True)
+        now = round(time.time())      # the files' own times, so the marker this record writes is not old itself
+        old = now - 90_000
+        outside = self.project / "elsewhere.json"
+        outside.write_text('{"t": 1}', encoding="utf-8")
+        for name in ("ses_old.json", "tmpab12cd_3", "notes.txt", "report.json", "ses_.json", "ses_a.b.json", "tmpABCDEFGH", "tmpshort", "ses_young.json"):
+            (folder / name).write_text('{"t": 1}', encoding="utf-8")
+            if name != "ses_young.json":
+                os.utime(folder / name, (old, old))
+        for name in ("keep", "ses_dir.json", "tmpfolder12"):
+            (folder / name).mkdir()
+            os.utime(folder / name, (old, old))
+        (folder / "ses_link.json").symlink_to(outside)
+        if os.utime in os.supports_follow_symlinks:  # not on Windows: the link keeps its own time there, and is kept either way
+            os.utime(folder / "ses_link.json", (old, old), follow_symlinks=False)
+        self.write_graph("finished")
+        with self.chat():
+            self.assertEqual(self.record(now=now)[0], 0)
+        self.assertEqual(self.markers(), sorted([
+            "ses_chatABC123.json", "ses_young.json",                       # this record's marker, and a fresh one
+            "notes.txt", "report.json", "ses_.json", "ses_a.b.json",        # old, but not a marker's name
+            "tmpABCDEFGH", "tmpshort",                                      # old, but not a name tempfile gives
+            "keep", "ses_dir.json", "tmpfolder12",                          # old folders, whatever their names
+            "ses_link.json"]), "only an old marker and an old temporary file go")
+        self.assertTrue(outside.exists(), "what the link points to is left alone")
+
+    def test_a_failing_handoff_import_in_the_marker_step_leaves_record_output_and_exit_code_unchanged(self):
+        import agentgraph
+        self.write_graph("finished")
+        saved = agentgraph.handoff
+        del agentgraph.handoff                 # `from . import handoff` then goes to sys.modules, where None makes it raise ImportError
+        try:
+            with self.chat(), patch.dict(sys.modules, {"agentgraph.handoff": None}):
+                broken = self.record(now=1_800_000_000.25)
+        finally:
+            agentgraph.handoff = saved
+        self.assertEqual(self.markers(), [], "no marker")
+        self.home = self.project / "ledger-plain"   # the same record with no session id, in a fresh ledger home
+        self.assertEqual(broken, self.record(now=1_800_000_000.25))
+
+    # [value, absolute on Windows, absolute elsewhere]; rollover-plugin/test.js holds the same table and checks this module against it
+    ABS_HOME_TABLE = [["C:\\x", True, False], ["C:/x", True, False], ["c:\\", True, False], ["C:x", False, False], ["C:", False, False], ["\\x", False, False],
+                      ["/x", False, True], ["\\\\srv\\s", True, False], ["//srv/s", True, True], ["\\\\\\x", False, False], ["///x", False, True], ["x/y", False, False],
+                      ["~/x", False, False], ["", False, False], [None, False, False]]
+
+    def test_the_home_variables_count_as_absolute_by_one_rule_on_both_platforms_forms(self):
+        for value, on_windows, elsewhere in self.ABS_HOME_TABLE:
+            with self.subTest(value=value):
+                self.assertEqual((handoff.absolute_home(value, True), handoff.absolute_home(value, False)), (on_windows, elsewhere))
+        self.assertTrue(handoff.absolute_home(str(self.project)), "this platform's temp folder, by the default rule")
+
+    def test_the_marker_folder_passes_over_a_relative_rollover_home_and_a_relative_data_home(self):
+        fake_home = self.project / "user"
+        with patch.object(handoff.Path, "home", return_value=fake_home):
+            with patch.dict(os.environ, {"AGENTGRAPH_ROLLOVER_HOME": "relative-rollover", "XDG_DATA_HOME": str(self.project / "xdg")}):
+                self.assertEqual(handoff.rollover_home(), self.project / "xdg" / "agentgraph" / "rollover")
+            with patch.dict(os.environ, {"AGENTGRAPH_ROLLOVER_HOME": "relative-rollover", "XDG_DATA_HOME": "relative-data"}):
+                self.assertEqual(handoff.rollover_home(), fake_home / ".local" / "share" / "agentgraph" / "rollover")
+            with patch.dict(os.environ, {"AGENTGRAPH_ROLLOVER_HOME": str(self.project / "own"), "XDG_DATA_HOME": "relative-data"}):
+                self.assertEqual(handoff.rollover_home(), self.project / "own")
+
+    def test_the_test_package_clears_opencode_session_id(self):
+        # a test run from a chat's shell has the chat's session id: a record in a test must never write a marker for it
+        self.assertFalse("OPENCODE_SESSION_ID" in os.environ, "tests/__init__.py must clear OPENCODE_SESSION_ID")   # never prints the environment
+        probe = "import os, tests; print('OPENCODE_SESSION_ID' in os.environ)"
+        env = {**os.environ, "OPENCODE_SESSION_ID": "ses_outer"}
+        root = Path(__file__).resolve().parent.parent
+        result = subprocess.run([sys.executable, "-c", probe], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "False"), result.stderr)
 
     def test_cannot_abandon_a_passed_graph_or_overwrite_a_passed_outcome(self):
         self.write_graph("finished")
@@ -342,14 +577,6 @@ class Ledger(unittest.TestCase):
         self.assertIn("bad.json", output)
         self.assertTrue(output.splitlines()[-1].startswith("not due:"), output)
         self.assertEqual([run["task"] for run in self.records("runs.jsonl")], ["good"])
-
-    def make_db(self, *rows):
-        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("""CREATE TABLE session_v2 (
-                id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, model TEXT, title TEXT, directory TEXT,
-                cost REAL, tokens_input INTEGER, tokens_output INTEGER, time_created INTEGER,
-                time_updated INTEGER, time_busy INTEGER, time_idle INTEGER)""")
-            conn.executemany("INSERT INTO session_v2 (id, parent_id, cost) VALUES (?, ?, ?)", rows)
 
     def test_cost_counts_unique_referenced_sessions_including_other_trees(self):
         self.make_db(("root", None, 100), ("worker", "root", 0.25),

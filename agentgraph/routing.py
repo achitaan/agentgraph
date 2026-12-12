@@ -409,10 +409,21 @@ def solo_map(targets) -> dict:
     "keys"}], "candidates", "links_skipped", "truncated", "limits"} for the given files and folders (see the module's
     text). RouteError for a path that is missing, a link, or neither a file nor a folder."""
     targets = [targets] if isinstance(targets, (str, os.PathLike)) else list(targets)
-    if not targets:
+    if not targets or any(not os.fspath(item) for item in targets):
         raise RouteError("give a file or folder")
     found: list[tuple[str, str, int]] = []  # (top-level group, path below the target, size)
     links, truncated, names = 0, False, []
+    seen = set()
+
+    def add(file, group, relative, size):
+        nonlocal truncated
+        key = os.path.normcase(os.path.abspath(file))
+        if key not in seen:
+            if len(found) >= SOLO_FILE_LIMIT:
+                truncated = True
+                return
+            seen.add(key)
+            found.append((group, relative, size))
 
     def walk(folder: str, prefix: str, group: str | None, depth: int) -> None:
         nonlocal links, truncated
@@ -420,6 +431,7 @@ def solo_map(targets) -> dict:
             with os.scandir(folder) as listing:
                 entries = sorted(listing, key=lambda entry: entry.name)
         except OSError:
+            truncated = True
             return
         for entry in entries:
             if len(found) >= SOLO_FILE_LIMIT:
@@ -428,6 +440,7 @@ def solo_map(targets) -> dict:
             try:
                 info = entry.stat(follow_symlinks=False)
             except OSError:
+                truncated = True
                 continue
             if osfs.is_link(info):
                 links += 1
@@ -441,7 +454,7 @@ def solo_map(targets) -> dict:
                     continue
                 walk(entry.path, relative + "/", group or entry.name, depth + 1)
             elif stat.S_ISREG(info.st_mode):
-                found.append((group or ".", relative, info.st_size))
+                add(entry.path, group or ".", relative, info.st_size)
 
     for target in targets:
         path = Path(target)
@@ -453,7 +466,7 @@ def solo_map(targets) -> dict:
             raise RouteError(f"{_shown(path.name)} is a link (a symlink or junction); give the real file or folder")
         names.append(_shown(path.name or "."))
         if stat.S_ISREG(info.st_mode):
-            found.append((".", path.name, info.st_size))
+            add(path, ".", path.name, info.st_size)
         elif stat.S_ISDIR(info.st_mode):
             walk(str(path), "", None, 1)
         else:
@@ -470,7 +483,9 @@ def solo_map(targets) -> dict:
     sources_found = sorted(rel for _, rel, _ in found if Path(rel).suffix.lower() in SOURCE)
     modules = sum(1 for entry in folders if entry["source"])
     count = len(sources_found)
-    if count <= SOLO_FILES:
+    if truncated and count <= SOLO_FILES:
+        mode, reason = "delegate", "incomplete folder map; narrow the paths before assuming this is a solo task"
+    elif count <= SOLO_FILES:
         mode, reason = "solo", (f"{count} source file{'s' if count != 1 else ''} in play; " + SOLO_HINT
                                 if count else "no source file in play; " + SOLO_HINT)
     else:
@@ -501,7 +516,7 @@ def solo_text(found: dict) -> str:
     if found["links_skipped"]:
         notes.append(f"{found['links_skipped']} link{'s' if found['links_skipped'] != 1 else ''} not followed")
     if found["truncated"]:
-        notes.append(f"walk stopped at depth {found['limits']['depth']} or {found['limits']['files']} files")
+        notes.append(f"walk incomplete: depth {found['limits']['depth']}, {found['limits']['files']} files or a read error")
     if notes:
         lines.append("  (" + "; ".join(notes) + ")")
     lines.append(f"mode: {found['mode']}")

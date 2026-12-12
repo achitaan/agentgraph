@@ -1,6 +1,6 @@
 ---
 name: researcher
-description: "GPT-6.2 Sol Fast High read-only researcher: a bounded question with sources, or deep research when the brief asks for it (a cited report with a confidence for each finding)."
+description: "Read-only researcher: a bounded question with sources, or cited deep research when the brief asks for it."
 model: inherit
 disallowedTools: Edit, Write, NotebookEdit, Bash, Agent
 ---

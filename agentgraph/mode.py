@@ -10,8 +10,8 @@ restart.
     python3 -m agentgraph.mode show [--file F] [--json]
     python3 -m agentgraph.mode set auto|ask [--file F] [--json]
 
-A missing or damaged file means `ask`. A write is staged beside the file and renamed; a value other than `ask` or
-`auto` is refused (`ModeError`) and nothing is written. Nothing else is read or written.
+A missing or damaged file falls back to the shared mode setting, then `ask`. A write is staged beside the
+file and renamed; a value other than `ask` or `auto` is refused (`ModeError`) and nothing is written.
 """
 from __future__ import annotations
 
@@ -45,23 +45,32 @@ def _file(path) -> Path:
     return Path(path) if path is not None else FILE
 
 
-def read_mode(path=None) -> dict:
-    """`{"mode": "ask"|"auto", "updated": str|None}`. A missing, unreadable or damaged file is `ask`. Never raises."""
-    result = {"mode": DEFAULT, "updated": None}
+def _read_object(target, limit) -> dict:
     try:
-        target = _file(path)
         fd = osfs.open(target, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK)
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return result
-            data = json.loads(handle.read(READ_LIMIT).decode("utf-8"))
-        if isinstance(data, dict) and data.get("mode") in MODES:
-            result["mode"] = data["mode"]
-            if isinstance(data.get("updated"), str):
-                result["updated"] = data["updated"][:40]
-    except Exception:
-        pass
-    return result
+                return {}
+            raw = handle.read(limit + 1)
+        encoding = "utf-8-sig" if target.name == "agentgraph-plugins.json" else "utf-8"
+        data = json.loads(raw.decode(encoding)) if len(raw) <= limit else None
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def read_mode(path=None) -> dict:
+    """Match the plugin: own valid value, shared mode section, finally Ask."""
+    target = _file(path)
+    data = _read_object(target, READ_LIMIT)
+    if data.get("mode") not in MODES:
+        folder = os.environ.get("OPENCODE_CONFIG_DIR", "") if path is None else ""
+        base = Path(folder) if Path(folder).is_absolute() else target.parent
+        shared = _read_object(base / "agentgraph-plugins.json", 256 * 1024).get("mode")
+        value = shared.get("mode") if isinstance(shared, dict) else None
+        return {"mode": value if value in MODES else DEFAULT, "updated": None}
+    stamp = data.get("updated")
+    return {"mode": data["mode"], "updated": stamp[:40] if isinstance(stamp, str) else None}
 
 
 def set_mode(mode, path=None) -> dict:
@@ -70,7 +79,7 @@ def set_mode(mode, path=None) -> dict:
     if not isinstance(mode, str) or mode not in MODES:
         raise ModeError('the mode must be "ask" or "auto"')
     target = _file(path)
-    previous = read_mode(target)["mode"]
+    previous = read_mode(path)["mode"]
     updated = _now()
     body = (json.dumps({"version": 1, "mode": mode, "updated": updated}, indent=2) + "\n").encode("utf-8")
     try:

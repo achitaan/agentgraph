@@ -1,0 +1,48 @@
+diff --git a/taskpool/pool.py b/taskpool/pool.py
+index a577ab3..c1ae902 100644
+--- a/taskpool/pool.py
++++ b/taskpool/pool.py
+@@ -1,21 +1,31 @@
+ import threading
+ from collections import namedtuple
++from concurrent.futures import ThreadPoolExecutor
+ 
+ Result = namedtuple("Result", "ok value error")
+ 
+ 
+-def run_all(funcs, workers=4):
+-    """Run every callable in `funcs` and collect what they return."""
+-    results = []
+-    threads = []
++class Cancelled(Exception):
++    """A call that was not started because `fail_fast` stopped the run."""
++
++
++def run_all(funcs, workers=4, fail_fast=False):
++    """Run every callable in `funcs` on at most `workers` threads; one Result each, in input order."""
++    if workers < 1:
++        raise ValueError("workers must be at least 1")
++    funcs = list(funcs)
++    if not funcs:
++        return []
++    failed = threading.Event()
+ 
+     def run(func):
+-        results.append(Result(True, func(), None))
++        if fail_fast and failed.is_set():
++            return Result(False, None, Cancelled())
++        try:
++            return Result(True, func(), None)
++        except Exception as exc:
++            failed.set()
++            return Result(False, None, exc)
+ 
+-    for func in funcs:
+-        thread = threading.Thread(target=run, args=(func,))
+-        thread.start()
+-        threads.append(thread)
+-    for thread in threads:
+-        thread.join()
+-    return results
++    with ThreadPoolExecutor(max_workers=workers) as executor:
++        return list(executor.map(run, funcs))

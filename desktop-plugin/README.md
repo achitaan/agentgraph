@@ -141,7 +141,10 @@ node desktop-plugin/test/harness.mjs # builds and tests a fresh temporary bundle
 Rebuild after every change to `src/plugin.cjs`, `agentgraph/web/app.js` or `agentgraph/web/style.css`. Each rebuild
 of the live bundle reloads the GUI in every window. The main process keeps the copy it loaded when the app started:
 a method added since then (seen for `side` and `loops`) answers `no method` until you quit the app and open it again,
-and the panel says so. The harness never replaces the live
+and the panel says so. If Orchestration reports “Choose an open chat” despite an open session, a stale
+Desktop bridge may have dropped the session ID. Fully quit OpenCode Desktop and reopen it; closing only
+the panel or reloading the server does not refresh that bridge. Chat edits require a session-bound revision
+and never retry as a shared preset change. The harness never replaces the live
 bundle. If `app.js` or `style.css` is
 missing, the build still succeeds and embeds a placeholder view (agent names and busy counts); if `app.js` exists but
 does not parse, the build fails instead of shipping a broken bundle. `--app`, `--css` and `--out` override the paths.

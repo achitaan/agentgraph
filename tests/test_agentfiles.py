@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from agentgraph import agentfiles, roster, skillset, teams
+from agentgraph import sources as read_cache
 from tests.winskip import needs_symlinks, posix_only
 from agentgraph import structure as structure_module
 from agentgraph.snapshot_json import skills_document
@@ -404,6 +405,140 @@ class Snapshot(Base):
         self.assertFalse(rows["impl-claude"]["added"])
         self.assertTrue(rows["impl-claude"]["removable"])
         self.assertFalse(rows["orchestrator"]["removable"])
+
+
+
+class SnapshotCache(Base):
+    """The snapshot's readers of the agents folder and the structure folder read through the server's cache
+    (sources.StampCache) and open nothing while the files are unchanged. Every rule that makes the readers refuse a link
+    holds with the cache warm: the answer is the one the readers give with no cache."""
+
+    NAMES = ("checker", "mine", "impl-claude", "orchestrator", "impl-openai", "no-such-agent")
+
+    def setUp(self):
+        super().setUp()
+        self.add(template="verifier")
+        (self.agents / "mine.md").write_text("---\ndescription: mine\nmodel: a/b\n---\nBody\n", encoding="utf-8", newline="\n")
+        self.cache = read_cache.StampCache(young=0)  # nothing here is "young": the files are rewritten at once
+        self.opened = []
+        for module, name in ((agentfiles, "_open_at"), (roster, "_open_at"), (skillset, "_read_file")):
+            real = getattr(module, name)
+            self.enterContext(patch.object(module, name, side_effect=self.counting(real, name)))
+
+    def counting(self, real, name):
+        def run(*args):
+            self.opened.append((name, args[1] if name != "_read_file" else Path(args[0]).name))
+            return real(*args)
+        return run
+
+    def annotated(self, cached):
+        document = {"agents": [{"name": name} for name in self.NAMES]}
+        with read_cache.use_cache(self.cache if cached else None):
+            roster.annotate(document, config=self.config, map_path=self.map, agents_dir=self.agents,
+                            structure=self.structure)
+            skillset.annotate(document, config=self.config, agents_dir=self.agents)
+        return json.dumps(document, sort_keys=True)
+
+    def test_a_second_pass_over_unchanged_files_opens_none_of_them(self):
+        first = self.annotated(True)
+        self.assertTrue(self.opened)
+        self.opened.clear()
+        self.assertEqual(self.annotated(True), first)
+        self.assertEqual(self.opened, [])
+        self.assertEqual(self.annotated(False), first)  # and it is the document the readers give with no cache
+        self.assertTrue(self.opened)  # (which opens again)
+
+    def test_one_changed_file_is_read_again_alone(self):
+        self.annotated(True)
+        self.opened.clear()
+        (self.agents / "mine.md").write_text("---\ndescription: mine, longer\nmodel: a/b\n---\nBody\n", encoding="utf-8", newline="\n")
+        warm = self.annotated(True)
+        self.assertTrue(self.opened and {name for _, name in self.opened} == {"mine.md"}, self.opened)
+        self.assertEqual(warm, self.annotated(False))
+
+    def test_a_file_added_removed_or_renamed_is_seen_with_the_cache_warm(self):
+        self.annotated(True)
+        group = next(self.structure.glob("*/impl-openai.md")).parent
+        steps = (lambda: (self.agents / "extra.md").write_text("hand\n", encoding="utf-8"),
+                 lambda: (self.agents / "extra.md").rename(self.agents / "other.md"),
+                 lambda: (self.agents / "other.md").unlink(),
+                 lambda: shutil.copyfile(group / "impl-openai.md", group / "no-such-agent.md"),
+                 lambda: (group / "no-such-agent.md").replace(group / "checker.md"),  # over a file: rename fails on Windows
+                 lambda: (group / "checker.md").unlink())
+        for number, step in enumerate(steps):
+            with self.subTest(step=number):
+                step()
+                self.assertEqual(self.annotated(True), self.annotated(False))
+
+    @needs_symlinks
+    def test_a_link_swapped_in_is_refused_with_the_cache_warm(self):
+        group = next(self.structure.glob("*/impl-openai.md")).parent
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+
+        def link_over(path):
+            copy = elsewhere / path.name
+            shutil.copyfile(path, copy)  # the same bytes: only the link tells
+            temp = path.with_name(path.name + ".swap")
+            os.symlink(copy, temp)
+            os.replace(temp, path)
+
+        def folder_link(folder):
+            moved = self.root / (folder.name + "-moved")
+            shutil.copytree(folder, moved)
+            shutil.rmtree(folder)
+            os.symlink(moved, folder)
+
+        cases = {"agent file (the readers' open is no-follow, relative to the folder)": lambda: link_over(self.agents / "mine.md"),
+                 "added agent's file": lambda: link_over(self.agents / "checker.md"),
+                 "structure file": lambda: link_over(group / "impl-openai.md"),
+                 "preset file": lambda: link_over(self.config),
+                 "SKILLS.md": lambda: link_over(self.map),
+                 "group folder (opened no-follow)": lambda: folder_link(group),
+                 "agents folder (opened no-follow)": lambda: folder_link(self.agents)}
+        for name, swap in cases.items():
+            with self.subTest(swap=name):
+                before = self.annotated(True)
+                self.assertEqual(self.annotated(True), before)
+                self.assertGreater(len(self.cache), 5, "the cache is not warm")
+                swap()
+                warm = self.annotated(True)
+                self.assertEqual(warm, self.annotated(False), "the cache served what the readers refuse")
+                self.assertNotEqual(warm, before, "the link changed nothing the readers show: the case proves nothing")
+
+    def test_the_batch_readers_answer_as_the_one_file_readers_do(self):
+        group = next(self.structure.glob("*/impl-openai.md")).parent
+        (group / "orchestrator.md").unlink() if (group / "orchestrator.md").exists() else None
+        names = list(self.NAMES)
+        root_fd = roster._structure_fd(self.structure)
+        self.addCleanup(roster.osfs.close, root_fd)
+        for cached in (False, True, True):
+            with read_cache.use_cache(self.cache if cached else None):
+                owned = roster._own_files(root_fd, names, str(self.structure))
+                held = roster._agent_bytes_many(self.agents, names)
+            self.assertEqual(owned, {name: roster._own_file(root_fd, name) for name in names})
+            self.assertEqual(held, {name: roster._agent_bytes(self.agents, name) for name in names})
+        self.assertIsNotNone(owned["impl-openai"])
+        self.assertIsNone(owned["no-such-agent"])
+        self.assertIsNotNone(held["checker"])
+        self.assertIsNone(roster._agent_bytes_many(self.root / "no-folder", names)["checker"])
+
+    def test_a_file_one_reader_accepts_is_not_served_to_the_reader_with_the_smaller_limit(self):
+        big = self.agents / "big.md"
+        big.write_bytes(b"x" * (agentfiles.FILE_LIMIT + 36 * 1024))  # 100 KB: over this tool's limit, under the roster's
+        old = os.stat(big).st_mtime_ns - 100_000_000_000
+        os.utime(big, ns=(old, old))
+        fd = roster.osfs.open(self.agents, os.O_RDONLY | roster.osfs.O_DIRECTORY)  # a folder handle, as the readers take it
+        self.addCleanup(roster.osfs.close, fd)
+        folder = str(self.agents)  # the key the two callers give: the same folder, the same name
+        with read_cache.use_cache(self.cache):
+            for _ in range(3):
+                self.assertEqual(len(roster._read_at(fd, "big.md", folder=folder)), agentfiles.FILE_LIMIT + 36 * 1024)
+                with self.assertRaises(agentfiles.AgentfilesError):  # refused as with no cache at all
+                    agentfiles._read_at(fd, "big.md", folder=folder)
+        with self.assertRaises(agentfiles.AgentfilesError):
+            agentfiles._read_at(fd, "big.md")
+        self.assertGreater(self.cache.hits, 0, "the roster's reader was never served from the cache")
 
 
 HAND_HOLDS = ("---\ndescription: mine\nmodel: a/b\npermissions:\n  - action: skill\n    resource: zz-new\n"

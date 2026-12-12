@@ -11,10 +11,10 @@ from itertools import pairwise
 from math import isfinite
 from pathlib import Path
 
-from . import contract, implloops, names, paths
+from . import contract, implloops, loop_pairs, names, paths
 from .contract import Agent, Session, Snapshot, TaskGraph
 from .demo import demo_activity, demo_loop_reads, demo_snapshot
-from .sources import CONFIG_DIR, ORCHESTRATION_GRAPH_DIR, STUCK_ATTR, build_snapshot, top_level_session
+from .sources import CONFIG_DIR, ORCHESTRATION_GRAPH_DIR, STUCK_ATTR, build_snapshot, stamped, top_level_session
 
 
 def _json_safe(value):
@@ -78,8 +78,10 @@ def _problems(graph: TaskGraph, structure: dict | None = None) -> list[str]:
 def _graph_document(graph: TaskGraph, busy_ids: set[str], handoffs: set[tuple[str, str]],
                     known: dict[str, Session] | None = None, structure: dict | None = None) -> dict:
     # What the database confirms per node (never stored in the graph): live, quiet, orphan, unreported or None.
-    # `known` is every session of the database; None when it could not be read.
-    liveness = contract.graph_liveness(graph, known)
+    # `known` is every session of the database; None when it could not be read. The loop runs the nodes name are read once
+    # (loop_pairs.read_runs) for both the liveness (which runs a live controller holds) and the paired lanes.
+    runs = loop_pairs.read_runs(graph)
+    liveness = contract.graph_liveness(graph, known, loop_pairs.controlled(graph, runs))
     # A running node whose busy session is stuck mid-stream (sources.stuck_since: its newest tool call stopped changing)
     # is quiet since that change, not live: OpenCode still calls the session busy, but nothing moves.
     stuck = set()
@@ -138,9 +140,32 @@ def _graph_document(graph: TaskGraph, busy_ids: set[str], handoffs: set[tuple[st
         "flows": contract.agent_flows(graph, busy_ids=busy_ids),
         "loops": contract.agent_loops(graph, busy_ids=busy_ids),
         "work_loops": contract.agent_work_loops(graph, busy_ids=busy_ids),
+        "loop_pairs": loop_pairs.build(graph, liveness, runs),
         "events": [asdict(event) for event in graph.events[-200:]],
         "amendments": graph.amendments, "lessons": graph.lessons,
     }
+
+
+def _pair_sessions(graph_doc: dict | None) -> tuple[dict[str, str], dict[str, str]]:
+    """From the shown graph's pairs: (implementer session id -> pair id, verifier session id -> implementer session id). A session
+    that more than one pair's node names (a reused session) is in neither: nothing is guessed."""
+    if not isinstance(graph_doc, dict):
+        return {}, {}
+    session_of = {item.get("id"): item.get("session") for item in graph_doc.get("nodes") or [] if isinstance(item, dict)}
+    named: dict[str, int] = defaultdict(int)
+    for value in session_of.values():
+        if isinstance(value, str) and value:
+            named[value] += 1
+    lanes, links = {}, {}
+    for pair in graph_doc.get("loop_pairs") or []:
+        worker = session_of.get(pair.get("worker"))
+        if not isinstance(worker, str) or named.get(worker) != 1:
+            continue
+        lanes[worker] = pair["id"]
+        verifier = session_of.get(pair.get("verifier"))
+        if isinstance(verifier, str) and named.get(verifier) == 1:
+            links[verifier] = worker
+    return lanes, links
 
 
 def _owner_chain(sessions: list[Session], session: str) -> list[str]:
@@ -294,11 +319,13 @@ def flow_fields(data: bytes) -> dict | None:
     `command: on` (settings lines at the top), a blank line, then the
     instruction, verbatim (one final newline dropped). {"path", "text", "name"
     (the line's value, "" without one), "command" (True for `command: on`)}, or
-    None when the file has no path line, is not UTF-8 or is too large."""
+    None when the file has no path line, is not UTF-8 or is too large. Line
+    endings are read as LF (CRLF and a lone CR both)."""
     if len(data) > 4 * FLOW_TEXT_LIMIT + 4096:
         return None
     try:
-        text = data.decode("utf-8")
+        # A file saved with CRLF (Windows) or a lone CR reads as the same flow as one with LF.
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
         return None
     head, sep, body = text.partition("\n\n")
@@ -362,7 +389,7 @@ def load_flows(root: Path, shape: dict) -> None:
         if path.is_symlink() or not path.is_file():
             continue
         try:
-            data = path.read_bytes()
+            data = stamped(path, Path.read_bytes)
         except OSError:
             continue
         fields = flow_fields(data)
@@ -396,6 +423,14 @@ def load_flows(root: Path, shape: dict) -> None:
                                      "the command was left out")
         shape["flows"].append({"id": path.stem, "path": names, "text": text, "name": name,
                                "command": name if name is not None and fields["command"] else None, "rev": rev(data)})
+
+
+def _agent_head(path: Path) -> tuple[tuple[tuple[str, str], ...], str]:
+    """What the structure folder keeps of an agent's file: its settings and its description (at most 600
+    characters). Immutable, so `load_structure` can have it from the cache."""
+    with path.open("rb") as stream:
+        settings, lines, prose_from = read_settings(stream.read(HEAD_BYTES))
+    return tuple(settings), " ".join(" ".join(lines[prose_from:]).split())[:600]
 
 
 def load_structure(directory: Path | None = None) -> dict | None:
@@ -433,8 +468,7 @@ def load_structure(directory: Path | None = None) -> dict | None:
             shape["group_of"][name] = group
             shape["files"][name] = path
             try:
-                with path.open("rb") as stream:
-                    settings, lines, prose_from = read_settings(stream.read(HEAD_BYTES))
+                settings, about = stamped(path, _agent_head)
             except OSError:
                 continue
             for key, value in settings:
@@ -444,9 +478,8 @@ def load_structure(directory: Path | None = None) -> dict | None:
                     shape["escalation"].append((name, value))
                 elif key == "seats":
                     shape["seats"][name] = value
-            about = " ".join(" ".join(lines[prose_from:]).split())
             if about:
-                shape["about"][name] = about[:600]
+                shape["about"][name] = about
     if not shape["groups"]:
         return None
     load_flows(root, shape)
@@ -552,20 +585,73 @@ def _ago(seconds: int) -> str:
     return f"{seconds}s" if seconds < 60 else f"{seconds // 60}m" if seconds < 3600 else f"{seconds // 3600}h"
 
 
+def _unpaired_work(item: dict, paired: set, by_id: dict) -> dict | None:
+    """A per-agent work loop without the nodes a pair accounts for (contract.agent_work_loops' rule over the rest), or None."""
+    names = item.get("nodes") if isinstance(item.get("nodes"), list) else []
+    rest = [name for name in names if name not in paired]
+    if len(rest) == len(names):
+        return item
+    left = [by_id[name] for name in rest if name in by_id]
+    if not left:
+        return None
+    flags = {"working": any(n.get("status") == "running" or n.get("busy") for n in left),
+             "waiting": any(n.get("status") == "returned" for n in left),
+             "stuck": any(n.get("status") in ("failed", "blocked") for n in left),
+             "closed": all(n.get("status") == "passed" for n in left)}
+    rounds = max([n.get("attempts") for n in left if type(n.get("attempts")) is int] or [0])
+    return {**item, "nodes": rest, "rounds": rounds, "state": next((k for k, v in flags.items() if v), "idle")}
+
+
+def _unpaired_review(item: dict, links: set, by_id: dict, paired: set = frozenset()) -> dict | None:
+    """A role review loop without the (worker, evaluator) links a pair accounts for (contract.agent_loops' rule over the rest), or
+    None. A remaining link whose worker is a pair's worker (an evaluator that is not that pair's verifier) counts only its evaluator's
+    own checking: the worker's work and the refusals sent to it are the pair's."""
+    pairs = [pair for pair in item.get("pairs") or [] if isinstance(pair, list) and len(pair) == 2]
+    rest = [pair for pair in pairs if tuple(pair) not in links]
+    if len(rest) == len(pairs) and not any(w in paired for w, _ in rest):
+        return item
+    if not rest:
+        return None
+    own = [pair for pair in rest if pair[0] not in paired]
+    workers = [by_id.get(w) or {} for w, _ in own]
+    working = any(n.get("status") == "running" for n in workers)
+    checking = any((by_id.get(e) or {}).get("status") == "running" for _, e in rest)
+    sent_back = any((by_id.get(e) or {}).get("verdict") == "refuted" or (by_id.get(e) or {}).get("status") == "failed" for _, e in own)
+    rounds = max([1] + [n.get("attempts") for n in workers if type(n.get("attempts")) is int])
+    return {**item, "pairs": rest, "rounds": rounds, "active": working or checking or sent_back}
+
+
 def loop_health(graph_doc: dict | None, implementer_loops: list[dict], sessions: list[Session], now: float) -> dict:
     """Whether the agents' work/check loops are moving: `active` (a loop is working), `stalled` (a loop is stuck or a
-    running node's session went quiet) or `idle`. Counts only; read from the shown graph's work loops, review loops and
-    node liveness, the implementer loops, and the busy sessions. A finished graph (passed) adds no loops."""
+    running node's session went quiet) or `idle`. Counts only; read from the shown graph's paired lanes, work loops, review
+    loops and node liveness, the implementer loops, and the busy sessions. A finished graph (passed) adds no loops.
+
+    `graph.loop_pairs` is canonical where present: each pair is one loop (active in a working, checking, verifying or repairing
+    phase; stuck when stalled, paused, failed or blocked; its own round), and what it accounts for is not counted again: its
+    nodes leave the per-agent work loops, its (worker, verifier) link leaves the role review loops, its nodes' stalled flags and
+    quiet sessions are the pair's phase, and an implementer loop marked with the pair (`pair`) is the same lane. Everything else
+    is counted as before."""
     graph = graph_doc if isinstance(graph_doc, dict) and graph_doc.get("status") != "passed" else {}
+    pairs = [item for item in graph.get("loop_pairs") or [] if isinstance(item, dict) and item.get("phase") in loop_pairs.PHASES]
+    paired, links = loop_pairs.covered(pairs)
     work = [item for item in graph.get("work_loops") or [] if isinstance(item, dict)]
     review = [item for item in graph.get("loops") or [] if isinstance(item, dict)]
     nodes = [item for item in graph.get("nodes") or [] if isinstance(item, dict)]
-    impl = [item for item in implementer_loops or [] if isinstance(item, dict)]
+    pair_ids = {item.get("id") for item in pairs}
+    impl = [item for item in implementer_loops or [] if isinstance(item, dict) and not (item.get("pair") and item.get("pair") in pair_ids)]
     liveness = graph.get("liveness") or {}
+    if pairs:
+        by_id = {item.get("id"): item for item in nodes}
+        work = [shown for item in work if (shown := _unpaired_work(item, paired, by_id)) is not None]
+        review = [shown for item in review if (shown := _unpaired_review(item, links, by_id, paired)) is not None]
+        nodes = [item for item in nodes if item.get("id") not in paired]
+        if all("liveness" in item for item in nodes):
+            liveness = {kind: sum(item.get("liveness") == kind for item in nodes) for kind in ("quiet", "orphan")}
     active = (sum(item.get("state") == "working" for item in work) + sum(bool(item.get("active")) for item in review)
-              + sum(item.get("state") == "working" for item in impl))
+              + sum(item.get("state") == "working" for item in impl) + sum(item["phase"] in loop_pairs.ACTIVE for item in pairs))
     stalled = (sum(item.get("state") == "stuck" for item in work) + sum(item.get("state") == "stuck" for item in impl)
-               + sum(bool(item.get("stalled")) and item.get("status") != "passed" for item in nodes))
+               + sum(bool(item.get("stalled")) and item.get("status") != "passed" for item in nodes)
+               + sum(item["phase"] in loop_pairs.STUCK for item in pairs))
     quiet = int(liveness.get("quiet") or 0) + int(liveness.get("orphan") or 0)
 
     def number(value) -> int:
@@ -573,7 +659,9 @@ def loop_health(graph_doc: dict | None, implementer_loops: list[dict], sessions:
 
     rounds = ([number(item.get("rounds")) for item in work if item.get("state") in ("working", "stuck", "waiting")]
               + [number(item.get("rounds")) for item in review if item.get("active")]
-              + [number(item.get("round")) for item in impl if item.get("state") in ("working", "stuck", "waiting")])
+              + [number(item.get("round")) for item in impl if item.get("state") in ("working", "stuck", "waiting")]
+              + [number(item.get("round")) for item in pairs
+                 if item["phase"] in loop_pairs.ACTIVE + loop_pairs.STUCK + ("returned",)])
     stamps = [item.get("time") for item in graph.get("events") or [] if isinstance(item, dict)]
     stamps += [item.get("updated") for item in impl]
     stamps += [item.updated for item in sessions if item.busy]
@@ -592,6 +680,75 @@ def loop_health(graph_doc: dict | None, implementer_loops: list[dict], sessions:
     return {"state": state, "active_loops": active, "stalled_loops": stalled, "quiet_nodes": quiet,
             "max_round": max(rounds) if rounds else 0, "last_activity": last, "age_seconds": age,
             "summary": " · ".join(parts)}
+
+
+# The fields whose value changes with the build clock alone while nothing else changed: each is a pure function of the
+# clock and a timestamp that is itself in the document (`generated` is the clock; the ages are `now` minus
+# `loop_health.last_activity` and `learning.harvest.last_harvest`; `summary` words the first). The server's validator
+# (`ETag`) is the hash of the document with these left out, and a `304` carries their current values, so a client that
+# keeps its document overwrites them. A field that depends on the clock alone and is not listed here makes every poll's
+# tag differ: tests.test_server.SnapshotClockTests polls an unchanged fixture twice with the clock moving to catch that.
+# Fields that change at a threshold (a loop stuck after STALL_SECONDS, a session stuck, the hub's tool call held for
+# HOLD seconds, the harvest `alive` after a day, the spend rate when a message leaves its window) are NOT listed: when
+# they change, the document did.
+CLOCK_FIELDS = (
+    ("generated",),
+    ("loop_health", "age_seconds"),
+    ("loop_health", "summary"),
+    ("learning", "harvest", "age_seconds"),
+)
+
+
+def _clock_tree() -> dict:
+    tree: dict = {}
+    for path in CLOCK_FIELDS:
+        node = tree
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+        node[path[-1]] = True
+    return tree
+
+
+def without_clock(document: dict) -> dict:
+    """`document` with each clock field's value replaced by None (the field keeps its place and its presence); the input
+    is not changed. What the snapshot's validator is computed over."""
+    def mask(node, tree):
+        if not isinstance(node, dict):
+            return node
+        out = dict(node)
+        for key, sub in tree.items():
+            if key in out:
+                out[key] = None if sub is True else mask(out[key], sub)
+        return out
+    return mask(document, _clock_tree())
+
+
+def clock_of(document: dict) -> dict:
+    """The clock fields `document` has, in the document's own nesting: `{"generated": 1.7e9, "loop_health":
+    {"age_seconds": 3, "summary": "..."}}`. A field the document lacks is not there."""
+    def pick(node, tree):
+        found: dict = {}
+        if isinstance(node, dict):
+            for key, sub in tree.items():
+                if key in node:
+                    if sub is True:
+                        found[key] = node[key]
+                    else:
+                        inner = pick(node[key], sub)
+                        if inner:
+                            found[key] = inner
+        return found
+    return pick(document, _clock_tree())
+
+
+def apply_clock(document: dict, clock: dict) -> dict:
+    """Overwrite, in `document` (changed in place and returned), every field `clock` carries, wherever it sits."""
+    for key, value in clock.items():
+        if isinstance(value, dict) and isinstance(document.get(key), dict):
+            apply_clock(document[key], value)
+        else:
+            document[key] = value
+    return document
 
 
 def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, *,
@@ -627,7 +784,20 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
                                if name not in disabled and any(item.busy for item in related)))
     names.pop("user", None)  # Reserved even if supplied by the roster or a session.
     refused = set(snapshot.disabled_agents)  # a disabled implementer agent gets no planet either
-    loops = implloops.build([item for item in snapshot.sessions if item is not root and item.agent not in refused], snapshot.now, loop_reads)
+    handoffs: set[tuple[str, str]] = set()
+    busy_ids = {session.id for session in sessions if session.busy and session.id is not None}
+    # Confirmed state comes from the whole database; a snapshot made without one falls back to the sessions it lists.
+    known = snapshot.known if snapshot.known is not None else (
+        {item.id: item for item in sessions if item.id is not None} if sessions else None)
+    if known is not None:  # one rule for "this node's session is busy": the one liveness uses, the whole database
+        busy_ids = {item.id for item in known.values() if item.busy and item.id is not None}
+    graph_doc = _graph_document(active, busy_ids, handoffs, known, structure) if active is not None else None
+    lanes, links = _pair_sessions(graph_doc)
+    loops = implloops.build([item for item in snapshot.sessions if item is not root and item.agent not in refused], snapshot.now, loop_reads,
+                            links=links)
+    for loop in loops:  # the same lane as a graph pair: loop_health counts it once, as the pair
+        if loop["id"] in lanes:
+            loop["pair"] = lanes[loop["id"]]
     hidden = {n for n in names if implloops.is_implementer(n) and n != (root.agent if root is not None else None)}
     # Whoever runs the watched session is the hub. Another configured hub
     # plays no part in this session unless it is busy, so it is left out.
@@ -694,15 +864,21 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
             entry["activity"] = activity[working.id]
         grouped[group].append(entry)
     grouped["hub"].sort(key=lambda entry: entry["name"] != root_name)  # stable: the root first
-    handoffs: set[tuple[str, str]] = set()
-    busy_ids = {session.id for session in sessions if session.busy and session.id is not None}
-    # Confirmed state comes from the whole database; a snapshot made without one falls back to the sessions it lists.
-    known = snapshot.known if snapshot.known is not None else (
-        {item.id: item for item in sessions if item.id is not None} if sessions else None)
-    if known is not None:  # one rule for "this node's session is busy": the one liveness uses, the whole database
-        busy_ids = {item.id for item in known.values() if item.busy and item.id is not None}
-    graph_doc = _graph_document(active, busy_ids, handoffs, known, structure) if active is not None else None
     listed = [agent for agents in grouped.values() for agent in agents]
+    # A role removed from the configured roster is no longer a candidate for
+    # dispatch. Its old sessions still belong to the watched chat. Keep them
+    # separate from editable agents; implementer planets already carry theirs.
+    past = []
+    if root and source == "live":
+        for name, related in by_agent.items():
+            if (name in names or name in disabled or name == "user" or implloops.is_implementer(name)
+                    or shape.group_of(name) == "hub" or any(s.busy for s in related)):
+                continue
+            past.append({"name": name, "group": shape.group_of(name), "team": contract.team_of(name),
+                         "parent": shape.parent_of(name, names), "model": related[0].model, "effort": related[0].effort,
+                         "configured": False, "busy": 0, "skills": [], "about": "", "pool": None,
+                         "sessions": [{"busy": False, "tokens_in": s.tokens_in, "tokens_out": s.tokens_out,
+                                       "cost": s.cost} for s in related]})
     return _json_safe({
         "version": 1, "generated": snapshot.now, "source": source,
         "warnings": [*snapshot.warnings, *selection_warnings, *shape.warnings],
@@ -718,6 +894,7 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
                     "agents": [agent["name"] for agent in agents]}
                    for group, agents in grouped.items()],
         "agents": listed,
+        **({"past_agents": past} if past else {}),
         "implementer_loops": loops,
         "loop_health": loop_health(graph_doc, loops, sessions, snapshot.now),
         "escalation": [{"from": a, "to": b, "used": (a, b) in handoffs}
@@ -732,6 +909,10 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
 _LEDGER_HOMES = {"ultra-fast": "memory-o2"}
 
 
+def _read_config_text(path) -> str:
+    return Path(path).read_text()
+
+
 def ledger_home(home_root: Path | None = None, config_dir: Path | None = None,
                 config_path: Path | None = None) -> Path | None:
     """The ledger folder of the active preset (`memory-<preset>`, else `memory`) under `home_root` (default: the
@@ -740,7 +921,9 @@ def ledger_home(home_root: Path | None = None, config_dir: Path | None = None,
     preset = ""
     try:
         path = Path(config_path) if config_path is not None else Path(config_dir or CONFIG_DIR) / "oh-my-opencode-slim.json"
-        config = json.loads(path.read_text())
+        # Through the server's cache inside a request: an unchanged preset file is not opened again (its text stays in
+        # memory, as everywhere in the snapshot).
+        config = json.loads(stamped(path, _read_config_text))
         preset = str(config.get("preset") or "")
     except Exception:  # noqa: BLE001
         pass
@@ -828,23 +1011,36 @@ def skills_document(config_dir: Path | None = None, *, skills_dir: Path | None =
         return found
     for folder in folders:
         try:
-            with (folder / "SKILL.md").open("rb") as stream:
-                head = stream.read(4096).decode("utf-8", "replace").replace("\r", "")
+            description = stamped(folder / "SKILL.md", _skill_description)
         except OSError:
             continue
-        front = head.split("---", 2)[1] if head.startswith("---") and head.count("---") >= 2 else ""
-        match = re.search(r"^description:[ \t]*(.*)$", front, re.M)
-        description = match.group(1).strip() if match else ""
-        if match and description in ("", ">", "|", ">-", "|-"):  # folded over the following indented lines
-            rest = front[match.end():].split("\n")[1:]
-            lines = []
-            for line in rest:
-                if not line.startswith((" ", "\t")):
-                    break
-                lines.append(line.strip())
-            description = " ".join(lines)
-        found.append({"name": folder.name, "description": description.strip("'\"")[:300]})
+        found.append({"name": folder.name, "description": description})
     return found
+
+
+def _skill_description(path: Path) -> str:
+    """The one-line description in the head of a SKILL.md (at most 300 characters)."""
+    with path.open("rb") as stream:
+        head = stream.read(4096).decode("utf-8", "replace").replace("\r", "")
+    front = head.split("---", 2)[1] if head.startswith("---") and head.count("---") >= 2 else ""
+    match = re.search(r"^description:[ \t]*(.*)$", front, re.M)
+    description = match.group(1).strip() if match else ""
+    if match and description in ("", ">", "|", ">-", "|-"):  # folded over the following indented lines
+        rest = front[match.end():].split("\n")[1:]
+        lines = []
+        for line in rest:
+            if not line.startswith((" ", "\t")):
+                break
+            lines.append(line.strip())
+        description = " ".join(lines)
+    return description.strip("'\"")[:300]
+
+
+def add_cache_totals(document: dict, snapshot: Snapshot, db_path=None) -> None:
+    """Use the same root and workers for the CLI, browser and Desktop Usage views."""
+    cache = cache_totals(([snapshot.root] if snapshot.root is not None else []) + snapshot.sessions, db_path)
+    if cache is not None:
+        document["totals"].update(cache)
 
 
 def cache_totals(sessions: list[Session], db_path=None) -> dict[str, int] | None:
@@ -886,9 +1082,7 @@ def live_document(snapshot: Snapshot, source: str, task: str | None = None, *, s
     if source == "live":
         from . import mcpview, roster, skillfiles, skillset  # each imports this module
         document["learning"] = _json_safe(learning_document())
-        cache = cache_totals(([snapshot.root] if snapshot.root is not None else []) + snapshot.sessions)
-        if cache is not None:
-            document["totals"].update(cache)  # the Usage view's Cache read and Cache write
+        add_cache_totals(document, snapshot)
         from . import flowrun  # flowrun imports this module
         from .sources import DB_PATH
         flowrun.annotate(document, structure_dir=None, ledger=ledger_home(),

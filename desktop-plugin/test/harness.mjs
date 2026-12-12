@@ -232,6 +232,9 @@ function fakeDocument() {
     getAttribute(name) {
       return name in this.attributes ? this.attributes[name] : null;
     }
+    removeAttribute(name) {
+      delete this.attributes[name];
+    }
     addEventListener(type, fn) {
       (this.listeners[type] = this.listeners[type] || []).push(fn);
     }
@@ -249,11 +252,37 @@ function fakeDocument() {
       return node;
     },
     activeElement: null,
+    documentElement: null,
     set body(_v) {
       throw new Error("no writes to document.body");
     },
   };
+  doc.documentElement = doc.createElement("html");
+  doc.documentElement.nodeType = 1;
   return doc;
+}
+
+// A MutationObserver that only records: a check fires the callbacks itself.
+function fakeMutationObserver() {
+  const observers = [];
+  class FakeMutationObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.target = null;
+      this.options = null;
+      this.connected = false;
+      observers.push(this);
+    }
+    observe(target, options) {
+      this.target = target;
+      this.options = options;
+      this.connected = true;
+    }
+    disconnect() {
+      this.connected = false;
+    }
+  }
+  return { FakeMutationObserver, observers, fire: () => observers.filter((o) => o.connected).forEach((o) => o.callback([], o)) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -327,7 +356,8 @@ function loadWindow(code, { onAgentGraph } = {}) {
       },
     });
   }
-  const sandbox = { window, document, setTimeout, clearTimeout, console, queueMicrotask };
+  const mutations = fakeMutationObserver();
+  const sandbox = { window, document, setTimeout, clearTimeout, console, queueMicrotask, MutationObserver: mutations.FakeMutationObserver };
   window.setTimeout = setTimeout;
   window.clearTimeout = clearTimeout;
   const context = vm.createContext(sandbox);
@@ -335,7 +365,7 @@ function loadWindow(code, { onAgentGraph } = {}) {
   const module = { exports: {} };
   const wrapper = vm.runInContext(`(function (require, module, exports) {\n${code}\n})`, context, { filename: BUNDLE });
   wrapper(hostRequire(table, "window", unexpected), module, module.exports);
-  return { module, gui, solid, unexpected, document, window, context };
+  return { module, gui, solid, unexpected, document, window, context, mutations };
 }
 
 const STALE_REV = "0000000000000000"; // a rev the view showed before something else changed the thing
@@ -442,6 +472,7 @@ function windowContext(definition, overrides = {}) {
           const request = JSON.parse(input.request);
           if (request.flow === "stale-loop") return JSON.stringify({ error: "the settings changed since you read them", rev: LOOP_REV_NOW });
           if (request.flow === "refused-loop") return JSON.stringify({ error: "a loop needs limits.attempts" });
+          if (request.op === "resume" && /-(?:live|idle)$/.test(request.run)) return JSON.stringify({ error: "run " + request.run + " already has a controller", live: request.run.endsWith("-live") });
           if (request.flow === "old-main-loop") throw new Error('Ipc "agentgraph-desktop.snapshot" is unavailable: no method "loops"');
           if (request.op === "read" && request.run) return JSON.stringify({ run: { run: request.run, status: "passed" }, definition: {}, attempts: [] });
           if (request.op === "read") return JSON.stringify({ project: input.directory, scratch: false, loops: [{ flow: "fix-loop", runnable: true }], orphans: [], runs: [] });
@@ -546,20 +577,20 @@ await check("main registers exactly one Ipc (<id>.snapshot) with snapshot, flow,
   // n10: the setup and spend methods (the preset, the saved setups, the spend limit) joined them.
   assert.deepEqual(Object.keys(token.spec.methods), ["snapshot", "flow", "skills", "roster", "skillfile", "team", "output", "chat", "side", "setup", "spend", "improve", "loops", "mode", "files"]);
   // n24: the improve method (the improvement proposals) joined them.
-  assert.deepEqual(Object.keys(token.spec.methods.improve.input.fields), ["op", "id", "note"]);
+  assert.deepEqual(Object.keys(token.spec.methods.improve.input.fields), ["op", "id", "note", "confirm"]);
   assert.ok(Object.values(token.spec.methods.improve.input.fields).every((field) => field._tag === "String"), "improve: strings only");
   assert.ok(typeof impl.improve === "function");
   // v4: the loops method (the loop settings and runs of a self-loop flow) joined them.
   assert.deepEqual(Object.keys(token.spec.methods.loops.input.fields), ["directory", "request"]);
   assert.ok(Object.values(token.spec.methods.loops.input.fields).every((field) => field._tag === "String"), "loops: strings only");
   assert.ok(typeof impl.loops === "function");
-  assert.deepEqual(Object.keys(token.spec.methods.setup.input.fields), ["op", "directory", "name", "record", "replace", "expect", "base", "agent", "model", "preset", "prompt", "default_model", "models"]);
+  assert.deepEqual(Object.keys(token.spec.methods.setup.input.fields), ["op", "directory", "name", "record", "replace", "expect", "base", "agent", "model", "preset", "prompt", "default_model", "models", "session"]);
   assert.deepEqual(Object.keys(token.spec.methods.mode.input.fields), ["op", "mode"]);
   assert.deepEqual(Object.keys(token.spec.methods.files.input.fields), ["op", "root", "path", "directory"]);
   assert.ok(Object.values(token.spec.methods.mode.input.fields).concat(Object.values(token.spec.methods.files.input.fields)).every((field) => field._tag === "String"), "mode and files: strings only");
   assert.ok(typeof impl.mode === "function" && typeof impl.files === "function");
   assert.deepEqual(Object.keys(token.spec.methods.spend.input.fields), ["op", "directory", "limit", "warn"]);
-  assert.ok(Object.entries(token.spec.methods.setup.input.fields).every(([key, field]) => ["expect", "base", "agent", "model", "preset", "prompt", "default_model", "models"].includes(key) ? field._tag === "optionalKey" && field.schema._tag === "String" : field._tag === "String"), "setup: strings and optional expect, base, agent, model, preset, prompt, default_model, models");
+  assert.ok(Object.entries(token.spec.methods.setup.input.fields).every(([key, field]) => ["expect", "base", "agent", "model", "preset", "prompt", "default_model", "models", "session"].includes(key) ? field._tag === "optionalKey" && field.schema._tag === "String" : field._tag === "String"), "setup: strings and optional fields including the chat id");
   assert.ok(Object.values(token.spec.methods.spend.input.fields).every((field) => field._tag === "String"), "spend: strings only");
   assert.ok(typeof impl.setup === "function" && typeof impl.spend === "function");
   assert.deepEqual(Object.keys(token.spec.methods.chat.input.fields), ["session", "limit", "side", "first"]);
@@ -1009,6 +1040,37 @@ await check("sidebar host and mount element fill their container without enforci
     }
   } finally {
     rendered.dispose();
+  }
+});
+
+await check("the view follows the app's own colour scheme: data-color-scheme is copied from the page root, kept in step, removed when the app sets none, and dropped on destroy", () => {
+  const { w, solid, document, mutations } = windowLoad;
+  const html = document.documentElement;
+  const panel = value(w.added[1].item);
+  html.dataset.colorScheme = "dark";
+  const rendered = solid.runWithOwner(() => panel.render({}));
+  let disposed = false;
+  try {
+    const root = mountCalls[mountCalls.length - 1].root;
+    assert.equal(root.getAttribute("data-color-scheme"), "dark");
+    const watching = () => mutations.observers.filter((o) => o.connected && o.target === html);
+    assert.equal(watching().length, 1, "one observer on the page root");
+    assert.equal(JSON.stringify(watching()[0].options), JSON.stringify({ attributes: true, attributeFilter: ["data-color-scheme"] }));
+    html.dataset.colorScheme = "light";
+    mutations.fire();
+    assert.equal(root.getAttribute("data-color-scheme"), "light");
+    delete html.dataset.colorScheme;
+    mutations.fire();
+    assert.equal(root.getAttribute("data-color-scheme"), null, "no scheme from the app leaves the system setting in charge");
+    html.dataset.colorScheme = "sepia";
+    mutations.fire();
+    assert.equal(root.getAttribute("data-color-scheme"), null, "only light and dark are copied");
+    rendered.dispose();
+    disposed = true;
+    assert.equal(watching().length, 0, "the observer is stopped on destroy");
+  } finally {
+    delete html.dataset.colorScheme;
+    if (!disposed) rendered.dispose();
   }
 });
 
@@ -1675,6 +1737,7 @@ await check("renderer to command line through the host's schema decoding: every 
   fs.writeFileSync(python, `#!/bin/sh
 cat > /dev/null
 case "$3" in
+  agentgraph.setups) printf '{"message":"Updated.","scope":"session","profile":"standard"}\\n';;
   agentgraph.structure) case "$*" in *" prompt "*) printf '{"text": "run it"}\\n';; *) printf '{"flows": []}\\n';; esac;;
   agentgraph.skillset) printf '{"agent": "impl-openai", "skills": []}\\n';;
   agentgraph.roster) printf '{"agent": "checker", "action": "x"}\\n';;
@@ -1730,6 +1793,22 @@ esac
     assert.equal(log[0].args.includes("--expect"), false, `${what} without a rev runs as before`);
   }
   assert.equal(decoded.length, ops.length * 2);
+  log.length = 0;
+  const setup = mountCalls[mountCalls.length - 1].options.actions.setup;
+  const request = { op:"preset-orchestration", session:"ses_a", name:"standard", preset:"normal", expect:rev };
+  await assert.rejects(setup({...request, expect:undefined}), /Refresh the panel/);
+  assert.equal(log.length, 0, "no unversioned write to a legacy main");
+  log.length = 0;
+  const result = await setup(request);
+  assert.equal(result.profile, "standard");
+  assert.equal(log.length, 1);
+  assert.deepEqual(log[0].args, ["-P","-m","agentgraph.setups","preset","orchestration","standard","--preset","normal","--session","ses_a","--dir",ORCHESTRATION,"--expect",rev,"--json"]);
+  log.length = 0;
+  // An older Desktop can drop an unknown optional field at IPC decode. A
+  // renderer must never retry this through a shared default after refusal.
+  w.ctx.main = () => ({setup: async () => JSON.stringify({error:"Choose an open chat."})});
+  await assert.rejects(setup(request), /Quit.*open.*again/, "show the Desktop recovery instead of claiming no open chat");
+  assert.equal(log.length, 0);
   rendered.dispose();
   // The decoding is the host's: an undeclared key is dropped, so without the declaration the rev would be lost.
   const undeclared = { _tag: "Struct", fields: { op: { _tag: "String" } } };
@@ -1870,7 +1949,7 @@ await check("output: read, write and undo cross the host's decoding; a write's r
   fs.writeFileSync(python, `#!/bin/sh
 cat > /dev/null
 case "$*" in
-  *" --expect 0000000000000000 "*) printf '{"error": "step n1\\x27s output report changed since you opened it; reload and try again", "rev": "${current}"}\\n';;
+  *" --expect 0000000000000000 "*) printf '{"error": "step n1\\047s output report changed since you opened it; reload and try again", "rev": "${current}"}\\n';;
   *" no-such-output "*) printf '{"error": "step n1 has no output"}\\n';;
   *" restore "*) printf '{"task": "t1", "node": "n1", "artifact": "report", "restored": true, "rev": "${current}"}\\n';;
   *" diff "*) printf '{"task": "t1", "node": "n1", "artifact": "report", "revision": 2, "previous_revision": 1, "has_diff": true, "lines": [{"kind": "hunk", "text": "@@ -1 +1 @@"}, {"kind": "del", "text": "a"}, {"kind": "add", "text": "b"}], "added": 1, "removed": 1, "truncated": false}\\n';;
@@ -2490,7 +2569,7 @@ function chatWindow({ python, demo, client, sessionOverrides, snapshot }) {
   return { log, logs: m.logs, options, actions: options.actions, asked, rendered, setSession: (next) => (session = next) };
 }
 
-const CHAT_SNAPSHOT = { version: 1, root: { id: "ses_a" }, agents: [
+const CHAT_SNAPSHOT = { version: 1, root: { id: "ses_a" }, past_agents: [{name:"retired", sessions:[{id:"ses_retired"}]}], agents: [
   { name: "orchestrator", sessions: [{ id: "ses_a", busy: true }] },
   { name: "impl-openai", sessions: [{ id: "ses_child", busy: true }, { id: "ses_old", busy: false }] },
 ] };
@@ -2537,6 +2616,7 @@ await check("chat: `first: true` reads only a session's first message (`--first`
     let refused = "";
     try { await t.actions.chat("ses_not_in_the_tree", { limit: 1, first: true }); } catch (error) { refused = error.message; }
     assert.match(refused, /not in the agent graph/, "a session outside the tree is refused for its first message too");
+    await assert.rejects(t.actions.chat("ses_retired"), /not in the agent graph/, "display history does not grant transcript access");
     assert.equal(t.log.length, asked0);
   } finally {
     t.rendered.dispose();
@@ -3037,9 +3117,7 @@ await check("the bundle carries the chat: the main command, the window's actions
   assert.match(CODE, /agentgraph\.chatfeed/);
   assert.match(CODE, /const chatAction = action\('chat'\), sendAction = action\('send'\), stopAction = action\('stop'\)/);
   assert.match(CODE, /actions\.chat\(sessionID, \{ limit \}\)/);
-  // The header's "Sources:" line holds paths relative to the output file, so it differs for a temporary output.
-  const body = (text) => text.replace(/^\/\/ Sources: .*\n/m, "");
-  assert.equal(body(fs.readFileSync(LIVE_BUNDLE, "utf8")), body(CODE), "gui-experimental.cjs is not the build of src/plugin.cjs, app.js and style.css: run node desktop-plugin/build.mjs");
+  assert.equal(fs.readFileSync(LIVE_BUNDLE, "utf8"), CODE, "gui-experimental.cjs is not the build of src/plugin.cjs, app.js and style.css: run node desktop-plugin/build.mjs");
 });
 
 await check("the hub's live detail: a zone chip with its target and a trail of five, drawn as text only; no zone or target gives nothing new", () => {
@@ -3339,6 +3417,8 @@ printf '{"message": "done", "args": "%s"}\\n' "$*"
   const setup = async (fields) => JSON.parse(await impl.setup({ ...blank, ...fields }));
   assert.equal((await setup({ op: "preset-switch", name: "fast" })).args, `preset switch fast ${tail}`, "five keys, unchanged");
   assert.equal((await setup({ op: "preset-switch", name: "fast", base: "", agent: "", model: "", preset: "" })).args, `preset switch fast ${tail}`, "blank new keys");
+  assert.equal((await setup({ op: "preset-orchestration", name: "solo", preset: "fast", session: "ses_a", expect: "0123456789abcdef" })).args,
+    `preset orchestration solo --preset fast --session ses_a --dir ${dir} --expect 0123456789abcdef --json`);
   assert.equal((await setup({ op: "preset-add", name: "my-copy", base: "normal" })).args, `preset add my-copy --from normal ${tail}`);
   assert.equal((await setup({ op: "preset-add", name: "mine", base: "" })).args, `preset add mine ${tail}`, "from scratch");
   assert.equal((await setup({ op: "preset-add", name: "mine", default_model: "a/b#max", models: JSON.stringify({ fixer: "c/d", oracle: "e/f#high" }) })).args,
@@ -3354,8 +3434,12 @@ printf '{"message": "done", "args": "%s"}\\n' "$*"
   assert.equal((await setup({ op: "seat-remove", agent: "councillor-opus-2" })).args, `council remove councillor-opus-2 ${tail}`);
   assert.equal((await setup({ op: "seat-remove", agent: "councillor-sonnet", preset: "fast" })).args, `council remove councillor-sonnet --preset fast ${tail}`);
   const spawned = log.length;
-  assert.equal(spawned, 15);
+  assert.equal(spawned, 16);
   const bad = [
+    { op: "preset-orchestration", name: "--help", preset: "normal" }, { op: "preset-orchestration", name: "solo", preset: "-x" },
+    { op: "preset-orchestration", name: "adaptive", preset: "fast", agent: "other", session: "ses_a" },
+    { op: "preset-orchestration", name: "adaptive", preset: "fast" },
+    { op: "preset-orchestration", name: "adaptive", preset: "fast", session: "--help" },
     { op: "seat-add", model: "nomodel" }, { op: "seat-add", model: "" }, { op: "seat-add", model: "a/b#" }, { op: "seat-add", model: "-a/b" }, { op: "seat-add", model: "a/b c" },
     { op: "seat-add", model: "a/b", agent: "x" }, { op: "seat-add", model: "a/b", name: "x" }, { op: "seat-add", model: "a/b", base: "n" }, { op: "seat-add", model: "a/b", record: "/tmp/r.json" },
     { op: "seat-add", model: "a/b", prompt: "x".repeat(2001) }, { op: "seat-add", model: "a/b", prompt: "a\u0000b" }, { op: "seat-add", model: "a/b", preset: "-x" },
@@ -3477,6 +3561,10 @@ await check("panel: the view gets actions.mode and actions.files (the demo gets 
   ]);
   assert.match((await failure(files, { op: "read", root: "toolkit", path: "secret" })).message, /not shown/);
   await setup({ op: "preset-add", name: "my-copy", base: "normal" });
+  await setup({ op: "preset-orchestration", name: "adaptive", preset: "normal", session: "ses_a", expect: "0123456789abcdef" });
+  session.id = "ses_b";
+  assert.match((await failure(setup, { op: "preset-orchestration", name: "standard", session: "ses_a", preset: "normal" })).message, /chat changed/);
+  session.id = "ses_a";
   await setup({ op: "preset-add", name: "mine", default_model: "a/b#max", models: { fixer: "c/d" } });
   await setup({ op: "preset-add", name: "mine-2", base: "", models: {} });
   await setup({ op: "preset-remove", name: "my-copy" });
@@ -3490,6 +3578,7 @@ await check("panel: the view gets actions.mode and actions.files (the demo gets 
   const base = { directory: ORCHESTRATION, name: "", record: "", replace: "" };
   assert.deepEqual(w.calls.filter((c) => c.op === "setup").map((c) => c.input), [
     { ...base, op: "preset-add", name: "my-copy", base: "normal" },
+    { ...base, op: "preset-orchestration", name: "adaptive", preset: "normal", session: "ses_a", expect: "0123456789abcdef" },
     { ...base, op: "preset-add", name: "mine", base: "", default_model: "a/b#max", models: JSON.stringify({ fixer: "c/d" }) },
     { ...base, op: "preset-add", name: "mine-2", base: "" },
     { ...base, op: "preset-remove", name: "my-copy" },
@@ -3563,7 +3652,7 @@ esac
   const m = mainContext({ home: ORCHESTRATION, python });
   resolveDefault(loaded.module.exports).main(m.ctx);
   const impl = m.provided[0].impl;
-  const improve = async (fields) => JSON.parse(await impl.improve({ op: "read", id: "", note: "", ...fields }));
+  const improve = async (fields) => JSON.parse(await impl.improve({ op: "read", id: "", note: "", confirm: "", ...fields }));
   assert.equal((await improve({})).args, "list --line");
   assert.equal((await improve({ id: "p-1.a_b" })).args, "show p-1.a_b --line");
   assert.equal((await improve({ op: "approve", id: "p-1" })).args, "approve p-1 --by-user approved in the panel --line");
@@ -3572,10 +3661,19 @@ esac
   assert.equal((await improve({ op: "reopen", id: "p-1" })).args, "reopen p-1 --line");
   assert.equal((await improve({ op: "revert", id: "p-1", note: "x" })).args, "revert p-1 --note x --line");
   assert.match((await improve({ op: "approve", id: "refused" })).error, /is applied/);
+  // The confirmation the panel's second click sends goes to the command as `--confirm` for an approve and a revert only.
+  assert.equal((await improve({ op: "approve", id: "p-1", confirm: "approve:p-1" })).args, "approve p-1 --by-user approved in the panel --line --confirm approve:p-1");
+  assert.equal((await improve({ op: "revert", id: "p-1", confirm: "revert:p-1" })).args, "revert p-1 --line --confirm revert:p-1");
+  assert.equal((await improve({ op: "revert", id: "p-1", note: "x", confirm: "revert:p-1" })).args, "revert p-1 --note x --line --confirm revert:p-1");
+  for (const fields of [{ op: "reject", id: "p-1", note: "no", confirm: "approve:p-1" }, { op: "reopen", id: "p-1", confirm: "revert:p-1" }, { op: "read", id: "p-1", confirm: "approve:p-1" }, { op: "read", confirm: "approve:p-1" }])
+    assert.equal((await improve(fields)).args.includes("--confirm"), false, "a confirm was passed for " + fields.op);
+  // Old window (no `confirm` key at all): no flag, so the command refuses a --line approve in its own words.
+  assert.equal(JSON.parse(await impl.improve({ op: "approve", id: "p-1", note: "" })).args, "approve p-1 --by-user approved in the panel --line");
   const spawned = log.length;
-  assert.equal(spawned, 8, "one command each");
+  assert.equal(spawned, 16, "one command each");
   for (const fields of [{ op: "reject", id: "p-1" }, { op: "reject", id: "p-1", note: "  " }, { op: "approve", id: "" }, { op: "approve", id: "-x" }, { op: "approve", id: "../x" }, { op: "show", id: "p" },
-    { op: "read", id: "a b" }, { op: "read", id: "-x" }, { op: "read", id: "p-1", note: "x" }, { op: "revert", id: "a".repeat(65) }, { op: "approve", id: "p-1", note: "x".repeat(301) }, { op: "approve", id: "p-1", note: "a\0b" }])
+    { op: "read", id: "a b" }, { op: "read", id: "-x" }, { op: "read", id: "p-1", note: "x" }, { op: "revert", id: "a".repeat(65) }, { op: "approve", id: "p-1", note: "x".repeat(301) }, { op: "approve", id: "p-1", note: "a\0b" },
+    { op: "approve", id: "p-1", confirm: "--force" }, { op: "approve", id: "p-1", confirm: "approve:p-1 --force" }, { op: "approve", id: "p-1", confirm: "x".repeat(200) }, { op: "approve", id: "p-1", confirm: 5 }])
     assert.equal(typeof (await improve(fields)).error, "string", JSON.stringify(fields));
   assert.equal(typeof JSON.parse(await impl.improve({ op: "approve" })).error, "string", "missing fields");
   assert.equal(log.length, spawned, "invalid proposal requests spawned something");
@@ -3601,9 +3699,13 @@ await check("n24 panel: the view gets actions.improve, which asks main with stri
   assert.equal((await improve({ op: "reject", id: "p-1", note: "no" })).state, "rejected");
   assert.equal((await improve({ op: "reopen", id: "p-1" })).state, "drafted");
   assert.equal((await improve({ op: "revert", id: "p-1" })).state, "reverted");
+  // The page's second click: the confirmation crosses to main as a string, only for an approve and a revert, and only as "<action>:<id>".
+  assert.equal((await improve({ op: "approve", id: "p-1", confirm: "approve:p-1" })).state, "applied");
+  assert.equal((await improve({ op: "revert", id: "p-1", confirm: "revert:p-1" })).state, "reverted");
   assert.deepEqual(w.calls.filter((c) => c.op === "improve").map((c) => c.input), [
-    { op: "read", id: "", note: "" }, { op: "read", id: "p-1", note: "" }, { op: "approve", id: "p-1", note: "" },
-    { op: "reject", id: "p-1", note: "no" }, { op: "reopen", id: "p-1", note: "" }, { op: "revert", id: "p-1", note: "" },
+    { op: "read", id: "", note: "", confirm: "" }, { op: "read", id: "p-1", note: "", confirm: "" }, { op: "approve", id: "p-1", note: "", confirm: "" },
+    { op: "reject", id: "p-1", note: "no", confirm: "" }, { op: "reopen", id: "p-1", note: "", confirm: "" }, { op: "revert", id: "p-1", note: "", confirm: "" },
+    { op: "approve", id: "p-1", note: "", confirm: "approve:p-1" }, { op: "revert", id: "p-1", note: "", confirm: "revert:p-1" },
   ]);
   const failure = async (request) => {
     try {
@@ -3615,7 +3717,8 @@ await check("n24 panel: the view gets actions.improve, which asks main with stri
   };
   assert.match(await failure({ op: "approve", id: "p-refused" }), /changed since the proposal was drafted/);
   const asked = w.calls.filter((c) => c.op === "improve").length;
-  for (const bad of [undefined, null, {}, { op: "show" }, { op: "approve" }, { op: "approve", id: "-x" }, { op: "read", id: "a b" }, { op: "approve", id: "p-1", note: 5 }, { op: "reject", id: "p-1", note: "x".repeat(301) }])
+  for (const bad of [undefined, null, {}, { op: "show" }, { op: "approve" }, { op: "approve", id: "-x" }, { op: "read", id: "a b" }, { op: "approve", id: "p-1", note: 5 }, { op: "reject", id: "p-1", note: "x".repeat(301) },
+    { op: "approve", id: "p-1", confirm: "revert:p-1" }, { op: "approve", id: "p-1", confirm: "approve:p-2" }, { op: "reject", id: "p-1", note: "no", confirm: "reject:p-1" }, { op: "revert", id: "p-1", confirm: 5 }, { op: "approve", id: "p-1", confirm: "--force" }])
     assert.equal(await failure(bad), "Bad proposal request.", JSON.stringify(bad));
   assert.equal(w.calls.filter((c) => c.op === "improve").length, asked, "a bad request reached main");
   rendered.dispose();
@@ -3706,6 +3809,12 @@ await check("v4 panel: the view gets actions.loops, which asks main with the ses
   assert.notEqual(refused.status, 409);
   const stale = await failure({ op: "save", flow: "stale-loop", settings: {}, rev: "" });
   assert.deepEqual([stale.message, stale.status, stale.stale, stale.rev], ["the settings changed since you read them", 409, true, LOOP_REV_NOW]);
+  // A refused resume says whether a controller holds the run (`live`), as the web page needs it; any other refusal has no such key.
+  const picked = await failure({ op: "resume", run: "20261121-043755-live" });
+  assert.deepEqual([picked.message, picked.live, picked.stale], ["run 20261121-043755-live already has a controller", true, undefined]);
+  const notLive = await failure({ op: "resume", run: "20261121-043755-idle" });
+  assert.equal(notLive.live, false);
+  assert.equal(refused.live, undefined);
   // A main process that loaded the plugin before `loops` existed: the host's words become what to do about it.
   const old = await failure({ op: "start", flow: "old-main-loop", goal: "g" });
   assert.equal(old.message, "OpenCode Desktop is still running an older copy of this plugin. Quit the app and open it again to use loops.");

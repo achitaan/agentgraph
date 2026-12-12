@@ -37,6 +37,9 @@ def demo_snapshot(now: float | None = None) -> Snapshot:
         return Session(sid, parent, agent, title, model, effort, busy, t0 + start, t0 + end, cost, tin, tout, "/work/api")
 
     root = session("ses_root", "orchestrator", "Add per-user rate limiting", True, 0, 778, 2.41, 5200, 14100, parent=None)
+    # The main chat is long: near the point where the rollover asks it to roll over (DEMO_ROLLOVER), so its context arc
+    # shows the tick and the cost signals have something to say.
+    root.context, root.wear = DEMO_CONTEXT, _demo_wear()
     sessions = [
         session("ses_a", "explorer", "Map route handlers and middleware", False, 10, 90, 0.04, 310, 1900),
         session("ses_b", "researcher", "Token bucket vs sliding window", False, 12, 205, 0.61, 480, 6200),
@@ -247,11 +250,42 @@ def demo_files(op: str, root: str, path: str = "") -> dict:
 
 def demo_spend(document: dict) -> dict:
     """The snapshot's `spend` object for the demo: a sample limit, near its warning, and the split of the demo's own
-    costs (the root session against every other one); no file is read."""
+    costs (the root session against every other one); no file is read. Like `spend.annotate` for a live source, it also
+    writes the demo's cost signals into `document` beside it (`demo_signals`)."""
     root = (document.get("root") or {}).get("cost") or 0.0
     total = (document.get("totals") or {}).get("cost") or 0.0
     limit = 10.0
+    demo_signals(document)
     return {"limit": limit, "warn": 9.0, "rate": 4.2, "chat": round(root, 6), "workers": round(max(0.0, total - root), 6)}
+
+
+DEMO_CONTEXT = 138_000   # tokens in the demo's main chat
+DEMO_ROLLOVER = 150_000  # where the demo's main chat is asked to roll over (the rollover plugin's default ask_at)
+DEMO_TURN_EVERY = 240    # seconds: the demo's main chat ends a turn this often, so its cache is always warm (5:00 to 1:00)
+
+
+def _demo_wear() -> dict:
+    """The demo main chat's `wear`, in the shape `sources` reads for a live one."""
+    return {"context": DEMO_CONTEXT, "window": 200_000, "window_known": True, "compact_at": 180_000, "summaries": 0,
+            "turns": 31, "turns_since_summary": 31, "history": [12_000, 41_000, 66_000, 87_000, 104_000, 121_000, DEMO_CONTEXT],
+            "per_turn": {"start": 0.04, "recent": 0.09}, "level": "long"}
+
+
+def demo_signals(document: dict, now: float | None = None) -> dict:
+    """The demo's cost signals (WEB_API.md section 1), written into `document`: a warm cache counting down from the
+    demo's own clock (the last turn ended at the last multiple of DEMO_TURN_EVERY seconds), a rollover threshold the
+    main chat is near and covered by, a store, and a sample cost check found at the start of the minute. Nothing is read."""
+    now = document.get("generated") if now is None else now
+    now = float(now) if isinstance(now, (int, float)) and not isinstance(now, bool) else time.time()
+    last = now - now % DEMO_TURN_EVERY
+    document["cache"] = {"busy": False, "last_turn_end": last, "cache_seconds": 300, "context": DEMO_CONTEXT,
+                         "cold_cost": 0.41}
+    document["rollover"] = {"threshold": DEMO_ROLLOVER, "source": "default", "covered": True}
+    document["store_found"] = True
+    document["cost_check"] = {"verdict": "worse", "worse": 1, "checked": int(now - now % 60), "outliers": [
+        {"label": "rollovers", "verdict": "worse", "line": "rollovers: worse (3 a day, was 1)"},
+        {"label": "cold share", "verdict": "better", "line": "cold share: better (12% of turns, was 20%)"}]}
+    return document
 
 
 # --- the example chat of each demo session ---------------------------------------------

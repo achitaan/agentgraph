@@ -791,14 +791,22 @@ def _artifact_issues(graph: TaskGraph, by_id: dict[str, Node],
     return issues
 
 
-def _dependency_issues(by_id: dict[str, Node], scope_keys: dict[str, list[list[int]]]) -> list[str]:
-    """Check for cycles and compare scopes only between unordered writers.
+def _scope_keys(graph, prefixes, project_root):
+    return {node.id: [prefixes.keys(_path_parts(path, project_root)) for path in node.scope if path.strip()]
+            for node in graph.nodes}
+
+
+def dependency_conflicts(graph: TaskGraph, scope_keys=None) -> tuple[list[str], list[tuple[str, str]], bool]:
+    """Nodes held by cycles, unordered pairs of overlapping writers, and whether the pair list hit its cap.
 
     `scope_keys` holds, per node, the prefix keys of each scope entry (see
     `_Prefixes`). Two entries overlap when one is a prefix of the other, so
     candidate writers are found through two indexes instead of comparing
     every pair of entries.
     """
+    by_id = {node.id: node for node in graph.nodes}
+    if scope_keys is None:
+        scope_keys = _scope_keys(graph, _Prefixes(), _project_root(graph.path))
     children: dict[str, list[str]] = {node_id: [] for node_id in by_id}
     indegree: dict[str, int] = {}
     for node_id, node in by_id.items():
@@ -855,17 +863,10 @@ def _dependency_issues(by_id: dict[str, Node], scope_keys: dict[str, list[list[i
             if not indegree[child]:
                 ready.append(child)
 
-    issues = []
     # Nodes left here can never become ready, so there is no parallel schedule
     # for them to audit until the cycle is fixed.
     remaining = [node_id for node_id, degree in indegree.items() if degree]
-    if remaining:
-        issues.append("dependency cycle among " + ", ".join(remaining))
-    issues.extend(f"{writers[i]} and {writers[j]} can run in parallel but share write scope"
-                  for i, j in sorted(conflicts))
-    if conflicts_limited:
-        issues.append("... and 1 or more parallel writers share write scope (further conflicts not counted)")
-    return issues
+    return remaining, [(writers[i], writers[j]) for i, j in sorted(conflicts)], conflicts_limited
 
 
 def incident_issues(incident: object, label: str) -> list[str]:
@@ -910,7 +911,7 @@ def validate(graph: TaskGraph) -> list[str]:
             completed = False
     project_root = _project_root(graph.path)
     prefixes = _Prefixes()
-    scope_keys: dict[str, list[list[int]]] = {}
+    scope_keys = _scope_keys(graph, prefixes, project_root)
     owned: dict[str, set[int]] = {}
     for node in graph.nodes:
         if not node.id.strip():
@@ -948,13 +949,10 @@ def validate(graph: TaskGraph) -> list[str]:
         if node.incident is not None:
             issues.extend(incident_issues(node.incident, node.id))
 
-        keys = scope_keys[node.id] = []
         for path in node.scope:
-            if path.strip():
-                keys.append(prefixes.keys(_path_parts(path, project_root)))
-            else:
+            if not path.strip():
                 issues.append(f"{node.id} has a blank scope entry")
-        mine = owned[node.id] = {entry[-1] for entry in keys}
+        mine = owned[node.id] = {entry[-1] for entry in scope_keys[node.id]}
         for path in node.changed_paths:
             if not prefixes.covered(_path_parts(path, project_root), mine):
                 issues.append(f"{node.id} changed path {path!r} outside its scope")
@@ -976,5 +974,10 @@ def validate(graph: TaskGraph) -> list[str]:
 
     issues.extend(_artifact_issues(graph, by_id, owned, prefixes, project_root))
     issues.extend(_feedback_issues(graph.nodes, by_id))
-    issues.extend(_dependency_issues(by_id, scope_keys))
+    remaining, conflicts, limited = dependency_conflicts(graph, scope_keys)
+    if remaining:
+        issues.append("dependency cycle among " + ", ".join(remaining))
+    issues.extend(f"{a} and {b} can run in parallel but share write scope" for a, b in conflicts)
+    if limited:
+        issues.append("... and 1 or more parallel writers share write scope (further conflicts not counted)")
     return issues

@@ -1,6 +1,6 @@
 # agentgraph-mode
 
-An OpenCode 2.3.x (V2 API) server plugin for the Auto / Ask execution mode that the web page and the Desktop app switch.
+An OpenCode V2 server plugin for the Auto / Ask execution mode and per-preset orchestration.
 
 **What it does.** The toolkit keeps one small file, `agentgraph-mode.json`, beside `oh-my-opencode-slim.json` in OpenCode's config folder:
 `{"version": 1, "mode": "ask" | "auto", "updated": "2026-12-05T09:30:00Z"}` (`agentgraph mode show|set auto|ask`, `POST /api/mode`, or the
@@ -10,7 +10,44 @@ mode switch in the page). On every turn the plugin's `context` hook reads it:
   questions and plan confirmations. Make sensible judgment calls and finish end-to-end (implement, verify, fix) without calling the question
   tool or pausing for confirmation unless an action is destructive/irreversible or genuinely blocked by missing credentials/access.*
   It goes last so the start of the prompt (the cached prefix) never changes, and it is never added twice.
-- **ask** (the default; also a missing, empty or damaged file): nothing is added, so the default mode costs nothing.
+- **ask** (the default after the shared fallback): no Auto instruction is added. Auto does not bypass host permission checks.
+
+## Orchestration
+
+The [preset command](../COMMANDS.md#presets-and-saved-setups) can explicitly set a shared default beside the preset
+config, e.g. `{"version":1,"presets":{"normal":"minimal"}}`. The Run panel edits only the watched chat.
+Its override lives in `agentgraph-session-policies/<sha256-of-root-id>.json`. Standard explicitly opts out
+in that chat; Use preset clears the override. Child sessions inherit the same root's ceiling, not the last
+chat viewed. Missing defaults mean Standard. A malformed policy blocks new native helper calls.
+
+| Profile | Maximum direct calls per admitted request |
+| --- | --- |
+| `solo` | 0 |
+| `minimal` | 1 |
+| `adaptive` | 0 for narrow work, 1 for medium scope, 3 for broad work |
+| `saver` | 0 except for broad work, where it allows 1 |
+
+This is a heuristic ceiling, not a requirement to spend it. The plugin looks at the first 16,384 UTF-16 code
+units of request text, not the repository. Examples: a typo, three named source files or a refactor, five
+files or a request for parallel work. Asking to save costs reduces Adaptive to Saver; “main chat only” overrides
+restricted profiles. A new admission only resets usage once its message reaches the model. Tool continuations,
+synthetic background results and retries do not refill the budget.
+
+On V2 with the plugin enabled, the `context` hook removes exhausted `subagent`/`task` tools and `execute.before`
+reserves each call before the host starts it. Reservations include failed calls and follow-ups. Only `build`
+and `orchestrator` get an allowance; nested delegation and new councils are blocked under restricted profiles.
+Previously started work is not cancelled. Switching restrictions mid-request may require a new prompt.
+This is not a sandbox, a dollar cap, or a block on external programs launched from a shell. A missing, disabled
+or outdated plugin cannot enforce a saved preference. Use `/reload` after updating the plugin.
+
+The graph shows active and previous workers and their parents, plus eligible standby roles. `agentgraph-routing/` holds
+up to 256 shared-default cache slots and one observation per explicitly restricted chat. They contain
+a session digest, preset, profile, limit and usage. No prompt text.
+The view ignores stale or mismatched entries; missing observations never authorize anything.
+Run `python3 mode-plugin/check_host.py /absolute/path/to/opencode` for a local, scripted V2 test of actual child counts.
+See the [evidence and limits](../bench/evidence/README.md).
+
+## Other context hooks
 
 **Council seats.** The same hook tells the `council` agent which seats exist, so seats added, removed or renamed in the page (or with
 `agentgraph council add|remove`, `agentgraph model set councillor-KEY M`) need no edit of its prompt. When `event.agent === "council"` it reads
@@ -71,7 +108,10 @@ each leaves the prompt as it was. Only the exact value `"auto"` turns auto on.
 **Where the file is.** `ctx.options.file`, else `$AGENTGRAPH_MODE_FILE`, else `~/.config/opencode/agentgraph-mode.json` (the same default as
 `agentgraph/mode.py`).
 
-**Turn off:** `AGENTGRAPH_MODE_PLUGIN=off` in the environment (checked on every turn; it turns off the seat line and the group block too), or set the mode to ask (the seat line and the group block stay), or remove the folder.
+A mode the file does not give (it is missing, damaged or has no `mode`) can come from the optional shared settings file, `agentgraph-plugins.json`, section `mode` (`{"mode": {"mode": "auto"}}`); see [One settings file for all four](../config/PLUGINS.md#one-settings-file-for-all-four). The mode file wins; without both, the mode is ask.
+
+**Turn off:** `AGENTGRAPH_MODE_PLUGIN=off` disables the plugin including orchestration, seat and group hooks.
+To disable only the Auto instruction, set Ask. To lift a preset's delegation limit, choose Standard.
 
 **Install:** copy this folder to `~/.config/opencode/plugins/agentgraph-mode/` and restart OpenCode (once; later switches need no restart).
 **Remove:** delete that folder and restart OpenCode.

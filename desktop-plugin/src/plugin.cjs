@@ -330,7 +330,7 @@ function snapshotIpc(pluginId) {
           input: Schema.Struct({
             op: Schema.String, directory: Schema.String, name: Schema.String, record: Schema.String, replace: Schema.String, expect,
             base: optionalString, agent: optionalString, model: optionalString, preset: optionalString, prompt: optionalString,
-            default_model: optionalString, models: optionalString,
+            default_model: optionalString, models: optionalString, session: optionalString,
           }),
           output: Schema.String,
         },
@@ -343,9 +343,10 @@ function snapshotIpc(pluginId) {
         // ---- end n10 ----
         // ---- n24: improvement proposals (Learning area) ----
         // improve (`agentgraph.improve`): op ("read", "approve", "reject", "reopen" or "revert"), id ("" for the list) and
-        // note (a rejection's reason; "" otherwise). Output: JSON text, {"proposals": [...]}, the proposal, or {"error": "..."}.
+        // note (a rejection's reason; "" otherwise) and confirm ("approve:ID" or "revert:ID" from the panel's second click, "" otherwise).
+        // Output: JSON text, {"proposals": [...]}, the proposal, or {"error": "..."}.
         improve: {
-          input: Schema.Struct({ op: Schema.String, id: Schema.String, note: Schema.String }),
+          input: Schema.Struct({ op: Schema.String, id: Schema.String, note: Schema.String, confirm: Schema.String }),
           output: Schema.String,
         },
         // ---- end n24 ----
@@ -529,8 +530,9 @@ function runCommand(deps, request, label, accept) {
       } catch (_) {
         doc = undefined;
       }
+      // `live` (a refused resume: a controller holds the run now) crosses as it is; nothing else of the document does.
       if (isPlainObject(doc) && typeof doc.error === "string" && doc.error)
-        return anyRev(doc.rev) ? { error: oneLine(doc.error), rev: doc.rev } : fail(doc.error);
+        return Object.assign(anyRev(doc.rev) ? { error: oneLine(doc.error), rev: doc.rev } : fail(doc.error), typeof doc.live === "boolean" ? { live: doc.live } : {});
       const answer = !error && isPlainObject(doc) ? accept(doc) : null;
       if (answer) return answer;
       if (error && error.code === "ENOENT")
@@ -916,6 +918,8 @@ function createOutputRunner(deps) {
 // --dir SESSION_DIR --json` and `python3 -P -m agentgraph.spend limit AMOUNT|--off --dir SESSION_DIR --json`, without a
 // shell; names, records and amounts are checked here as the window checks them, and nothing but the answer's JSON comes back.
 const PRESET_NAME = /^[^\s\0-][^\s\0]{0,63}$/; // a preset's name is the preset file's own; the command checks it against the file
+const delegationProfile = (name) => ["standard", "solo", "minimal", "adaptive", "saver", "inherit"].includes(name);
+const CHAT_BRIDGE_ERROR = "Desktop did not receive the chat ID. Quit OpenCode Desktop and open it again to update the panel.";
 const PRESET_ID = /^[a-z0-9][a-z0-9-]{0,63}$/; // a new preset's name
 const MODEL_SPEC = /^[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,127}\/[A-Za-z0-9_][A-Za-z0-9_.:@+\/-]{0,199}(#[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,63})?$/;
 const SEAT_PROMPT_TEXT = /^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]{0,2000}$/; // a new council seat's angle
@@ -939,6 +943,11 @@ function createSetupRunner(deps) {
     if (replace && (replace !== "true" || op !== "save")) return fail("Bad setup request.");
     if (prompt && op !== "seat-add") return fail("Bad setup request.");
     if ((defaultModel || modelsText) && op !== "preset-add") return fail("Bad setup request.");
+    if (op === "preset-orchestration") {
+      if (record || replace || base || agent || model || !PRESET_NAME.test(presetName) || !delegationProfile(name)) return fail("Bad orchestration request.");
+      if (typeof input.session !== "string" || !SESSION_ID.test(input.session)) return fail(CHAT_BRIDGE_ERROR);
+      return { args: ["-P", "-m", "agentgraph.setups", "preset", "orchestration", name, "--preset", presetName, "--session", input.session, ...tail], stdin: "" };
+    }
     if (op === "preset-add") {
       // A new preset: a copy of `base`, or ("" ) from scratch with the active preset's agents; then `default_model` for
       // every agent and `models` ({agent: spec}, JSON text) for single agents, each checked here as the window checks it.
@@ -1001,7 +1010,7 @@ function createSetupRunner(deps) {
   }
   const accept = (doc) => (typeof doc.message === "string" ? doc : null);
   const checked = (input) => withExpect(command(input), isPlainObject(input) ? input : {},
-    isPlainObject(input) && ["save", "restore", "remove"].includes(input.op), fail);
+    isPlainObject(input) && ["save", "restore", "remove", "preset-orchestration"].includes(input.op), fail);
   return { setup: serialRunner(deps, checked, "The setups command", accept, "The demo cannot change setups.") };
 }
 function createSpendRunner(deps) {
@@ -1094,11 +1103,16 @@ function createFilesRunner(deps) {
 // back. `--force` is never given: a changed file refuses the approval, an edited one the revert.
 const PROPOSAL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const PROPOSAL_NOTE_CHARS = 300;
+const PROPOSAL_CONFIRM = /^(?:approve|revert):[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/; // what the panel's second click sends; the command holds it to "<action>:<id>" of this very request
 function createImproveRunner(deps) {
   const fail = (message) => ({ error: oneLine(message) });
   function command(input) {
     if (!isPlainObject(input) || !["op", "id", "note"].every((key) => typeof input[key] === "string")) return fail("Bad proposal request.");
     const { op, id, note } = input;
+    // `confirm` is optional on the wire (an older window sends none); only an approve or a revert passes it on, and never anything but its own shape.
+    const confirm = input.confirm === undefined ? "" : input.confirm;
+    if (typeof confirm !== "string" || (confirm && !PROPOSAL_CONFIRM.test(confirm))) return fail("Bad proposal request.");
+    const confirming = () => (confirm ? ["--confirm", confirm] : []);
     const base = ["-P", "-m", "agentgraph.improve"];
     if (note.length > PROPOSAL_NOTE_CHARS || note.includes("\0")) return fail("The note is longer than " + PROPOSAL_NOTE_CHARS + " characters.");
     if (op === "read") {
@@ -1108,12 +1122,12 @@ function createImproveRunner(deps) {
       return { args: base.concat(["show", id, "--line"]), stdin: "" };
     }
     if (!PROPOSAL_ID.test(id)) return fail("The proposal needs a valid id.");
-    if (op === "approve") return { args: base.concat(["approve", id, "--by-user", note.trim() || "approved in the panel", "--line"]), stdin: "" };
+    if (op === "approve") return { args: base.concat(["approve", id, "--by-user", note.trim() || "approved in the panel", "--line"], confirming()), stdin: "" };
     if (op === "reject") {
       if (!note.trim()) return fail("Rejecting needs a reason.");
       return { args: base.concat(["reject", id, "--reason", note.trim(), "--line"]), stdin: "" };
     }
-    if (op === "reopen" || op === "revert") return { args: base.concat([op, id].concat(note.trim() ? ["--note", note.trim()] : [], ["--line"])), stdin: "" };
+    if (op === "reopen" || op === "revert") return { args: base.concat([op, id].concat(note.trim() ? ["--note", note.trim()] : [], ["--line"], op === "revert" ? confirming() : [])), stdin: "" };
     return fail("Bad proposal request.");
   }
   const accept = (doc) => (Array.isArray(doc.proposals) || typeof doc.id === "string" ? doc : null);
@@ -1378,6 +1392,30 @@ function showMessage(host, text) {
   host.appendChild(message);
 }
 
+// The view follows the OpenCode app's own theme, not the operating system's: the app writes its light or dark choice to the page's
+// root element (`data-color-scheme`, the attribute its own styles key on), so the same value is put on the view's element, where
+// the view reads it before the system setting. An app that sets none leaves the view on the system's (prefers-color-scheme) rule.
+// Returns the function that stops following.
+function followHostScheme(target) {
+  try {
+    const doc = target.ownerDocument || (typeof document !== "undefined" ? document : null);
+    const html = doc && doc.documentElement;
+    if (!html || typeof target.setAttribute !== "function") return () => {};
+    const apply = () => {
+      const scheme = html.dataset ? html.dataset.colorScheme : typeof html.getAttribute === "function" ? html.getAttribute("data-color-scheme") : null;
+      if (scheme === "dark" || scheme === "light") target.setAttribute("data-color-scheme", scheme);
+      else if (typeof target.removeAttribute === "function") target.removeAttribute("data-color-scheme");
+    };
+    apply();
+    if (typeof MutationObserver !== "function" || typeof html.nodeType !== "number") return () => {};
+    const observer = new MutationObserver(apply);
+    observer.observe(html, { attributes: true, attributeFilter: ["data-color-scheme"] });
+    return () => observer.disconnect();
+  } catch (_) {
+    return () => {};
+  }
+}
+
 function renderPanel(ctx, solid, props) {
   // A panel's render returns a Solid JSX.Element; a DOM node is one, and Solid inserts it as it is.
   const host = document.createElement("div");
@@ -1385,6 +1423,7 @@ function renderPanel(ctx, solid, props) {
 
   let alive = true;
   let handle = null;
+  let stopScheme = null;
 
   // Read props.session where it is used (never destructured), so a session switch in the same panel is followed.
   const sessionRequest = () => {
@@ -1414,6 +1453,7 @@ function renderPanel(ctx, solid, props) {
       if (typeof id === "string" && SESSION_ID.test(id)) ids.add(id);
     };
     if (isPlainObject(doc.root)) add(doc.root.id);
+    // past_agents is a display summary, not authority to read or steer a chat.
     for (const agent of Array.isArray(doc.agents) ? doc.agents : []) {
       if (isPlainObject(agent) && Array.isArray(agent.sessions)) for (const item of agent.sessions) add(isPlainObject(item) ? item.id : undefined);
     }
@@ -1467,6 +1507,7 @@ function renderPanel(ctx, solid, props) {
     const error = new Error(oneLine(isPlainObject(doc) && doc.error ? doc.error : fallback));
     if (isPlainObject(doc) && typeof doc.error === "string" && doc.error && anyRev(doc.rev))
       Object.assign(error, { status: 409, stale: true, rev: doc.rev });
+    if (isPlainObject(doc) && typeof doc.error === "string" && doc.error && typeof doc.live === "boolean") Object.assign(error, { live: doc.live });
     return error;
   };
   const flow = async (request) => {
@@ -1706,11 +1747,28 @@ function renderPanel(ctx, solid, props) {
   // its limit file.
   const setup = async (request) => {
     if (!alive) throw new Error("The panel is closed.");
-    const ops = ["preset-switch", "preset-restore", "save", "restore", "remove", "undo", "preset-add", "preset-remove", "model-set", "seat-add", "seat-remove"];
+    const ops = ["preset-switch", "preset-restore", "save", "restore", "remove", "undo", "preset-add", "preset-remove", "model-set", "seat-add", "seat-remove", "preset-orchestration"];
     if (!isPlainObject(request) || !ops.includes(request.op)) throw new Error("Bad setup request.");
     const where = sessionRequest();
     if (!where || !where.directory) throw new Error("No session is open.");
     const input = { op: request.op, directory: where.directory, name: "", record: "", replace: "" };
+    if (request.op === "preset-orchestration") {
+      if (!delegationProfile(request.name) || typeof request.preset !== "string" || !PRESET_NAME.test(request.preset)
+          || Object.keys(request).some(key => !["op", "name", "preset", "session", "expect"].includes(key))) throw new Error("Bad orchestration request.");
+      if (!where.session || request.session !== where.session || !SESSION_ID.test(where.session)) throw new Error("The chat changed. Refresh before editing.");
+      Object.assign(input, { name: request.name, preset: request.preset, session: where.session });
+      carryExpect(request, input, "Bad orchestration request.");
+      // An older main process may strip a new field during schema decoding.
+      // Never retry as a shared preset edit. A session-bound revision also
+      // prevents an older, preset-only writer from accepting this command.
+      if (!input.expect) throw new Error("Refresh the panel before changing this chat.");
+      try {
+        return await askMain("setup", input, "orchestration", (doc) => typeof doc.message === "string");
+      } catch (error) {
+        if (errorMessage(error) === "Choose an open chat.") throw new Error(CHAT_BRIDGE_ERROR);
+        throw error;
+      }
+    }
     if ((request.default_model !== undefined || request.models !== undefined) && request.op !== "preset-add") throw new Error("Bad setup request.");
     // preset-add {name, base?, default_model?, models?}, preset-remove {name}, model-set {agent, model, preset?}, seat-add {model, prompt?, preset?},
     // seat-remove {agent, preset?}: the new fields go only with these.
@@ -1767,8 +1825,10 @@ function renderPanel(ctx, solid, props) {
     if (!isPlainObject(request) || !ops.includes(request.op)) throw new Error("Bad proposal request.");
     const idOk = typeof request.id === "string" && PROPOSAL_ID.test(request.id);
     if (request.op === "read" ? request.id !== undefined && !idOk : !idOk) throw new Error("Bad proposal request.");
+    if (request.confirm !== undefined && (typeof request.confirm !== "string" || (request.confirm && !PROPOSAL_CONFIRM.test(request.confirm))
+      || (request.confirm && request.confirm !== request.op + ":" + request.id) || (request.confirm && request.op !== "approve" && request.op !== "revert"))) throw new Error("Bad proposal request.");
     if (request.note !== undefined && (typeof request.note !== "string" || request.note.length > PROPOSAL_NOTE_CHARS || (request.op !== "reject" && request.op !== "reopen" && request.op !== "revert" && request.op !== "approve"))) throw new Error("Bad proposal request.");
-    const input = { op: request.op, id: request.id || "", note: request.note || "" };
+    const input = { op: request.op, id: request.id || "", note: request.note || "", confirm: request.confirm || "" };
     return askMain("improve", input, "proposals", (doc) => Array.isArray(doc.proposals) || typeof doc.id === "string");
   };
   // ---- end n24 ----
@@ -1968,9 +2028,12 @@ function renderPanel(ctx, solid, props) {
     const target = document.createElement("div");
     target.className = "agentgraph-desktop-view";
     host.appendChild(target);
+    stopScheme = followHostScheme(target);
     try {
       handle = view.mount(target, { fetchSnapshot, intervalMs, onOpenSession, actions });
     } catch (error) {
+      if (stopScheme) stopScheme();
+      stopScheme = null;
       host.removeChild(target);
       showMessage(host, ctx.t("message.viewFailed", { error: oneLine(errorMessage(error)) }));
     }
@@ -1978,6 +2041,8 @@ function renderPanel(ctx, solid, props) {
   const destroyView = () => {
     const current = handle;
     handle = null;
+    if (stopScheme) stopScheme();
+    stopScheme = null;
     if (current && typeof current.destroy === "function") {
       try {
         current.destroy();

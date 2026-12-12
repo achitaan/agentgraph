@@ -30,24 +30,28 @@ proposal cites (`evidence_ids`) and sees runs through the time the proposal was 
 arrived while it waited stays pending. Revert refuses when a file is no longer what approve wrote (`--force`
 overrides), puts back the exact bytes from the backup, or deletes a file the proposal created. Reject changes no file.
 
+A request from a page (`POST /api/improve`, the Desktop panel's `--line` commands) goes through `page_change`: an approve or a revert must carry
+`confirm`, `approve:ID` or `revert:ID` (`confirmation`), or it is refused before anything is read or written. The plain command line does not need it.
+
 Every change has a ledger row (`improvements.jsonl`): approve writes one with the proposal's recorded results as its
 metric (runs, passes, mean cost, mean turns, before and after; no metric, and the row says so, when no result was
 recorded), revert writes one naming the proposal, who undid it and why, and `note` records a change made by hand
 (settings, an install, a revert, anything else) with each file's sha256 and never its contents. `changes` lists them.
 
 Verdict of the evaluation (`summary`): held-out and tune pass rates before and after, on the paired cases only (`paired`:
-a case run on both sides under the same model and check revision; a case passes in a phase when all its runs there do,
+a case run on both sides under the same model, split and check revision, with matching unique reps for bench results;
+a case passes in a phase when all its runs there do. Unnumbered manual trials count once per case,
 which sorts it into gained, regressed, unchanged_pass or unchanged_fail; the rest is unpaired). Fewer than 2 paired
 held-out results before or after -> "not enough runs". Otherwise a lower pass rate on either side -> "worse"; else any
-regressed case -> "mixed" when a case also gained, "worse" when none did; else a higher held-out rate -> "better"; else a
+regressed case -> "mixed" when a case also gained, "worse" when none did; else a higher held-out rate with a gained held-out case -> "better"; else a
 higher tune rate with held-out equal -> "better on tune only" (the change is not confirmed on cases it was not written
 from); else "no difference". The text names the regressed cases. The held-out side is the one that counts for trust,
 but a drop anywhere is shown rather than hidden. `manifest` lists the versions each side measured.
 
-Ranking (`summary()["ranking"]`): first by passes (all results, both splits); when the pass rates are equal, by cost
-(`cost_comparison`). Cost is in weighted tokens when the results carry them (bench rows with token counts: input 1,
+Ranking (`summary()["ranking"]`): first by passes on comparable samples (both splits); when the pass rates are equal,
+by cost (`cost_comparison`). Cost is in weighted tokens when every result carries them (bench rows with token counts: input 1,
 cache read 0.1, cache write 1.25, output and reasoning 5 per token, so it does not depend on the model), else in dollars.
-Rule: on the cases both sides have (all runs when they share none), with at least 3 runs a side that carry the cost
+Rule: on the same cases and reps, with complete benchmark costs and at least 3 runs a side that carry the cost
 (fewer: "too few runs to tell"); "cheaper" or "dearer" when the means differ by more than twice the standard error of
 the difference (the spread across runs) and by at least 5%; otherwise "no clear difference".
 
@@ -55,8 +59,8 @@ the difference (the spread across runs) and by at least 5%; otherwise "no clear 
     python3 -m agentgraph.improve result ID --phase before|after --case CASE --outcome pass|fail [--cost D --turns N --source S]
     python3 -m agentgraph.improve import-bench ID --phase before|after --label L [--results DIR]
     python3 -m agentgraph.improve show ID [--json] | list [--json]
-    python3 -m agentgraph.improve approve ID --by-user "their words" [--force]
-    python3 -m agentgraph.improve reject ID --reason R | reopen ID [--note N] | revert ID [--force] [--note N]
+    python3 -m agentgraph.improve approve ID --by-user "their words" [--force] [--confirm approve:ID]
+    python3 -m agentgraph.improve reject ID --reason R | reopen ID [--note N] | revert ID [--force] [--note N] [--confirm revert:ID]
     python3 -m agentgraph.improve note --kind K --title T --why W --by-user WORDS [--files PATH ...] [--metric-before V
         --metric-after V --unit U] [--when TIME]  |  note --from-file F [--by-user WORDS]
     python3 -m agentgraph.improve changes [--json]
@@ -80,6 +84,7 @@ import sys
 import statistics
 import tempfile
 import time
+from collections import Counter
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
@@ -101,7 +106,7 @@ MIN_HELD_OUT = 2
 COST_MIN_RUNS = 3           # runs a side that carry the cost, or "too few runs to tell"
 COST_STDERRS = 2.0          # a cost gap must be more than this many standard errors of the difference ...
 COST_MIN_GAP = 0.05         # ... and at least this share of the larger mean
-COST_RULE = (f"cost rule: weighted tokens when the results carry them, else dollars; at least {COST_MIN_RUNS} runs a side; "
+COST_RULE = (f"cost rule: comparable samples, complete weighted tokens or else complete dollars; at least {COST_MIN_RUNS} runs a side; "
              f"cheaper or dearer when the means differ by more than {COST_STDERRS:g} standard errors of the difference and by "
              f"{COST_MIN_GAP:.0%} or more; otherwise no clear difference")
 NOTE_KINDS = ("settings", "install", "revert", "other")
@@ -237,10 +242,37 @@ def _split_counts(evaluation: dict) -> dict:
         for split in ("tune", "held-out")}
 
 
+def _bench_result(row: dict) -> bool:
+    return bool(row.get("case_id") or row.get("suite") or row.get("label") or str(row.get("source")).startswith("bench:"))
+
+
+def _numbered(row: dict) -> bool:
+    return "rep" in row or _bench_result(row)
+
+
 def _pair_key(row: dict) -> tuple:
-    """What a before row and an after row must share to be compared: the case, and the model and check revision that
-    produced and judged it (None matches only None: a result recorded by hand carries neither)."""
-    return row["case"], row.get("model"), row.get("check_rev")
+    """Group all reps of a case before checking provenance. Manual model-specific trials remain separate."""
+    return row["case"], None if _numbered(row) else row.get("model")
+
+
+def _pair_problem(before: list[dict], after: list[dict]) -> str | None:
+    """Do not drop a failing rep and call the remaining case an all-pass gain."""
+    runs = before + after
+    if len({(r.get("model"), r.get("check_rev")) for r in runs}) != 1:
+        return "run under another model or check within the case"
+    if len({r["split"] for r in runs}) != 1:
+        return "different splits for the same case"
+    if len({r.get("suite") for r in runs}) != 1:
+        return "different suites for the same case"
+    if any(_numbered(r) for r in runs):
+        if any(type(r.get("rep")) is not int for r in runs):
+            return "missing or invalid rep"
+        a, b = ({r["rep"] for r in side} for side in (before, after))
+        if len(a) != len(before) or len(b) != len(after):
+            return "duplicate rep"
+        if a != b:
+            return "different reps before and after"
+    return None
 
 
 def paired(evaluation: dict) -> dict:
@@ -253,24 +285,37 @@ def paired(evaluation: dict) -> dict:
     for phase in sides:
         for row in evaluation.get(phase, []):
             sides[phase].setdefault(_pair_key(row), []).append(row)
-    both = [key for key in sides["before"] if key in sides["after"]]
     found = {name: [] for name in ("gained", "regressed", "unchanged_pass", "unchanged_fail")}
-    for key in both:
-        before, after = (all(row["outcome"] == "pass" for row in sides[phase][key]) for phase in ("before", "after"))
-        name = ("unchanged_pass" if after else "regressed") if before else ("gained" if after else "unchanged_fail")
+    rows = {"before": [], "after": []}
+    held_out_gained, problems = [], {}
+    for key, before in sides["before"].items():
+        after = sides["after"].get(key)
+        if not after:
+            continue
+        if problem := _pair_problem(before, after):
+            problems[key] = problem
+            continue
+        for phase, runs in (("before", before), ("after", after)):
+            if "rep" in runs[0]:
+                rows[phase].extend(runs)
+            else:
+                # Manual trials have no rep identity. Count the all-pass case once, never once per copy.
+                rows[phase].append(next((r for r in runs if r["outcome"] == "fail"), runs[0]))
+        passed_before, passed_after = (all(r["outcome"] == "pass" for r in runs) for runs in (before, after))
+        name = ("unchanged_pass" if passed_after else "regressed") if passed_before else ("gained" if passed_after else "unchanged_fail")
         found[name].append(key[0])
+        if name == "gained" and before[0]["split"] == "held-out":
+            held_out_gained.append(key[0])
     unpaired = []
     for phase, other in (("before", "after"), ("after", "before")):
         cases_there = {key[0] for key in sides[other]}
-        for key in sides[phase]:
-            if key not in sides[other]:
-                unpaired.append({"case": key[0], "phase": phase, "model": key[1], "check_rev": key[2],
-                                 "why": "run under another model or check on the other side" if key[0] in cases_there
-                                 else f"run {phase} only"})
-    shared = set(both)
-    rows = {phase: [row for row in evaluation.get(phase, []) if _pair_key(row) in shared] for phase in ("before", "after")}
+        for key, runs in sides[phase].items():
+            if key in problems or key not in sides[other]:
+                unpaired.append({"case": key[0], "phase": phase, "model": runs[0].get("model"), "check_rev": runs[0].get("check_rev"),
+                                 "why": problems.get(key) or ("run under another model or check on the other side"
+                                                              if key[0] in cases_there else f"run {phase} only")})
     return {**found, "unpaired": unpaired, "counts": {name: len(found[name]) for name in found} | {"unpaired": len(unpaired)},
-            "rows": rows}
+            "held_out_gained": held_out_gained, "rows": rows}
 
 
 def manifest(evaluation: dict) -> dict:
@@ -280,14 +325,21 @@ def manifest(evaluation: dict) -> dict:
     found = {phase: {field: sorted({row[field] for row in evaluation.get(phase, []) if isinstance(row.get(field), str)})
                      for field in ("config_hash", "model", "suite", "check_rev")} for phase in ("before", "after")}
     problems = []
+    checks = {}
     for phase in ("before", "after"):
+        rows = evaluation.get(phase, [])
+        if any(checks.setdefault(r["case"], r.get("check_rev")) != r.get("check_rev") for r in rows):
+            problems.append(f"the {phase} results have a different check_rev for the same case")
+        keys = {(r["case"], r.get("rep") if type(r.get("rep")) is int else None) for r in rows}
+        if len(keys) != len(rows):
+            problems.append(f"the {phase} results repeat a case without unique reps")
+        if any(_bench_result(r) and not (r.get("model") and r.get("check_rev") and r.get("config_hash")) for r in rows):
+            problems.append(f"the {phase} bench results are missing model, check_rev or config_hash")
         for field in ("config_hash", "model"):
             if len(found[phase][field]) > 1:
                 problems.append(f"the {phase} results mix {len(found[phase][field])} values of {field}")
     if found["before"]["config_hash"] and found["before"]["config_hash"] == found["after"]["config_hash"]:
         problems.append("before and after ran the same config_hash: the change was not what the after results measured")
-    if found["before"]["check_rev"] and found["after"]["check_rev"] and found["before"]["check_rev"] != found["after"]["check_rev"]:
-        problems.append("the check_rev differs between before and after: the checks changed between the runs")
     return {**found, "consistent": not problems, "problems": problems}
 
 
@@ -296,7 +348,9 @@ def verification(found: dict) -> str:
     consistent; `untested` when there is no paired held-out result to judge by (`not enough runs`); else `unverified`."""
     if found["verdict"] == "not enough runs":
         return "untested"
-    if found["verdict"] == "better" and not found["paired"]["counts"]["regressed"] and found["manifest"]["consistent"]:
+    pairs = found["paired"]
+    if (found["verdict"] == "better" and pairs["held_out_gained"] and not pairs["regressed"]
+            and not pairs["unpaired"] and found["manifest"]["consistent"]):
         return "verified"
     return "unverified"
 
@@ -322,7 +376,7 @@ def summary(evaluation: dict) -> dict:
         verdict = "worse"
     elif regressed:
         verdict = "mixed" if gained else "worse"
-    elif delta("held_out") > 0:
+    elif delta("held_out") > 0 and pairs["held_out_gained"]:
         verdict = "better"
     elif delta("tune") > 0:
         verdict = "better on tune only"
@@ -333,9 +387,11 @@ def summary(evaluation: dict) -> dict:
             f"paired cases: {gained} gained, {regressed} regressed"
             + (f" ({', '.join(pairs['regressed'][:10])})" if regressed else "")
             + f", {pairs['counts']['unpaired']} unpaired")
-    spent = cost_comparison(evaluation)
-    found = {**counts, "paired": pairs, "manifest": manifest(evaluation), "verdict": verdict, "text": text, "cost": spent,
-             "ranking": _ranking(evaluation, spent)}
+    versions = manifest(evaluation)
+    comparable = _comparable(evaluation, pairs, versions)
+    spent = _compare_cost(evaluation, comparable)
+    found = {**counts, "paired": pairs, "manifest": versions, "verdict": verdict, "text": text, "cost": spent,
+             "ranking": _ranking(evaluation, spent, comparable)}
     found["verification"] = verification(found)
     return found
 
@@ -348,20 +404,49 @@ def _mean_sd(values: list[float]) -> tuple[float, float]:
     return statistics.fmean(values), statistics.stdev(values) if len(values) > 1 else 0.0
 
 
+def _incomplete_cost(row: dict) -> bool:
+    return bool(row.get("cost_incomplete")) or (_bench_result(row) and not _number(row.get("cost")))
+
+
+def _comparable(evaluation: dict, pairs: dict, versions: dict) -> bool:
+    """A ranking must not change the weight of a case by selecting different runs on each side."""
+    before, after = evaluation.get("before", []), evaluation.get("after", [])
+    if pairs["unpaired"]:
+        return False
+    if any(_numbered(r) for r in before + after):
+        return versions["consistent"] and all(_numbered(r) for r in before + after)
+    # Legacy manual results have no rep ids. Keep their descriptive ranking only at equal multiplicities.
+    return Counter(map(_pair_key, before)) == Counter(map(_pair_key, after))
+
+
 def cost_comparison(evaluation: dict) -> dict:
     """Before against after on cost (rule: module docstring, `COST_RULE`): `{"unit", "basis", "before": {runs, mean, sd},
-    "after": {...}, "change", "verdict", "text"}`; `verdict` is cheaper, dearer, no clear difference or too few runs to tell."""
+    "after": {...}, "change", "verdict", "text"}`. Incomplete bench prices cannot establish savings."""
+    return _compare_cost(evaluation, _comparable(evaluation, paired(evaluation), manifest(evaluation)))
+
+
+def _compare_cost(evaluation: dict, comparable: bool) -> dict:
     before, after = evaluation.get("before", []), evaluation.get("after", [])
-    shared = {row["case"] for row in before} & {row["case"] for row in after}
-    basis = "the cases both sides have" if shared else "all runs (the sides share no case)"
-    if shared:
-        before, after = [row for row in before if row["case"] in shared], [row for row in after if row["case"] in shared]
+    runs = before + after
+    basis = "matched samples" if comparable else "unmatched samples"
+
+    def unavailable(reason, text):
+        return {"unit": None, "basis": basis, "change": None,
+                "before": {"runs": len(before)}, "after": {"runs": len(after)},
+                "verdict": reason, "text": text + "; no cost comparison"}
+
+    if any(_incomplete_cost(row) for row in runs):
+        return unavailable("incomplete costs", "incomplete benchmark costs")
+    if not comparable and min(len(before), len(after)) >= COST_MIN_RUNS:
+        return unavailable("not comparable", "unmatched cases, reps or versions")
+    # Preserve older manual/bench samples with no cache fields, but never mix them with measured starts.
+    if any("cache_start" in r or "first_turn_cache_read" in r for r in runs):
+        if any(r.get("cache_start") != "cold" or r.get("first_turn_cache_read") != 0 for r in runs):
+            return unavailable("uncontrolled cache", "missing or uncontrolled first-turn cache evidence")
     chosen = None
     for unit, key in (("weighted tokens", "weighted"), ("dollars", "cost")):
-        b = [row[key] for row in before if _number(row.get(key))]
-        a = [row[key] for row in after if _number(row.get(key))]
-        if len(b) >= COST_MIN_RUNS and len(a) >= COST_MIN_RUNS:
-            chosen = unit, b, a
+        if min(len(before), len(after)) >= COST_MIN_RUNS and all(_number(r.get(key)) for r in runs):
+            chosen = unit, [r[key] for r in before], [r[key] for r in after]
             break
     if chosen is None:
         counts = [max(sum(_number(row.get(key)) for row in rows) for key in ("weighted", "cost")) for rows in (before, after)]
@@ -385,11 +470,13 @@ def cost_comparison(evaluation: dict) -> dict:
             "after": {"runs": len(a), "mean": ma, "sd": sa}, "change": change, "verdict": verdict, "text": text}
 
 
-def _ranking(evaluation: dict, spent: dict) -> dict:
+def _ranking(evaluation: dict, spent: dict, comparable: bool) -> dict:
     """Before against after: by passes first, and by cost when the pass rates are equal."""
     (bp, bt), (ap, at) = _pair(evaluation.get("before", [])), _pair(evaluation.get("after", []))
     if not bt or not at:
         return {"by": None, "result": "no results on one side", "text": "no results on one side"}
+    if not comparable:
+        return {"by": None, "result": "not comparable", "text": "unmatched cases, reps or versions; no ranking"}
     if Fraction(ap, at) != Fraction(bp, bt):
         word = "more" if Fraction(ap, at) > Fraction(bp, bt) else "fewer"
         text = f"by passes: {word} after ({ap}/{at} after, {bp}/{bt} before)"
@@ -525,7 +612,8 @@ def add_results(home: Path, proposal_id: str, phase: str, rows: list[dict], *, n
                 row["split"] = sides[row["case"]]
             existing[:] = [old for old in existing if not (row["source"] and (old.get("source"), old.get("case")) == (row["source"], row["case"]))]
             existing.append(row)
-        del existing[:-RESULTS_LIMIT]
+            if len(existing) > RESULTS_LIMIT:
+                raise ImproveError(f"more than {RESULTS_LIMIT} results in {phase}; refusing to discard earlier evidence")
         if record["state"] == "drafted":
             _move(record, "evaluated", "command", f"{len(rows)} {phase} result(s)", now)
         _save(home, record)
@@ -551,20 +639,49 @@ def import_bench(home: Path, proposal_id: str, phase: str, label: str, results: 
     with no check, such as a probe, is skipped). Each result also carries the run's weighted tokens when the row has token
     counts (`bench.weighted_tokens`), next to its dollars, and the version it measured (`bench.replay_identity`:
     case_id, config_hash, model, suite, check_rev, label, rep) so before and after can be paired."""
-    from . import bench
+    from . import bench, benchcard
+    warnings = []
     try:
-        rows = bench.read_rows(label, results)
+        rows = bench.read_rows(label, results, warnings=warnings)
     except bench.BenchError as exc:
         raise ImproveError(str(exc)) from None
-    found = []
+    if warnings:
+        raise ImproveError("; ".join(warnings))
+    found, seen = [], set()
     for row in rows:
         check = row.get("check")
-        if not isinstance(check, dict) or not isinstance(check.get("passed"), bool) or not isinstance(row.get("scenario"), str):
+        if row.get("probe_agent") or not isinstance(row.get("scenario"), str):
             continue
+        if row.get("error") or ("sessions" in row and (type(row["sessions"]) is not int or row["sessions"] <= 0)):
+            raise ImproveError(f"bench label {label!r} has a broken run (error or missing session)")
+        if not isinstance(check, dict) or not isinstance(check.get("passed"), bool):
+            continue
+        _, off_pin = benchcard.observed_models(row)
+        if off_pin:
+            raise ImproveError(f"bench label {label!r} has observed models outside the declared model pin")
+        identity = bench.replay_identity(row)
+        if identity["rep"] is None:
+            raise ImproveError(f"bench label {label!r} has a missing or invalid integer rep")
+        source = f"bench:{label}:{row['scenario']}:r{identity['rep']}"
+        if len(source) > 200:
+            raise ImproveError(f"bench label {label!r} has a run source too long to store without truncation")
+        key = row["scenario"], identity["rep"]
+        if key in seen:  # add_results replaces a source on re-import; do not collapse duplicates within one sample.
+            raise ImproveError(f"bench label {label!r} has a duplicate scenario/rep")
+        seen.add(key)
         number = lambda value: value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-        found.append(_result_row(row["scenario"], "pass" if check["passed"] else "fail", number(row.get("cost")),
-                                 number(row.get("turns")), f"bench:{label}:{row['scenario']}:r{row.get('rep', '?')}",
-                                 weighted=bench.weighted_tokens(row), identity=bench.replay_identity(row)))
+        incomplete = row.get("cost_incomplete") or benchcard.cost_below_bill(row)
+        result = _result_row(row["scenario"], "pass" if check["passed"] else "fail",
+                             None if incomplete else number(row.get("cost")), number(row.get("turns")),
+                             source,
+                             weighted=bench.weighted_tokens(row), identity=identity)
+        if incomplete:
+            result["cost_incomplete"] = True
+        if any(field in row for field in ("cache_start", "first_turn_cache_read", "sessions")):
+            result["cache_start"] = row.get("cache_start") if row.get("cache_start") in ("cold", "uncontrolled") else None
+            read = row.get("first_turn_cache_read")
+            result["first_turn_cache_read"] = read if _number(read) else None
+        found.append(result)
     if not found:
         raise ImproveError(f"bench label {label!r} has no scenario rows with a check")
     return add_results(home, proposal_id, phase, found, now=now), len(found)
@@ -675,6 +792,8 @@ METRIC_UNIT = "runs, passes, mean cost (dollars), mean turns, mean weighted toke
 
 def _phase_metric(rows: list[dict]) -> dict | None:
     def mean(key):
+        if key == "cost" and any(_incomplete_cost(row) for row in rows):
+            return None
         values = [row[key] for row in rows if _number(row.get(key))]
         return round(statistics.fmean(values), 6) if values else None
     return {"runs": len(rows), "passes": sum(row["outcome"] == "pass" for row in rows), "mean_cost": mean("cost"),
@@ -900,11 +1019,57 @@ def revert(home: Path, root: Path, proposal_id: str, *, who: str = "command", no
         ledger.changed(Path(home), [{
             "when": ledger._now(now), "kind": "revert", "summary": f"Reverted proposal {record['id']}: {record['title']}",
             "files": [item["path"] for item in application["files"]], "files_sha256": hashes, "by": who,
+            "by_words": _clip(note) if who == "user" and _clip(note) else None,  # as the approve row: the user's own words
             "why": _clip(note) or "reverted", "proposal": record["id"], "source": "improve revert",
             "signals": [f"proposal {record['id']}"]}])
     except (OSError, ValueError, ImproveError) as exc:
+        try:  # the gap in the audit history is itself written down, as approve does for its row
+            with ledger._lock(Path(home), writing=True):
+                record = _load(home, proposal_id)
+                _move(record, "reverted", "command", f"files put back, but the ledger row failed: {exc}")
+                _save(home, record)
+        except (OSError, ValueError, ImproveError):
+            pass
         raise ImproveError(f"the files were put back (proposal {proposal_id} is reverted) but the ledger row failed: {exc}") from None
     return record
+
+
+# --- the confirmation a page request carries ---------------------------------------------------------------
+
+
+def confirmation(action: str, target_id: str) -> str:
+    """The text a request carries in its `confirm` field to say it means `action` on `target_id`: `approve:ID`, `revert:ID`. One rule for every endpoint that
+    needs it (`/api/improve` now; a later `/api/recipes`): the request names the action and the target, and the server compares."""
+    return f"{action}:{target_id}"
+
+
+def require_confirmation(given, action: str, target_id: str) -> None:
+    """ImproveError, with what to send, unless `given` is exactly `confirmation(action, target_id)` (text; no case, space or prefix leeway). Reads and writes nothing."""
+    expected = confirmation(action, target_id)
+    if given != expected:
+        what = "is missing" if given is None or given == "" else f"does not name this {action} of {_clip(target_id, 80)}"
+        raise ImproveError(f"the confirmation {what}: this request needs \"confirm\": \"{expected}\" (the action and the proposal it is for); nothing was changed")
+
+
+CONFIRMED = ("approve", "revert")
+PAGE_ACTIONS = ("approve", "reject", "reopen", "revert")
+
+
+def page_change(home: Path, root: Path, action: str, proposal_id: str, *, confirm=None, note: str = "", force: bool = False) -> dict:
+    """What every page path calls: the HTTP endpoint (`POST /api/improve`) and the Desktop panel's `--line` commands. The user's own click: `who` is `user`.
+    An approve or a revert needs `confirm` to be `confirmation(action, proposal_id)`; it is checked first, before the proposal is read, so a refusal changes
+    nothing. Returns the proposal record the action returned. (The plain command line is `approve` and `revert` themselves: there the person types the words.)"""
+    if action not in PAGE_ACTIONS:
+        raise ImproveError(f"the action must be one of {', '.join(PAGE_ACTIONS)}")
+    if action in CONFIRMED:
+        require_confirmation(confirm, action, proposal_id)
+    if action == "approve":
+        return approve(home, root, proposal_id, who="user", note=note, force=force)
+    if action == "reject":
+        return reject(home, proposal_id, note, who="user")
+    if action == "reopen":
+        return reopen(home, proposal_id, who="user", note=note)
+    return revert(home, root, proposal_id, who="user", note=note, force=force)
 
 
 # --- changes made outside `improve` -------------------------------------------------------------------
@@ -1155,7 +1320,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--by-user", required=True, metavar="WORDS", help="the user's own words approving it")
     p.add_argument("--force", action="store_true", help="apply even if a file changed since drafting, or the evaluation "
                    "says worse (recorded as a forced override)")
-    p.add_argument("--line", action="store_true", help=line + "; it answers the proposal and is the user's own click")
+    p.add_argument("--confirm", metavar="approve:ID", help="what the page confirms (`approve:` and the proposal's id); required with --line")
+    p.add_argument("--line", action="store_true", help=line + "; it answers the proposal and is the user's own click (needs --confirm)")
     p = commands.add_parser("reject", parents=[common], help="reject a proposal; no file changes")
     p.add_argument("id")
     p.add_argument("--reason", required=True)
@@ -1168,7 +1334,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("id")
     p.add_argument("--force", action="store_true", help="restore even if a file was edited after applying")
     p.add_argument("--note", default="")
-    p.add_argument("--line", action="store_true", help=line + "; it answers the proposal and is the user's own click")
+    p.add_argument("--confirm", metavar="revert:ID", help="what the page confirms (`revert:` and the proposal's id); required with --line")
+    p.add_argument("--line", action="store_true", help=line + "; it answers the proposal and is the user's own click (needs --confirm)")
     p = commands.add_parser("note", parents=[common], help="record a change made outside improve (settings, an install, a revert...)")
     p.add_argument("--kind", choices=NOTE_KINDS)
     p.add_argument("--title")
@@ -1252,7 +1419,12 @@ def main(argv: list[str] | None = None) -> int:
                 if not items:
                     print("no proposals")
         elif args.command == "approve":
-            record = approve(home, root, args.id, who="user", note=args.by_user, force=args.force)
+            if line:  # a page path (the Desktop panel): held to the same rule as the HTTP endpoint, and the user's own click
+                record = page_change(home, root, "approve", args.id, confirm=args.confirm, note=args.by_user, force=args.force)
+            else:  # a terminal: who is recorded does not depend on `--confirm`, which only holds the command to the same rule when it is offered
+                if args.confirm is not None:
+                    require_confirmation(args.confirm, "approve", args.id)
+                record = approve(home, root, args.id, who="user", note=args.by_user, force=args.force)
             if line:
                 print(_one_line(show(home, root, args.id)))
             else:
@@ -1266,7 +1438,12 @@ def main(argv: list[str] | None = None) -> int:
             record = reopen(home, args.id, who="user" if line else "command", note=args.note)
             print(_one_line(show(home, root, args.id)) if line else f"reopened {args.id}; it is {record['state']} again")
         else:
-            revert(home, root, args.id, who="user" if line else "command", note=args.note, force=args.force)
+            if line:
+                page_change(home, root, "revert", args.id, confirm=args.confirm, note=args.note, force=args.force)
+            else:
+                if args.confirm is not None:
+                    require_confirmation(args.confirm, "revert", args.id)
+                revert(home, root, args.id, who="command", note=args.note, force=args.force)
             print(_one_line(show(home, root, args.id)) if line else f"reverted {args.id}; the files are as they were before it was applied")
         return 0
     except (ImproveError, OSError) as exc:

@@ -6,6 +6,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from agentgraph import osproc
@@ -107,6 +108,12 @@ class RunnerTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertFalse(osproc.is_alive(grandchild), "the hung test's child process is still running")
 
+    def test_empty_test_module_does_not_pass(self):
+        self.module("empty", "import unittest\n")
+        done = self.run_runner()
+        self.assertEqual(done.returncode, 1)
+        self.assertRegex(done.stdout, r"(?m)^FAIL +invented\.test_empty .*run=0")
+
     def test_parse(self):
         text = ("test_a (m.T.test_a) ... ok\nFAIL: test_b (m.T.test_b)\n\nRan 7 tests in 0.1s\n\n"
                 "FAILED (failures=2, errors=1, skipped=3)\n")
@@ -116,6 +123,32 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(ci_run.parse("Ran 4 tests in 1s\n\nOK (skipped=1)\n")["skips"], 1)
         self.assertEqual(ci_run.last_started("test_a (m.T.test_a) ... ok\ntest_b (m.T.test_b) ... \nTimeout (0:00:03)!\n"),
                          "test_b (m.T.test_b)")
+
+
+class ModuleLimits(unittest.TestCase):
+    """A module named in MODULE_LIMITS has the larger of `--limit` and its own; every other module has `--limit`."""
+
+    def limits_for(self, modules, limit):
+        seen = {}
+
+        def fake(module, *, limit, logs, cwd):
+            seen[module] = limit
+            return ci_run.Result(module, "ok", 0.0)
+        with tempfile.TemporaryDirectory() as folder:
+            with unittest.mock.patch.object(ci_run, "run_module", fake):
+                ci_run.run_all(modules, jobs=1, limit=limit, logs=Path(folder), cwd=Path(folder), emit=lambda text: None)
+        return seen
+
+    def test_the_named_modules_have_their_own_limit_and_the_others_the_default(self):
+        self.assertEqual(ci_run.MODULE_LIMITS, {"tests.test_looptime": 600.0, "tests.test_noderun": 450.0})
+        seen = self.limits_for(["tests.test_looptime", "tests.test_noderun", "tests.test_other"], ci_run.DEFAULT_LIMIT)
+        self.assertEqual(seen, {"tests.test_looptime": 600.0, "tests.test_noderun": 450.0, "tests.test_other": 300.0})
+
+    def test_a_larger_limit_from_the_command_line_wins_and_a_smaller_one_does_not_lower_a_module(self):
+        seen = self.limits_for(["tests.test_looptime", "tests.test_other"], 900.0)
+        self.assertEqual(seen, {"tests.test_looptime": 900.0, "tests.test_other": 900.0})
+        seen = self.limits_for(["tests.test_looptime", "tests.test_other"], 3.0)
+        self.assertEqual(seen, {"tests.test_looptime": 600.0, "tests.test_other": 3.0})
 
 
 if __name__ == "__main__":

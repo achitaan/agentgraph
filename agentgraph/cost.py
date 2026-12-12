@@ -85,6 +85,14 @@ def _connect(db_path: Path):
     return sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
 
 
+# UNION rather than UNION ALL visits a session once, even if a corrupt parent
+# chain leads back to the root. Exclude that root from the worker subtotal.
+WORKER_TREE = """WITH RECURSIVE tree(id) AS (
+    SELECT ?1 UNION SELECT s.id FROM session_v2 AS s JOIN tree AS t ON s.parent_id=t.id
+) """
+WORKER_FILTER = "id IN (SELECT id FROM tree WHERE id != ?1)"
+
+
 def load_turns(session: str | None = None, db_path: Path = sources.DB_PATH) -> tuple[str, list[dict], dict]:
     """The assistant turns of one chat (default: the root chat used most recently), oldest first,
     and the total cost and number of the sessions it started."""
@@ -95,7 +103,8 @@ def load_turns(session: str | None = None, db_path: Path = sources.DB_PATH) -> t
                 raise SystemExit("no chat found")
             session = row[0]
         turns = _read_turns(db, session)
-        workers = db.execute("SELECT count(*), coalesce(sum(cost), 0) FROM session_v2 WHERE parent_id=?", (session,)).fetchone()
+        workers = db.execute(WORKER_TREE + "SELECT count(*), coalesce(sum(cost), 0) FROM session_v2 WHERE "
+                             + WORKER_FILTER, (session,)).fetchone()
     return session, turns, {"sessions": int(workers[0]), "cost": float(workers[1])}
 
 
@@ -153,8 +162,8 @@ def load_billing(session: str, db_path: Path = sources.DB_PATH, long_turns: int 
         agent, model = ("agent" if "agent" in columns else "NULL"), ("model" if "model" in columns else "NULL")
         query = f"SELECT id, cost, {agent}, {model} FROM session_v2 WHERE "
         root = db.execute(query + "id=?", (session,)).fetchone()
-        children = db.execute(query + "parent_id=? ORDER BY time_created, id" if "time_created" in columns else query + "parent_id=? ORDER BY id",
-                              (session,)).fetchall()
+        order = " ORDER BY time_created, id" if "time_created" in columns else " ORDER BY id"
+        children = db.execute(WORKER_TREE + query + WORKER_FILTER + order, (session,)).fetchall()
         root_row = _session_row(db, *root) if root else _session_row(db, session, 0, None, None)
         rows = [_session_row(db, *child) for child in children]
     root_row.pop("agent"), root_row.pop("model")

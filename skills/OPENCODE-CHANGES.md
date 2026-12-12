@@ -35,7 +35,7 @@ Left on purpose: `references/{adapt,audit,harden,polish}.md:1` HTML comment "Ada
 - "- Start a loop only when the user explicitly requests running Ralph..." gained: "Only the orchestrator starts a Ralph loop (it starts separate agent processes); a worker does not, and reports the need under `Discovered` in its loop report."
 - "it does not continue the current chat" → "...the current session".
 
-Left on purpose (product names of the Codex CLI as one of Ralph's supported agents, CLI flags/binaries/env names, a real path): `SKILL.md` lines 7 (trigger phrase list), 20 ("never Codex" and the real path `/Users/achita.anantachina/.codex/bin/ralph`), 31, 42, 98, 163, 206, 272, 333, 375, 541.
+Left on purpose (product names of the Codex CLI as one of Ralph's supported agents, CLI flags/binaries/env names, a real path): `SKILL.md` lines 7 (trigger phrase list), 20 ("never Codex" and the real path `~/.codex/bin/ralph`), 31, 42, 98, 163, 206, 272, 333, 375, 541.
 
 ## performance-speedup — changed
 - "Use a bounded subagent for heavy log, trace, or profile reading..." → "If you are the orchestrator, send heavy log, trace, or profile reading to `explorer` ... A worker does the reading itself."

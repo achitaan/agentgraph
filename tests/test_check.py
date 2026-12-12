@@ -872,9 +872,28 @@ class EndToEnd(unittest.TestCase):
         return data
 
     def problem(self, data):
+        # Supply the separate receipt for success fixtures. Timing and hash
+        # tests below can then vary the graph's lifecycle independently.
+        record = data["nodes"][0].get("review_copy")
+        if isinstance(record, dict):
+            path = self.directory.parent / "artifacts/test-task/n1/review-copy-1.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({**record, "commands": [
+                {"name": "check", "exit": 0}, {"name": "e2e", "exit": 0,
+                "sha256": hashlib.sha256(self.E2E.encode()).hexdigest()}]}), encoding="utf-8")
         self.write_graph(data)
         result, output = self.run_check("--no-history")
         return result, output
+
+    def test_passed_e2e_needs_the_named_receipt_and_matching_contents(self):
+        self.write_graph(self.graph())
+        self.assertEqual(self.run_check("--no-history")[0], 1)
+        self.assertEqual(self.problem(self.graph())[0], 0)
+        path = self.directory.parent / "artifacts/test-task/n1/review-copy-1.json"
+        receipt = json.loads(path.read_text())
+        receipt["commands"][1]["exit"] = 1
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertEqual(self.run_check("--no-history")[0], 1)
 
     def test_graphs_without_an_e2e_are_not_affected(self):
         data = valid_graph()

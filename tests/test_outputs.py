@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agentgraph import agentfiles, check, contract, handedits, outputs, server
+from agentgraph import agentfiles, check, contract, handedits, outputs, server, sources
 from tests.launch import LAUNCHER, bare_env, home_env
 from tests.winskip import needs_symlinks, posix_only
 from agentgraph.snapshot_json import snapshot_document
@@ -612,6 +612,78 @@ outputs.write_output("t1", "n1", "report", args["text"], dirs=[Path(args["graphs
                      backups=Path(args["backups"]))
 print(time.monotonic() - started)
 """
+
+
+class ReadingAReplacedGraph(Base):
+    """On Windows a graph that is being replaced cannot be opened for a moment (PermissionError): the readers of the writer's
+    side try again, a few times over a short bounded time, on that error only."""
+
+    def setUp(self):
+        super().setUp()
+        self.slept = []
+        self.enterContext(patch.object(outputs.time, "sleep", self.slept.append))
+
+    def refuse(self, failures, error=PermissionError("denied")):
+        real, calls = outputs.osfs.open, []
+
+        def open_(name, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None and name == self.graph.name and not (args and args[0] & os.O_WRONLY):
+                calls.append(name)
+                if len(calls) <= failures:
+                    raise error
+            return real(name, *args, **kwargs)
+        self.enterContext(patch.object(outputs.osfs, "open", open_))
+        return calls
+
+    def read(self):
+        folder = outputs.osfs.open(self.graphs, os.O_RDONLY | outputs.osfs.O_DIRECTORY)
+        try:
+            return outputs._read_graph(folder, self.graph.name)
+        finally:
+            outputs.osfs.close(folder)
+
+    def test_a_graph_refused_twice_is_read_the_third_time(self):
+        calls = self.refuse(2)
+        self.assertEqual(self.read(), self.graph.read_bytes())
+        self.assertEqual((len(calls), len(self.slept)), (3, 2))
+
+    def test_a_graph_always_refused_is_refused_as_before_within_a_bounded_time(self):
+        calls = self.refuse(10 ** 6)
+        with self.assertRaises(outputs.OutputError) as caught:
+            self.read()
+        self.assertIn("not a regular file", str(caught.exception))
+        self.assertEqual(len(calls), sources.READ_TRIES)
+        self.assertLessEqual(sum(self.slept), 1.0)
+
+    def test_another_error_is_not_tried_again(self):
+        calls = self.refuse(10 ** 6, error=FileNotFoundError("gone"))
+        with self.assertRaises(outputs.OutputError) as caught:
+            self.read()
+        self.assertIn("is gone", str(caught.exception))
+        self.assertEqual((len(calls), self.slept), (1, []))
+
+    def test_a_write_goes_through_a_graph_refused_for_a_moment(self):
+        expect = self.rev()
+        calls = self.refuse(2)
+        answer = self.write("line one\nline 2\nline three\n", expect=expect)
+        self.assertTrue(answer["changed"])
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(self.raw()["nodes"][0]["artifacts"][0]["revision"], 2)
+
+    def test_the_edit_log_is_read_again_when_it_is_refused_for_a_moment(self):
+        self.write("line one\nline 2\nline three\n")
+        edit_id = self.log()[0]["id"]
+        real, refused = Path.read_bytes, []
+
+        def read_bytes(path):
+            if path.name == outputs.EDIT_LOG:
+                refused.append(1)
+                if len(refused) <= 2:
+                    raise PermissionError("denied")
+            return real(path)
+        with patch.object(Path, "read_bytes", read_bytes):
+            self.assertTrue(outputs._rewrite_log(self.home, edit_id, lambda entry: entry))
+        self.assertEqual(len(refused), 3)
 
 
 class Review7LineCounts(Base):

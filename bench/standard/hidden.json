@@ -1,0 +1,10 @@
+{
+  "zone-fares": {
+    "lines": {"North": "red", "River": "silver", "Quay": "blue"},
+    "fares": {"red": 250, "silver": 300, "blue": 0}
+  },
+  "branch-directory": {
+    "rooms": {"Hill": "12B", "Oak": "5A", "West": "02"},
+    "hours": {"Sun": "10:00", "Fri": "09:00", "Sat": "08:30"}
+  }
+}

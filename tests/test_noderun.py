@@ -17,7 +17,7 @@ from unittest import mock
 
 from tests.detached import reap_detached
 from agentgraph import __main__ as entry
-from agentgraph import check, looprun, noderun, osproc
+from agentgraph import check, looprun, noderun, osproc, sources
 from tests.shellskip import FALSE, HAS_SH, TRUE, needs_sh, sh_or, sleep_command
 from tests.winskip import posix_only
 
@@ -1519,10 +1519,37 @@ class ModelFallbackUnit(unittest.TestCase):
         self.assertEqual((result["actual_model"], result["fallback_from"], result["model_failure_reason"]),
                          ("anthropic/claude-haiku-5-5", "openai/gpt-6-luna", "weekly_cap"))
         self.assertAlmostEqual(result["cost"], 0.02)
+        self.assertFalse(result.get("cost_incomplete"))  # this refusal explicitly cost zero
         self.assertEqual(result["tokens"], {"input": 5})
         self.assertNotIn("command", vars(inner))  # the swap left the executor as it was
         self.assertEqual(self.log()[0]["fallback"], "anthropic/claude-haiku-5-5")
         self.assertEqual(self.log()[0]["reason"], "weekly_cap")
+
+    def test_fallback_keeps_known_subtotals_and_missing_prices_in_either_order(self):
+        for prices, expected, incomplete in [([0.2, None], 0.2, True), ([None, 0.3], 0.3, True),
+                                             ([1e-9, None], 1e-9, True),
+                                             ([None, None], None, True), ([0.2, None, 0.3], 0.5, True),
+                                             ([0.2, 0, 0.3], 0.5, False)]:
+            with self.subTest(prices=prices):
+                inner, executor = self.wrap([{**CAP, "cost": cost} for cost in prices[:-1]] + [{"cost": prices[-1]}])
+                result = self.turn(executor)
+                self.assertEqual((len(inner.calls), result["outcome"]), (len(prices), "returned"))
+                self.assertEqual(result["cost"], expected)
+                self.assertAlmostEqual(executor.spent, expected or 0)
+                self.assertEqual(result.get("cost_incomplete", False), incomplete)
+
+    def test_merging_propagates_an_existing_gap_and_rejects_invalid_prices(self):
+        partial = {"cost": 0.1, "cost_incomplete": True}
+        for a, b in ((partial, {"cost": 0.2}), ({"cost": 0.2}, partial)):
+            result = noderun._merged(a, b)
+            self.assertEqual(result["cost"], 0.3)
+            self.assertTrue(result.get("cost_incomplete"))
+        for bad in (False, -1, float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                _, executor = self.wrap([{**CAP, "cost": bad}, {"cost": 0.2}])
+                result = self.turn(executor)
+                self.assertEqual((result["cost"], executor.spent), (0.2, 0.2))
+                self.assertTrue(result.get("cost_incomplete"))
 
     def test_an_ordinary_failure_is_not_swapped_and_the_result_is_untouched(self):
         inner, executor = self.wrap([{"error": "AssertionError: 3 != 4", "exit": 1, "cost": 0.01}])
@@ -1548,6 +1575,26 @@ class ModelFallbackUnit(unittest.TestCase):
         self.turn(executor, timeout=0.5)
         self.assertEqual(len(inner.calls), 1)
         self.assertIn("no time left", self.log()[-1]["note"])
+
+    def test_decimal_cost_limit_prevents_a_retry_on_new_and_resumed_runs(self):
+        for spent, charges in [(0.7, [0.1]), (0, [0.7, 0.1])]:
+            with self.subTest(spent=spent):
+                script = [{**CAP, "cost": charge} for charge in charges] + [{"cost": 0.25}]
+                inner, executor = self.wrap(script, cost_left=0.8, spent=spent)
+                result = self.turn(executor)
+                self.assertEqual((len(inner.calls), result["outcome"], executor.spent), (len(charges), "agent_error", 0.8))
+                self.assertEqual(result["cost"], charges[0] if spent else 0.8)
+                self.assertIn("cost limit", self.log()[-1]["note"])
+
+    def test_decimal_node_progress_and_subtraction_preserve_the_remaining_budget(self):
+        node = {"id": "n", "agent": "build", "budget": {"cost": 0.800000001, "attempts": 2}, "spent": 0.8}
+        with mock.patch.object(noderun, "_refusal", return_value=None):
+            plan = noderun._plan({}, node, self.folder, check="true", verify=None, attempts=None, cost=None,
+                                 raise_budget=False, amend_check=False)
+        self.assertEqual(plan["cost_left"], 1e-9)
+        now = noderun._progress({"totals": {"cost": 1e-9}}, {"node": {"spent_before": plan["spent"]}})
+        self.assertEqual(now["spent"], 0.800000001)
+        json.dumps(now)
 
     def test_later_turns_of_the_agent_keep_the_model_that_worked(self):
         inner, executor = self.wrap([CAP, {"text": "one"}, {"text": "two"}])
@@ -1680,6 +1727,53 @@ def subprocess_kill(run):
     with contextlib.suppress(Exception):
         for pid in noderun._leftovers(looprun.read_run(run).get("sessions") or []):
             os.kill(pid, signal.SIGKILL)
+
+
+class ReadingAReplacedGraph(Base):
+    """On Windows a graph that the controller is replacing cannot be opened for a moment (PermissionError): a read tries again, a few times
+    over a short bounded time, on that error only."""
+
+    def refused_open(self, failures, error=PermissionError("denied")):
+        real = Path.read_bytes
+        calls = []
+
+        def read_bytes(path):
+            calls.append(path.name)
+            if len(calls) <= failures:
+                raise error
+            return real(path)
+        return mock.patch.object(Path, "read_bytes", read_bytes), calls
+
+    def test_a_read_that_is_refused_twice_gets_the_graph_the_third_time(self):
+        patch, calls = self.refused_open(2)
+        slept = []
+        with patch, mock.patch.object(noderun.time, "sleep", slept.append):
+            raw = noderun._read(self.path)
+        self.assertEqual(raw["task"], TASK)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(slept), 2)
+
+    def test_a_read_that_is_always_refused_raises_as_before_within_a_bounded_time(self):
+        patch, calls = self.refused_open(10 ** 6)
+        slept = []
+        with patch, mock.patch.object(noderun.time, "sleep", slept.append):
+            with self.assertRaises(noderun.NodeRefused) as caught:
+                noderun._read(self.path)
+        self.assertIn(f"cannot read {self.path.name}", str(caught.exception))
+        self.assertEqual(len(calls), sources.READ_TRIES)
+        self.assertLessEqual(sum(slept), 1.0)  # the whole wait is about half a second
+        patch, _ = self.refused_open(10 ** 6)
+        started = time.monotonic()
+        with patch, self.assertRaises(noderun.NodeRefused):
+            noderun._read(self.path)  # with the real pauses
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_another_error_is_not_tried_again(self):
+        patch, calls = self.refused_open(10 ** 6, error=FileNotFoundError("gone"))
+        with patch, mock.patch.object(noderun.time, "sleep", lambda s: self.fail("it waited")):
+            with self.assertRaises(noderun.NodeRefused):
+                noderun._read(self.path)
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

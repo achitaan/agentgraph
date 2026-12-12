@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -14,10 +15,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.detached import reap_detached
-from agentgraph import looprun, osfs
+from tests.detached import reap_controllers, reap_detached
+from agentgraph import looprun, osfs, osproc
 from tests.shellskip import CHECK_SECOND, HAS_SH, sh_or, sleep_command
-from tests.test_looprun3 import LockHolder
+from tests.test_looprun3 import JumpClock, LockHolder
 
 
 def tree_hash(root: Path) -> dict:
@@ -28,6 +29,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         reap_detached(self)
+        reap_controllers(self)
         self.structure = self.tmp / "structure"
         (self.structure / "30-build").mkdir(parents=True)
         (self.structure / "30-build" / "worker.md").write_text("Does the work.\n")
@@ -185,8 +187,11 @@ class AlsoTests(Base):
         self.assertIsNone(record["attempts"][0]["agent"]["cost"])
 
     def test_time_limit_refuses_the_next_attempt(self):
-        self.save(check="exit 1", attempts=5, seconds=0.2)
-        run, record, ex = self.go([{"sleep": 0.3}, {"sleep": 0.3}])
+        self.save(check="exit 1", attempts=5, seconds=30)
+        clock = JumpClock()  # the first attempt takes a minute on this clock: the limit is crossed by it, not by the machine's speed
+        executor = looprun.ScriptedExecutor([{}, {}], hook=lambda n, call: clock.jump(60))
+        with mock.patch.object(looprun, "time", clock):
+            run, record, ex = self.go(executor=executor)
         self.assertEqual((record["status"], len(record["attempts"])), ("limit", 1))
         self.assertIn("seconds", record["reason"])
 

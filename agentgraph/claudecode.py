@@ -94,16 +94,39 @@ def transcript_path(session: str, root: Path | None = None) -> Path | None:
     return max(found, key=lambda p: p.stat().st_mtime) if found else None
 
 
-def read_rows(path: Path) -> list[dict]:
+def _session_tags(row):
+    return [row[key] for key in ("session_id", "sessionId", "sessionID") if key in row]
+
+
+def _tagged(line):
+    """Do not let last-value JSON parsing hide a conflicting session in a result or recovered reply."""
+    tags = []
+
+    def decode(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            tags.append(None)
+        tags.extend(_session_tags(value))
+        return value
+
+    return json.loads(line, object_pairs_hook=decode), tags
+
+
+def read_rows(path: Path, *, origins=None) -> list[dict]:
     """The rows of a transcript; a line that is not a JSON object (a write in progress) is skipped. OSError when it cannot be read."""
     rows = []
     with open(path, encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
-                row = json.loads(line)
+                if origins is None:
+                    row = json.loads(line)
+                else:
+                    row, tags = _tagged(line)
             except ValueError:
                 continue
             if isinstance(row, dict):
+                if origins is not None:
+                    origins.append(tags)
                 rows.append(row)
     return rows
 
@@ -154,15 +177,20 @@ def _total_cost(rows: list[dict]) -> float | None:
 
 def read_stream(out: str) -> dict:
     """What a `--output-format stream-json` run printed: `text` (every main-thread assistant text, in order), `final` (the last
-    assistant message's text; the `result` event's text when there is one), `result` (that event, or None), `session`, `error`."""
+    assistant message's text; the `result` event's text when there is one), `result` (that event, or None), `session`, `error`.
+    `origin` is stronger than the first session observed: a single, consistently tagged result stream."""
     by_message: dict = {}
     order: list = []
     seen_rows: set = set()
     result = None
     session = None
+    ambiguous = False
+    tags = []
+
     for line in (out or "").splitlines():
         try:
-            event = json.loads(line)
+            event, observed = _tagged(line)
+            tags.extend(observed)
         except ValueError:
             continue
         if not isinstance(event, dict):
@@ -170,6 +198,8 @@ def read_stream(out: str) -> dict:
         if session is None and isinstance(event.get("session_id"), str):
             session = event["session_id"]
         kind = event.get("type")
+        if kind in ("assistant", "result") and (not event.get("session_id") or result is not None):
+            ambiguous = True
         if kind == "result":
             result = event
         elif kind == "assistant" and event.get("parent_tool_use_id") is None:
@@ -191,7 +221,8 @@ def read_stream(out: str) -> dict:
             final = result["result"]
         if result.get("is_error") or (result.get("subtype") not in (None, "success")):
             error = str(result.get("result") or result.get("subtype") or "the turn ended with an error")[:300]
-    return {"text": "".join(texts), "final": final, "result": result, "session": session, "error": error}
+    origin = session if result and not ambiguous and all(tag == session for tag in tags) else None
+    return {"text": "".join(texts), "final": final, "result": result, "session": session, "error": error, "origin": origin}
 
 
 def _number(value) -> bool:
@@ -341,7 +372,8 @@ class ClaudeCodeExecutor:
                 self._seen[session] = total
         stats = result.get("subagent_stats") if isinstance(result, dict) and isinstance(result.get("subagent_stats"), dict) else {}
         sessions = (1 + int(stats["spawned"])) if _number(stats.get("spawned")) else (1 if result else None)
-        return {"exit": code, "outcome": outcome, "session": session, "cost": cost, "tokens": turn_tokens(result), "sessions": sessions,
+        return {"exit": code, "outcome": outcome, "session": session, "verified_origin": bool(session) and stream.get("origin") == session,
+                "cost": cost, "tokens": turn_tokens(result), "sessions": sessions,
                 "seconds": time.monotonic() - started, "error": error, "text": stream["text"], "final": stream["final"]}
 
     def _transcript_cost(self, session) -> float | None:
@@ -366,11 +398,11 @@ class ClaudeCodeExecutor:
                 pids.append(row.pid)
         return pids
 
-    def _prompts(self, session):
+    def _prompts(self, session, *, origins=None):
         path = transcript_path(session, self._root())
         if path is None:
             return None, []
-        rows = read_rows(path)
+        rows = read_rows(path, origins=origins)
         return rows, prompts(rows)
 
     def mark(self, session: str) -> int | None:
@@ -404,7 +436,8 @@ class ClaudeCodeExecutor:
             return unknown(f"a claude process for this session is still running (pid {pids[0]})")
         counted = isinstance(users, int) and not isinstance(users, bool) and users >= 0
         try:
-            rows, found = self._prompts(session)
+            origins = []
+            rows, found = self._prompts(session, origins=origins)
         except OSError as exc:
             return unknown(f"the transcript cannot be read: {exc}"[:200])
         if rows is None:
@@ -449,5 +482,7 @@ class ClaudeCodeExecutor:
         last_texts = by_message[order[-1]]
         before, after = _total_cost(rows[:start]), _total_cost(rows[start:end])
         cost = round(max(0.0, after - (before or 0.0)), 8) if after is not None else None
-        return {"answer": "finished", "text": "".join(t for mid in order for t in by_message[mid]),
+        own = all(_session_tags(rows[i]) and all(tag == session for tag in origins[i]) for i in range(start, end)
+                  if rows[i].get("type") in ("user", "assistant") and _main_thread(rows[i]))
+        return {"answer": "finished", "verified_origin": own, "text": "".join(t for mid in order for t in by_message[mid]),
                 "final": "\n".join(last_texts) if any(t.strip() for t in last_texts) else "", "cost": cost, "sessions": 1}

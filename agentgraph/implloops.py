@@ -111,20 +111,43 @@ def _stage(implementer, verifier, passes: int, verdict, now: float, updated: flo
     return (stage, "stuck", number) if stalled else (stage, "waiting", number)
 
 
-def build(sessions, now: float, reads: dict | None = None) -> list[dict]:
+def build(sessions, now: float, reads: dict | None = None, links: dict | None = None) -> list[dict]:
     """The loops of `sessions` (the session tree), newest first. `reads` maps a verifier session id to
-    {"passes": int, "verdict": "PASS"|"FAIL"|None} (`chatfeed.loop_reads`); a verifier without one has no passes."""
+    {"passes": int, "verdict": "PASS"|"FAIL"|None} (`chatfeed.loop_reads`); a verifier without one has no passes.
+
+    `links` maps a verifier session id to its implementer's session id as the task graph records it (a pair's gate and worker
+    nodes, `snapshot_json._pair_sessions`): such a verifier belongs to that implementer whatever the titles say. Any other verifier
+    pairs by title: with the implementer of its name and parent that it can only mean, i.e. the one session of that name started
+    before it that no earlier verifier took (a later check of the same implementer goes to the newest one before it). Two or more
+    such sessions of one name (parallel lanes with the same title) leave the verifier unpaired: nothing is guessed."""
     reads = reads or {}
+    links = links if isinstance(links, dict) else {}
     implementers = sorted((s for s in sessions if is_implementer(s.agent) and s.id), key=lambda s: s.created)
+    by_id = {s.id: s for s in implementers}
     verifiers = [s for s in sessions if s.agent == VERIFIER_AGENT and s.id and verified_name(s.title)]
     owned: dict[str, object] = {}  # implementer id -> its verifier (the newest, if there are several)
+    pinned: set[str] = set()  # implementers whose verifier the graph names
     for verifier in sorted(verifiers, key=lambda s: s.created):
+        linked = by_id.get(links.get(verifier.id))
+        if linked is not None and linked.parent_id == verifier.parent_id:
+            owned[linked.id] = verifier
+            pinned.add(linked.id)
+    taken = {v.id for v in owned.values()}
+    for verifier in sorted(verifiers, key=lambda s: s.created):
+        if verifier.id in taken:
+            continue
         name = verified_name(verifier.title)
-        mates = [s for s in implementers if s.parent_id == verifier.parent_id and clean_title(s.title) == name]
+        mates = [s for s in implementers if s.parent_id == verifier.parent_id and clean_title(s.title) == name and s.id not in pinned]
         if not mates:
             continue
         before = [s for s in mates if s.created <= verifier.created]
-        owned[(before[-1] if before else mates[0]).id] = verifier
+        free = [s for s in before if s.id not in owned]
+        if len(free) == 1:
+            owned[free[0].id] = verifier
+        elif not free and before:
+            owned[before[-1].id] = verifier
+        elif not before and len(mates) == 1:
+            owned[mates[0].id] = verifier
     found = []
     for implementer in implementers:
         verifier = owned.get(implementer.id)

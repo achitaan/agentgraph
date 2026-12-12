@@ -164,7 +164,8 @@ class Rendering(unittest.TestCase):
         skill = claudeexport.render()["skills/orchestrate/SKILL.md"]
         self.assertTrue(skill.startswith("---\nname: orchestrate\n"))
         self.assertIn("Agent tool", skill)
-        self.assertIn("$AGENTGRAPH_ROOT/bin/agentgraph check", skill)
+        self.assertIn("$AGENTGRAPH_ROOT/bin/agentgraph", skill)
+        self.assertIn("$AGENTGRAPH_ROOT/config/policy/delegation.md", skill)   # the delegation rules, graph check included
 
 
 
@@ -174,6 +175,10 @@ class ProjectInterviewExport(unittest.TestCase):
         for name in ("agents/orchestrator.md", "skills/orchestrate/SKILL.md"):
             self.assertIn("**Pre-task interview.**", rendered[name], name)
             self.assertIn("`project-interview`", rendered[name], name)
+            self.assertIn("$AGENTGRAPH_ROOT/skills/project-interview/SKILL.md", rendered[name], name)
+            self.assertIn("steer continues", rendered[name], name)
+            self.assertIn("agentgraph.cmd", rendered[name], name)
+            self.assertIn("verify directly", rendered[name], name)
 
 
 if __name__ == "__main__":

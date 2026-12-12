@@ -172,16 +172,18 @@ def _read_result(project: Path, parts: list[str]):
             osfs.close(fd)
 
 
-def review_copy_warnings(raw: dict, path: Path) -> list[str]:
+def review_copy_warnings(raw: dict, path: Path, *, required: bool | None = None) -> list[str]:
     """What a node's `review_copy` says that the result file it names does not: the file is not under the node's own artifacts
-    folder, is not there, or its exits and command hashes differ from the node's. Warnings: a hand-written record is the thing
-    this looks for, but `check` cannot tell it from a result file that was edited too."""
+    folder, is not there, or its exits and command hashes differ from the node's. Required for passed e2e nodes.
+    This is a consistency check, not authentication: a writer could edit both files."""
     project = outputs.project_of(path)
     task = raw.get("task") if isinstance(raw.get("task"), str) else path.stem
     found: list[str] = []
     for node in raw.get("nodes") or []:
         record = node.get("review_copy") if isinstance(node, dict) else None
         if not isinstance(record, dict) or project is None or not isinstance(node.get("id"), str):
+            continue
+        if required is not None and required != (node.get("status") == "passed" and _nonblank(node.get("e2e"))):
             continue
         label, result = f"{node['id']} review_copy", record.get("result")
         parts = outputs._inside(task, result)
@@ -197,7 +199,8 @@ def review_copy_warnings(raw: dict, path: Path) -> list[str]:
         for name in ("check", "e2e"):
             made = ran.get(name)
             exit_code = None if made is None or made.get("timed_out") else made.get("exit")
-            if exit_code != record.get(f"{name}_exit") or (made is not None and record.get(f"{name}_sha256") not in (None, made.get("sha256"))):
+            if (exit_code != record.get(f"{name}_exit") or (exit_code is not None and type(exit_code) is not int)
+                    or (made is not None and record.get(f"{name}_sha256") not in (None, made.get("sha256")))):
                 found.append(f"{label} {name} does not match {result} (the record says exit {_shown(record.get(f'{name}_exit'))}, the file says "
                              + ("it did not run" if made is None else f"exit {_shown(exit_code)}") + ")")
         for field in ("started", "at", "tree", "project_unchanged"):
@@ -671,6 +674,7 @@ def _graph_and_issues(raw: dict, path: Path, flows=(), hubs=frozenset(), seats=N
         return graph, issues
     issues = (validate(graph) + flow_problems(graph, flows, hubs, seats) + team_problems(teams, graph, seats or {})
               + escalation_problems(graph, escalation, seats))
+    issues.extend(review_copy_warnings(raw, path, required=True))
     for node in graph.nodes:
         if node.type not in NODE_TYPES:
             issues.append(f"{node.id} has unknown type {node.type!r}")
@@ -760,7 +764,10 @@ def _examine(raw: dict, path: Path, rules: Rules, folder: int | None, write: boo
     unsaved = outputs.unsaved_edits(graph, rules.edits)  # a save stopped before the graph: a warning
     drift: list[str] = []
     if not _raw_issues(raw):
-        drift = transitions.warnings(raw, path) + review_copy_warnings(raw, path)
+        drift = transitions.warnings(raw, path) + review_copy_warnings(raw, path, required=False)
+        from .graphedit import stale_gates  # local: graphedit imports this module
+        drift += [f"{gate}: its check predates later work on what it checked; recheck it (graph ready holds its "
+                  "dependents)" for gate in stale_gates(raw)]
         if folder is not None:
             issues = issues + _history_step(folder, path, raw, issues, graph, rules, write)
     return graph, issues, unsaved, drift

@@ -1450,8 +1450,9 @@ test("panel: the panel session is polled; closing it stops its timers; the sideb
     assert.equal(globalThis.__agentgraphStub.cleanups.length, 1, "registered a cleanup with the host");
     assert.ok([...activeIntervals].some((h) => !withSidebar.has(h)), "panel poll timer started");
     await waitFor(() => shows(view, "t-ses_panel"), 5000, "panel snapshot");
-    await sleep(2300);
     const log = () => fs.readFileSync(pluginLog, "utf8").trim().split("\n");
+    // (three polls: a slow machine starts each poll's process late, so wait for the third rather than for a time)
+    await waitFor(() => log().filter((l) => l === "ses_panel").length >= 3, 15000, "three polls of the panel").catch(() => {});
     assert.ok(log().filter((l) => l === "ses_panel").length >= 3, "panel polled: " + log().join(","));
     // the host disposes the panel
     for (const fn of globalThis.__agentgraphStub.cleanups.splice(0)) fn();
@@ -3095,7 +3096,7 @@ test("orbit 3D: 300 agents draw in under 200 ms a frame, exact size, no name ove
     }
   }
   console.log(`     300 agents at 160x45: worst frame ${worst.toFixed(1)} ms, mean ${(Number(process.hrtime.bigint() - t0) / 1e6 / 6).toFixed(1)} ms`);
-  assert.ok(worst < 200, `a frame took ${worst.toFixed(1)} ms`);
+  assert.ok(worst < PLANET_FRAME_MS, `a frame took ${worst.toFixed(1)} ms (the bound is ${PLANET_FRAME_MS} ms)`);
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3281,7 +3282,11 @@ test("planets: reduced motion is one still frame; the interval says so", () => {
   assert.ok(PL.planetsInterval(demoWorn, {}, 0) > 0);
 });
 
-test("planets: 300 agents draw in under 200 ms a frame, exact size", () => {
+// On a real machine a frame of 300 agents takes about 33 ms (the bound is 200 ms). A CI runner (GitHub sets CI; the web checks use
+// AGENTGRAPH_VIEW_CI) has slow shared cores: a macOS one took 200.1 ms for its worst frame, mean 127.5 ms. There the bound is 500 ms.
+const PLANET_FRAME_MS = process.env.CI || process.env.AGENTGRAPH_VIEW_CI ? 500 : 200;
+
+test("planets: 300 agents draw in under 200 ms a frame (500 ms on a CI runner), exact size", () => {
   const groups = ["build", "verify", "understand", "decide", "council"];
   const agents = [A("orchestrator", "hub")];
   for (let i = 0; i < 300; i += 1) agents.push(A("agent-" + i, groups[i % groups.length], i % 4 === 0 ? 1 : 0, "", i % 7));
@@ -7014,7 +7019,8 @@ test("side chat panel: the question goes to `agentgraph sidechat ask --main <roo
     await waitFor(() => sideCmds(c).length === 1, 3000, "the ask command");
     const argv = sideCmds(c)[0];
     assert.deepEqual(argv.slice(1), ["-P", "-m", "agentgraph.sidechat", "ask", "--main", "ses_root", "--text-file", "-", "--json"]);
-    assert.ok(!argv.some((a) => a.includes("n6") || a.includes("$(id)")), "never in the arguments");
+    // (the interpreter's own path, argv[0], is in a random temp folder that may contain anything)
+    assert.ok(!argv.slice(1).some((a) => a.includes("n6") || a.includes("$(id)")), "never in the arguments");
     // waiting: the row is working, the key is off, a second question is not asked
     await waitFor(() => c.lines().some((l) => /side chat/.test(l) && /answering/.test(l)), 2000, "the row working\n" + c.lines().join("\n"));
     assert.equal(c.key("a").enabled(), false);

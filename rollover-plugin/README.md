@@ -4,7 +4,8 @@ An OpenCode 2.3.x (V2 API) server plugin that resets a long worker lane to its o
 and no model call. Full description, settings and measurements: `docs/ROLLOVER.md`.
 
 - `index.js`: the plugin (`module.exports = {id, setup(ctx)}`); plain Node, no packages.
-- `rollover.json`: settings (every key with its default; a missing file means the same; a bad value means the default plus one log line).
+- `rollover.json`: your settings. It ships as `{}` on purpose: every default lives in the code (the table of keys and defaults is in [`docs/ROLLOVER.md`](../docs/ROLLOVER.md)), so a key you leave out comes from the shared file (below) or the default, and a bad value means the default plus one log line. Add only the keys you want to change. An older install whose `rollover.json` still lists every key keeps those values: each key in that file still wins over the shared file and the default until you remove it.
+- Every setting of the four behaviour plugins can also go in one optional file, `agentgraph-plugins.json`; see [One settings file for all four](../config/PLUGINS.md#one-settings-file-for-all-four) (the variable wins, then this plugin's own file, then the shared file).
 - `test.js`: no-network test with fake events: `node rollover-plugin/test.js`.
 
 **Install:** copy this folder to `<opencode config>/plugins/agentgraph-rollover/`, add the one needed setting
@@ -20,12 +21,14 @@ was finished, notes and one short line), then a summary built by `handoff build 
 subagent sessions, the open nodes of the task graphs, then the notes. `chat_ask_at` moves the ask for chats only (90,000 is safer when one step can read 24,000 tokens). The summary header says what to do now (rolled at a finished answer: one line, start nothing; rolled mid-turn: carry on);
 user messages and subagent reports newer than the notes are quoted and marked; chat notes under 300 characters (or naming fewer than 3 of the ask's topics) are asked for again; an unreadable database (exit 5) is a
 one-off model summary, not a switch-off; `unseen_step` in the log marks a step whose end was not seen (the one-step bound). See `docs/ROLLOVER.md`, "Main chats".
+**Task close:** when `agentgraph record` in such a chat's shell stores a passed run (it closed a task), it leaves a marker file `<rollover home>/closed/<session>.json` (the shell needs `OPENCODE_SESSION_ID` and the server's `AGENTGRAPH_ROLLOVER_HOME` / `XDG_DATA_HOME`; `state_dir` does not move markers); the chat's next step end decides: at a context of at
+least `chat_task_min` (default 100,000; `0` is off) it is asked for notes and rolled over below `ask_at`; a smaller chat is left alone (the close is dropped there, it does not wait for the chat to grow). One marker arms one close, also after a restart. These asks have their own budget (one, plus one if the notes come back thin), do not count toward `max_asks`, and the close expires 4 step ends after the last of them. The plugin reads only the marker's time; it never sees the command or its output. See `docs/ROLLOVER.md`, "Task close".
 
-**What it never touches:** `opencode.json`, the lane's code, git, root sessions (unless listed in `chat_agents`), the agents in `skip_agents` (default orchestrator,
-build, plan, side-chat, council) and the hubs, council leads and team leads that `agentgraph handoff leads` prints (read once at start;
+**What it never touches:** `opencode.json`, the lane's code, git, root sessions (unless listed in `chat_agents`), the agents in `skip_agents` (by default: orchestrator,
+build, plan, side-chat, council, reviewer, verifier, researcher, oracle, oracle-lite) and the hubs, council leads and team leads that `agentgraph handoff leads` prints (read once at start;
 `skip_leads: false` turns that off). It sets a compaction summary only for a compaction it started; any other compaction gets a normal model summary.
 
-**When it rolls:** the ask goes out at the first step end at or above `ask_at` (default 115,000). It tells the lane to finish its tool call and write the
+**When it rolls:** the ask goes out at the first step end at or above `ask_at` (150,000 by default). It tells the lane to finish its tool call and write the
 notes NOW, because the context is replaced right after. The roll starts at the first step end at or above `ask_at` where the notes cover the context
 (written after the previous step ended, grown past by at most `notes_gap`, default 10,000): normally the step in which the lane wrote them. Notes followed by a
 big read are not coverage; the lane is asked again. There is no `roll_at` any more (an old `rollover.json` that has it still loads; the key is ignored and logged).

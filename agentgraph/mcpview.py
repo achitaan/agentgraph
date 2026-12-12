@@ -39,11 +39,19 @@ ALIASES = {"explore": "explorer", "librarian": "explorer", "frontend-ui-ux-engin
 BUILTIN_AGENTS = tuple(DEFAULT_AGENT_MCPS)
 
 
+def _read_bytes(path) -> bytes:
+    with open(path, "rb") as stream:
+        return stream.read(MAX_FILE + 1)
+
+
 def _read(path) -> dict | None:
-    """A JSON object from `path`, or None; never an error text (the file may hold secrets)."""
+    """A JSON object from `path`, or None; never an error text (the file may hold secrets).
+
+    Inside a snapshot request the bytes come from the server's cache (sources.StampCache) while the file is unchanged,
+    so an unchanged poll does not open the file; they are parsed afresh each time (a parsed object is not shared).
+    What the file holds stays in that memory: it is never logged, printed or put into an error."""
     try:
-        with open(path, "rb") as stream:
-            data = stream.read(MAX_FILE + 1)
+        data = sources.stamped(path, _read_bytes)
         if len(data) > MAX_FILE:
             return None
         value = json.loads(data.decode("utf-8"))

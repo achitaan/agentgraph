@@ -57,6 +57,15 @@ def _agent_name(value):
 
 
 def _read(path, label):
+    """(text, permission bits) of a regular file, never through a symlink. Inside a snapshot request the server's
+    cache (sources.StampCache) answers while the file is unchanged: it looks at the file with one `lstat` that does not
+    follow a link, so a link (or anything but a regular file) in its place is not served from the cache and is refused
+    here as ever. The writers never run inside a request, so they always read the file itself."""
+    return sources.stamped(path, lambda target: _read_file(target, label), follow=False,
+                           weight=lambda value: len(value[0]) + 8)
+
+
+def _read_file(path, label):
     try:
         fd = osfs.open(path, os.O_RDONLY | osfs.O_NOFOLLOW | osfs.O_NONBLOCK)
         with os.fdopen(fd, "rb") as handle:
@@ -168,11 +177,13 @@ def _roster(obj, config, agents_dir=None):
             if name not in disabled]
 
 
-def _file_agent(obj, agent, agents_dir):
+def _file_agent(obj, agent, agents_dir, files=None):
     """The agents-folder entry for an agent that is not in any preset ({"added", "editable", "why", "parsed"}),
-    or None."""
+    or None. `files`: the folder's listing, when the caller has it already (agentfiles.listing)."""
     if agents_dir is None or any(agent in entries for entries in obj["presets"].values()) or agent in _seat_names(obj):
         return None
+    if files is not None:
+        return files.get(agent)
     from . import agentfiles  # agentfiles imports this module
     return agentfiles.listing(agents_dir).get(agent)
 
@@ -217,7 +228,7 @@ _PROFILE_SKILL = re.compile(r"`([a-z0-9]+(?:-[a-z0-9]+)*)`")
 
 def _profile_refs(profiles, installed):
     try:
-        text = Path(profiles).read_text(encoding="utf-8")
+        text = sources.stamped(profiles, lambda target: Path(target).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return []
     except (OSError, UnicodeError) as exc:
@@ -730,9 +741,13 @@ def annotate(document, *, config=CONFIG, profiles=PROFILES, agents_dir=AGENTS_DI
         access = {row["agent"]: row for row in show_all(config=config, agents_dir=agents_dir)}
         warnings = profile_mismatches(config=config, profiles=profiles, skills_dir=skills_dir)
         obj = _parse(_read(Path(config), "config")[0])
+        files = None
         for agent in document.get("agents", []):
             name = agent.get("name")
-            info = _file_agent(obj, name, agents_dir) if isinstance(name, str) else None
+            if files is None and agents_dir is not None and isinstance(name, str):
+                from . import agentfiles  # agentfiles imports this module
+                files = agentfiles.listing(agents_dir)  # once for the document, not once per agent
+            info = _file_agent(obj, name, agents_dir, files) if isinstance(name, str) else None
             if info is not None:
                 access[name] = _file_description(name, info)
     except (SkillsetError, OSError, ValueError, KeyError, TypeError) as exc:

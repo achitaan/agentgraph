@@ -14,6 +14,10 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "harvest-test-"));
   delete process.env.AGENTGRAPH_HARVEST;
   delete process.env.AGENTGRAPH_BIN;
 }
+// the shared settings file lives in OPENCODE_CONFIG_DIR: here a scratch folder with no file, unless a case puts one in its own
+const SCRATCH_CONFIG = path.join(root, "no-config");
+const SHARED_NAME = "agentgraph-plugins.json";
+process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG;
 const plugin = require("./index.js");
 let n = 0;
 const sleep = (t) => new Promise((r) => setTimeout(r, t));
@@ -811,6 +815,128 @@ function ok(name) { n++; console.log("ok " + name); }
       assert.strictEqual(h.calls[0].opts.env, process.env);
       d();
       ok("POSIX: the bin/agentgraph command is run directly, as before");
+    }
+  }
+
+  // ---- the shared settings file (agentgraph-plugins.json, section "harvest") ----
+  {
+    const blocks = ["harvest", "mode", "output-caps", "rollover"].map((q) => {
+      const text = fs.readFileSync(path.join(__dirname, "..", q + "-plugin", "index.js"), "utf8");
+      const a = text.indexOf("// ---- shared settings file (this block"), mark = "// ---- end of the shared settings file block ----";
+      assert.ok(a >= 0 && text.indexOf(mark) > a, q + ": block markers");
+      return text.slice(a, text.indexOf(mark) + mark.length);
+    });
+    // the extraction must find a real block in each of the four files, so an empty comparison cannot pass
+    assert.strictEqual(blocks.length, 4);
+    for (const b of blocks) assert.ok(b.length > 1500 && b.includes("function sharedFilePath") && b.includes("function readSharedSettings"), "a block of the real size: " + b.length);
+    for (const b of blocks.slice(1)) assert.strictEqual(b, blocks[0]);
+    ok("shared file: the four plugins carry the same shared-settings block");
+
+    const F = "agentgraph-plugins.json";
+    const rows = [   // [env, home, windows, expected]
+      [{}, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "/etc/oc" }, "/home/someone", false, "/etc/oc/" + F],
+      [{ OPENCODE_CONFIG_DIR: "rel/dir" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{ OPENCODE_CONFIG_DIR: "C:\\cfg" }, "/home/someone", false, "/home/someone/.config/opencode/" + F],
+      [{}, "", false, null], [{}, "relative", false, null],
+      [{}, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "D:\\cfg" }, "C:\\Users\\someone", true, "D:\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\\\srv\\share\\cfg" }, "C:\\Users\\someone", true, "\\\\srv\\share\\cfg\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "\\cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{ OPENCODE_CONFIG_DIR: "cfg" }, "C:\\Users\\someone", true, "C:\\Users\\someone\\.config\\opencode\\" + F],
+      [{}, "\\Users\\someone", true, null],
+    ];
+    for (const [env, home, win, want] of rows) assert.strictEqual(plugin.sharedFilePath(env, home, win), want, JSON.stringify([env, home, win]));
+    ok("shared file: where it is looked for (table)");
+
+    // set up the plugin with `shared` (text or object; undefined: no file) in its own config folder; the warnings handed to options.warn are kept
+    let cases = 0;
+    const withShared = async (shared, extra = {}) => {
+      const cfg = path.join(root, "shared-case" + cases++);
+      if (shared !== undefined) { fs.mkdirSync(cfg, { recursive: true }); fs.writeFileSync(path.join(cfg, SHARED_NAME), typeof shared === "string" ? shared : JSON.stringify(shared)); }
+      const warned = [];
+      const h = harness({ warn: (line) => warned.push(line), ...extra });
+      process.env.OPENCODE_CONFIG_DIR = cfg;
+      let d;
+      try { d = await plugin.setup(h.ctx); } finally { process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG; }
+      return { h, d, warned };
+    };
+    const trigger = async (x) => { x.d.trigger(); await sleep(120); return x.h.calls.length; };
+
+    {
+      const x = await withShared(undefined);
+      assert.strictEqual(x.d.state().enabled, true); assert.deepStrictEqual(x.d.warnings, []); assert.deepStrictEqual(x.warned, []);
+      assert.strictEqual(await trigger(x), 1); x.d();
+      ok("shared file: none means today's behaviour and no warning");
+    }
+    for (const [value, on] of [[false, false], ["off", false], ["OFF", false], ["0", false], ["false", false], [true, true], ["on", true], ["1", true], ["true", true]]) {
+      const x = await withShared({ harvest: { enabled: value } });
+      assert.strictEqual(x.d.state().enabled, on, JSON.stringify(value)); assert.deepStrictEqual(x.warned, [], JSON.stringify(value));
+      assert.strictEqual(await trigger(x), on ? 1 : 0, JSON.stringify(value));
+      if (!on) assert.strictEqual(x.d.state().reason, "settings");
+      x.d();
+    }
+    ok("shared file: harvest.enabled has the meaning of AGENTGRAPH_HARVEST (on or off words, or a boolean)");
+
+    {
+      const off = { harvest: { enabled: false } }, on = { harvest: { enabled: true } };
+      process.env.AGENTGRAPH_HARVEST = "on";
+      try { const x = await withShared(off); assert.strictEqual(x.d.state().enabled, true, "the variable wins over a shared off"); assert.strictEqual(await trigger(x), 1); x.d(); } finally { delete process.env.AGENTGRAPH_HARVEST; }
+      process.env.AGENTGRAPH_HARVEST = "off";
+      try { const x = await withShared(on); assert.strictEqual(x.d.state().enabled, false, "the variable wins over a shared on"); assert.strictEqual(x.d.state().reason, "env"); x.d(); } finally { delete process.env.AGENTGRAPH_HARVEST; }
+      process.env.AGENTGRAPH_HARVEST = "";
+      try { const x = await withShared(off); assert.strictEqual(x.d.state().enabled, false, "an empty variable is not set"); x.d(); } finally { delete process.env.AGENTGRAPH_HARVEST; }
+      const x = await withShared(on, { enabled: false }); assert.strictEqual(x.d.state().reason, "options", "options.enabled = false still wins"); x.d();
+      ok("shared file: the variable (and options.enabled = false) win over the shared setting");
+    }
+
+    const big = JSON.stringify({ harvest: { enabled: false }, pad: "x".repeat(300 * 1024) });
+    const table = [["bad JSON", "{ nope", /does not parse/, true], ["a list", "[1]", /not an object/, true], ["oversize", big, /larger than 256 KB/, true],
+      ["a section that is not an object", { harvest: "off" }, /harvest: not an object/, true], ["an unknown section", { harvest: { enabled: false }, extras: {} }, /unknown section "extras"/, false],
+      ["an unknown key", { harvest: { enabled: false, nope: 1 } }, /harvest\.nope: unknown setting/, false], ["a bad value", { harvest: { enabled: "maybe" } }, /harvest\.enabled: must be/, true]];
+    for (const [label, shared, re, stillOn] of table) {
+      const x = await withShared(shared);
+      assert.strictEqual(x.d.warnings.length, 1, label + ": " + JSON.stringify(x.d.warnings)); assert.match(x.d.warnings[0], re, label);
+      assert.deepStrictEqual(x.warned, x.d.warnings, label + ": reported once");
+      assert.strictEqual(x.d.state().enabled, stillOn, label); x.d();
+    }
+    ok("shared file: bad JSON, a non-object file, a non-object section, an unknown section, an unknown key and a bad value each give one warning and change nothing else");
+    {
+      // no options.warn: the warning is only in dispose.warnings; nothing is printed (a terminal client would show it)
+      const calls = [], real = console.warn; console.warn = (...args) => calls.push(args);
+      try {
+        const x = await withShared("{ nope", { warn: undefined });
+        assert.strictEqual(x.d.warnings.length, 1); assert.match(x.d.warnings[0], /does not parse/); x.d();
+        const y = await withShared({ harvest: { enabled: false, nope: 1 } }, { warn: "not a function" });
+        assert.strictEqual(y.d.warnings.length, 1); y.d();
+      } finally { console.warn = real; }
+      assert.deepStrictEqual(calls, [], "console.warn is never called");
+      ok("shared file: without options.warn the warning stays in dispose.warnings and is not printed");
+    }
+    {
+      const before = Object.getOwnPropertyNames(Object.prototype).sort().join();
+      const x = await withShared('{"harvest":{"toString":1,"constructor":1,"__proto__":{"x":1},"enabled":false}}');
+      assert.strictEqual(x.d.warnings.length, 3, JSON.stringify(x.d.warnings));
+      for (const k of ["toString", "constructor", "__proto__"]) assert.strictEqual(x.d.warnings.filter((w) => w.includes("harvest." + k + ": unknown setting")).length, 1, k);
+      assert.strictEqual(x.d.state().enabled, false, "the good key still applies"); x.d();
+      const y = await withShared('{"constructor":{},"toString":1,"__proto__":{},"harvest":{"enabled":false}}');
+      assert.strictEqual(y.d.warnings.length, 3, JSON.stringify(y.d.warnings)); assert.strictEqual(y.d.state().enabled, false); y.d();
+      assert.strictEqual(Object.getOwnPropertyNames(Object.prototype).sort().join(), before); assert.strictEqual(({}).x, undefined);
+      ok("shared file: names that every object inherits (constructor, toString, __proto__) are unknown keys and sections, never a throw");
+    }
+
+    {
+      const homeCfg = path.join(os.homedir(), ".config", "opencode"), file = path.join(homeCfg, SHARED_NAME);
+      fs.mkdirSync(homeCfg, { recursive: true }); fs.writeFileSync(file, JSON.stringify({ harvest: { enabled: false } }));
+      try {
+        const h = harness({});
+        process.env.OPENCODE_CONFIG_DIR = "relative-config-folder";
+        let d; try { d = await plugin.setup(h.ctx); } finally { process.env.OPENCODE_CONFIG_DIR = SCRATCH_CONFIG; }
+        assert.strictEqual(d.state().enabled, false, "the file under the home folder is used"); assert.strictEqual(d.state().reason, "settings");
+        d();
+      } finally { fs.rmSync(file, { force: true }); }
+      ok("shared file: a relative OPENCODE_CONFIG_DIR is ignored, the file under the home folder is used");
     }
   }
 

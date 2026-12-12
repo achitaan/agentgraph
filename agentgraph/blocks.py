@@ -405,7 +405,7 @@ def starter(path: list[str], check: str | None = None, attempts: int = 5, flow: 
 
 def compile(structure, flow_id: str, program: dict | None = None, agents=None, _stack: tuple = ()) -> dict:
     """The tree a run follows: the flow's blocks with every `call` resolved and pinned (a called flow's blocks inlined as `program`, or
-    `loop: true` for a flow that has only a saved loop). LoopError says why it cannot run."""
+    `loop: true` and its compiled `saved_loop` for a flow that has only a saved loop). LoopError says why it cannot run."""
     if len(_stack) >= CALL_DEPTH:
         raise LoopError(f"calls nest at most {CALL_DEPTH} deep: {' -> '.join(_stack + (flow_id,))}")
     if flow_id in _stack:
@@ -445,9 +445,11 @@ def compile(structure, flow_id: str, program: dict | None = None, agents=None, _
                 refusal = looprun.path_refusal(cpath, agents)
                 if refusal:
                     raise LoopError(f"{flow_id}: the called flow {callee} has no saved blocks and is not a loop ({refusal})")
-                if looprun.load_settings(structure, callee) is None:
+                settings = looprun.load_settings(structure, callee)
+                if settings is None:
                     raise LoopError(f"{flow_id}: the called flow {callee} has neither saved blocks nor a saved loop")
                 block["loop"] = True
+                block["saved_loop"] = {"path": cpath, "settings": settings, "steps": looprun.compile(cpath, settings, agents)}
         return block
 
     out = dict(program)
@@ -514,16 +516,68 @@ class _Stop(Exception):
         self.status, self.reason = status, reason
 
 
+def _spend(steps: list) -> tuple:
+    """Inline calls already have their individual turns here. A saved loop contributes just its latest subtotal, even while running."""
+    known, unknown = [], 0
+    for step in steps:
+        if step.get("loop"):
+            unknown += step.get("cost_unknown_steps", 0)
+        elif step["kind"] == "agent" and step.get("outcome") is not None:
+            unknown += int(not looprun._priced(step))
+        else:
+            continue
+        if step.get("cost") is not None:
+            known.append(step["cost"])
+    return (looprun._add(*known) if known else (None if unknown else 0)), unknown
+
+
+class _Budget:
+    """One invocation, shared by all its attempts and lanes. Each charge is a reference to the same record in every enclosing budget."""
+
+    def __init__(self, limits: dict, parent, began: float):
+        self.limits, self.parent, self.began = limits, parent, began
+        self.steps: list[dict] = []
+        self.timeout = limits.get("turn_seconds")
+        if parent and parent.timeout is not None:
+            self.timeout = min(self.timeout or parent.timeout, parent.timeout)
+
+
+class _LoopCall:
+    """Live link to a saved loop run synchronously inside a blocks run."""
+
+    def __init__(self, runner, budget: _Budget, entry: dict, pin: dict):
+        self.runner, self.budget, self.entry, self.pin = runner, budget, entry, pin
+        self.run = runner.state["run"]
+        self.poll = runner.poll
+
+    def admission(self, waiting=False):
+        try:
+            self.runner.admit(self.entry["path"], self.budget, waiting=waiting)
+        except _Stop as stop:
+            return stop.status, stop.reason
+        return None
+
+    def progress(self, totals: dict) -> None:
+        with self.runner.lock:
+            cost, unknown = totals["cost"], totals["cost_unknown_steps"]
+            if (self.entry.get("cost"), self.entry.get("cost_unknown_steps")) != (cost, unknown):
+                self.entry.update(cost=cost, cost_unknown_steps=unknown)
+                if unknown:
+                    self.entry["cost_incomplete"] = True
+                self.runner.save()
+
+
 class _Ctx:
     """Where a block runs: the goal, the names in scope, the attempt of the program it belongs to, the results of this attempt's
     blocks by id, and the evidence of the last failure (sent to the next attempt's agents)."""
 
-    def __init__(self, goal: str, values: dict, attempt: int, attempts: int, feedback: str | None, trail: str, flow: str, results=None):
+    def __init__(self, goal: str, values: dict, attempt: int, attempts: int, feedback: str | None, trail: str, flow: str, budget: _Budget, results=None):
         self.goal, self.values, self.attempt, self.attempts, self.feedback, self.trail, self.flow = goal, values, attempt, attempts, feedback, trail, flow
+        self.budget = budget
         self.results = results if results is not None else {}
 
     def child(self, trail: str, **values) -> "_Ctx":
-        return _Ctx(self.goal, {**self.values, **values}, self.attempt, self.attempts, self.feedback, trail, self.flow, dict(self.results))
+        return _Ctx(self.goal, {**self.values, **values}, self.attempt, self.attempts, self.feedback, trail, self.flow, self.budget, dict(self.results))
 
 
 def _result(outcome: str, evidence: str = "") -> dict:
@@ -562,11 +616,9 @@ class Runner:
         self.workdir = Path(definition["workdir"])
         self.project = Path(definition["project"])
         self.structure = definition["structure"]
-        self.limits = definition["tree"]["limits"]
         self.auto = bool(definition["tree"].get("allow_asks"))
         self.began = time.monotonic()
         self.sessions: dict[str, str] = {}
-        self.children: set[str] = set()
         self.counter = 0
         self.last_save = 0.0
         self.terminated = False
@@ -583,10 +635,8 @@ class Runner:
             self.last_save = time.monotonic()
 
     def totals(self) -> dict:
-        costs = [s.get("cost") for s in self.state["steps"] if s.get("kind") in ("agent", "call") and s.get("outcome") is not None]
-        known = [c for c in costs if c is not None]
-        return {"cost": round(sum(known), 6) if costs and len(known) == len(costs) else (None if costs else 0),
-                "cost_unknown_steps": len(costs) - len(known), "seconds": round(time.monotonic() - self.began, 1),
+        cost, unknown = _spend(self.state["steps"])
+        return {"cost": cost, "cost_unknown_steps": unknown, "seconds": round(time.monotonic() - self.began, 1),
                 "turns": sum(1 for s in self.state["steps"] if s.get("kind") == "agent"), "attempts": len(self.state["attempts"])}
 
     def event(self, **fields) -> None:
@@ -599,36 +649,31 @@ class Runner:
     def poll(self) -> bool:
         if time.monotonic() - self.last_save >= looprun.HEARTBEAT:
             self.save()
-        if self.cancelled():
-            for run in list(self.children):
-                try:
-                    looprun.request_cancel(looprun.run_dir(self.project, run))
-                except (OSError, LoopError):
-                    pass
-            return True
-        return False
+        return self.cancelled()
 
-    def admit(self, where: str) -> None:
+    def admit(self, where: str, budget: _Budget, waiting=False) -> None:
         """Before every attempt, agent turn and call: a cancel, the seconds limit, the spend limit (an unknown spend stops a run that has one)."""
-        if self.cancelled():
-            raise _Stop("cancelled", "cancel requested")
-        if self.halt is not None:
-            raise self.halt
-        elapsed = time.monotonic() - self.began
-        if self.limits.get("seconds") is not None and elapsed >= self.limits["seconds"]:
-            raise _Stop("limit", f"seconds limit ({self.limits['seconds']:g}) reached after {elapsed:.0f} seconds, before {where}")
-        if self.limits.get("cost") is not None:
-            totals = self.totals()
-            if totals["cost_unknown_steps"]:
-                raise _Stop("limit", f"the spend of a step is unknown, so the spend limit cannot be checked (before {where})")
-            if totals["cost"] is not None and totals["cost"] >= self.limits["cost"]:
-                raise _Stop("limit", f"cost limit (${self.limits['cost']:g}) reached: ${totals['cost']:.4f} spent, before {where}")
+        with self.lock:
+            if self.cancelled():
+                raise _Stop("cancelled", "cancel requested")
+            if self.halt is not None:
+                raise self.halt
+            while budget:
+                cost, unknown = _spend(budget.steps) if not waiting and "cost" in budget.limits else (None, 0)
+                refusal = looprun.admit(0, budget.limits, time.monotonic() - budget.began, cost, False,
+                                         unknown="the spend of a step is unknown, so the spend limit cannot be checked" if unknown else None)
+                if refusal:
+                    raise _Stop(refusal[0], f"{refusal[1]}, before {where}")
+                budget = budget.parent
 
-    def entry(self, **fields) -> tuple[dict, int]:
+    def entry(self, budget=None, **fields) -> tuple[dict, int]:
         with self.lock:
             self.counter += 1
             entry = {"n": self.counter, "time": round(time.time(), 3), "outcome": None, **fields}
             self.state["steps"].append(entry)
+            while budget:
+                budget.steps.append(entry)
+                budget = budget.parent
             self.save()
             return entry, self.counter
 
@@ -648,7 +693,7 @@ class Runner:
         self.save()
         self.event(step="-", kind="run", outcome="started")
         try:
-            result = self.program(tree, self.definition["goal"], "", top=True)
+            result = self.program(tree, self.definition["goal"], "")
             status, reason = ("passed", "the check exited 0" if tree["repeat"]["until"] == "check" else "the body passed") if result["outcome"] == "pass" \
                 else ("failed", f"attempt limit ({tree['repeat']['attempts']}) reached without a pass")
         except _Stop as stop:
@@ -662,21 +707,22 @@ class Runner:
         self.event(step="-", kind="run", outcome=status, reason=reason)
         return status
 
-    def program(self, tree: dict, goal: str, trail: str, top: bool = False) -> dict:
+    def program(self, tree: dict, goal: str, trail: str, parent: _Budget | None = None) -> dict:
         """One program: its body, repeated until its check passes (or its body does), at most `repeat.attempts` times."""
         flow, attempts, until = tree["flow"], tree["repeat"]["attempts"], tree["repeat"]["until"]
+        budget = _Budget(tree["limits"], parent, time.monotonic() if parent else self.began)
         feedback = None
         for n in range(1, attempts + 1):
             here = f"{trail}{flow}#{n}"
-            self.admit(f"attempt {n} of {flow}")
-            ctx = _Ctx(goal, {"goal": goal, "attempt": n}, n, attempts, feedback, here, flow)
+            self.admit(f"attempt {n} of {flow}", budget)
+            ctx = _Ctx(goal, {"goal": goal, "attempt": n}, n, attempts, feedback, here, flow, budget)
             body = self.sequence(tree["body"], ctx, here + "/")
             result, check = body, None
             if until == "check" and body["outcome"] == "pass":  # a body that failed (a judge said no, a turn broke) is not rescued by the check
                 result = check = self.check_step({"kind": "check", **tree["check"]}, ctx, here + "/check")
             record = {"flow": flow, "n": n, "trail": trail, "body": body["outcome"], "outcome": result["outcome"], **({"check": check["outcome"]} if check else {})}
             with self.lock:
-                (self.state["attempts"] if top else self.state["calls"]).append(record)
+                (self.state["calls"] if parent else self.state["attempts"]).append(record)
                 self.save()
             self.event(step=here, kind="attempt", outcome=result["outcome"])
             if result["outcome"] == "pass":
@@ -783,7 +829,7 @@ class Runner:
         return _result("pass" if ok else "fail", "" if ok else evidence)
 
     def agent_step(self, block: dict, ctx: _Ctx, path: str) -> dict:
-        self.admit(path)
+        self.admit(path, ctx.budget)
         task = render(block["task"], ctx.values)
         message = build_message(ctx, block, task)
         key = re.sub(r"#\d+/", "/", path)  # the same block in every attempt: a reused session lives across attempts
@@ -794,7 +840,7 @@ class Runner:
                 session = hosts.new_session(self.executor)
                 if block["session"] == "reuse":
                     self.sessions[key] = session
-        entry, n = self.entry(path=path, kind="agent", agent=block["agent"], verdict=block["verdict"], session=session, attempt=ctx.attempt,
+        entry, n = self.entry(budget=ctx.budget, path=path, kind="agent", agent=block["agent"], verdict=block["verdict"], session=session, attempt=ctx.attempt,
                               item={k: v for k, v in ctx.values.items() if k not in ("goal", "attempt")} or None)
         name = f"{n:04d}-{_slug(path)}"
         (self.folder / "turns").mkdir(exist_ok=True)
@@ -802,15 +848,15 @@ class Runner:
         entry["message"] = f"turns/{name}.message.md"
         try:
             got = self.executor.attempt(agent=block["agent"], session=session, first=first, title=f"blocks {ctx.flow} {path}"[:120], message=message,
-                                        timeout=self.limits.get("turn_seconds"), env=self.env, cwd=self.workdir, auto=self.auto, poll=self.poll)
+                                        timeout=ctx.budget.timeout, env=self.env, cwd=self.workdir, auto=self.auto, poll=self.poll)
         except Exception as exc:
             got = {"outcome": "agent_error", "error": f"{type(exc).__name__}: {exc}"[:300], "text": ""}
         reply = got.get("final") if isinstance(got.get("final"), str) else (got.get("text") or "")
         (self.folder / "turns" / f"{name}.reply.md").write_text(reply or "", encoding="utf-8")
         turn = got.get("outcome")
-        fields = {"turn": turn, "reply": f"turns/{name}.reply.md", "cost": got.get("cost"), "seconds": round(float(got.get("seconds") or 0), 3),
+        fields = {"turn": turn, "reply": f"turns/{name}.reply.md", **looprun._cost_fields(got), "seconds": round(float(got.get("seconds") or 0), 3),
                   "error": got.get("error")}
-        if turn == "cancelled":
+        if turn == "cancelled" or self.cancelled():
             self.done(entry, _result("fail"), **fields)
             raise _Stop("cancelled", f"cancel requested during {path}")
         if turn != "returned":
@@ -823,10 +869,12 @@ class Runner:
         return self.done(entry, _result("pass"), **fields)
 
     def check_step(self, block: dict, ctx: _Ctx, path: str) -> dict:
+        if self.cancelled():
+            raise _Stop("cancelled", f"cancel requested before {path}")
         entry, n = self.entry(path=path, kind="check", command=block["command"], attempt=ctx.attempt)
         out = self.folder / "checks" / f"{n:04d}-{_slug(path)}.out"
         got = looprun.run_check(block["command"], block["timeout"], self.workdir, self.env, out, poll=self.poll)
-        if got.get("cancelled"):
+        if got.get("cancelled") or self.cancelled():
             self.done(entry, _result("fail"), exit=None, output=str(out.relative_to(self.folder)))
             raise _Stop("cancelled", f"cancel requested during {path}")
         outcome = looprun.check_outcome(got.get("exit"), got.get("timed_out"), block["inconclusive_codes"])
@@ -839,36 +887,46 @@ class Runner:
                          exit=got.get("exit"), check=outcome, output=str(out.relative_to(self.folder)), seconds=round(float(got.get("seconds") or 0), 3))
 
     def call_step(self, block: dict, ctx: _Ctx, path: str) -> dict:
-        self.admit(path)
+        self.admit(path, ctx.budget)
         goal = render(block["goal"], ctx.values) if block.get("goal") else None
         if block.get("program"):
             callee = block["program"]
             entry, _ = self.entry(path=path, kind="call", flow=block["flow"], attempt=ctx.attempt)
-            result = self.program(callee, goal or callee.get("goal") or ctx.goal, f"{ctx.trail}/{path.split('/')[-1]}>")
+            try:
+                result = self.program(callee, goal or callee.get("goal") or ctx.goal, f"{ctx.trail}/{path.split('/')[-1]}>", ctx.budget)
+            except _Stop as stop:
+                self.done(entry, _result("fail", stop.reason), status=stop.status)
+                raise
             return self.done(entry, result, cost=0.0)
-        entry, _ = self.entry(path=path, kind="call", flow=block["flow"], loop=True, attempt=ctx.attempt)
+        if not block.get("saved_loop"):
+            raise _Stop("invalid", f"the saved loop {block['flow']} was not pinned in this run; start the blocks again")
+        entry, _ = self.entry(budget=ctx.budget, path=path, kind="call", flow=block["flow"], loop=True, attempt=ctx.attempt)
+        call = _LoopCall(self, ctx.budget, entry, block["saved_loop"])
 
         def started(run_id):
             with self.lock:
-                self.children.add(run_id)
                 entry["run"] = run_id
                 self.save()
         try:
             run_id = looprun.start(self.project, block["flow"], structure=self.structure, goal=goal or ctx.goal, workdir=self.workdir, wait=True,
-                                   executor=self.executor, started=started, supervisor=False)
+                                   executor=self.executor, started=started, supervisor=False, _call=call)
         except LoopError as exc:
+            if entry.get("run"):
+                raise _Stop("error", f"the loop {entry['run']} could not continue: {exc}") from exc
             return self.done(entry, _result("fail", f"the loop {block['flow']} could not start: {exc}"), cost=0.0)
-        finally:
-            with self.lock:
-                self.children.discard(entry.get("run", ""))
         child = looprun.read_run(looprun.run_dir(self.project, run_id))
-        cost = (child.get("totals") or {}).get("cost")
-        if child.get("status") == "cancelled" and self.cancelled():
-            self.done(entry, _result("fail"), run=run_id, status=child.get("status"), cost=cost)
+        status = child["status"]
+        ok = status == "passed"
+        reason = f"The loop {block['flow']} ({run_id}) ended {status}: {child.get('reason')}"
+        call.progress(child["totals"])
+        result = self.done(entry, _result("pass" if ok else "fail", "" if ok else reason), run=run_id, status=status)
+        if self.cancelled():
             raise _Stop("cancelled", f"cancel requested during {path}")
-        ok = child.get("status") == "passed"
-        return self.done(entry, _result("pass" if ok else "fail", "" if ok else f"The loop {block['flow']} ended {child.get('status')}: {child.get('reason')}"),
-                         run=run_id, status=child.get("status"), cost=cost)
+        if status in ("limit", "cancelled"):
+            raise _Stop(status, reason)
+        if status not in looprun.FINAL:
+            raise _Stop("error", reason)  # never have a parent retry a child that might be mid-delivery
+        return result
 
 
 # ---- the run folder ----
@@ -1056,6 +1114,8 @@ def describe(folder, state: dict) -> list[str]:
     totals = state.get("totals") or {}
     cost = totals.get("cost")
     lines.append(f"  {totals.get('attempts', 0)} attempts, {totals.get('turns', 0)} turns, {'cost unknown' if cost is None else f'${cost:.4f}'}, {totals.get('seconds', 0)} s")
+    if totals.get("cost_unknown_steps"):
+        lines.append(f"  {totals['cost_unknown_steps']} turn(s) not fully priced")
     return lines
 
 

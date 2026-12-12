@@ -277,6 +277,7 @@
 .agentgraph .ag-agent-inspect:focus-visible .ag-inspect-disc { stroke: var(--ag-work); stroke-width: 2; }
 .agentgraph .ag-inspect-symbol { fill: var(--ag-ink); font: italic 12px Georgia, serif; pointer-events: none; }
 .agentgraph .ag-core { fill: var(--node-fill); stroke: var(--node-stroke); stroke-width: 1.4; }
+.agentgraph .ag-agent[data-history="true"] > .ag-core { stroke-dasharray: 4 3; }
 .agentgraph .ag-spark { fill: var(--node-stroke); }
 .agentgraph .ag-agent:hover .ag-halo { fill: var(--ag-hover-fill); stroke: var(--ag-hover-stroke); }
 .agentgraph .ag-agent:focus-visible .ag-halo, .agentgraph .ag-agent[data-selected="true"] .ag-halo { stroke: var(--ag-work); stroke-width: 2; }
@@ -654,7 +655,7 @@
 .agentgraph .ag-activity { position: static; }
 .agentgraph .ag-status-note { white-space: normal; max-width: min(46ch, 60vw, calc(100cqw - 24px)); border-radius: 5px; padding: 2px 7px; background: var(--ag-paper); color: var(--ag-danger); box-shadow: 0 0 0 1px var(--ag-divider); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }
 .agentgraph .ag-attention { pointer-events: auto; border: 1px solid var(--ag-danger); border-radius: 5px; padding: 0 6px; background: var(--ag-danger); color: var(--ag-paper); font-size: 11px; line-height: 16px; font-weight: 600; box-shadow: 0 1px 0 var(--ag-shadow); cursor: pointer; }
-.agentgraph .ag-usage { position: absolute; top: 5px; right: 8px; z-index: 3; display: flex; align-items: baseline; gap: 9px; border: 0; border-radius: 6px; padding: 4px 6px; background: none; color: var(--ag-muted); font-size: 11px; line-height: 15px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.agentgraph .ag-usage { position: relative; flex: none; display: flex; align-items: baseline; gap: 9px; border: 0; border-radius: 6px; padding: 4px 6px; background: none; color: var(--ag-muted); font-size: 11px; line-height: 15px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .agentgraph .ag-usage:hover { background: var(--ag-control-hover); }
 .agentgraph .ag-usage-cost { color: var(--ag-ink); font-weight: 600; }
 .agentgraph .ag-usage-context { display: inline-flex; align-items: center; gap: 6px; }
@@ -692,7 +693,7 @@
 }
 @container (max-width: 299px) {
   .agentgraph .ag-detail-header, .agentgraph .ag-detail-scroll, .agentgraph .ag-mcp-panel { zoom: .84; }
-  .agentgraph .ag-usage { font-size: 10px; gap: 6px; padding: 3px 4px; right: 4px; }
+  .agentgraph .ag-usage { font-size: 10px; gap: 6px; padding: 3px 4px; }
   .agentgraph .ag-attention, .agentgraph .ag-status-note, .agentgraph .ag-activity { font-size: 10px; }
   .agentgraph .ag-network > .ag-status { left: 6px; gap: 6px; }
   .agentgraph .ag-control { width: 22px; height: 22px; font-size: 13px; }
@@ -1246,12 +1247,44 @@
 
 /* Blocks: a loop body built from control blocks. Each kind is a strip of one of the zone colours, so the colours follow the theme. */
 .agentgraph .ag-bk-tree { margin: 4px 0 8px; }
-.agentgraph .ag-bk-block { border-left: 4px solid var(--ag-bk, var(--ag-edge)); background: var(--ag-paper); border-radius: 4px; margin: 4px 0; padding: 4px 6px; min-width: 0; }
-.agentgraph .ag-bk-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; min-width: 0; }
+.agentgraph .ag-bk-tree[data-stale="true"] { opacity: .6; }
+/* A card: the coloured strip, what the block does, and its tools at the right edge (shown on hover and on keyboard focus in the
+   card; always on touch and in a view 440 px wide or less). A container's arms sit under its card, tabbed in, a guide line each. */
+.agentgraph .ag-bk-block, .agentgraph .ag-bk-top { border-left: 4px solid var(--ag-bk, var(--ag-edge)); background: var(--ag-paper); border-radius: 4px; margin: 4px 0; padding: 3px 2px 3px 6px; min-width: 0; }
+.agentgraph .ag-bk-top { padding-right: 6px; }
+.agentgraph .ag-bk-block:focus-visible { outline: 2px solid var(--ag-work); outline-offset: -1px; }
+.agentgraph .ag-bk-row { display: flex; align-items: flex-start; gap: 4px; min-width: 0; }
+.agentgraph .ag-bk-head { display: flex; flex-wrap: wrap; gap: 0 6px; align-items: baseline; min-width: 0; flex: 1 1 auto; padding: 2px 0; }
+.agentgraph .ag-bk-tools { display: flex; flex: none; gap: 0; opacity: 0; transition: opacity .15s ease; }
+.agentgraph .ag-bk-block:hover > .ag-bk-row > .ag-bk-tools, .agentgraph .ag-bk-block:focus-within > .ag-bk-row > .ag-bk-tools { opacity: 1; }
+@media (hover: none) { .agentgraph .ag-bk-tools { opacity: 1; } }
+@container (max-width: 440px) { .agentgraph .ag-bk-tools { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .agentgraph .ag-bk-tools { transition: none; } }
+.agentgraph[data-ag-motion="none"] .ag-bk-tools { transition: none; }
+.agentgraph .ag-bk-tool, .agentgraph .ag-bk-fold { border: 0; background: none; border-radius: 6px; width: 24px; height: 24px; padding: 0; flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--ag-muted); line-height: 1; }
+.agentgraph .ag-bk-fold { width: 18px; margin-left: -4px; font-size: 11px; }
+.agentgraph .ag-bk-tool:hover:not(:disabled), .agentgraph .ag-bk-fold:hover { background: var(--ag-control-hover); color: var(--ag-ink); }
+.agentgraph .ag-bk-tool:disabled { opacity: .35; cursor: default; }
+.agentgraph .ag-bk-problem { margin: 1px 0 2px; color: var(--ag-danger); font-size: 11px; white-space: normal; overflow-wrap: anywhere; }
+.agentgraph .ag-bk-count { margin: 0 0 2px; color: var(--ag-muted); font-size: 0.9em; }
+.agentgraph .ag-bk-arms { margin: 0 0 6px 7px; padding-left: 10px; border-left: 1px solid var(--ag-tree-line, var(--ag-line)); min-width: 0; }
+.agentgraph .ag-bk-arm { min-width: 0; }
+.agentgraph .ag-bk-arm + .ag-bk-arm { margin-top: 6px; }
+.agentgraph .ag-bk-arm > .ag-bk-label { margin: 4px 0 0; }
+@container (max-width: 440px) { .agentgraph .ag-bk-arms { margin-left: 4px; padding-left: 7px; } }
+/* "+ Add to <arm>", "+ Add block", "+ Add lane", "+ Add rung": dashed, full width, a button; as tall as a one-line card
+   (3 + 24 + 3 px) while it is all its arm holds. */
+.agentgraph .ag-bk-slot { display: block; width: 100%; box-sizing: border-box; margin: 4px 0 0; padding: 0 8px; border: 1px dashed var(--ag-control-border); border-radius: 4px; background: none; color: var(--ag-muted); font: inherit; font-size: 0.92em; line-height: 28px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agentgraph .ag-bk-slot:hover:not(:disabled) { border-color: var(--ag-work); color: var(--ag-ink); background: var(--ag-control-hover); }
+.agentgraph .ag-bk-slot:disabled { opacity: .5; cursor: default; }
+.agentgraph .ag-bk-slot[aria-expanded="true"] { border-style: solid; border-color: var(--ag-work); color: var(--ag-ink); }
+/* Once its arm holds a block (and "+ Add lane", "+ Add rung"): compact, as tall as a tool, quieter until hovered or focused. */
+.agentgraph .ag-bk-slot-compact { height: 24px; margin: 4px 0; padding: 0 8px; border-color: var(--ag-line); font-size: 10px; line-height: 22px; }
+.agentgraph .ag-bk-slot-compact:focus-visible { border-color: var(--ag-control-border); color: var(--ag-ink); }
+.agentgraph .ag-bk-problems { color: var(--ag-danger); }
 .agentgraph .ag-bk-kind { font-weight: 600; color: var(--ag-bk, var(--ag-ink)); }
 .agentgraph .ag-bk-what { color: var(--ag-ink); overflow-wrap: anywhere; min-width: 0; }
 .agentgraph .ag-bk-id, .agentgraph .ag-bk-label, .agentgraph .ag-bk-empty { color: var(--ag-muted); font-size: 0.9em; margin: 2px 0 0; }
-.agentgraph .ag-bk-mouth { margin: 4px 0 2px 6px; padding-left: 6px; border-left: 1px dashed var(--ag-line); }
 .agentgraph .ag-bk-repeat { --ag-bk: var(--ag-loop); }
 .agentgraph .ag-bk-agent { --ag-bk: var(--ag-work); }
 .agentgraph .ag-bk-judge { --ag-bk: var(--ag-zone-messaging); }
@@ -1458,13 +1491,14 @@
 .agentgraph .ag-usage { cursor: pointer; }
 .agentgraph .ag-usage[data-active="true"] { background: var(--ag-control-hover); color: var(--ag-ink); }
 
-/* The shortcut list (? key): keys and two-word labels in a small card over the corner. */
-.agentgraph .ag-keys-sheet { position: absolute; left: 8px; bottom: 8px; z-index: 6; box-sizing: border-box; width: min(210px, calc(100% - 16px)); padding: 6px 10px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-paper); box-shadow: 0 10px 30px var(--ag-panel-shadow); font: 11px/1.4 ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; color: var(--ag-muted); }
+/* The shortcut list (? key and ? button): a small card under the button, keys on the left, what they do on the right, in at most three groups. */
+.agentgraph .ag-keys-sheet { position: absolute; top: 34px; right: 8px; z-index: 6; box-sizing: border-box; width: min(264px, calc(100% - 16px)); overflow: auto; padding: 4px 12px 8px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-paper); box-shadow: 0 10px 30px var(--ag-panel-shadow); font: 11px/1.4 ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; color: var(--ag-muted); }
 .agentgraph .ag-keys-sheet[hidden] { display: none; }
 .agentgraph .ag-keys-sheet:focus { outline: none; }
 .agentgraph .ag-keys-sheet:focus-visible { outline: 2px solid var(--ag-work); outline-offset: 2px; }
+.agentgraph .ag-keys-head { padding: 8px 0 2px; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; color: var(--ag-muted); }
 .agentgraph .ag-keys-row { display: flex; align-items: baseline; gap: 10px; padding: 2px 0; }
-.agentgraph .ag-keys-row kbd { flex: 0 0 4.2em; font: inherit; font-weight: 600; color: var(--ag-ink); }
+.agentgraph .ag-keys-row kbd { flex: 0 0 5.4em; font: inherit; font-weight: 600; color: var(--ag-ink); white-space: nowrap; }
 .agentgraph .ag-keys-row span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Flags on a step: what it blocks, how long it has waited to start. */
@@ -1510,6 +1544,13 @@
 .agentgraph .ag-run-section[data-run-section="limit"] .ag-spend-facts { margin: 2px 0 0; }
 .agentgraph .ag-preset-select { flex: 1; min-width: 0; padding: 2px 6px; border: 1px solid var(--ag-control-border); border-radius: 6px; background: var(--ag-control-bg); color: var(--ag-ink); font: inherit; font-size: 11px; text-overflow: ellipsis; cursor: pointer; }
 .agentgraph .ag-preset-select:disabled { cursor: default; opacity: 1; color: var(--ag-ink); }
+.agentgraph .ag-run-section[data-run-section="orchestration"] .ag-wear-fact { margin: 5px 0 0; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.agentgraph .ag-preset-select:focus-visible { outline: 2px solid var(--ag-edge); outline-offset: 2px; }
+.agentgraph .ag-preset-select option { color: var(--ag-ink); background-color: var(--ag-paper); }
+@media (forced-colors: active) {
+  .agentgraph .ag-preset-select, .agentgraph .ag-preset-select option { color: CanvasText; background: Canvas; border-color: ButtonText; }
+  .agentgraph .ag-preset-select:focus-visible { outline-color: Highlight; }
+}
 .agentgraph .ag-preset-head .ag-pill-add { flex: none; }
 .agentgraph .ag-preset-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: 4px 0 0; padding: 3px 6px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-control-bg); font-size: 11px; }
 .agentgraph .ag-preset-pick .ag-setup-name { font-weight: 600; }
@@ -1525,9 +1566,25 @@
 .agentgraph .ag-hub-context[data-level="ask"] .ag-ctx-fill { stroke: var(--ag-work); opacity: .85; }
 .agentgraph .ag-hub-context[data-level="hard"] .ag-ctx-fill { stroke: var(--ag-danger); opacity: .95; stroke-width: 2; }
 @media (prefers-reduced-motion: reduce) { .agentgraph .ag-ctx-fill { transition: none; } }
+/* n_cost: the rollover tick on the orchestrator's context arc, and a thin band over the arc that carries its hover text. */
+.agentgraph .ag-hub-context .ag-ctx-tick { display: none; stroke: var(--ag-ink); stroke-width: 1.4; stroke-linecap: round; opacity: .55; pointer-events: none; }
+.agentgraph .ag-hub-context .ag-ctx-tick[data-shown="true"] { display: initial; }
+.agentgraph .ag-hub-context circle.ag-ctx-hit { display: none; fill: none; stroke: transparent; stroke-width: 7; pointer-events: stroke; cursor: default; }
+.agentgraph .ag-hub-context circle.ag-ctx-hit[data-shown="true"] { display: initial; }
+/* n_cost: the main chat's prompt cache, one quiet line under the orchestrator's name (amber in its last minute). */
+.agentgraph .ag-hub-cache { fill: var(--ag-muted); font-size: 10px; font-weight: 400; font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--ag-bg); stroke-width: 6px; stroke-linejoin: round; pointer-events: none; }
+.agentgraph .ag-hub-cache[data-state="amber"] { fill: var(--ag-work); }
+.agentgraph .ag-hub-cache:not([data-state]), .agentgraph .ag-hub-cache[data-state=""] { display: none; }
+/* n_cost: the Spend limit section's one muted line (rate, main chat against workers, the cost check's verdict; the details are its hover text). */
+.agentgraph .ag-detail-section .ag-spend-facts { margin: 2px 0 0; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.agentgraph .ag-cost-check { cursor: default; }
+.agentgraph .ag-cost-check[data-verdict="worse"] .ag-cost-verdict { color: var(--ag-work); }
+/* n_cost: no OpenCode data store found: said once, quietly, low in the canvas. */
+.agentgraph .ag-nostore { position: absolute; left: 10px; bottom: 10px; z-index: 2; max-width: calc(50% - 22px); margin: 0; color: var(--ag-muted); font-size: 11px; line-height: 1.4; pointer-events: none; }
+.agentgraph .ag-nostore[hidden] { display: none; }
 .agentgraph .ag-tele-agents .ag-spend-row { grid-template-columns: minmax(108px, 44%) minmax(0, 1fr) auto; }
-.agentgraph .ag-usage { right: 12px; }
-@container (max-width: 299px) { .agentgraph .ag-usage { right: 8px; } }
+.agentgraph .ag-tools { right: 12px; }
+@container (max-width: 299px) { .agentgraph .ag-tools { right: 8px; } }
 .agentgraph .ag-hosts { margin: 2px 0 6px; }
 .agentgraph .ag-hosts-bar { display: flex; height: 6px; gap: 2px; border-radius: 3px; overflow: hidden; background: var(--ag-divider); }
 .agentgraph .ag-hosts-bar i { display: block; height: 100%; min-width: 3px; border-radius: 2px; }
@@ -1691,3 +1748,157 @@
 .agentgraph .ag-run-section[data-run-section="chime"] > h3 { margin: 0; }
 .agentgraph .ag-run-section[data-run-section="chime"] .ag-seg { width: auto; margin-left: auto; }
 .agentgraph .ag-run-section[data-run-section="chime"] .ag-seg-btn { flex: 0 0 auto; padding: 3px 14px; min-height: 20px; font-size: 11px; line-height: 1.3; }
+
+/* The top bar's right side: the host tag, Commands, ?, then the figures. One row; the figures keep their own look. */
+.agentgraph .ag-tools { position: absolute; top: 4px; z-index: 3; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 8px); }
+/* The host tag tells, it does not act: no border, no fill, no hover colour. Only the dotted underline says there is more to read. */
+.agentgraph .ag-host { flex: none; display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 2px; border: 0; border-radius: 4px; background: none; color: var(--ag-muted); font: 11px/15px ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; white-space: nowrap; cursor: help; }
+.agentgraph .ag-host-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ag-idle); }
+.agentgraph .ag-host-long, .agentgraph .ag-host-short { text-decoration: underline dotted; text-decoration-color: var(--ag-idle); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.agentgraph .ag-host-short { display: none; }
+.agentgraph .ag-host:hover .ag-host-long, .agentgraph .ag-host:hover .ag-host-short { text-decoration-color: var(--ag-muted); }
+.agentgraph .ag-host:focus-visible, .agentgraph .ag-tool:focus-visible, .agentgraph .ag-tour-go:focus-visible, .agentgraph .ag-tour-x:focus-visible { outline: 2px solid var(--ag-work); outline-offset: 2px; }
+.agentgraph .ag-network[data-bar="short"] .ag-host-long, .agentgraph .ag-network[data-bar="short"] .ag-tool-word, .agentgraph .ag-network[data-bar="short"] .ag-key-long { display: none; }
+.agentgraph .ag-network[data-bar="short"] .ag-host-short { display: inline; }
+/* Commands and ? act: they look like the other small controls (the mode pill). */
+.agentgraph .ag-tool { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px; box-sizing: border-box; height: 22px; padding: 0 8px; border: 1px solid var(--ag-control-border); border-radius: 999px; background: var(--ag-paper); color: var(--ag-muted); font: inherit; font-size: 11px; line-height: 16px; white-space: nowrap; cursor: pointer; box-shadow: 0 1px 0 var(--ag-shadow); }
+.agentgraph .ag-tool:hover, .agentgraph .ag-tool[aria-expanded="true"] { background: var(--ag-control-hover); border-color: var(--ag-work); color: var(--ag-ink); }
+.agentgraph .ag-tool-key { color: var(--ag-ink); font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; }
+.agentgraph .ag-key-short { display: none; }
+.agentgraph .ag-help { width: 22px; padding: 0; font-weight: 600; color: var(--ag-ink); }
+.agentgraph .ag-network[data-bar="short"] .ag-key-short { display: inline; }
+.agentgraph .ag-network[data-bar="short"] .ag-tool { width: 24px; height: 24px; padding: 0; border-radius: 6px; }
+.agentgraph .ag-network[data-bar="short"] .ag-tools { gap: 4px; }
+/* The host note: a small card under the tag, on hover and on focus. */
+.agentgraph .ag-tip { position: absolute; z-index: 6; box-sizing: border-box; padding: 7px 10px; border: 1px solid var(--ag-line); border-radius: 8px; background: var(--ag-paper); box-shadow: 0 10px 30px var(--ag-panel-shadow); color: var(--ag-ink); font-size: 12px; line-height: 1.4; text-align: left; }
+@media (prefers-reduced-motion: no-preference) { .agentgraph .ag-tip:not([hidden]) { animation: ag-tip-in .12s ease-out; } }
+@keyframes ag-tip-in { from { opacity: 0; } to { opacity: 1; } }
+
+/* The demo tour: one quiet line under the top bar, only on the staged run. The graph starts below it. */
+.agentgraph .ag-tour { position: absolute; top: 30px; left: 0; right: 0; z-index: 3; box-sizing: border-box; height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 12px; background: var(--ag-paper); box-shadow: 0 1px 0 var(--ag-divider); color: var(--ag-muted); font-size: 12px; line-height: 16px; overflow: hidden; white-space: nowrap; }
+.agentgraph .ag-network[data-tour] > .ag-viewport { margin-top: 58px; }
+/* One compact switch per task above the camera. Extra lanes scroll in the same row. */
+.agentgraph .ag-network[data-paired] { flex-direction: column; }
+.agentgraph .ag-network[data-paired] > .ag-viewport { margin-top: 0; }
+.agentgraph .ag-pair-band {
+  container: ag-pairs / inline-size; flex: none; display: flex; justify-content: safe center; gap: 8px;
+  margin: 32px 4px 0; padding: 2px 0; overflow-x: auto; overscroll-behavior-x: contain;
+  scrollbar-width: thin; border-bottom: 1px solid var(--ag-divider);
+}
+.agentgraph [data-tour] > .ag-pair-band { margin-top: 60px; }
+.agentgraph .ag-pair {
+  flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center;
+  max-width: min(100%, 238px); min-height: 44px; column-gap: 8px; padding: 4px 8px;
+  border: 0; border-radius: 5px; background: none; text-align: left; line-height: 1.25;
+}
+.agentgraph .ag-pair:hover { background: var(--ag-control-hover); }
+.agentgraph .ag-pair[aria-pressed="true"] { background: var(--ag-activity-glow); box-shadow: inset 0 -2px var(--ag-work); }
+.agentgraph .ag-pair:focus-visible { outline-offset: -1px; }
+.agentgraph .ag-pair-mark { display: block; flex: none; grid-row: 1 / 3; width: 60px; fill: none; stroke: var(--ag-ink); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.agentgraph .ag-pair-mark [data-arc] { stroke: var(--ag-loop); stroke-width: 1.5; }
+.agentgraph .ag-pair-disc { fill: var(--ag-build-fill); stroke: var(--ag-build-stroke); stroke-width: 1.1; }
+.agentgraph [data-pair-role="verifier"] .ag-pair-disc { fill: var(--ag-verify-fill); stroke: var(--ag-verify-stroke); }
+.agentgraph [data-pair-role][data-active="true"] { stroke: var(--ag-busy-ink); }
+.agentgraph [data-pair-role][data-active="true"] .ag-pair-disc { stroke: var(--ag-busy-stroke); fill: var(--ag-busy-fill); }
+.agentgraph .ag-pair-halo { stroke: var(--ag-busy-halo-stroke); fill: var(--ag-busy-halo-fill); }
+.agentgraph [data-phase="repairing"] [data-arc="return"], .agentgraph [data-phase="verifying"] [data-arc="out"] { stroke: var(--ag-work); stroke-width: 2.2; }
+.agentgraph .ag-pair-title { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
+.agentgraph .ag-pair-title > *, .agentgraph .ag-pair-title bdi { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.agentgraph .ag-pair-title strong { display: flex; flex: none; max-width: 100%; font-size: 12px; }
+.agentgraph .ag-pair-title span { color: var(--ag-muted); font-size: 11px; }
+.agentgraph .ag-pair-auto { flex: none; font-variant: all-small-caps; letter-spacing: .04em; }
+.agentgraph .ag-pair-phase { color: var(--ag-muted); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.agentgraph :is([data-phase="working"], [data-phase="repairing"], [data-phase="checking"], [data-phase="verifying"]) .ag-pair-phase { color: var(--ag-work-label); }
+.agentgraph :is([data-phase="failed"], [data-phase="blocked"], [data-phase="stalled"]) .ag-pair-phase { color: var(--ag-danger); }
+.agentgraph [data-phase="passed"] .ag-pair-phase::before { content: '✓ '; }
+.agentgraph .ag-pair-band .ag-pair-phase { white-space: nowrap; font-size: 11px; }
+@container ag-pairs (max-width: 760px) {
+  .agentgraph .ag-pair-goal { display: none; }
+  .agentgraph .ag-pair-mark { width: 54px; }
+}
+@container ag-pairs (max-width: 510px) {
+  .agentgraph .ag-pair { padding: 3px; column-gap: 4px; }
+  .agentgraph .ag-pair-mark { grid-row: 1; width: 42px; }
+  .agentgraph .ag-pair-band .ag-pair-phase { grid-column: 1 / -1; text-align: center; font: 500 11.5px/14px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+}
+@container ag-pairs (max-width: 340px) {
+  .agentgraph .ag-pair-auto { display: none; }
+}
+.agentgraph .ag-detail .ag-pair { width: 100%; max-width: none; padding: 4px; }
+.agentgraph .ag-pair-detail { display: flex; align-items: center; padding: 5px 0 9px; gap: 10px; border-bottom: 1px solid var(--ag-divider); }
+.agentgraph .ag-pair-detail .ag-pair-phase { font-size: 13px; font-weight: 600; }
+.agentgraph .ag-pair-detail .ag-pair-mark { width: 66px; }
+.agentgraph .ag-pair-agents { font-size: 11px; margin-top: 3px; }
+.agentgraph .ag-pair-history { display: block; color: var(--ag-muted); font-size: 11px; margin-top: 2px; }
+.agentgraph .ag-pair-detail ~ .ag-step .ag-step-meta > :nth-child(2) { margin-left: auto; }
+.agentgraph .ag-pair-detail ~ .ag-step .ag-step-meta::after { margin-left: 4px; }
+.agentgraph .ag-pair-detail ~ .ag-step .ag-loop-meta { margin: 0 0 5px; }
+.agentgraph .ag-pair-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 11px; color: var(--ag-muted); padding: 4px 0 8px; }
+.agentgraph .ag-step[data-pair] .ag-step-meta {
+  display: grid; grid-template-columns: 54px 1fr auto; gap: 1px 8px;
+  max-width: none; flex: 1 1 100%; order: -2;
+}
+.agentgraph .ag-step[data-pair] .ag-step-meta .ag-pair-mark { width: 100%; grid-row: 1 / 3; }
+.agentgraph .ag-step[data-pair] .ag-step-meta > span:first-of-type { align-self: end; overflow-wrap: anywhere; }
+.agentgraph .ag-step[data-pair] .ag-step-meta::after { grid-area: 1 / 3 / 3; }
+.agentgraph .ag-step[data-pair] .ag-pair-phase { align-self: start; }
+.agentgraph .ag-step[data-pair] .ag-step-goal { margin-top: 2px; }
+.agentgraph .ag-tour-tag { flex: none; }
+.agentgraph .ag-tour-say { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.agentgraph .ag-tour-go { flex: none; padding: 1px 8px; font-size: 12px; line-height: 16px; gap: 5px; }
+.agentgraph .ag-tour-mark { min-width: 1ch; text-align: center; font-variant-numeric: tabular-nums; color: var(--ag-muted); }
+.agentgraph .ag-tour-go[data-visited="true"] .ag-tour-mark { color: var(--ag-ink); }
+.agentgraph .ag-tour-short { display: none; }
+.agentgraph .ag-tour-x { flex: none; margin-left: auto; }
+.agentgraph .ag-network[data-bar="short"] .ag-tour-say { display: none; }
+.agentgraph .ag-network[data-bar="short"] .ag-tour-long { display: none; }
+.agentgraph .ag-network[data-bar="short"] .ag-tour-short { display: inline; }
+.agentgraph .ag-network[data-bar="short"] .ag-tour { gap: 6px; padding-left: 8px; }
+.agentgraph .ag-network[data-bar="short"] .ag-tour-go { padding: 1px 6px; gap: 4px; }
+/* Too little room: the tag keeps its dot (and its note), the words go. Kept after the width rules so it wins over them. */
+.agentgraph .ag-network.ag-drop-host .ag-host .ag-host-long, .agentgraph .ag-network.ag-drop-host .ag-host .ag-host-short { display: none; }
+.agentgraph .ag-network.ag-drop-host .ag-host { min-width: 16px; justify-content: center; padding: 0; }
+
+/* Windows contrast themes (forced colours): the browser takes over text, borders and backgrounds, but a hex colour on an SVG fill or
+   stroke can end up the same as its ground. Every colour of the palette becomes a system colour, so strokes, rings and text stay
+   visible in every contrast theme; light or dark no longer matters (the system colours are the user's own pair). */
+@media (forced-colors: active) {
+  .agentgraph, .agentgraph[data-ag-scheme="dark"] {
+    /* grounds */
+    --ag-canvas-bg: Canvas; --ag-bg: Canvas; --ag-paper: Canvas; --ag-control-bg: ButtonFace; --ag-control-hover: ButtonFace; --ag-badge-bg: Canvas;
+    --ag-group-tint: Canvas; --ag-highlight: Canvas; --ag-notice-bg: Canvas; --ag-node-fill: Canvas; --ag-build-fill: Canvas; --ag-decide-fill: Canvas;
+    --ag-council-fill: Canvas; --ag-understand-fill: Canvas; --ag-verify-fill: Canvas; --ag-hover-fill: Canvas; --ag-breathe-fill: Canvas;
+    /* text */
+    --ag-ink: CanvasText; --ag-muted: CanvasText; --ag-hint: CanvasText; --ag-intro: CanvasText; --ag-group-label: CanvasText; --ag-flow-type: CanvasText;
+    --ag-badge-ink: CanvasText; --ag-notice-ink: CanvasText; --ag-success: CanvasText; --ag-artifact: CanvasText; --ag-family: CanvasText;
+    --ag-syn-kw: CanvasText; --ag-syn-str: CanvasText; --ag-syn-num: CanvasText; --ag-syn-com: CanvasText; --ag-syn-key: CanvasText; --ag-syn-fn: CanvasText;
+    /* strokes, lines, rings */
+    --ag-line: CanvasText; --ag-edge: CanvasText; --ag-divider: GrayText; --ag-step-divider: GrayText; --ag-row-divider: GrayText;
+    --ag-control-border: ButtonBorder; --ag-control-hover-border: Highlight; --ag-node-stroke: CanvasText; --ag-build-stroke: CanvasText;
+    --ag-decide-stroke: CanvasText; --ag-council-stroke: CanvasText; --ag-understand-stroke: CanvasText; --ag-verify-stroke: CanvasText;
+    --ag-hover-stroke: Highlight; --ag-breathe-stroke: Highlight; --ag-supervision: CanvasText; --ag-membership: CanvasText; --ag-escalation: CanvasText;
+    --ag-feedback: CanvasText; --ag-arrow: CanvasText; --ag-arrow-feedback: CanvasText; --ag-loop: CanvasText; --ag-work-loop: Highlight; --ag-loop-closed: CanvasText;
+    --ag-idle: CanvasText; --ag-flow: Highlight; --ag-flow-feedback: Highlight; --ag-flow-supervision: CanvasText;
+    /* work, busy and warning marks */
+    --ag-work: Highlight; --ag-work-label: CanvasText; --ag-danger: LinkText; --ag-busy-fill: Highlight; --ag-busy-stroke: Highlight; --ag-busy-ink: HighlightText;
+    --ag-busy-halo-fill: Canvas; --ag-busy-halo-stroke: Highlight; --ag-activity-glow: transparent; --ag-shadow: transparent; --ag-panel-shadow: transparent;
+    --ag-zone-files: CanvasText; --ag-zone-terminal: CanvasText; --ag-zone-search: CanvasText; --ag-zone-web: CanvasText; --ag-zone-thinking: CanvasText;
+    --ag-zone-messaging: CanvasText; --ag-zone-tasks: CanvasText; --ag-zone-spawn: CanvasText; --ag-zone-tools: CanvasText;
+    --ag-tree-line: CanvasText;
+  }
+  /* The drawing keeps its own colours (they are system colours now): the browser must not repaint SVG shapes a second way. */
+  .agentgraph .ag-drawing, .agentgraph .ag-drawing * { forced-color-adjust: none; }
+  .agentgraph .ag-text-button, .agentgraph .ag-pill-btn { border: 1px solid ButtonBorder; box-shadow: none; }
+  .agentgraph .ag-text-button:hover:not(:disabled), .agentgraph .ag-pill-btn:hover:not(:disabled) { border-color: Highlight; }
+  .agentgraph button:focus-visible, .agentgraph select:focus-visible, .agentgraph summary:focus-visible, .agentgraph .ag-viewport:focus-visible { outline: 2px solid Highlight; }
+  /* A bar is a background, which the browser would paint as Canvas: its track and fill keep the palette (system colours here). */
+  .agentgraph .ag-limit-bar, .agentgraph .ag-limit-bar i, .agentgraph .ag-spend-bar, .agentgraph .ag-spend-bar i, .agentgraph .ag-hosts-bar, .agentgraph .ag-hosts-bar i, .agentgraph .ag-hosts-key i { forced-color-adjust: none; }
+  .agentgraph .ag-hosts-bar i[data-host="claude"], .agentgraph .ag-hosts-key i[data-host="claude"] { background: Highlight; }
+}
+
+/* Thin scrollbars on every scrollable region (a classic Windows scrollbar is 17 px wide and covers the 16 px padding); the details
+   keep a stable gutter, so the padding stays whole whether or not a scrollbar is showing. */
+.agentgraph .ag-mcp-panel, .agentgraph .ag-detail-scroll, .agentgraph .ag-add-menu, .agentgraph .ag-output-text, .agentgraph .ag-chat-log,
+.agentgraph .ag-file-tree, .agentgraph .ag-file-view, .agentgraph .ag-diff, .agentgraph .ag-loopbox .ag-loop-output, .agentgraph .ag-loopbox .ag-loop-feedback,
+.agentgraph .ag-instr-text, .agentgraph .ag-keys-sheet, .agentgraph .ag-palette-list, .agentgraph textarea { scrollbar-width: thin; }
+.agentgraph .ag-detail-scroll { scrollbar-gutter: stable; }

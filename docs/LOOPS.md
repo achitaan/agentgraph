@@ -139,6 +139,69 @@ A run is its own process: closing the page or the terminal does not stop it. The
 (it must survive the session's compaction); after a failed check the message also holds the exit code and the last 60 lines
 of the output.
 
+## Run a graph worker and its verifier together
+
+On **Standard**, one explicit `node run` starts both roles of an eligible lane. For example, `W` is a scoped `implement`
+node with a check and passed dependencies. `V` is a fresh, pending, read-only `gate` with `agent: verifier`,
+`depends_on: [W]` and `feedback_to: [W]`. The gate's goal, pass criteria and evidence pointers go to the verifier.
+It must be the only dedicated evaluator and have no other job (such as running another command, producing a file,
+or waiting for human approval). A shared reviewer is not folded in. Conflicting assignments are refused, not silently
+downgraded to a check-only pass.
+
+```sh
+agentgraph node run --task T --node W --cost 2 --attempts 4  # omit limits already set in W.budget
+agentgraph node wait --task T --node W                       # or add --wait to run
+agentgraph node status --task T --node W
+# After inspecting the diff, report, check output and verifier findings:
+agentgraph node accept-pair --task T --node W --run RUN --evidence "Boundary tests passed; inspected the repair"
+```
+
+**Inspect the graph and command before dispatch.** `node run` authorizes real turns and a local shell command, not a
+sandbox. A positive cost limit is required. It covers both roles and all rounds; it stops a further send, not a turn
+already accruing cost. The command comes from `W.check` or `--check` and cannot replace a dedicated pair's declared
+check. With no companion gate, `W.verify` or `--verify AGENT` still requests an independent judge; without either,
+the ordinary check-only path stays check-only. Loading a graph, drawing a loop or starting a host subagent by another
+route does not start a pair. The CLI checks the effective preset, its roles and applicable private session policy,
+not a dashboard's suggested route. It won't assume available helper slots on a capped profile, a missing roster or an
+unreadable policy (including duplicate JSON keys). A CLI without a chat id cannot establish a private override to grant itself permission.
+A project `.opencode/oh-my-opencode-slim.json[c]` that selects the preset is read strictly for a pair: an unreadable,
+linked, duplicated-key or unparsable file refuses instead of being skipped. `OH_MY_OPENCODE_SLIM_PRESET` still wins.
+
+Each pair has one run and two separate sessions. The same worker gets the exit code and output tail on a failed check,
+or the verifier's findings on rejection. The check must exit zero before the verifier reviews the actual files.
+Unlike a default flow judge, this verifier keeps its own session for the next round. No main-chat relay or second
+verifier is needed. Consecutive failures at the same evaluator with identical evidence stop for intervention
+(`stalled` on the worker). Cancellation (`node cancel`), limits, unknown spend and unclear delivery are not passes.
+The controller does not swap models or blindly resend failed calls for a pair. Each worker and judge reply must
+prove its session of origin. An untagged, mixed or foreign stream cannot confirm the judge's work. On the Claude
+Code host the result and assistant events must identify the requested session consistently; recovery also needs
+matching transcript session tags. A missing receipt is not permission to send again. Resume an interrupted run from its
+cursor as below, then use `node status` to reconcile the graph. Do not launch a replacement over a paused turn.
+
+On success **W is `returned`, not `passed`; V stays pending**. The report `.opencode/artifacts/T/W/node-run-RUN.md`
+points to check output and verdict findings under `.opencode/loops/RUN/`. `accept-pair` sends no messages. It verifies
+the current run, receipts and unchanged lane under the graph lock, then records one evaluation for W and confirms V
+in the same update. Only W carries the run and spend. With a direct judge and no gate it evaluates only W.
+It does not complete the task or run dependents. An outstanding `e2e` still needs the required review copy.
+Missing, stale, flagged, incomplete or already accepted returns are refused; older runs without the pair pins
+cannot be accepted by this command.
+
+The pins cover the lane, all transitive dependencies and their evaluation histories, their declared input files,
+local files recognized in the check command and the checked files. They include file contents and permission bits
+(including executable mode), declared artifacts and explicitly scoped files
+under `.opencode/artifacts/`. When a producer's newest evaluation is the pair acceptance of its current run, a
+consumer's declared inputs must still match that accepted output (revision, path, contents and mode), so replacing
+an upstream artifact after acceptance blocks the consumer until re-evaluated. A producer accepted by hand (a
+check-only run set `passed`, or pair work reopened and re-accepted manually) is a manual source: its revision and
+the consumer's own file pins apply. Paired turns and checks run with `PYTHONDONTWRITEBYTECODE=1`, and only this
+run's own report is left out of a scanned directory; a file named
+explicitly, even a cache file, stays pinned. Reopened work needs a fresh verification; an unresolved previous delivery needs
+reconciliation, not a second dispatch. Use literal project files or directories as write scopes throughout the graph.
+The pair refuses wildcard, linked or untrackable scopes rather than guessing whether two writers overlap.
+The pins detect drift, not every dependency
+of an arbitrary shell command or a writer able to replace the entire record. Keep evaluators separate from editable
+work; a changed check script can stop the pair before the shell starts.
+
 ## Resume, pause, cancel, answer
 
 A controller can die (SIGKILL, a reboot, a crash). The run then says `interrupted`, `agentgraph loop status RUN` says what to do, and
@@ -146,7 +209,12 @@ A controller can die (SIGKILL, a reboot, a crash). The run then says `interrupte
 (never the saved loop, which may have changed). The cursor is written before a message is sent (`phase: started`, with the session and
 the sha256 of the message) and after the step is recorded (`phase: done`, with the route taken). Nothing that is recorded runs again.
 
-- A step whose cursor is `done` continues at its route. A check step whose cursor is `started` runs the check again (see below).
+- A loop called by **blocks** is different. The blocks run pins the child's path, settings and steps when it compiles the call.
+  A child marked `blocks_run` cannot resume separately: without the caller it cannot check the caller's limits or cancellation.
+  If it stops partway through, inspect any unfinished turn before cancelling the child and starting the blocks again.
+- A step whose cursor is `done` continues at its route. A check step whose cursor is `started` normally runs again.
+  **Exception: a node pair pauses.** The check may already have had an effect. Inspect the work, then use
+  `agentgraph loop resume RUN --redo` only if the check is safe to repeat. `--accept` cannot supply a check result.
 - An agent step whose cursor is `started` may or may not have been sent. `resume` asks the executor to **reconcile** and acts on one of three answers:
   - `not_sent`: the session does not exist (and the cursor holds a count of 0 user messages before the send), or it holds no user message since the send
     (the cursor records the count of user messages before the send, and the id and seq of the last one as the database has them; the clock decides nothing).
@@ -158,7 +226,7 @@ the sha256 of the message) and after the step is recorded (`phase: done`, with t
   - `finished`: exactly one new user message has this text and the session is idle after a reply (an idle row that says `succeeded` after an assistant reply, no live
     process for the session, every sub-session idle). A judge's verdict is read from the turn's last assistant message only (none with text, or a turn that carries no `final` message at all: `inconclusive`; the joined text of every message is never read). The reply is adopted as the step's result (`recovered: true`, cost read from the session) and the walk goes on.
   - `unknown`: anything else (still busy, a live process, the database unreadable, no idle row). The run becomes `paused` with the reason and **nothing is sent**.
-- A paused step is the person's to decide: `resume --redo` sends the message again, `resume --accept` takes the step as returned and goes to the check.
+- A paused agent turn is the person's to decide: `resume --redo` sends the message again, `resume --accept` takes the step as returned and goes to the check.
   Both are refused (and change nothing) for a step that may not have run, a judge's turn cannot be accepted (no verdict to read), and any other
   word is refused. Each decision is in `run.json` `recoveries[]` (`answer`, `action`: `adopt`, `redo`, `accept`, `pause`, `send`).
 - `resume` is refused (nothing written) for a final run, a queued run younger than 30 seconds (its controller may still be starting) and a run whose controller is alive.
@@ -176,8 +244,8 @@ the sha256 of the message) and after the step is recorded (`phase: done`, with t
 - `answer` is decided and written under `answer.lock` (a `flock`, so a stale file wedges nothing): a run that is no longer `waiting` refuses it, and an answer taken
   by a controller that is killed before it saved is not lost. A `cancel` with no controller and a controller ending the run take the same lock, so an answer is
   either decided before the run ends or is refused; one that lost is removed, and `answer.json` is never left in a run that is no longer `waiting`.
-- A `cancel` answered "requested" comes true, at the latest on the next `resume`: a controller that is pausing when it is asked ends the run `cancelled` instead of `paused`; if the controller takes longer than the 2 second wait to exit after it wrote `paused`, the run reads `paused` until it is resumed and then ends `cancelled` before any step is sent. A run the controller ended `cancelled` during the wait is also answered "requested", not "cancelled". For a run that is not plainly
-  running (paused, waiting, or with a `pause` asked) `cancel` waits up to 2 seconds for the controller's lock after it has written the request; if the run then reads `paused`
+- A `cancel` answered "requested" comes true, at the latest on the next `resume`: a controller that is pausing when it is asked ends the run `cancelled` instead of `paused`; if the controller takes longer than the wait to exit after it wrote `paused`, the run reads `paused` until it is resumed and then ends `cancelled` before any step is sent. A run the controller ended `cancelled` during the wait is answered "cancelled" (it is), not "requested". For a run that is not plainly
+  running (paused, waiting, or with a `pause` asked) `cancel` waits up to 2 seconds (`CANCEL_WAIT`) for the controller's lock after it has written the request; when the record already reads `paused` the controller is past its last look at the request and only exits, so the wait is up to 5 seconds (`CANCEL_WAIT_PAUSED`), and never past 7 seconds after the cancel began (`CANCEL_DEADLINE`, the answer-lock wait included; never less than `CANCEL_WAIT`). The numbers come from the callers' own limits: the Desktop loops process and the terminal plugin's loops runner kill the entry point after 10 seconds, which leaves 7 after starting Python. A controller that takes longer than the wait to exit leaves the cancel to the next `resume`, and the reply is still a normal one (`requested`); if the run then reads `paused`
   it is marked `cancelled` there and the answer is `cancelled`, so no request is left behind. A `cancel` file that still reaches a run that paused (the lock stayed held)
   ends its next `resume` `cancelled` before any step is sent. Every writer of `paused` (the controller pausing on `pause`, an unsure step, a step whose fate is `unknown`) is
   `Controller._pause`: it looks for a `cancel` file and writes `paused` under the same lock `cancel` writes its request under, so no cancel is left in a paused run. A
@@ -185,16 +253,19 @@ the sha256 of the message) and after the step is recorded (`phase: done`, with t
   closes the open attempt, sets the final status, `ended` and no `waiting`, refreshes `totals`, `session_costs` and the heartbeat, removes `answer.json`, `pause` and `cancel`
   under the answer lock and writes one event, so a run cancelled while paused has the same record keys as one cancelled while running (only the seconds and sessions it
   already had are kept, since no controller counts them).
-- A waiting run that holds a saved answer no controller took yet is `answered` in the page API (`run.answered`, also on the listing's rows); `resume` takes it.
+- A waiting run that holds a saved answer no controller took yet is `answered` in the page API (`run.answered`, also on the listing's rows); `resume` takes it. `answered` is true for a live run too (a controller that is waiting takes the answer within an instant, and until it does the run still reads `waiting`): the page shows no answer buttons while it is true. The answer is looked for before the record is read, so a record that says `waiting` and an answer taken in between cannot be read as "waiting, not answered". The reply to an answer says `answered` (true) and `live` (a controller holds the run now, so no `resume` is needed); a refused `resume` says `live` too, so a controller that started between the page's read and the click is told apart from a run that was never started.
+- A deliberate limit: whatever ends or pauses a run, or writes a cancel request, waits up to 5 seconds (`ANSWER_END_WAIT`) for the answer lock and then goes on without it. The lock is held for an instant by whoever gives or takes an answer, so a holder that stays (stopped, hung) must not keep a run from ending or a cancel from being written; the cost is that an answer given at that very moment may lose the race and be removed with the run's end (it is refused to its giver, never half written). An answer being given is the other way round: it waits `ANSWER_WAIT` (5 seconds) and is then refused as busy, so no answer is ever written without the lock.
+- An error message in the entry point's reply (`python3 -m agentgraph.loopapi`) is cut to 1000 characters (`ERROR_CHARS`); extra fields such as `rev` and `live` are never cut.
 - `pause` is for a run a controller is running: it writes a `pause` file and the controller stops after the step it is on (the run says `paused`,
   `resume` goes on at the next step). `cancel` and `answer` act on a paused, waiting or interrupted run with no controller, under the run's lock.
 - `list` and `status` say it in words: `interrupted (the controller is gone; agentgraph loop resume RUN)`, `paused`, `waiting`, `trial`.
 
 ## Cost, history and trial runs
 
-- Each turn has a `cost` (null when it cannot be read). `run.session_costs` is the cost per session (null if any turn of that session is unpriced),
-  `totals.cost` the sum of the known costs (null when none is known) and `totals.cost_unknown_steps` how many agent turns have no known cost.
-  With `limits.cost` set, an unpriced earlier turn means the spend is unknown, so no further agent turn starts: the run ends `limit` with
+- Each turn's `cost` is its known subtotal (null when none is known). `cost_incomplete: true` means some spend could not be priced,
+  even if the subtotal is a number. `run.session_costs` is the cost per session (null if any turn of that session is not fully priced),
+  `totals.cost` the sum of the known costs (null when none is known) and `totals.cost_unknown_steps` how many turns are not fully priced.
+  With `limits.cost` set, even a partly priced turn means the spend is unknown, so no further agent turn starts: the run ends `limit` with
   "the spend of attempt N is unknown, so the spend limit cannot be checked". Without `limits.cost` an unknown cost stops nothing.
 - Every save that replaces a saved loop, and every remove, first keeps the old file as `<structure>/.loops/.history/<flow>/<UTC time>-<sha8>.json`
   (at most 50, the oldest go first). `loop versions` lists them, `loop restore` puts one back byte for byte and keeps what it replaced. A bad or traversing version id is refused.
@@ -320,8 +391,8 @@ Failures map as the page server maps them (`ApiError` as it is, `ValueError` 400
 ## What this does and does not guarantee
 
 - The spend limit is an **admission** limit, not a billing cap: it is checked before a turn starts. A run can end above the limit by one turn.
-- A **check may run twice** after a restart: a check whose cursor is `started` is run again (a check is meant to be repeatable), and a kill between the check
-  finishing and its record being written loses that record.
+- A **check may run twice** after a restart: a kill between the check finishing and its record being written loses that
+  record. Ordinary loops repeat an unfinished check automatically; a node pair requires explicit `--redo`.
 - There is **no exactly-once**. The agent turn is protected by reconcile (a turn that cannot be told apart from one still running is never sent again unless you say `--redo`),
   but a message can still have run in a session that reconcile could not see; a person's `--redo` can run a turn twice, a `--accept` can take a turn that did not finish.
 - Reconcile reads OpenCode 2.3.2's database and processes. A different OpenCode may store things differently; then the answer is `unknown` and the run pauses.
@@ -373,11 +444,28 @@ poll. Time with no controller (between a kill and a `resume`, a paused run, a qu
 
 ## The spend limit: what it does and does not promise
 
-The limit is checked before each agent turn (a judge's too), against the cost the turns so far are known to have billed (read from the
-OpenCode database, including any subagents the agent started). It stops the **next** turn. It does **not** cap one running
+The limit is checked before each agent turn (a judge's too), against the cost the turns so far are known to have billed. The controller
+compares streamed prices with the change in the OpenCode session tree. It counts overlapping receipts once, but keeps the root and
+each helper session apart by session id. A streamed charge for one helper is never covered by another helper's charge. When a
+session streams more than the database bills it, the extra is added and the cost is marked incomplete. A stale snapshot cannot
+price a missing step. A reply that streams no step finish counts as priced only if the session's own snapshot shows new usage.
+A same-session retry that answers with text alone, while the database still holds only the failed send's rows, is unpriced. On
+resume, before another send, the controller
+checks reusable sessions for late charges and adds them to the last recorded turn of the session. Prices are added and compared
+with the limit as the decimals they are written as, so no digit is rounded away. A charge the tree attributes to a helper is
+kept however small it is next to the root. The database adds float prices, so a total can miss the decimal sum by the
+roundoff of those additions. Only when the tree grew by just the turn's own prices, within that roundoff, is the difference
+read as none. Otherwise a total above the known spend counts in full. A total below it is flagged once it is more than one
+float lower.
+
+The limit stops the **next** turn. It does **not** cap one running
 turn: an attempt that starts under the limit can bill more than what is left, up to what `attempt_seconds` allows. When a
 cost cannot be read it is shown as unknown and is not counted as zero or as spent; with a cost limit set, an unknown spend ends the run (no
 turn starts when the limit cannot be checked), and without one only the attempt and time limits apply.
+
+Each called program has its own attempt count. Before another turn starts, the child and every enclosing blocks program must
+still have time and spend left. The shortest applicable turn timeout wins. Calls share spend with parallel branches, but turns
+already admitted can still finish and bill more.
 
 ## Known limits
 

@@ -464,7 +464,8 @@ def load_sessions(session: str | None = None, db_path: Path = sources.DB_PATH, l
         columns = {row[1] for row in db.execute("PRAGMA table_info(session_v2)")}
         agent = "agent" if "agent" in columns else "NULL"
         root = db.execute("SELECT id, cost, " + agent + " FROM session_v2 WHERE id=?", (session,)).fetchone() or (session, 0, None)
-        children = db.execute(f"SELECT id, cost, {agent} FROM session_v2 WHERE parent_id=? ORDER BY id", (session,)).fetchall()
+        children = db.execute(cost.WORKER_TREE + f"SELECT id, cost, {agent} FROM session_v2 WHERE "
+                              + cost.WORKER_FILTER + " ORDER BY id", (session,)).fetchall()
         sessions, tools = [], [] if with_tools else None
         for kind, (ident, billed, name) in [("root", root)] + [("worker", child) for child in children]:
             turns = cost._read_turns(db, ident)
