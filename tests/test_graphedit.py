@@ -318,5 +318,66 @@ class EventLimit(Edit):
         self.assertEqual(len(raw["events"]), MAX_EVENTS)
 
 
+class MalformedContainers(Edit):
+    """A graph whose `events` or `nodes` is not a list is refused cleanly: exit 1, no traceback, file and history untouched."""
+
+    BAD = {"events": [5, 1.5, True, None, "abc", {"a": 1}], "nodes": [5, True, None, "abc", {"a": 1}]}
+    COMMANDS = [("event", "t", "completed"), ("event", "t", "discovered", "--note", "x"),
+                ("event", "t", "n1", "invalidated"), ("set", "t", "n1", "--note", "x"),
+                ("set", "t", "n1", "--status", "running", "--session", "ses_1", "--attempts", "+1")]
+
+    def test_every_malformed_container_is_refused_without_a_write(self):
+        for key, values in self.BAD.items():
+            for value in values:
+                raw = graph()
+                raw[key] = value
+                self.file.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+                before = self.file.read_bytes()
+                for command in self.COMMANDS:
+                    with self.subTest(key=key, value=value, command=command):
+                        try:
+                            code, out = self.run_cli(*command)
+                        except Exception as exc:  # a traceback is the bug
+                            self.fail(f"raised {type(exc).__name__}: {exc}")
+                        self.assertEqual(code, 1, out)
+                        self.assertIn("refused", out)
+                        self.assertIn(key, out)
+                        self.assertEqual(self.file.read_bytes(), before)
+                        self.assertFalse((self.dir / ".history").exists())
+
+    def test_apply_refuses_before_changing_anything(self):
+        for key, value in (("events", 5), ("nodes", "abc")):
+            raw = graph()
+            raw[key] = value
+            raw["lessons"] = []
+            with self.assertRaises(graphedit.Refused):
+                graphedit.apply(raw, None, {"kind": "completed", "note": "x", "lesson": "one"}, T + 5)
+            self.assertEqual(raw["status"], "running")
+            self.assertEqual(raw["lessons"], [])
+            self.assertEqual(raw[key], value)
+
+    def test_the_refusal_is_the_exit_1_of_a_real_run_with_no_traceback(self):
+        raw = graph()
+        raw["events"] = 5
+        self.file.write_text(json.dumps(raw), encoding="utf-8")
+        result = subprocess.run([sys.executable, "-B", "-P", "-m", "agentgraph.graphedit", "event", "t", "completed",
+                                 "--dir", str(self.dir)], cwd=ORCH, capture_output=True, text=True,
+                                env=bare_env(PYTHONPATH=str(ORCH)))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+        self.assertIn("refused", result.stdout)
+
+    def test_a_list_container_with_other_problems_and_a_missing_container_still_edit(self):
+        raw = graph()
+        raw["lessons"] = "not a list"  # other content: only a --lesson write needs it
+        raw["nodes"][0]["status"] = "bogus"
+        self.file.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(self.run_cli("set", "t", "n2", "--note", "unrelated")[0], 0)
+        del raw["events"]
+        self.file.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(self.run_cli("event", "t", "discovered", "--note", "events appear")[0], 0)
+        self.assertEqual(self.raw()["events"][-1]["event"], "discovered")
+
+
 if __name__ == "__main__":
     unittest.main()

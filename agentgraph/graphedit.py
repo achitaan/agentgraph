@@ -46,6 +46,14 @@ def _number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _containers(raw: dict) -> None:
+    """Refuse a graph whose `nodes` or `events` is present but not a list: no edit can be written into it safely."""
+    for key in ("nodes", "events"):
+        if key in raw and not isinstance(raw[key], list):
+            raise Refused(f"refused: the graph's {key!r} is {type(raw[key]).__name__}, not a list; fix the file by hand "
+                          f"(see `agentgraph check`); nothing was written.")
+
+
 def _find(raw: dict, node_id: str) -> dict:
     found = [n for n in raw.get("nodes", []) if isinstance(n, dict) and n.get("id") == node_id] \
         if isinstance(raw.get("nodes"), list) else []
@@ -88,6 +96,7 @@ def apply(raw: dict, node_id: str | None, change: dict, now: float) -> str:
     """Change `raw` (a decoded graph) in place as `change` says; returns the one line that shows the result.
     Keys of `change`: status, evidence, session, attempts (a spec), verdict, stalled, note, invalidate, kind (an
     event to append for the graph or the node)."""
+    _containers(raw)
     note = change.get("note") or ""
     kind = change.get("kind")
     node = _find(raw, node_id) if node_id else None
@@ -206,6 +215,7 @@ def edit(task: str, node_id: str | None, change: dict, *, dirs, expect_updated=N
     with outputs._GraphFolder(path.parent) as folder:
         def make(current: bytes) -> bytes:
             raw = outputs._parse(current, path.name)
+            _containers(raw)
             if expect_updated is not None and not (_number(raw.get("updated")) and abs(raw["updated"] - expect_updated) < 5e-4):
                 raise Refused(f"refused: {path.name} changed since you read it (updated is now {raw.get('updated')}, "
                               f"you expected {expect_updated}); read it again. Nothing was written.")
