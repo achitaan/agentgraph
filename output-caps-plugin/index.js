@@ -10,12 +10,14 @@
 // A third rule, `archive_chars` (default 0 = off; else 1000..200000): a capped `shell` result of a ROOT session whose whole text is at most that long, that the host did not
 // truncate itself (metadata.truncated not true, no metadata.outputPath), is also saved to <session folder>/.opencode/returns/<session>-shell-<stamp>-<random>.txt (0600, new file,
 // only when the folder's .gitignore holds nothing but exact `*` lines; a short write removes the file) and the gap line names that file instead of advising a rerun. Any doubt or failure keeps the ordinary capped result.
+// On native Windows a mode is only the read-only flag, so before any byte is written the new file is created with an ACL of the current user alone (see WIN_WRITE_SCRIPT); when that cannot be done and checked, nothing is saved.
 // Off switch: AGENTGRAPH_OUTPUT_CAPS=off. See README.md.
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const childProcess = require("node:child_process");
 
 const DEFAULTS = {
   enabled: true,
@@ -88,6 +90,50 @@ function readSharedSettings(section, opts = {}) {
 }
 // ---- end of the shared settings file block ----
 // what the log may say about a thrown error: the error's class name (a short identifier) or a fixed code, never any part of its message
+// What the archive write asks of the system. Only the module's own default is exported (frozen); a test builds another copy with withSystem.
+const REAL_SYSTEM = { platform: process.platform, env: process.env, execFileSync: childProcess.execFileSync };
+const WRITE_TIMEOUT_MS = 5000;   // execFileSync blocks the host while it runs: at most this long per archive
+const EXISTS_STATUS = 3;   // the script's exit code for a name that already exists
+// Native Windows: Node cannot set an ACL and a mode is only the read-only flag, and a file made with the folder's inherited ACL and fixed afterwards is open to whoever that ACL lets in
+// while it is empty. So the file is created, written and checked by one fixed Windows PowerShell 5.1 script: a .NET FileStream with FileMode.CreateNew (never over a file), FileShare.None and a
+// FileSecurity that is protected (no inherited entry) with one full-control entry for the current user's SID, applied AT CREATION. On that same handle the script reads the ACL back (exactly
+// that one non-inherited allow entry, that SID, full control, protected) and only then copies stdin to the file and checks the length. Only after its own successful CreateNew does it
+// delete anything (a failed check or write removes the file it made); a name that already exists exits with status 3 and is left alone, and the caller tries another name.
+// The text goes in on stdin and the path in the child's environment: nothing is put on a command line or interpolated into the script, and no folder's ACL is changed.
+const WIN_WRITE_SCRIPT =
+  "$ErrorActionPreference='Stop';$p=$env:AGENTGRAPH_ARCHIVE_FILE;$n=[long]$env:AGENTGRAPH_ARCHIVE_BYTES;$fs=$null;$created=$false;$ok=$false;" +
+  "try{" +
+  "$me=[Security.Principal.WindowsIdentity]::GetCurrent().User;" +
+  "$sec=New-Object Security.AccessControl.FileSecurity;" +
+  "$sec.SetAccessRuleProtection($true,$false);" +
+  "$sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)));" +
+  "try{$fs=New-Object IO.FileStream($p,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]'Write,ReadPermissions',[IO.FileShare]::None,4096,[IO.FileOptions]::None,$sec)}catch{if(Test-Path -LiteralPath $p){exit " + EXISTS_STATUS + "};throw};" +
+  "$created=$true;" +
+  "$acl=$fs.GetAccessControl();" +
+  "$r=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));" +
+  "if(-not $acl.AreAccessRulesProtected -or $r.Count -ne 1 -or $r[0].IsInherited -or $r[0].AccessControlType -ne 'Allow' -or $r[0].IdentityReference.Value -ne $me.Value -or (([int]$r[0].FileSystemRights -band 2032127) -ne 2032127)){throw 'acl'};" +
+  "[Console]::OpenStandardInput().CopyTo($fs);$fs.Flush();" +
+  "if($fs.Length -ne $n){throw 'short'};" +
+  "$ok=$true" +
+  "}finally{if($fs){$fs.Dispose()};if($created -and -not $ok){Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue}};" +
+  "[Console]::Out.Write('AGENTGRAPH-OK')";
+// Returns true when the file was written whole, false when the name already existed (nothing touched, try another name); throws otherwise. The caller never deletes after a throw:
+// the script removes what it made, and when the outcome is unknown (the program did not start, timed out or was killed, or printed something else) the file is NOT proven to be ours, so it
+// is left alone. Known cost of that: a kill or timeout in the middle of a write can leave one private (owner-only ACL) partial file in the returns folder with no pointer to it.
+// The one deletion here is after the script printed its success word and the file is still not the right size: then it is ours.
+function writeOwnerOnlyWindows(sys, file, buf) {
+  const root = sys.env.SystemRoot || sys.env.SYSTEMROOT;
+  if (typeof root !== "string" || !path.win32.isAbsolute(root) || !path.win32.isAbsolute(file)) throw new Unprotected("acl");
+  let out;
+  try {
+    out = sys.execFileSync(path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoProfile", "-NonInteractive", "-Command", WIN_WRITE_SCRIPT],
+      { input: buf, env: { ...sys.env, AGENTGRAPH_ARCHIVE_FILE: file, AGENTGRAPH_ARCHIVE_BYTES: String(buf.length) }, encoding: "utf8", windowsHide: true, timeout: WRITE_TIMEOUT_MS, maxBuffer: 4096, stdio: ["pipe", "pipe", "ignore"] });
+  } catch (e) { if (e && e.status === EXISTS_STATUS) return false; throw e; }
+  if (String(out).trim() !== "AGENTGRAPH-OK") throw new Unprotected("acl");
+  if (fs.statSync(file).size !== buf.length) { try { fs.unlinkSync(file); } catch { /* nothing */ } throw new Unprotected("short_write"); }
+  return true;
+}
 const errorCode = (e) => { try { const n = e && e.constructor && e.constructor.name; return typeof n === "string" && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(n) ? n : "error"; } catch { return "error"; } };
 const MIN_SHARE = 500;   // a text part is never given less than this many characters of the budget (a small part beside a big one is not cut to nothing)
 const isHigh = (c) => c >= 0xD800 && c <= 0xDBFF, isLow = (c) => c >= 0xDC00 && c <= 0xDFFF;   // the two halves of a UTF-16 surrogate pair
@@ -193,7 +239,7 @@ function returnHead(text, limit) {
   return text.slice(0, end);
 }
 
-module.exports = {
+const makePlugin = (sys) => ({
   id: "agentgraph-output-caps",
   sharedFilePath,
   readSharedSettings,
@@ -342,7 +388,7 @@ module.exports = {
     };
     // the archive rule's file: <dir>/.opencode/returns/<sid>-shell-<stamp>-<random>.txt, created new (never over a file, never through a link) with mode 0600, and only when
     // the folder's .gitignore is a plain file whose every line is exactly `*` or empty (fail closed: no whitespace, comments or other rules are interpreted), with at least one `*`.
-    // Every UTF-8 byte must be written in one call; a short write removes the file. Returns the relative name; throws when it cannot (the caller keeps the capped result).
+    // On Windows the file is created already owner-only (writeOwnerOnlyWindows). Every UTF-8 byte must be written in one call; a short write removes the file. Returns the relative name; throws when it cannot (the caller keeps the capped result).
     const storeArchive = (dir, sid, full) => {
       const folder = path.join(dir, ".opencode", "returns");
       const noLink = (d) => { let st = null; try { st = fs.lstatSync(d); } catch (e) { if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) throw e; } if (st && st.isSymbolicLink()) throw new RefusedLink("link"); };
@@ -358,10 +404,15 @@ module.exports = {
       const buf = Buffer.from(full, "utf8");
       for (let i = 0; i < ARCHIVE_TRIES; i++) {
         const name = `${sid}-shell-${Date.now().toString(36)}-${crypto.randomBytes(6).toString("hex")}.txt`;
+        const file = path.join(folder, name);
+        if (sys.platform === "win32") {   // created, protected, checked and written by one script (see WIN_WRITE_SCRIPT)
+          if (writeOwnerOnlyWindows(sys, file, buf)) return path.posix.join(".opencode", "returns", name);
+          continue;   // the name existed: another one
+        }
         let fd;
-        try { fd = fs.openSync(path.join(folder, name), "wx", 0o600); } catch (e) { if (e && e.code === "EEXIST") continue; throw e; }
+        try { fd = fs.openSync(file, "wx", 0o600); } catch (e) { if (e && e.code === "EEXIST") continue; throw e; }
         try { if (fs.writeSync(fd, buf, 0, buf.length) !== buf.length) throw new Unprotected("short_write"); fs.closeSync(fd); fd = undefined; }
-        catch (e) { try { if (fd !== undefined) fs.closeSync(fd); } catch { /* nothing */ } try { fs.unlinkSync(path.join(folder, name)); } catch { /* nothing */ } throw e; }
+        catch (e) { try { if (fd !== undefined) fs.closeSync(fd); } catch { /* nothing */ } try { fs.unlinkSync(file); } catch { /* nothing */ } throw e; }
         return path.posix.join(".opencode", "returns", name);
       }
       throw new Unprotected("name");
@@ -444,4 +495,5 @@ module.exports = {
     dispose.handler = handler;   // so a test can call it directly
     return dispose;
   },
-};
+});
+module.exports = Object.freeze({ ...makePlugin({ ...REAL_SYSTEM }), withSystem: (sys) => makePlugin({ ...REAL_SYSTEM, ...sys }) });

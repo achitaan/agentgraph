@@ -281,7 +281,7 @@ class ImportedEvidenceTests(proposals.Base):
         code, text, err = self.cli("show", self.proposal)
         self.assertEqual(code, 0, err)
         self.assertIn("verification: verified", text)
-        docs = (Path(__file__).resolve().parents[1] / "COMMANDS.md").read_text()
+        docs = (Path(__file__).resolve().parents[1] / "COMMANDS.md").read_text(encoding="utf-8")
         self.assertFalse("`improve summary`" in docs, "COMMANDS.md advertises an invalid subcommand")
         self.assertIn("`improve show ID", docs)
 

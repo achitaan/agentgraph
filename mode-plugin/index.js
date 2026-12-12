@@ -27,7 +27,12 @@ const path = require("node:path");
 
 const FILE_NAME = "agentgraph-mode.json";
 const READ_LIMIT = 4096;
-const AUTO_TEXT = "Execution mode: AUTO. The user opted out of clarifying questions, plan confirmations, and permission pauses. Treat the request as full approval within your role to plan, delegate, implement, apply requested config/prompt/setting changes, verify, fix, and push when asked—finishing end-to-end without calling the question tool or pausing unless destructive/irreversible (data deletion, force-push, billing/prod changes) or blocked by missing credentials/access.";
+const AUTO_TEXT = "Execution mode: AUTO. No clarifying questions, plan confirmations, permission pauses or question tool. Within your role you have full approval to plan, delegate, implement, verify and fix the task. Edit prompts/config/settings or push only if requested. Watch required CI once per pushed commit in background. Continue to verified completion, never close on pending. Respect scope, user stop, host permissions and cost/usage limits. Pause for destructive/irreversible steps or missing access.";
+
+// One fixed entry for the turn that follows a real background delivery at the root: the host marks a finished background subagent or shell as a
+// user message with metadata {source: "subagent" | "shell", state: "completed"} (a failing CI command is delivered as completed too). Fixed text,
+// nothing from the message is ever copied into the prompt.
+const RETURN_TEXT = "Background return: an action trigger, not a stop. Read it and continue the same in-scope work to verified completion; repair and re-verify failures, re-pushing only if pushing was authorized. Do not start unrelated work. Stops, permissions and limits still apply.";
 
 const CONFIG_NAME = "oh-my-opencode-slim.json";
 const CONFIG_LIMIT = 8 * 1024 * 1024;
@@ -507,6 +512,49 @@ function applyMode(event, mode) {
   return true;
 }
 
+// A real delivery after the last real prompt: the newest user message carries host-written metadata with source "subagent" or "shell" and
+// state "completed" (measured with the V2 host: a nonzero exit is still completed). Any other source (rollover steers, goals, codemode, unknown),
+// and any other state (cancelled, interrupted, error, unknown) is not one. Only that metadata counts: message text, tool results and the user's own
+// words are never read.
+const RETURN_SOURCES = ["subagent", "shell"];
+function returnDelivered(event) {
+  const messages = isObj(event) ? event.messages : undefined;
+  if (!Array.isArray(messages)) return false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!isObj(m) || m.role !== "user") continue;
+    return isObj(m.metadata) && RETURN_SOURCES.includes(m.metadata.source) && m.metadata.state === "completed";   // the newest user message decides
+  }
+  return false;
+}
+
+// a chat is a root when the host knows it and it has no parent; an answer is kept (a chat's parent never changes), a failure or a slow host is not
+// kept and counts as "not known to be a root", so nothing is added
+function makeRootCheck(host) {
+  const known = new Map();
+  return async (sid) => {
+    if (typeof sid !== "string" || !sid || typeof host?.get !== "function") return false;
+    if (known.has(sid)) return known.get(sid);
+    let timer;
+    try {
+      const info = await Promise.race([Promise.resolve(host.get({ sessionID: sid })), new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), 1500); })]);
+      if (!isObj(info) || info.id !== sid) return false;
+      const root = !info.parentID;
+      if (known.size >= 500) known.delete(known.keys().next().value);
+      known.set(sid, root);
+      return root;
+    } catch { return false; } finally { clearTimeout(timer); }
+  };
+}
+
+// the hook: for a root's turn that follows a real delivery in Auto, one fixed entry after the Auto entry (unless it is already there)
+function applyReturn(event) {
+  if (!isObj(event) || !Array.isArray(event.system)) return false;
+  if (event.system.some((part) => isObj(part) && part.type === "text" && part.text === RETURN_TEXT)) return false;
+  event.system.push({ type: "text", text: RETURN_TEXT });
+  return true;
+}
+
 // ---- the meter ----
 const known = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const first = (...values) => values.find((v) => v !== undefined && v !== null);
@@ -632,6 +680,7 @@ function applyMeter(event, line) {
 module.exports = {
   id: "agentgraph-mode",
   AUTO_TEXT,
+  RETURN_TEXT,
   seatsText,
   groupText,
   meterText,
@@ -686,13 +735,16 @@ module.exports = {
       }
       return meterText(merged);
     };
-    const handler = (event) => {
+    const isRoot = makeRootCheck(ctx?.session);
+    const handler = (event, root = false) => {
       if (off()) return;
       try { routes.context(event); } catch { /* malformed event: leave the rest of the hooks available */ }
       try {
         applySeats(event, readSeats);
         applyGroups(event, readTeams);
-        applyMode(event, read() || shared.mode || "ask");
+        const mode = read() || shared.mode || "ask";
+        applyMode(event, mode);
+        if (mode === "auto" && root === true) applyReturn(event);
       } catch { /* never into OpenCode */ }
       try { applyMeter(event, meterLine(event)); } catch { /* the meter is optional: a failure leaves the prompt as it was */ }
     };
@@ -708,7 +760,10 @@ module.exports = {
       registrations.push(await ctx.session.hook("context", event => {
         if (off()) return;
         const ready = routes.prepare(event);
-        return ready ? ready.then(() => handler(event)) : handler(event);
+        // the root lookup happens only on a turn that follows a real delivery, and only in Auto
+        const rooted = returnDelivered(event) && (read() || shared.mode || "ask") === "auto" ? isRoot(sessionOf(event)) : null;
+        if (!ready && !rooted) return handler(event);
+        return Promise.all([ready, rooted]).then(([, root]) => handler(event, root === true));
       }));
       if (typeof ctx.tool?.hook === "function") {
         registrations.push(await ctx.tool.hook("execute.before", e => {

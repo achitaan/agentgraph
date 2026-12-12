@@ -1686,7 +1686,8 @@
           if (request.name && flows.some(f => f.name === request.name)) throw new Error("another flow is already called '" + request.name + "'");
           if (request.command && !request.name) throw new Error('a command needs a name');
           if (!Array.isArray(request.path) || request.path.length < 2) throw new Error('a flow needs at least two agents');
-          const unknown = data.agents ? request.path.find(name => !data.agents.some(a => a.name === name)) : null;
+          // As the structure refuses: an agent with no file in the folder (a native root such as build is listed with configured: false).
+          const unknown = data.agents ? request.path.find(name => !data.agents.some(a => a.name === name && a.configured !== false)) : null;
           if (unknown) throw new Error('unknown agent ' + unknown + ': there is no ' + unknown + '.md in the structure folder');
           const item = { id: request.path.join('-') + '-' + (++made), path: request.path.slice(), text: request.text ?? 'Made from ' + request.path.join(' → '), source: 'drawn' };
           if (request.name) { item.name = request.name; item.command = request.command ? request.name : null; }
@@ -1996,6 +1997,88 @@
         assert(host.calls.length === 2 && JSON.stringify(host.calls[1]) === JSON.stringify({ op: 'add', path: ['reviewer', 'orchestrator'] }), 'Enter did not finish a path that ends at the hub: ' + calls(host));
         assert(!opened.length, 'drawing left the graph');
       }, { actions: { flow: host.flow }, onOpenSession: value => opened.push(value) });
+    });
+    await test('win-loops hub judge: a path may go through the hub only as a simple closed loop back to its start, and is saved and selectable', async () => {
+      const data = flowFixture(), host = flowHost(data), key = root => root.querySelector('.ag-viewport'), trailOf = root => root.dataset.agTrail || '';
+      const note = root => root.querySelector('.ag-status-note').textContent;
+      await using(data, async root => {
+        // Drawn by clicks and Enter: worker → orchestrator → worker, and the two three-agent loops with the hub in either place.
+        const a = await drawByClicks(root, host, ['impl-openai', 'orchestrator', 'impl-openai']);
+        const b = await drawByClicks(root, host, ['impl-claude', 'orchestrator', 'reviewer', 'impl-claude']);
+        const c = await drawByClicks(root, host, ['impl-hard', 'reviewer', 'orchestrator', 'impl-hard']);
+        await assertSelectable(root, a, 'impl-openai → orchestrator → impl-openai');
+        await assertSelectable(root, b, 'impl-claude → orchestrator → reviewer → impl-claude');
+        await assertSelectable(root, c, 'impl-hard → reviewer → orchestrator → impl-hard');
+        const saved = host.calls.length;
+        // A path that goes on after the hub and does not come back is not sent: Enter keeps it, says what to do, and Backspace then a click on the start mends it.
+        tap(root, 'impl-openai'); tap(root, 'orchestrator'); tap(root, 'reviewer'); await settle();
+        assert(trailOf(root) === 'impl-openai orchestrator reviewer', 'a step after the hub was not added: ' + trailOf(root));
+        press(key(root), 'Enter'); await settled();
+        assert(host.calls.length === saved && trailOf(root) === 'impl-openai orchestrator reviewer', 'an open path through the hub was sent or lost: ' + calls(host));
+        assert(/impl-openai/.test(note(root)) && !detailOpen(root), 'the refusal does not point back to the start: ' + note(root));
+        tap(root, 'reviewer'); await settle();
+        assert(host.calls.length === saved && trailOf(root) === 'impl-openai orchestrator reviewer', 'a second click on the open end sent the path');
+        press(key(root), 'Backspace'); await settle();
+        assert(trailOf(root) === 'impl-openai orchestrator', 'Backspace did not take back the last step: ' + trailOf(root));
+        // The hub twice, an agent twice, or anything after the loop has closed is refused and changes nothing.
+        tap(root, 'reviewer'); tap(root, 'orchestrator'); await settle();
+        assert(trailOf(root) === 'impl-openai orchestrator reviewer', 'the hub was added a second time: ' + trailOf(root));
+        tap(root, 'impl-claude'); tap(root, 'reviewer'); await settle();
+        assert(trailOf(root) === 'impl-openai orchestrator reviewer impl-claude', 'a new agent was not added: ' + trailOf(root));
+        tap(root, 'reviewer'); await settle();
+        assert(trailOf(root) === 'impl-openai orchestrator reviewer impl-claude', 'an agent was added twice: ' + trailOf(root));
+        // The keyboard closes it: Enter on the start, then Enter again finishes. Nothing is added after it.
+        press(nodeOf(root, 'impl-openai'), 'Enter'); await settle();
+        assert(trailOf(root) === 'impl-openai orchestrator reviewer impl-claude impl-openai', 'Enter on the start did not close the loop: ' + trailOf(root));
+        tap(root, 'impl-hard'); await settle();
+        assert(trailOf(root) === 'impl-openai orchestrator reviewer impl-claude impl-openai', 'a step was added after the loop closed');
+        press(nodeOf(root, 'impl-openai'), 'Enter'); await settled();
+        assert(JSON.stringify(host.calls.at(-1)) === JSON.stringify({ op: 'add', path: ['impl-openai', 'orchestrator', 'reviewer', 'impl-claude', 'impl-openai'] }) && host.calls.length === saved + 1, 'the loop was not sent: ' + calls(host));
+        root.querySelector('.ag-close').click(); await resizeTo(root, 1100, 760);
+        // Unchanged: the hub still ends a path (also after a loop on the way), and a path that starts at the hub keeps the hub as its last step only.
+        tap(root, 'impl-claude'); tap(root, 'impl-hard'); tap(root, 'impl-claude'); tap(root, 'orchestrator'); tap(root, 'reviewer'); await settle();
+        assert(trailOf(root) === 'impl-claude impl-hard impl-claude orchestrator', 'a path that was not simple went through the hub: ' + trailOf(root));
+        press(key(root), 'Escape'); await settle();
+        tap(root, 'orchestrator'); tap(root, 'impl-openai'); tap(root, 'orchestrator'); tap(root, 'impl-claude'); await settle();
+        assert(trailOf(root) === 'orchestrator impl-openai orchestrator', 'a path from the hub went on after the hub: ' + trailOf(root));
+        press(key(root), 'Enter'); await settled();
+        assert(JSON.stringify(host.calls.at(-1)) === JSON.stringify({ op: 'add', path: ['orchestrator', 'impl-openai', 'orchestrator'] }), 'a path from and to the hub was not sent: ' + calls(host));
+        root.querySelector('.ag-close').click(); await resizeTo(root, 1100, 760);
+        tap(root, 'impl-claude'); tap(root, 'orchestrator'); press(key(root), 'Enter'); await settled();
+        assert(JSON.stringify(host.calls.at(-1)) === JSON.stringify({ op: 'add', path: ['impl-claude', 'orchestrator'] }), 'a path that ends at the hub was not sent: ' + calls(host));
+      }, { actions: { flow: host.flow } });
+    });
+    await test('win-loops hub judge: with the root agent build as the centre, the folder\'s configured orchestrator (also in group hub) is drawn as itself in a loop, never swapped for the centre', async () => {
+      const data = flowFixture(), host = flowHost(data);
+      // The centre is the hub nearest the middle of the canvas.
+      const middle = root => { const v = root.querySelector('.ag-viewport').getBoundingClientRect(), x = v.x + v.width / 2, y = v.y + v.height / 2; return ['build', 'orchestrator'].sort((p, q) => Math.hypot(centre(root, p).x - x, centre(root, p).y - y) - Math.hypot(centre(root, q).x - x, centre(root, q).y - y))[0]; };
+      data.root.agent = 'build';
+      data.agents.unshift(agent('build', 'hub', { configured: false, busy: 1, sessions: [{ id: 'root', title: 'Root', busy: true, model: 'Test model', cost: 0 }] }));
+      data.agents.find(a => a.name === 'orchestrator').configured = true;
+      data.agents = data.agents.filter(a => a.team === 'main');
+      data.groups = ['hub', 'build', 'verify', 'council'].map(id => ({ id, agents: data.agents.filter(a => a.group === id).map(a => a.name) }));
+      assert(JSON.stringify(data.groups[0].agents) === '["build","orchestrator"]', 'the fixture hub group is not build then orchestrator');
+      await using(data, async root => {
+        assert(nodeOf(root, 'build') && nodeOf(root, 'orchestrator'), 'build or the explicit orchestrator is not drawn');
+        assert(middle(root) === 'build', 'the centre is not build alone');
+        const a = await drawByClicks(root, host, ['impl-openai', 'orchestrator', 'impl-openai']);
+        const b = await drawByClicks(root, host, ['impl-claude', 'orchestrator', 'reviewer', 'impl-claude']);
+        const d = await drawByClicks(root, host, ['orchestrator', 'impl-claude', 'orchestrator']);
+        await assertSelectable(root, a, 'impl-openai → orchestrator → impl-openai');
+        await assertSelectable(root, b, 'impl-claude → orchestrator → reviewer → impl-claude');
+        await assertSelectable(root, d, 'orchestrator → impl-claude → orchestrator');
+        assert(host.calls.every(call => call.path.length >= 3) && !host.calls.some(call => call.path.includes('build') && call.path.includes('orchestrator')), 'a step was swapped between build and orchestrator: ' + calls(host));
+        assert(middle(root) === 'build', 'drawing moved the centre');
+        // The native root has no file in the folder, so it cannot stand in for the orchestrator or judge a loop: refused, nothing saved.
+        const saved = data.structure.flows.length;
+        tap(root, 'impl-hard'); tap(root, 'build'); tap(root, 'impl-hard'); press(root.querySelector('.ag-viewport'), 'Enter'); await settled();
+        assert(JSON.stringify(host.calls.at(-1)) === JSON.stringify({ op: 'add', path: ['impl-hard', 'build', 'impl-hard'] }) && data.structure.flows.length === saved && /build is one of OpenCode's own agents/.test(root.querySelector('.ag-detail').textContent), 'the unconfigured build was accepted or its refusal not shown: ' + data.structure.flows.length + '/' + saved);
+        if (detailOpen(root)) { root.querySelector('.ag-close').click(); await resizeTo(root, 1100, 760); }
+        assert(middle(root) === 'build' && nodeOf(root, 'orchestrator'), 'a refusal moved the centre or lost the orchestrator');
+        // The unchanged rule holds for it too: open past the explicit orchestrator, then Enter keeps the path.
+        tap(root, 'impl-openai'); tap(root, 'orchestrator'); tap(root, 'reviewer'); press(root.querySelector('.ag-viewport'), 'Enter'); await settled();
+        assert(host.calls.length === 4 && data.structure.flows.length === saved && root.dataset.agTrail === 'impl-openai orchestrator reviewer', 'an open path through the orchestrator was sent');
+      }, { actions: { flow: host.flow } });
     });
     await test('a right-click on any step selects the whole flow; its instruction is saved on leaving the box and on Ctrl+Enter, never clobbered while typed', async () => {
       const data = flowFixture([{ id: 'f1', path: ['impl-claude', 'reviewer', 'impl-hard'], text: 'Old.', source: 'drawn' }]), host = flowHost(data);

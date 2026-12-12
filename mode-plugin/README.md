@@ -6,11 +6,40 @@ An OpenCode V2 server plugin for the Auto / Ask execution mode and per-preset or
 `{"version": 1, "mode": "ask" | "auto", "updated": "2026-12-05T09:30:00Z"}` (`agentgraph mode show|set auto|ask`, `POST /api/mode`, or the
 mode switch in the page). On every turn the plugin's `context` hook reads it:
 
-- **auto**: it adds ONE short text entry at the END of `event.system`: *Execution mode: AUTO. The user explicitly opted out of clarifying
-  questions and plan confirmations. Make sensible judgment calls and finish end-to-end (implement, verify, fix) without calling the question
-  tool or pausing for confirmation unless an action is destructive/irreversible or genuinely blocked by missing credentials/access.*
-  It goes last so the start of the prompt (the cached prefix) never changes, and it is never added twice.
+- **auto**: it adds ONE short text entry at the END of `event.system`: the opt-out of clarifying questions, plan confirmations and permission pauses
+  (full approval within the agent's role), with a short delivery rule (see [Auto keeps going](#auto-keeps-going)). It goes last so the start of the
+  prompt (the cached prefix) never changes, and it is never added twice.
 - **ask** (the default after the shared fallback): no Auto instruction is added. Auto does not bypass host permission checks.
+
+## Auto keeps going
+
+Auto is meant to finish in-scope work, not to stop at the first result. Two parts, both fixed text, both Auto only (Ask is unchanged):
+
+1. **The standing rule** (inside the Auto entry, under 500 characters, the same on every turn so the cached prefix is stable): no clarifying
+   questions, plan confirmations, permission pauses or question tool; within the agent's role, full approval to plan, delegate, implement, verify and fix
+   the task; edits of prompts/config/settings and pushes only if requested; required CI watched once per pushed commit in the background; continue to
+   verified completion and never close on pending. It respects scope, a user stop, host permissions and cost/usage limits, and pauses for
+   destructive/irreversible steps or missing access.
+2. **A runtime reinforcement** (`RETURN_TEXT`, under 300 characters, one more fixed entry after the Auto entry, saying a return is an action trigger,
+   not a stop) on the root chat's calls after a real background delivery. Measured against the local V2 CLI (`check_host.py`): when a background
+   `subagent` or `shell` finishes, the host adds a user message to the root with `metadata: {source, state, ...}` (its text is a `<background-result>`
+   block). The plugin looks ONLY at that host-written metadata on the newest user message of `event.messages`: `source` must be exactly `subagent` or
+   `shell` and `state` exactly `completed`. A command that exits nonzero (a failing CI run) is still delivered as `completed`, so it counts. Anything
+   else gets nothing: other sources (the rollover plugin's steer, goals, codemode, unknown ones) and other states (cancelled, interrupted, error, failed,
+   unknown: no evidence the host delivers `failed` as a wake-up, so it is not allowed). Message text, tool results and the user's own words are never
+   read or copied, so a string typed or printed by a tool cannot trigger or steer it. It applies only when the chat is a root (`ctx.session.get` says it
+   has no parent; a failed, missing or slow lookup counts as "not a root" and adds nothing; the answer is kept per chat) and only while no newer real
+   user prompt (or other newer user message) follows the delivery.
+
+*Guarantees.* Ask never gets either part. Fixed text, no output interpolation. No timers, daemons or prompts of its own: it only edits the system
+prompt of a turn the host already runs. A turn with no delivery is byte for byte the old prompt. The reinforcement is added at most once per event and
+stays the same for the rest of that turn's calls (one cache change when it first appears, then stable). The lookup runs only on a turn that follows a
+delivery. Host permissions, explicit stops, destructive or access blockers and cost/usage limits still win, and nothing resets or refills a helper budget.
+
+*Limits.* A prompt can steer a model, not force it: it cannot make a stopped session run (nothing runs while the host is idle, and the plugin never
+sends a prompt), cannot raise a provider limit, and a model may still stop early. Foreground tool results arrive as tool messages, not deliveries;
+the standing rule covers them. A host that does not mark deliveries this way gets the standing rule only. The CI watcher itself is the agent's job
+under the standing rule; the plugin starts nothing.
 
 ## Orchestration
 
@@ -44,7 +73,7 @@ The graph shows active and previous workers and their parents, plus eligible sta
 up to 256 shared-default cache slots and one observation per explicitly restricted chat. They contain
 a session digest, preset, profile, limit and usage. No prompt text.
 The view ignores stale or mismatched entries; missing observations never authorize anything.
-Run `python3 mode-plugin/check_host.py /absolute/path/to/opencode` for a local, scripted V2 test of actual child counts.
+Run `python3 mode-plugin/check_host.py /absolute/path/to/opencode` for a local, scripted V2 test of actual child counts and of the background-return reinforcement (Auto subagent and shell returns, and Ask).
 See the [evidence and limits](../bench/evidence/README.md).
 
 ## Other context hooks

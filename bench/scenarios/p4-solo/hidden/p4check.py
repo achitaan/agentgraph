@@ -16,12 +16,15 @@ import re
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
+from pathlib import Path
 
 DB = os.environ.get("P4_DB") or os.path.expanduser("~/.local/share/opencode/opencode.db")
 
 
 def connect():
-    return sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+    """Closed on exit: sqlite3's own `with` only ends the transaction, and an open handle keeps the file locked on Windows."""
+    return closing(sqlite3.connect(Path(DB).resolve().as_uri() + "?mode=ro", uri=True, timeout=10))
 
 
 def tree():
@@ -99,7 +102,8 @@ def graph_files():
     out = []
     for path in sorted(glob.glob(".opencode/graph/*.json")):
         try:
-            data = json.load(open(path, encoding="utf-8"))
+            with open(path, encoding="utf-8") as stream:
+                data = json.load(stream)
         except (OSError, ValueError):
             continue
         nodes = [n for n in data.get("nodes", []) if isinstance(n, dict)] if isinstance(data, dict) else []
@@ -165,12 +169,14 @@ def check_loop(state, args):
 
 
 def check_artifact(state, args):
-    names = [ln.strip() for ln in open(args["names"], encoding="utf-8") if ln.strip()]
+    with open(args["names"], encoding="utf-8") as stream:
+        names = [ln.strip() for ln in stream if ln.strip()]
     best = 0
     for path in glob.glob(".opencode/artifacts/**/*", recursive=True):
         if os.path.isfile(path):
             try:
-                body = open(path, encoding="utf-8", errors="replace").read()
+                with open(path, encoding="utf-8", errors="replace") as stream:
+                    body = stream.read()
             except OSError:
                 continue
             best = max(best, sum(1 for n in names if re.search(r"\b" + re.escape(n) + r"\b", body)))

@@ -49,6 +49,24 @@ async function harness(settings = {}, { rawSettings = null, noSettings = false, 
   return h;
 }
 
+// POSIX: mode 0600. Native Windows a mode is only the read-only flag, so the ACL is read back (fixed script, path in the environment): the file's DACL must be protected (no inherited
+// entry) and hold exactly one Allow entry, for the current user's SID, with full control.
+const WIN_ACL_READ = "$a=[IO.File]::GetAccessControl($env:AG_CHECK_FILE);$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;" +
+  "$r=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));" +
+  "[Console]::Out.Write(($a.AreAccessRulesProtected,$r.Count,$r[0].IsInherited,$r[0].AccessControlType,($r[0].IdentityReference.Value -eq $me),[int]$r[0].FileSystemRights) -join ',')";
+function assertOwnerOnly(file) {
+  if (process.platform !== "win32") { assert.equal(fs.statSync(file).mode & 0o777, 0o600, "private file"); return; }
+  const out = require("node:child_process").execFileSync(path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", WIN_ACL_READ], { encoding: "utf8", env: { ...process.env, AG_CHECK_FILE: file } });
+  assert.equal(out.trim(), "True,1,False,Allow,True,2032127", "protected, one entry, not inherited, the current user's, full control");
+}
+
+// A hook of `h`'s plugin built on a replaced system (platform, env, execFileSync): the real process is not touched, so each platform's branch can be tested on any host
+async function useSystem(h, system, dir) {
+  const plugin = h.plugin.withSystem(system);
+  await plugin.setup({ session: { get: async () => ({ location: { directory: dir } }) }, tool: { hook: async (n, f) => { h.fn = f; return { dispose() {} }; } } });
+}
+
 // made-up numbered lines like a file read: "00001| line text ..." , each of `width` characters including the newline
 const lines = (count, width = 50) => Array.from({ length: count }, (_, i) => (String(i + 1).padStart(5, "0") + "| " + "x".repeat(width)).slice(0, width - 1) + "\n").join("");
 const chars = (s) => (typeof s === "string" ? s : s.filter((p) => p.type === "text").map((p) => p.text).join("")).length;
@@ -614,7 +632,7 @@ const cases = {
     assert.equal(e.result.metadata.capped.file, rel); assert.equal(e.result.metadata.capped.original, 30000); assert.equal(e.result.metadata.capped.kept, c.length); assert.equal(e.result.metadata.exit, 0);
     const file = path.join(work, rel);
     assert.equal(fs.readFileSync(file, "utf8"), text, "the file holds the whole output");
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600, "private file");
+    assertOwnerOnly(file);
     assert.equal(fs.readFileSync(path.join(work, ".opencode", "returns", ".gitignore"), "utf8"), "*\n");
     // the cut points are today's: head and tail match the ordinary capped output, and the left-out middle is exactly the file's slice
     const head = c.slice(0, m.index), tail = c.slice(c.indexOf("\n", m.index) + 1);
@@ -753,6 +771,7 @@ const cases = {
         const today = (await harness()).run("shell", { content: text, metadata: md }).result;
         const w = path.join(root, `arc8-${i++}`); fs.mkdirSync(w, { recursive: true });
         const h = await harness({ archive_chars: 100000 }, { sessions: { ses_root: { location: { directory: w } } } });
+        await useSystem(h, { platform: "linux" }, w);   // the POSIX branch (O_EXCL, mode 0600, fs.writeSync) on every host, native Windows included; the Windows branch has its own short-file case
         fs.writeSync = stub;
         let e; try { e = await h.runAsync("shell", { content: text, metadata: md }); } finally { fs.writeSync = real; }
         assert.deepEqual(e.result, today, label);
@@ -813,6 +832,71 @@ const cases = {
     assert.doesNotMatch((await own.runAsync("shell", { content: text, metadata: {} })).result.content, ARCHIVED, "the own file wins");
     const sb = await harness({}, { sessions, noSettings: true, shared: { output_caps: { archive_chars: 999 } } });
     assert.ok(sb.rows().some((r) => r.event === "settings_invalid" && /output_caps\.archive_chars/.test(r.reason)));
+  },
+  async "archive_chars: on Windows the file is created owner-only by one fixed script and checked; any failure saves nothing and removes only a file the script made (platform stubbed, no real ACL)"() {
+    const text = buildLog(600), md = { truncated: false }, ROOT = "C:\\Windows";
+    const today = (await harness()).run("shell", { content: text, metadata: md }).result;
+    // `exec` plays the script: it gets the program, the arguments and the options; a good one creates the file exclusively from stdin
+    const stubbed = async (label, exec, env = { SystemRoot: ROOT }) => {
+      const w = path.join(root, "arc-acl-" + label.replace(/\W+/g, "")); fs.mkdirSync(w, { recursive: true });
+      const h = await harness({ archive_chars: 50000 }, { sessions: { ses_root: { location: { directory: w } } } });
+      const calls = [];
+      await useSystem(h, { platform: "win32", env, execFileSync: (exe, args, o) => { calls.push([exe, args, o]); return exec(exe, args, o, calls.length); } }, w);
+      const e = await h.runAsync("shell", { content: text, metadata: md });
+      return { e, h, calls, w, txt: () => fs.readdirSync(path.join(w, ".opencode", "returns")).filter((n) => n.endsWith(".txt")) };
+    };
+    const put = (o, data) => fs.writeFileSync(o.env.AGENTGRAPH_ARCHIVE_FILE, data, { flag: "wx" });
+    const good = (exe, args, o) => { put(o, o.input); return "AGENTGRAPH-OK"; };
+    const ok = await stubbed("ok", good);
+    assert.match(ok.e.result.content, ARCHIVED);
+    assert.equal(ok.calls.length, 1, "one program start");
+    const [exe, args, o] = ok.calls[0];
+    assert.equal(exe, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    assert.deepEqual(args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-Command"]); assert.equal(args.length, 4);
+    assert.match(args[3], /FileMode\]::CreateNew/); assert.match(args[3], /FileShare\]::None/); assert.match(args[3], /SetAccessRuleProtection\(\$true,\$false\)/); assert.match(args[3], /\$r\.Count -ne 1/); assert.match(args[3], /IsInherited/);
+    assert.match(args[3], /if\(\$created -and -not \$ok\)\{Remove-Item/, "the script removes a file only after its own CreateNew succeeded");
+    assert.match(args[3], /Test-Path -LiteralPath \$p\)\{exit 3\}/, "an existing name exits with its own status");
+    assert.ok(!args.join(" ").includes("step 0") && !args.join(" ").includes(o.env.AGENTGRAPH_ARCHIVE_FILE), "neither the output nor the path is on the command line or in the script");
+    assert.equal(o.input.toString("utf8"), text); assert.equal(o.env.AGENTGRAPH_ARCHIVE_BYTES, String(Buffer.byteLength(text))); assert.equal(o.windowsHide, true); assert.ok(o.timeout > 0 && o.timeout <= 5000 && o.maxBuffer <= 4096);
+    assert.equal(o.stdio[2], "ignore", "no error text is kept");
+    const file = path.join(ok.w, ok.e.result.metadata.capped.file); assert.equal(fs.readFileSync(file, "utf8"), text);
+    assert.ok(path.basename(o.env.AGENTGRAPH_ARCHIVE_FILE).startsWith("ses_root-shell-"));
+    // failures: today's capped result, an error row, no pointer. What each leaves behind: a file the stub planted at the path (a stand-in for one the plugin does not own) must survive them all,
+    // except where the script itself had said OK (then the file is the plugin's and a wrong size removes it)
+    const FOREIGN = "FOREIGN\n";
+    const survives = {
+      "the program did not start": () => { throw Object.assign(new Error("spawn"), { code: "ENOENT" }); },
+      "the program timed out": () => { throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT", signal: "SIGTERM", status: null }); },
+      "the program failed with another status": () => { throw Object.assign(new Error("failed"), { status: 1 }); },
+      "the program is silent": () => "",
+      "the program says something else": () => "Success",
+    };
+    for (const [label, fail] of Object.entries(survives)) {
+      const r = await stubbed(label, (exe, a, op) => { if (!fs.existsSync(op.env.AGENTGRAPH_ARCHIVE_FILE)) put(op, FOREIGN); return fail(); });
+      assert.deepEqual(r.e.result, today, label);
+      assert.ok(r.h.rows().some((x) => x.event === "error") && !r.h.rows().some((x) => x.event === "archived"), label);
+      assert.equal(r.calls.length, 1, label + ": no retry");
+      assert.deepEqual(r.txt().map((n) => fs.readFileSync(path.join(r.w, ".opencode", "returns", n), "utf8")), [FOREIGN], label + ": the file that was there survives");
+    }
+    const nofile = await stubbed("OK but no file", () => "AGENTGRAPH-OK");
+    assert.deepEqual(nofile.e.result, today); assert.deepEqual(nofile.txt(), []); assert.ok(nofile.h.rows().some((x) => x.event === "error"));
+    const short = await stubbed("the file is shorter than the text after OK", (exe, a, op) => { put(op, op.input.subarray(0, 10)); return "AGENTGRAPH-OK"; });
+    assert.deepEqual(short.e.result, today); assert.deepEqual(short.txt(), [], "OK but a wrong size: the plugin's own file is removed");
+    assert.ok(short.h.rows().some((x) => x.event === "error") && !short.h.rows().some((x) => x.event === "archived"));
+    // a name that exists: the script exits 3 and touches nothing; the next name is tried (at most three in all), and every foreign file survives
+    const taken = [];
+    const retry = await stubbed("collision retry", (exe, a, op, n) => { if (n < 3) { put(op, FOREIGN); taken.push(path.basename(op.env.AGENTGRAPH_ARCHIVE_FILE)); throw Object.assign(new Error("exists"), { status: 3 }); } return good(exe, a, op); });
+    assert.match(retry.e.result.content, ARCHIVED); assert.equal(retry.calls.length, 3); assert.equal(new Set(retry.calls.map((c) => c[2].env.AGENTGRAPH_ARCHIVE_FILE)).size, 3, "a new random name each time");
+    assert.equal(retry.txt().length, 3); for (const n of taken) assert.equal(fs.readFileSync(path.join(retry.w, ".opencode", "returns", n), "utf8"), FOREIGN);
+    const always = await stubbed("collision always", (exe, a, op) => { put(op, FOREIGN); throw Object.assign(new Error("exists"), { status: 3 }); });
+    assert.deepEqual(always.e.result, today); assert.equal(always.calls.length, 3, "bounded"); assert.equal(always.txt().length, 3, "all three foreign files survive");
+    assert.ok(always.h.rows().some((x) => x.event === "error") && !always.h.rows().some((x) => x.event === "archived"));
+    for (const [label, env] of [["no SystemRoot", {}], ["a relative SystemRoot", { SystemRoot: "Windows" }]]) {
+      const r = await stubbed(label, () => { throw new Error("must not start"); }, env);
+      assert.deepEqual(r.e.result, today, label); assert.equal(r.calls.length, 0, label); assert.ok(r.h.rows().some((x) => x.event === "error"), label);
+    }
+    assert.deepEqual(Object.keys(require(path.join(ok.h.dir, "plugin", "index.js"))).sort(), ["id", "readSharedSettings", "setup", "sharedFilePath", "withSystem"], "no mutable state or process environment is exported");
+    assert.ok(Object.isFrozen(ok.h.plugin));
   },
   async "the plugin id and the shape of the module"() {
     const h = await harness(); assert.equal(h.plugin.id, "agentgraph-output-caps"); assert.equal(typeof h.plugin.setup, "function");

@@ -49,14 +49,25 @@ and the log gets an `archived` row with the two sizes (no text, no file name). I
   order mark, a comment, a `!` line or any other pattern means nothing is saved (fail closed; for example ` *` is a different pattern to git and would not ignore the file).
   This checks only that file: a parent `.gitignore`, `.git/info/exclude` or a git config cannot un-ignore files that this file ignores, but a folder that is not in a git
   repository, or a tool other than git, is not protected by it, and `git add -f` still adds it;
-- the file is created new with mode 0600 (`O_EXCL`: never over a file, never through a link), under a random name tried at most three times, and **all of its UTF-8 bytes
-  are written by one call**: a short write (fewer bytes than the encoded text, including zero) removes the file and counts as a failure;
+- the file is created new (never over a file, never through a link) and private to you, under a random name tried at most three times, and **all of its UTF-8 bytes are written
+  in one step**: a short write (fewer bytes than the encoded text, including zero) removes the file and counts as a failure. On POSIX that is `O_EXCL` with mode 0600. On native
+  Windows a mode is only the read-only flag, and a file made with the folder's inherited ACL and fixed afterwards would be open to whoever that ACL lets in while it is empty. So one
+  fixed Windows PowerShell 5.1 script (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, started with an argument list, no shell, 5 second limit per invocation) creates the file with a .NET
+  `FileStream` (`FileMode.CreateNew`, `FileShare.None`) and a **protected** `FileSecurity` holding one full-control entry for your user SID, so no inherited entry ever exists. On that same
+  handle it reads the ACL back (protected, exactly one non-inherited Allow entry, your SID, full control) and only then copies the text from stdin and checks the length. The text
+  is never on a command line and the path is passed in the child's environment, not in the script. If anything fails (no absolute `SystemRoot`, PowerShell missing or failing, a
+  check not met, a short file) nothing is saved. A file is removed only when the plugin knows it made it: the script deletes what its own `CreateNew` created if a later check or the write
+  fails, and Node deletes a file of the wrong size only after the script printed its success word. A name that already exists makes the script exit with status 3 without touching it, and
+  the plugin tries another random name (three in all, as on POSIX). When the outcome is unknown (PowerShell would not start, timed out or was killed, or printed something else) the file
+  is **not** removed, because nothing proves it is the plugin's: a kill or timeout in the middle of a write can therefore leave one partial file with no pointer to it in
+  `.opencode/returns/` (it is private and ignored like the others, and is deleted with the rest by hand). No folder's permissions are changed. Each archive starts PowerShell (a few hundred
+  milliseconds) and **blocks OpenCode for that long**; the call is cut off after 5 seconds at most. Administrators and SYSTEM are not in the file's ACL, though an administrator can still take ownership;
 - while the lookup ran, the event's session id and result stayed the ones checked before it (the lookup uses that checked id), the plugin stayed on, and `archive_chars` was not
   lowered below the text's length (a stale result is never written back).
 
 Any failure (lookup, protection, a short or failed write) keeps the ordinary capped result with its usual advice and logs an `error` row with a class name or code; a partly
 written file is removed, so there is never a pointer to a file that does not hold the whole text. The archive rule answers asynchronously (a promise) only for a result that passed the checks above; every other result is answered at once, as before.
-**Retention and privacy:** the files hold raw command output, which may include secrets the command printed. They stay in the session's folder, readable only by you,
+**Retention and privacy:** the files hold raw command output, which may include secrets the command printed. They stay in the session's folder, readable only by you (mode 0600 on POSIX, a single-user ACL on native Windows),
 ignored by git, and are **never pruned**: delete `.opencode/returns/*-shell-*.txt` when you no longer need them. **Gaps:** only `shell` (other tools have no measured need yet);
 a session folder where the plugin cannot write, or whose `returns/.gitignore` holds anything but `*` lines, keeps the old behaviour; the text is at most 200,000 characters; the relative path is relative to the session folder, so a chat working in another folder must join them.
 **Origin:** the idea is MiniMax Code's ToolResultArchiver, which replaces large tool results with retrievable handles

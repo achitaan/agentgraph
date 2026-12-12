@@ -17,6 +17,10 @@ Each agent appears once in the loop. Anything else is refused before a run exist
 ("this path does not loop back to its first agent"), an agent drawn twice, an agent that is not in the structure, a loop with neither
 a check command nor a judge. Parallel branches are not built.
 
+The hub (the agent in the structure's `hub` group) may be `A` (`hub -> J -> hub`, `hub -> hub`) or any one of the judges
+when `A` is another agent (`A -> hub -> A`, `A -> B -> hub -> A`). As a judge it is a judge like any other: a fresh session, its
+own verdict, no other rights; nothing is trimmed from the path. The flow check refuses the hub anywhere else in the middle.
+
 A flow without a saved loop behaves exactly as before.
 
 ## Save a loop

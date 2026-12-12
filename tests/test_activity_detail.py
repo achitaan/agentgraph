@@ -185,6 +185,8 @@ class Targets(unittest.TestCase):
         self.assertEqual(chatfeed.target_of("shell", "open http://example.com/a#frag=1 now"), "open http://example.com/a now")
 
     def test_the_home_folder_is_only_rewritten_as_a_whole_path(self):
+        # Keep the lookalike paths below TARGET_CAP even when the runner's temp folder is long.
+        self.enterContext(patch.object(Path, "home", return_value=Path(Path.home().anchor) / "fixture" / "example"))
         home = str(Path.home())
         self.assertEqual(chatfeed.target_of("shell", f"cd {home} && ls"), "cd ~ && ls")
         self.assertEqual(chatfeed.target_of("shell", f"ls {home}"), "ls ~")

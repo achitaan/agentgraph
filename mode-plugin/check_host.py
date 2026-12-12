@@ -65,6 +65,86 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
+class ReturnProvider(BaseHTTPRequestHandler):
+    """Scripted provider for the background-return probe: one background call, then plain answers; records the system prompts."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = request.get("messages", [])
+        names = {t["function"]["name"] for t in request.get("tools", [])}
+        system = "".join(str(m.get("content")) for m in messages if m["role"] == "system")
+        users = [m for m in messages if m["role"] == "user"]
+        child = any("fixture-child" in str(m.get("content")) for m in users)
+        delivered = "<background-result" in str(users[-1].get("content")) if users else False
+        calls = False
+        with self.server.lock:
+            if names and not child:
+                self.server.seen.append((delivered, "Execution mode: AUTO" in system, "Background return:" in system))
+                if not self.server.sent:
+                    self.server.sent = calls = True
+            elif names:
+                self.server.child.append(("Background return:" in system))
+        if calls:
+            if self.server.source == "subagent":
+                name, args = "subagent", {"agent": "explore", "description": "Check fixture", "prompt": "fixture-child"}
+            else:
+                name, args = "shell", {"command": "sleep 1; exit 1" if self.server.source == "shell-fail" else "sleep 1; echo fixture-done", "description": "Wait", "background": True}
+            delta = {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_bg", "type": "function",
+                                                          "function": {"name": name, "arguments": json.dumps(args)}}]}
+        else:
+            delta = {"role": "assistant", "content": "OK"}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for body, finish in [(delta, None), ({}, "tool_calls" if calls else "stop")]:
+            data = {"id": "fixture", "model": "fixture", "created": 1, "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": body, "finish_reason": finish}]}
+            self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def check_return(host, mode, source):
+    """A real background delivery in Auto adds the fixed reinforcement to the root's next call only; Ask never does."""
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), ReturnProvider) as server:
+        server.lock = threading.Lock()
+        server.sent, server.seen, server.child, server.source = False, [], [], source
+        root = Path(tmp)
+        cfg = root / ".config/opencode"
+        plugin = cfg / "plugins/agentgraph-mode"
+        plugin.mkdir(parents=True)
+        shutil.copy2(Path(__file__).with_name("index.js"), plugin / "index.js")
+        (cfg / "agentgraph-mode.json").write_text(json.dumps({"version": 1, "mode": mode}), encoding="utf-8")
+        doc = {"providers": {"fixture": {"package": "@opencode/ai/providers/openai-compatible",
+               "settings": {"baseURL": f"http://127.0.0.1:{server.server_port}/v1", "apiKey": "local"},
+               "models": {"fixture": {"name": "Fixture", "capabilities": {"tools": True}}}}}}
+        (cfg / "opencode.json").write_text(json.dumps(doc), encoding="utf-8")
+        env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
+        env.update(HOME=tmp, USERPROFILE=tmp, TMPDIR=tmp, TEMP=tmp, TMP=tmp, XDG_DATA_HOME=tmp + "/data",
+                   XDG_CONFIG_HOME=tmp + "/.config", XDG_STATE_HOME=tmp + "/state", XDG_CACHE_HOME=tmp + "/cache",
+                   OPENCODE_DISABLE_MODELS_FETCH="1", OPENCODE_DISABLE_AUTOUPDATE="1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            proc = subprocess.run([host, "run", "--standalone", "--agent", "build", "--format", "json",
+                                   "--model", "fixture/fixture", "--auto", "go"], cwd=root, env=env, capture_output=True, timeout=60)
+        finally:
+            server.shutdown()
+        auto = mode == "auto"
+        after = [row for row in server.seen if row[0]]
+        before = [row for row in server.seen if not row[0]]
+        if proc.returncode or not server.sent or not after or not before:
+            raise RuntimeError(f"{mode}/{source}: host did not deliver a background return (exit {proc.returncode})")
+        if any(row[1] != auto for row in server.seen):
+            raise RuntimeError(f"{mode}/{source}: Auto entry did not match the mode")
+        if any(row[2] for row in before) or any(server.child):
+            raise RuntimeError(f"{mode}/{source}: reinforcement leaked into a call without a delivery or into a child")
+        if any(row[2] != auto for row in after):
+            raise RuntimeError(f"{mode}/{source}: reinforcement did not follow the delivery in {mode}")
+        print(f"{mode:9} background {source:8} calls_before={len(before)} calls_after={len(after)} reinforced={int(after[0][2])}", flush=True)
+
+
 def check(host, profile, prompt, expected=None, private=False):
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         server.lock = threading.Lock()
@@ -165,6 +245,8 @@ if __name__ == "__main__":
                  ("adaptive", "implement in parallel", 3), ("saver", "implement in parallel", 1)]:
         check(sys.argv[1], *case)
     check(sys.argv[1], "minimal", "one chat override", 1, private=True)
+    for mode, source in [("auto", "subagent"), ("auto", "shell"), ("auto", "shell-fail"), ("ask", "subagent")]:
+        check_return(sys.argv[1], mode, source)
     plain, capped = (check(sys.argv[1], profile, "read fixture.txt") for profile in ("plain", "capped"))
     if not capped < plain or capped > 40600:
         sys.exit("Output cap did not reduce the long read within its documented allowance.")

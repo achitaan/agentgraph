@@ -8900,7 +8900,7 @@
     // Only a valid next step is highlighted under the pointer: any agent but the newest step (a seat stands for its council).
     function aim(name) {
       const step = name && trail.length && !trailPending ? standIn(name) : '';
-      const next = step && step !== trail.at(-1) ? step : '';
+      const next = step && step !== trail.at(-1) && !(hubJudge() && hubProblem(step)) ? step : '';
       if (next === hovered) return;
       const old = nodes.get(hovered);
       if (old) delete old.dataset.target;
@@ -8915,10 +8915,32 @@
       nodes.forEach((node, key) => { node.dataset.armed = String(!trailPending && trail.at(-1) === key); node.dataset.trail = String(trail.includes(key)); node.dataset.pendingEnd = String(trailPending && trail.at(-1) === key); });
       highlight();
     }
+    // The hub as the judge of a loop: a path that starts away from the hub may go on through it, but only as a simple
+    // closed loop back to its first agent (A → hub → A, A → hub → B → A, A → B → hub → A), each agent once.
+    // True while the path so far can still become one: the hub is its newest step or already inside it.
+    function hubJudge() {
+      if (trail.length < 2 || isHubAgent(trail[0])) return false;
+      const body = trail.length > 2 && trail.at(-1) === trail[0] ? trail.slice(0, -1) : trail;
+      return new Set(body).size === body.length && (hubInside() || isHubAgent(trail.at(-1)));
+    }
+    function hubInside() { return trail.length > 2 && !isHubAgent(trail[0]) && trail.slice(1, -1).some(isHubAgent); }
+    // Why `step` cannot come next after the hub (an empty string when it can).
+    function hubProblem(step) {
+      const first = trail[0], last = trail.at(-1);
+      if (hubJudge()) {
+        if (hubInside() && last === first) return first + ' closes this loop: press Enter or click it again to add the flow';
+        if (step === first || !trail.includes(step)) return '';
+        return step + ' is already on this loop: each agent is on it once';
+      }
+      return isHubAgent(last) && trail.length > 1 ? last + ' ends this flow: press Enter or click it again to add the flow' : '';
+    }
     function announce() {
       // In 3D (and either morph) nothing is drawn, so the line offers no step: it says what is picked and what 3D does.
       trailStatus.textContent = !trail.length ? '' : trailPending ? 'Adding the flow ' + trail.join(' → ')
         : orbit.shown ? (trail.length === 1 ? trail[0] + ' picked. Enter or i opens its details, Escape lets go.' : 'Flow so far: ' + trail.join(' → ') + ', kept for 2D. Escape lets it go.')
+        : hubJudge() && hubInside() ? 'Flow so far: ' + trail.join(' → ') + (trail.at(-1) === trail[0] ? '. The loop is closed: Enter or a click on ' + trail[0] + ' adds the flow, Backspace removes the last step, Escape cancels.'
+          : '. Click or press Enter on ' + trail[0] + ' to close the loop, or on a new agent to add a step; Backspace removes the last step, Escape cancels.')
+        : hubJudge() ? 'Flow so far: ' + trail.join(' → ') + '. Enter or a click on ' + trail.at(-1) + ' adds the flow; to make a loop through it, go on to another agent or back to ' + trail[0] + '. Backspace removes the last step, Escape cancels.'
         : trail.length > 1 && isHubAgent(trail.at(-1)) ? 'Flow so far: ' + trail.join(' → ') + '. ' + trail.at(-1) + ' ends it: Enter or a click on it adds the flow, Backspace removes the last step, Escape cancels.'
         : 'Flow so far: ' + trail.join(' → ') + '. Click or press Enter on another agent to add a step; Enter on ' + trail.at(-1) + ' finishes, Backspace removes the last step, Escape cancels. With one agent, a double-click or l adds its loop on itself.';
       if (trail.length) root.dataset.agTrail = trail.join(' '); else delete root.dataset.agTrail;
@@ -8941,8 +8963,9 @@
       if (!step || trailPending || !trail.length) return;
       // A second click on a lone armed agent cancels it; a double-click there then makes its loop on itself.
       if (step === trail.at(-1)) { loneCancel = trail.length === 1 ? step : ''; finishTrail(); return; }
-      // The hub can only end a path: once it is the newest step, only finishing it, Backspace or Escape is left.
-      if (trail.length > 1 && isHubAgent(trail.at(-1))) { refuseFlow(step, trail.at(-1) + ' ends this flow: press Enter or click it again to add the flow', false); return; }
+      // The hub can only end a path, or judge a simple loop back to the first agent (hubJudge); anything else refused here keeps the path as it is.
+      const problem = hubProblem(step);
+      if (problem) { refuseFlow(step, problem, false); return; }
       trail.push(step); trailChanged();
     }
     // A double-click (or `l`) on an agent with no path pending: its loop on itself, added once; if it has one,
@@ -9137,6 +9160,9 @@
       if (trailPending) return; // the same path is never asked for twice
       const path = trail.slice();
       if (path.length < 2) { dropTrail(); return; }
+      // Through the hub and not back at the start is no loop: it stays as drawn, to be closed or taken back a step.
+      const judge = path.slice(1, -1).find(isHubAgent);
+      if (judge && !isHubAgent(path[0]) && path.at(-1) !== path[0]) { refuseFlow(path.at(-1), 'This flow goes through ' + judge + ' and is not closed: click ' + path[0] + ' to close the loop, or press Backspace to take a step back', false); return; }
       addFlow(path);
     }
     function addFlow(path) {

@@ -1776,5 +1776,73 @@ class ReadingAReplacedGraph(Base):
         self.assertEqual(len(calls), 1)
 
 
+class RelativeGraphFolder(Base):
+    """`--dir .opencode/graph` from the project, also when the working folder is reached through an alias of the
+    project (macOS /var, a Windows short name): the records name the real project root, and links inside the
+    project are never followed."""
+
+    def located(self, cwd, directory=".opencode/graph"):
+        with contextlib.chdir(cwd):
+            return noderun._locate(TASK, directory)
+
+    def run_relative(self, cwd):
+        executor = looprun.ScriptedExecutor([{"cost": 0.01}] * 3)
+        with contextlib.chdir(cwd):
+            run_id, line = noderun.run(TASK, "n1", directory=Path(".opencode/graph"), wait=True, executor=executor, check=CHECK_THIRD, cost=5.0)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = noderun.main(["status", "--task", TASK, "--node", "n1", "--dir", ".opencode/graph"])
+        self.assertTrue(line.startswith("passed-check attempts=3"), line)
+        self.assertEqual((code, out.getvalue().split()[0]), (0, "passed-check"), out.getvalue())
+        definition = looprun.read_definition(looprun.run_dir(self.project, run_id))
+        self.assertEqual((definition["project"], definition["node"]["graph"]), (str(self.project), str(self.path)))
+
+    def alias(self):
+        alias = self.project.parent / f"{self.project.name}-alias"
+        try:
+            alias.symlink_to(self.project, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"needs permission to create symlinks: {exc}")
+        self.addCleanup(alias.unlink)
+        return alias
+
+    def test_a_relative_folder_from_the_project_is_located_and_runs(self):
+        self.assertEqual(self.located(self.project), (self.path, self.project))
+        self.assertEqual(self.located(self.project / ".opencode", "graph"), (self.path, self.project))
+        (self.project / "src").mkdir()
+        self.assertEqual(self.located(self.project, "src/../.opencode/graph"), (self.path, self.project))
+        self.run_relative(self.project)
+
+    def test_a_relative_folder_from_an_aliased_project_names_the_real_root(self):
+        alias = self.alias()
+        self.assertEqual(self.located(alias), (self.path, self.project))
+        self.assertEqual(self.located(self.project, alias / ".opencode" / "graph"), (self.path, self.project))
+        self.run_relative(alias)
+
+    def test_a_link_inside_the_project_is_kept_as_spelled_not_followed(self):
+        # other/.opencode is a link to other/store/.opencode: following it would make other/store the project
+        other = self.project / "other"
+        (other / "store" / ".opencode" / "graph").mkdir(parents=True)
+        shutil.copy(self.path, other / "store" / ".opencode" / "graph" / self.path.name)
+        try:
+            (other / ".opencode").symlink_to(other / "store" / ".opencode", target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"needs permission to create symlinks: {exc}")
+        self.assertEqual(self.located(self.project, "other/.opencode/graph"), (other / ".opencode" / "graph" / self.path.name, other))
+        self.assertEqual(self.located(self.alias(), "other/.opencode/graph"), (other / ".opencode" / "graph" / self.path.name, other))
+        # `lnk/..` is decided by the OS, asked here by file identity, not by _locate's own realpath. POSIX follows lnk and
+        # then goes up, to other/store: the spelling names another file than the one read, so it is refused, never swapped.
+        # Windows applies `..` literally before following any link, so it reads (and must return) the project's own graph.
+        (self.project / "lnk").symlink_to(other / "store" / ".opencode", target_is_directory=True)
+        spelled = "lnk/../.opencode/graph"
+        literal = os.path.samefile(self.project / spelled / self.path.name, self.path)
+        self.assertEqual(literal, os.name == "nt", "the OS resolved `lnk/..` against its documented path rules")
+        if literal:
+            self.assertEqual(self.located(self.project, spelled), (self.path, self.project))
+        else:
+            with self.assertRaises(noderun.NodeRefused):
+                self.located(self.project, spelled)
+
+
 if __name__ == "__main__":
     unittest.main()

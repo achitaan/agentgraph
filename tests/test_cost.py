@@ -459,7 +459,7 @@ class BillingTests(unittest.TestCase):
 
     def test_nested_workers_count_once_even_with_a_parent_cycle(self):
         from agentgraph import costreplay
-        with sqlite3.connect(self.db) as db:
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
             db.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)", ("grandchild", "ses_a", 7.5, 8, 7, "seat", "test"))
             db.execute("UPDATE session_v2 SET parent_id='grandchild' WHERE id='ses_root'")
         self.assertEqual(cost.load_turns("ses_root", self.db)[2], {"sessions": 4, "cost": 40.5})

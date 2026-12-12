@@ -254,6 +254,12 @@ def hub_names(shape: dict | None) -> frozenset[str]:
     return frozenset(name for name, group in shape["group_of"].items() if group == "hub") if shape else frozenset()
 
 
+def is_hub_judged_loop(path: list[str], hubs) -> bool:
+    """`A -> J1 -> ... -> Jk -> A` with a hub among J1..Jk: A is not a hub and A, J1..Jk are all different."""
+    return (len(path) > 2 and path[0] == path[-1] and path[0] not in hubs and len(set(path[:-1])) == len(path) - 1
+            and any(name in hubs for name in path[1:-1]))
+
+
 def flow_steps(path: list[str], hubs) -> tuple[list[str], int]:
     """The working part of a flow's path (the hub dropped from either end) and
     the index in it of the first return (a step to an agent already on the
@@ -282,10 +288,15 @@ def flow_refusal(shape: dict, path: list[str]) -> str:
     for index in range(1, len(path)):
         if path[index] == path[index - 1]:
             return f"{path[index]} follows itself: a step must go to another agent"
-    for index, name in enumerate(path[1:-1], start=1):
-        if name in hubs:
-            return (f"the hub {name} can only start or end a flow: it already hands out and receives every piece "
-                    "of work, so it adds no step in the middle")
+    # The one place the hub may stand inside a path: as a judge in a simple closed loop `A -> J1 -> ... -> Jk -> A`
+    # (A not the hub, A, J1..Jk all different), the shape `agentgraph loop` runs (looprun.path_refusal). Nothing is
+    # trimmed: the hub is a judge there like any other, and a task graph shows it as a gate (see _plain_graph).
+    if not is_hub_judged_loop(path, hubs):
+        for index, name in enumerate(path[1:-1], start=1):
+            if name in hubs:
+                return (f"the hub {name} can only start or end a flow: it already hands out and receives every piece "
+                        "of work, so it adds no step in the middle (it may judge only in a closed loop of different "
+                        "agents back to a first agent that is not the hub, as A -> hub -> A)")
     working, _ = flow_steps(path, hubs)
     # The plain task graph the path describes: one node per agent, in order of first visit. A step to a new
     # agent is a node that depends on the current one (so the nodes form a tree); a return makes the current
@@ -809,7 +820,11 @@ def snapshot_document(snapshot: Snapshot, source: str, task: str | None = None, 
         root_name = None
     if root_name is not None:
         names.setdefault(root_name)
-        for name in [n for n in names if n != root_name and shape.group_of(n) == "hub"
+        # A root outside the roster (OpenCode's own `build` or `plan`) with a structure folder: the folder's
+        # enabled, configured hub stays listed (after the root), so it can still be drawn into a flow.
+        kept = ({n for n in names if n in roster and n not in disabled and structure["group_of"].get(n) == "hub"}
+                if structure is not None and root_name not in roster else set())
+        for name in [n for n in names if n != root_name and shape.group_of(n) == "hub" and n not in kept
                      and not any(item.busy for item in by_agent.get(n, []))]:
             del names[name]
 

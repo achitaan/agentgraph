@@ -111,7 +111,16 @@ def _locate(task: str, directory) -> tuple[Path, Path]:
     project = outputs.project_of(path)
     if project is None:
         raise NodeRefused(f"{path} is not in a project's .opencode/graph folder, so there is no project to run the node in")
-    return path, project
+    # Receipts name the real project root, as the ledger does: an aliased root (macOS /var, a
+    # Windows 8.3 short name) is one project. Inside it the path is normalized lexically, as
+    # project_of does (a relative --dir, `..`), and links are kept as spelled, never followed.
+    lexical = Path(os.path.abspath(path))
+    # POSIX `link/..` goes up from the link's target, so the spelling can name another file than was read. Windows
+    # applies `..` literally before following links, so both sides agree there and this never refuses.
+    if os.path.realpath(lexical) != os.path.realpath(path):
+        raise NodeRefused(f"{path} names a different graph file once '..' is taken literally; give the folder without a link before '..'")
+    real = project.resolve()
+    return real / lexical.relative_to(project), real
 
 
 def _read(path: Path) -> dict:

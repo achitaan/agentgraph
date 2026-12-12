@@ -256,6 +256,40 @@ class SnapshotDocumentTests(unittest.TestCase):
                          ("hub", False, 0))
         self.assertNotIn("orchestrator", agents)
 
+    def test_a_native_root_keeps_the_folder_hub_drawable(self):
+        # A watched `build`/`plan` chat with a structure folder: the folder's enabled, configured hub stays listed
+        # after the root (so it can be drawn into a flow). build is never renamed; without a folder nothing changes.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for rel in ("00-hub/orchestrator.md", "00-hub/ghost-hub.md", "30-build/impl-openai.md"):
+                (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+                (folder / rel).write_bytes(b"An agent.\r\n")
+            shape = snapshot_json.load_structure(folder)
+            for root_name in ("build", "plan"):
+                with self.subTest(root_name=root_name):
+                    snap = demo_snapshot(1000)
+                    snap.root.agent, snap.root.busy = root_name, False
+                    doc = snapshot_json.snapshot_document(snap, "demo", structure=shape)
+                    agents = {agent["name"]: agent for agent in doc["agents"]}
+                    self.assertEqual(doc["groups"][0]["agents"], [root_name, "orchestrator"])
+                    self.assertEqual(doc["root"]["agent"], root_name)
+                    self.assertEqual((agents["orchestrator"]["configured"], agents["orchestrator"]["busy"]), (True, 0))
+                    self.assertNotIn("ghost-hub", agents)  # in the folder, not configured
+                    snap.disabled_agents = ["orchestrator"]
+                    snap.roster = [agent for agent in snap.roster if agent.name != "orchestrator"]
+                    disabled = snapshot_json.snapshot_document(snap, "demo", structure=shape)
+                    self.assertEqual(disabled["groups"][0]["agents"], [root_name])
+            for root_name in ("orchestrator", "custom-hub"):  # a configured root: the other idle hubs still leave
+                snap = demo_snapshot(1000)
+                snap.root.agent = root_name
+                snap.roster.append(replace(snap.roster[0], name="custom-hub"))
+                doc = snapshot_json.snapshot_document(snap, "demo", structure=shape)
+                self.assertEqual(doc["groups"][0]["agents"], [root_name])
+        snap = demo_snapshot(1000)  # no folder: the built-in fallback is unchanged
+        snap.root.agent = "build"
+        self.assertEqual(snapshot_json.snapshot_document(snap, "demo")["groups"][0]["agents"], ["build"])
+
     def test_the_hub_carries_its_skills_like_any_agent(self):
         # "*" is kept as written (the view expands it from `skills`), a list is kept in order
         # (an empty one too), and a hub outside the roster may load every skill.

@@ -164,7 +164,9 @@ def _literal(project, name):
     parts = tuple(p.casefold() for p in target.relative_to(project).parts)
     if parts == (".opencode",) or parts[:2] in ((".opencode", "graph"), (".opencode", "loops")):
         raise NodeRefused("a paired scope cannot include controller records")
-    if target.resolve() != target:
+    # Compare below the real project root: an aliased root (macOS /var, a Windows 8.3 short
+    # name) is not an alias inside the project, but any link or respelling under it still is.
+    if target.resolve() != project.resolve() / target.relative_to(project):
         raise NodeRefused("paired write scopes cannot contain aliases")
     return target
 
