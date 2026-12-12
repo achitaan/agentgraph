@@ -1009,6 +1009,16 @@ def _exceeds_bill(floor, bill) -> bool:
     return floor > bill and (bill == 0 or float(floor) > math.nextafter(bill, math.inf))
 
 
+def _replays_bill(costs, bill) -> bool:
+    """True when adding the known per-message charges one at a time, in seq order, from 0.0 gives exactly the positive bill."""
+    if not costs or _usage(bill) is None or not bill > 0:
+        return False
+    total = 0.0
+    for cost in costs:
+        total += cost
+    return total == bill
+
+
 def _price(value, digits=2) -> str:
     """Keep ordinary display precision without printing a small positive charge as zero."""
     return format(_amount(value), "f") if 0 < value < 10 ** -digits else f"{value:.{digits}f}"
@@ -1046,6 +1056,7 @@ def read_tree(db_path: Path, root: str, *, per_session=False) -> dict:
                 out["tokens_incomplete"] = True
                 continue
             agent, billed = row[0] or "unknown", _usage(row[1])
+            billed_raw, replay = billed, []
             out["sessions"] += 1
             if billed is not None:
                 billed = _amount(billed)
@@ -1066,6 +1077,7 @@ def read_tree(db_path: Path, root: str, *, per_session=False) -> dict:
                     missing = True
                 else:
                     subtotal = (subtotal or 0) + _amount(cost)
+                    replay.append(cost)
                 counts = [int(v) if _usage(v) is not None and int(v) == v else None for v in values[1:6]]
                 i, o, reasoning, cr, cw = counts
                 # Keep known subtotals, but a bill cannot fill in a missing token count. Reasoning is optional.
@@ -1090,7 +1102,8 @@ def read_tree(db_path: Path, root: str, *, per_session=False) -> dict:
             if billed is None:
                 if missing or subtotal is None:
                     out["cost_incomplete"] = True
-            elif subtotal is not None and _exceeds_bill(subtotal, billed):
+            elif subtotal is not None and _exceeds_bill(subtotal, billed) and not (
+                    not missing and _replays_bill(replay, billed_raw)):
                 out["cost_incomplete"] = True
             if billed is not None or subtotal is not None:
                 charges[sid] = max(billed or 0, subtotal or 0)

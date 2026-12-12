@@ -18,6 +18,10 @@ from agentgraph import brief, claudecode, graphedit, hosts, looprun, noderun, pa
 from tests.shellskip import FALSE, TRUE, python_command
 from tests.test_noderun import Base, TASK, graph
 
+# These tests start runs, which a nested agent turn refuses; when the suite itself runs inside a turn the marker is
+# removed for the whole process (it is only inherited, never set by a test), so later modules also see a plain shell.
+os.environ.pop(hosts.TURN_ENV, None)
+
 WORK = "impl-openai"
 JUDGE = "verifier"
 OK = {"cost": 0.1, "text": "Reviewed the boundary.\nVERDICT: PASS"}
@@ -42,7 +46,7 @@ class Paired(Base):
         (self.config / fakehome.TEMPLATE.name).write_bytes(fakehome.TEMPLATE.read_bytes())
         self.enterContext(mock.patch.object(sources, "CONFIG_DIR", self.config))
         self.enterContext(mock.patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": str(self.config)}))
-        for key in (setups.ENV, "OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_SESSION_ID"):
+        for key in (setups.ENV, "OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_SESSION_ID", hosts.TURN_ENV):
             os.environ.pop(key, None)
         self.write(lane())
         (self.project / "src").mkdir()
@@ -193,6 +197,45 @@ class Paired(Base):
         self.accept(folder)
         self.assertEqual(self.events().count(("n1", "evaluated")), 1)
         self.assertEqual(self.check_graph(history=True)[0], 0)
+
+    def test_require_pair_fails_closed_without_a_dedicated_gate_and_keeps_defaults(self):
+        for label, data, extra in (("no gate", graph(budget={"cost": 1}, check=TRUE), ()),
+                                   ("bare verify", graph(budget={"cost": 1}, check=TRUE), ("--verify", JUDGE)),
+                                   ("declared verify", graph(budget={"cost": 1}, check=TRUE, verify=JUDGE), ())):
+            with self.subTest(label), mock.patch.object(looprun, "make_executor", side_effect=AssertionError("dispatched")):
+                self.write(data)
+                before = self.path.read_bytes()
+                code, text = self.cli("run", "--require-pair", "--wait", *extra)
+                self.assertEqual(code, 1, text)
+                self.assertIn("--require-pair", text)
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertFalse(self.runs())
+        data = lane()
+        data["nodes"].append(dict(data["nodes"][-1], id="other"))  # an ambiguous gate is refused too
+        self.write(data)
+        before = self.path.read_bytes()
+        code, text = self.cli("run", "--require-pair", "--wait")
+        self.assertEqual(code, 1, text)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.runs())
+        self.write(graph(budget={"cost": 1}, check=TRUE))  # the default is unchanged: a bare run still works
+        folder, line, _ = self.start([EDIT])
+        self.assertTrue(line.startswith("passed-check "), line)
+
+    def test_require_pair_with_a_gate_is_the_normal_pair_with_one_verifier(self):
+        script = self.project / "turns.json"
+        script.write_text(json.dumps([EDIT, NO, EDIT, OK]))
+        code, text = self.cli("run", "--require-pair", "--executor", "scripted:" + str(script), "--wait")
+        self.assertEqual(code, 0, text)
+        self.assertIn("passed-check attempts=2 cost=$0.6000", text)
+        folder = looprun.run_dir(self.project, self.node()["loop_run"])
+        state = looprun.read_run(folder)
+        self.assertEqual(state["passed_by"], "check+judges")
+        self.assertEqual([a["steps"][-1]["verdict"] for a in state["attempts"]], ["fail", "pass"])
+        self.assertEqual(looprun.read_definition(folder)["node"]["pair_gate"], "v1")
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(self.node("v1"), lane()["nodes"][-1])  # no extra orchestrator or gate dispatch
+        self.assertIn("cannot replace", self.refused(verify="reviewer", require_pair=True))
 
     def test_judge_repeating_same_finding_stalls_without_dispatching_again(self):
         folder, line, ex = self.start([EDIT, NO, EDIT, NO, EDIT, OK])

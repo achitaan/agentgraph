@@ -51,6 +51,63 @@ async function harness(content, { viaEnv = false, hookFails = false, noOptions =
   return h;
 }
 const parts = () => [{ type: "text", text: "You are an agent." }, { type: "text", text: "Rules." }];
+
+// ---- the recovery after a stalled background return: a fake V2 host with the shapes measured against the local CLI ----
+const SID = "ses_root";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const settle = () => sleep(30);
+// session.context entries (V2): a real prompt, a tool-calling step, a status reply, the end of an execution, a host-marked return
+// the dispatching tool part carries the job id the delivery names (shell: state.metadata.shellID = metadata.shellID; subagent: .sessionID = childID)
+const T = {
+  prompt: (id = "u1", text = "do the task") => ({ id, type: "user", text, files: [] }),
+  call: (id = "a1", job = "sh_1", source = "shell") => ({ id, type: "assistant", finish: "tool-calls",
+    content: [{ type: "tool", id: "call_" + id, name: source, state: { status: "completed", input: {}, metadata: source === "shell" ? { status: "running", shellID: job } : { status: "running", sessionID: job } } }] }),
+  reply: (id = "a2", text = "Waiting for CI.") => ({ id, type: "assistant", finish: "stop", content: [{ type: "text", text }] }),
+  idle: (outcome = "succeeded") => ({ id: "idle", type: "idle", outcome }),
+  back: (id = "d1", source = "shell", state = "completed", job = source === "shell" ? "sh_1" : "ses_child") => ({ id, type: "synthetic", text: "<background-result>exit 1</background-result>", description: "x",
+    metadata: source === "shell" ? { source, shellID: job, jobID: job, state, exit: 1 } : { source, childID: job, agent: "Explore", state } }),
+};
+const stalled = (id = "d1", source = "shell", job = source === "shell" ? "sh_1" : "ses_child") => [T.prompt(), T.call("a1", job, source), T.reply("a0"), T.idle(), T.back(id, source, "completed", job), T.reply(), T.idle()];
+const graphDoc = (over = {}) => ({ task: "wake", goal: "SECRET-GOAL", status: "running", session: SID, revision: 1, created: 1, updated: Math.floor(Date.now() / 1000),
+  nodes: [{ id: "n1", type: "implement", agent: "impl", status: "running", attempts: 1, goal: "SECRET-NODE" }], ...over });
+const putGraph = (project, name, doc) => {
+  const folder = path.join(project, ".opencode", "graph"); fs.mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, name + ".json"); fs.writeFileSync(file, typeof doc === "string" ? doc : JSON.stringify(doc)); return file;
+};
+const WAKE_REGISTRY = Symbol.for("agentgraph-mode.wake.v1");
+// a graph whose node moved (attempts up): real progress for the state fingerprint, no node passed
+const moved = (attempts) => graphDoc({ nodes: [{ id: "n1", type: "implement", agent: "impl", status: "running", attempts }] });
+// a plugin with get/context/synthetic and an event stream; `entries`, `info` and `graph` can change between events.
+// Each harness starts with a fresh process-wide registry unless `shared` (several copies in one process).
+async function wakeHarness({ mode = { mode: "auto" }, graph = graphDoc(), info, get, synthetic, tool = false, setupDir, shared = false, location, mod = plugin } = {}) {
+  if (!shared) delete globalThis[WAKE_REGISTRY];
+  const dir = setupDir || path.join(root, `wake${n++}`); fs.mkdirSync(dir, { recursive: true });
+  const project = path.join(dir, "project"); fs.mkdirSync(project, { recursive: true });
+  const file = path.join(dir, "agentgraph-mode.json");
+  if (mode !== null) fs.writeFileSync(file, JSON.stringify(mode));
+  if (graph) putGraph(project, "wake", graph);
+  const h = { dir, project, file, sent: [], prompted: 0, gets: 0, entries: stalled(), hooks: {}, types: null, queue: [], waiter: null };
+  h.info = info !== undefined ? info : { id: SID, projectID: "p", outcome: "succeeded", time: { created: 1, updated: 2 }, location: { directory: project } };
+  const install = (name, fn) => { h.hooks[name] = fn; return { dispose() { delete h.hooks[name]; } }; };
+  const session = {
+    hook: async (name, fn) => install(name, fn),
+    get: get || (async ({ sessionID }) => { h.gets += 1; return typeof h.info === "function" ? h.info(sessionID) : h.info; }),
+    context: async () => h.entries,
+    synthetic: synthetic || (async (a) => { h.sent.push(a); return { id: "inb" }; }),
+    prompt: async () => { h.prompted += 1; },
+  };
+  const event = { subscribe: ({ types, signal }) => { h.types = types; return { [Symbol.asyncIterator]() { return { next: () => new Promise((resolve) => {
+    const step = () => { if (h.queue.length) return resolve({ value: h.queue.shift(), done: false }); if (signal.aborted) return resolve({ done: true }); h.waiter = step; }; step(); }) }; } }; } };
+  h.dispose = await mod.setup({ options: { file }, location: location || { directory: project, project: { id: "p", directory: project } }, session, event, ...(tool ? { tool: { hook: async (name, fn) => install(name, fn) } } : {}) });
+  h.emit = (type, sessionID = SID) => { h.queue.push({ id: "evt", type, data: { sessionID } }); if (h.waiter) { const w = h.waiter; h.waiter = null; w(); } };
+  // the model call that read the return: the host runs the context hook with the delivery as the newest user message (never awaited: the hook's
+  // own root lookup must not hold the test)
+  h.turn = (sessionID = SID, newest = { id: "d", role: "user", content: [{ type: "text", text: "<background-result>" }], metadata: { source: "shell", state: "completed" } }) => {
+    try { h.hooks.context({ sessionID, agent: "build", system: [], messages: [{ id: "u1", role: "user", content: [{ type: "text", text: "do it" }] }, newest] }); } catch { /* hook errors are the plugin's */ }
+  };
+  h.end = async (sessionID = SID, { turn = true } = {}) => { if (turn) h.turn(sessionID); h.emit("session.execution.succeeded", sessionID); await settle(); return h.sent.length; };
+  return h;
+}
 const bump = (file) => { const t = new Date(Date.now() + 5000 * (++n)); fs.utimesSync(file, t, t); };
 // a group's team file in `teams` (the folder made as needed); returns its path
 const putTeam = (teams, id, content) => { fs.mkdirSync(teams, { recursive: true }); const file = path.join(teams, id + ".md"); fs.writeFileSync(file, content); return file; };
@@ -858,6 +915,311 @@ const cases = {
     const h = await harness(auto, { get: ses({ id: "ses_x" }) });
     const event = { sessionID: "ses_x", agent: "build", system: parts(), messages: delivered }; const first = event.system.slice(0, 2).map((p) => p.text);
     await h.hook()(event); assert.deepEqual(event.system.slice(0, 2).map((p) => p.text), first);
+  },
+  // ---- the recovery after a stalled background return ----
+  async "recovery: the fixed message is short, carries nothing from the chat or graph and widens no authority"() {
+    const R = plugin.RECOVERY_TEXT;
+    assert.equal(typeof R, "string"); assert.ok(R.length < 300, String(R.length));
+    for (const word of ["background return", "no tool call", "task graph", "same task", "BLOCKED", "newer user message", "stops, permissions and limits win"]) assert.ok(R.includes(word), word);
+    assert.ok(!/[$`]\{|<background-result|full approval|push|settings/.test(R));
+    assert.notEqual(R, plugin.RETURN_TEXT); assert.ok(!R.includes(AUTO));
+  },
+  async "recovery: a stalled shell return (exit 1, failed CI) in Auto sends exactly one fixed synthetic, then never again for it"() {
+    const h = await wakeHarness();
+    assert.deepEqual(h.types, ["session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.permissions", "session.agent.selected"]);
+    assert.ok(typeof h.hooks.prompt === "function", "a prompt hook watches for newer prompts");
+    assert.equal(await h.end(), 1);
+    const [msg] = h.sent;
+    assert.deepEqual(Object.keys(msg).sort(), ["delivery", "description", "metadata", "sessionID", "text"], "no agent, model, permission or id fields");
+    assert.deepEqual(msg, { sessionID: SID, text: plugin.RECOVERY_TEXT, description: "agentgraph-mode: continue after a background return", metadata: { source: "agentgraph-mode" }, delivery: "steer" });
+    for (const word of ["SECRET", "Waiting for CI", "background-result", "exit 1"]) assert.ok(!JSON.stringify(msg).includes(word), word);
+    assert.equal(h.prompted, 0, "never a user prompt");
+    // the same delivery again (a duplicate event, a reload of the same tail), even after the graph moved: nothing more
+    assert.equal(await h.end(), 1);
+    putGraph(h.project, "wake", moved(2));
+    assert.equal(await h.end(), 1, "one recovery per delivery");
+    // the turn the recovery started ends with replies only too: its newest input is our own message, never a return
+    h.entries = [...stalled(), { id: "r1", type: "synthetic", text: plugin.RECOVERY_TEXT, metadata: { source: "agentgraph-mode" } }, T.reply("a3"), T.idle()];
+    putGraph(h.project, "wake", moved(3));
+    assert.equal(await h.end(), 1, "never triggered by its own recovery");
+    h.dispose();
+  },
+  async "recovery: a stalled subagent return counts too, and a graph in a parent folder of the chat's directory is found"() {
+    const h = await wakeHarness({ graph: null });
+    putGraph(h.dir, "wake", graphDoc());
+    h.entries = stalled("d9", "subagent");
+    assert.equal(await h.end(), 1);
+    h.dispose();
+  },
+  async "recovery: no tool call after the return is required; any other tail sends nothing"() {
+    const pre = [T.prompt(), T.call(), T.reply("a0"), T.idle()];
+    const tails = {
+      "tool call after the return": [...pre, T.back(), T.call("a3", "sh_2"), T.reply(), T.idle()],
+      "tool part in a stop reply": [...pre, T.back(), { id: "a2", type: "assistant", finish: "stop", content: [{ type: "text", text: "x" }, { type: "tool" }] }, T.idle()],
+      "unknown part": [...pre, T.back(), { id: "a2", type: "assistant", finish: "stop", content: [{ type: "file" }] }, T.idle()],
+      "length finish": [...pre, T.back(), { ...T.reply(), finish: "length" }, T.idle()],
+      "no reply": [...pre, T.back(), T.idle()],
+      "interrupted execution": [...pre, T.back(), T.reply(), T.idle("interrupted")],
+      "failed execution": [...pre, T.back(), T.reply(), T.idle("failed")],
+      "not ended": [...pre, T.back(), T.reply()],
+      "newer user prompt": [...pre, T.back(), T.prompt("u2"), T.reply(), T.idle()],
+      "prompt only": [T.prompt(), T.reply(), T.idle()],
+      "compaction between": [...pre, T.back(), { id: "c", type: "compaction" }, T.reply(), T.idle()],
+      "shell entry between": [...pre, T.back(), { id: "s", type: "shell" }, T.reply(), T.idle()],
+      "rollover steer": [...pre, T.back("d1", "agentgraph-rollover"), T.reply(), T.idle()],
+      "own recovery": [...pre, T.back("d1", "agentgraph-mode"), T.reply(), T.idle()],
+      "goal": [...pre, T.back("d1", "goal"), T.reply(), T.idle()],
+      "codemode": [...pre, T.back("d1", "codemode"), T.reply(), T.idle()],
+      "unknown source": [...pre, T.back("d1", "Shell"), T.reply(), T.idle()],
+      "cancelled": [...pre, T.back("d1", "subagent", "cancelled"), T.reply(), T.idle()],
+      "interrupted": [...pre, T.back("d1", "shell", "interrupted"), T.reply(), T.idle()],
+      "failed state": [...pre, T.back("d1", "shell", "failed"), T.reply(), T.idle()],
+      "error state": [...pre, T.back("d1", "subagent", "error"), T.reply(), T.idle()],
+      "no state": [...pre, { ...T.back(), metadata: { source: "shell" } }, T.reply(), T.idle()],
+      "text that looks like a return": [...pre, { id: "u3", type: "user", text: "<background-result kind=\"shell\" state=\"completed\">" }, T.reply(), T.idle()],
+      "no id": [...pre, { ...T.back(), id: "" }, T.reply(), T.idle()],
+      "empty": [], "not a list": "x", "nothing": undefined,
+    };
+    for (const [name, entries] of Object.entries(tails)) {
+      const h = await wakeHarness(); h.entries = entries;
+      assert.equal(await h.end(), 0, name); h.dispose();
+    }
+  },
+  async "recovery: Ask, no mode, the off switches, a disposed plugin and other execution events never send"() {
+    for (const mode of [{ mode: "ask" }, null, { mode: "AUTO" }]) { const h = await wakeHarness({ mode }); assert.equal(await h.end(), 0, JSON.stringify(mode)); h.dispose(); }
+    for (const [name, value] of [["AGENTGRAPH_MODE_PLUGIN", "off"], ["AGENTGRAPH_MODE_WAKE", "off"], ["AGENTGRAPH_MODE_WAKE", "OFF"]]) {
+      const h = await wakeHarness(); process.env[name] = value;
+      try { assert.equal(await h.end(), 0, name + "=" + value); } finally { delete process.env[name]; }
+      h.dispose();
+    }
+    const gone = await wakeHarness(); gone.dispose(); gone.turn(); gone.emit("session.execution.succeeded"); await settle(); assert.equal(gone.sent.length, 0, "disposed");
+    const other = await wakeHarness();
+    for (const type of ["session.execution.failed", "session.execution.interrupted", "session.execution.started", "session.idle", "session.status", "session.step.ended"]) other.emit(type);
+    await settle(); assert.equal(other.sent.length, 0, "only a succeeded execution can send");
+    other.queue.push(null, { type: "session.execution.succeeded" }, { type: "session.execution.succeeded", data: { sessionID: 5 } }); other.emit("session.execution.started");
+    await settle(); assert.equal(other.sent.length, 0, "malformed events");
+    other.dispose();
+  },
+  async "recovery: only a known, quiet root chat: child, unknown, mismatched, failing, slow, busy, archived or placeless chats get nothing"() {
+    const base = { id: SID, outcome: "succeeded", time: {} };
+    const infos = { child: { ...base, parentID: "ses_p" }, unknown: null, mismatch: { ...base, id: "ses_other" }, busy: { ...base, outcome: "interrupted" },
+      archived: { ...base, time: { archived: 5 } }, placeless: base, relative: { ...base, location: { directory: "project" } },
+      "another location": { ...base, location: { directory: path.join(root, "elsewhere") } }, "another workspace": { ...base, location: { directory: "?", workspaceID: "wrk_x" } } };
+    for (const [name, info] of Object.entries(infos)) {
+      const h = await wakeHarness(); if (info && !["placeless", "relative", "another location"].includes(name)) info.location = { ...info.location, directory: h.project }; h.info = info;
+      assert.equal(await h.end(), 0, name); h.dispose();
+    }
+    const throws = await wakeHarness({ get: async () => { throw new Error("no"); } }); assert.equal(await throws.end(), 0, "throws"); throws.dispose();
+    const slow = await wakeHarness({ get: () => new Promise(() => {}) }); slow.turn(); slow.emit("session.execution.succeeded"); await sleep(5300); assert.equal(slow.sent.length, 0, "a lookup that never answers"); slow.dispose();
+    const child = await wakeHarness(); child.entries = stalled(); assert.equal(await child.end("ses_unknown"), 0, "another chat's id"); child.dispose();
+  },
+  async "recovery: the graph must be this chat's one recent, running, actionable graph"() {
+    const now = Math.floor(Date.now() / 1000);
+    const node = (over) => ({ id: "n2", type: "implement", agent: "impl", status: "pending", ...over });
+    const graphs = {
+      "no graph": null, "another chat's": graphDoc({ session: "ses_other" }), "no owner": graphDoc({ session: undefined }), "passed": graphDoc({ status: "passed" }),
+      "blocked graph": graphDoc({ status: "blocked" }), "unknown status": graphDoc({ status: "paused" }), "stale": graphDoc({ updated: now - 7 * 3600 }), "future": graphDoc({ updated: now + 3600 }),
+      "no time": graphDoc({ updated: "now" }), "blocked node": graphDoc({ nodes: [graphDoc().nodes[0], node({ status: "blocked" })] }),
+      "human node": graphDoc({ nodes: [graphDoc().nodes[0], node({ type: "human", agent: "user" })] }), "user node": graphDoc({ nodes: [graphDoc().nodes[0], node({ agent: "user" })] }),
+      "limit": graphDoc({ nodes: [node({ status: "failed", failure_kind: "limit" })] }), "stalled": graphDoc({ nodes: [node({ status: "failed", stalled: true })] }),
+      "every node passed": graphDoc({ nodes: [{ id: "n1", status: "passed" }] }), "no nodes": graphDoc({ nodes: [] }), "bad nodes": graphDoc({ nodes: "n1" }),
+      "not JSON": "{\"session\": \"ses_root\", ", "a list": JSON.stringify([graphDoc()]),
+    };
+    for (const [name, graph] of Object.entries(graphs)) { const h = await wakeHarness({ graph }); assert.equal(await h.end(), 0, name); h.dispose(); }
+    const two = await wakeHarness(); putGraph(two.project, "second", graphDoc({ task: "second" })); assert.equal(await two.end(), 0, "two running graphs: ambiguous owner"); two.dispose();
+    const old = await wakeHarness(); putGraph(old.project, "earlier", graphDoc({ task: "earlier", status: "passed" })); assert.equal(await old.end(), 1, "a finished earlier graph is no ambiguity"); old.dispose();
+    const failed = await wakeHarness({ graph: graphDoc({ nodes: [node({ status: "failed", failure_kind: "code" })] }) }); assert.equal(await failed.end(), 1, "a code failure is actionable"); failed.dispose();
+    const link = await wakeHarness({ graph: null });
+    const real = putGraph(link.dir, "real", graphDoc()); fs.mkdirSync(path.join(link.project, ".opencode", "graph"), { recursive: true });
+    let linked = true; try { fs.symlinkSync(real, path.join(link.project, ".opencode", "graph", "wake.json")); } catch { linked = false; }
+    if (linked) assert.equal(await link.end(), 0, "a symlinked graph file is not read, and the nearer empty folder wins");
+    link.dispose();
+    // the gate reads status fields only, and never throws
+    assert.deepEqual(plugin.liveGraph(undefined, SID), { why: "no project" }); assert.deepEqual(plugin.liveGraph("relative", SID), { why: "no project" });
+    assert.ok(plugin.liveGraph(path.join(root, "missing-dir"), SID).why);
+  },
+  async "recovery: a new prompt, another execution, Ask or a dispose while the check runs cancels it"() {
+    for (const act of ["prompt", "started", "ask", "dispose", "off"]) {
+      let release;
+      const h = await wakeHarness({ get: async ({ sessionID }) => { await new Promise((r) => { release = r; }); return h.info; } });
+      h.turn(); h.emit("session.execution.succeeded"); await settle();
+      if (act === "prompt") h.hooks.prompt({ sessionID: SID, messageID: "m9" });
+      if (act === "started") { h.emit("session.execution.started"); await settle(); }
+      if (act === "ask") { fs.writeFileSync(h.file, JSON.stringify({ mode: "ask" })); bump(h.file); }
+      if (act === "dispose") h.dispose();
+      if (act === "off") process.env.AGENTGRAPH_MODE_PLUGIN = "off";
+      try { release(); await settle(); } finally { delete process.env.AGENTGRAPH_MODE_PLUGIN; }
+      assert.equal(h.sent.length, 0, act); h.dispose();
+    }
+    // a prompt in another chat does not cancel this one
+    let release;
+    const h = await wakeHarness({ get: async () => { await new Promise((r) => { release = r; }); return h.info; } });
+    h.turn(); h.emit("session.execution.succeeded"); await settle(); h.hooks.prompt({ sessionID: "ses_other", messageID: "m1" }); release(); await settle();
+    assert.equal(h.sent.length, 1); h.dispose();
+  },
+  async "recovery: no progress, no second recovery; at most three in a row without a passed node or a user message; a failing send is not retried"() {
+    const h = await wakeHarness();
+    assert.equal(await h.end(), 1);
+    h.entries = stalled("d2"); assert.equal(await h.end(), 1, "a new return but the graph did not move: no progress, nothing");
+    putGraph(h.project, "wake", graphDoc({ updated: Math.floor(Date.now() / 1000) + 60 }));
+    h.entries = stalled("d2b"); assert.equal(await h.end(), 1, "a newer timestamp alone is no progress");
+    let attempts = 1;
+    const advance = () => putGraph(h.project, "wake", moved(++attempts));
+    advance(); h.entries = stalled("d3"); assert.equal(await h.end(), 2, "the graph moved and a new return stalled");
+    advance(); h.entries = stalled("d4"); assert.equal(await h.end(), 3);
+    advance(); h.entries = stalled("d5"); assert.equal(await h.end(), 3, "three in a row without a passed node: the streak stops it");
+    // a node passed: real progress, a new streak for a new return
+    putGraph(h.project, "wake", graphDoc({ nodes: [{ id: "n0", status: "passed" }, { id: "n1", type: "implement", agent: "impl", status: "running", attempts: 1 }] }));
+    h.entries = stalled("d6"); assert.equal(await h.end(), 4, "a passed node starts a new streak");
+    // the same delivery or the same graph state never again; a user message starts over
+    assert.equal(await h.end(), 4);
+    h.hooks.prompt({ sessionID: SID, messageID: "u9" });
+    h.entries = stalled("d7"); assert.equal(await h.end(), 5, "after the user writes, a new stalled return is answered again");
+    h.dispose();
+    let calls = 0;
+    const f = await wakeHarness({ synthetic: async () => { calls += 1; throw new Error("rejected"); } });
+    f.turn(); f.emit("session.execution.succeeded"); await settle(); f.turn(); f.emit("session.execution.succeeded"); await settle();
+    f.entries = stalled("d2"); f.turn(); f.emit("session.execution.succeeded"); await settle();
+    assert.equal(calls, 1, "one attempt, no retry loop"); f.dispose();
+  },
+  async "recovery: a recovery never refills the delegation budget or reaches the model as a background return"() {
+    const dir = path.join(root, "wake-budget"); fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "oh-my-opencode-slim.json"), JSON.stringify({ preset: "normal" }));
+    fs.writeFileSync(path.join(dir, "agentgraph-orchestration.json"), JSON.stringify({ version: 1, presets: { normal: "minimal" } }));
+    const h = await wakeHarness({ tool: true, setupDir: dir });
+    const turn = (messages) => { const e = { agent: "build", sessionID: SID, system: [], tools: { subagent: {}, task: {}, read: {} }, messages }; return Promise.resolve(h.hooks.context(e)).then(() => e); };
+    const launch = async () => { const e = { agent: "build", sessionID: SID, tool: "subagent", input: { agent: "explorer" } }; await h.hooks["execute.before"](e); return e.tool === "subagent"; };
+    const real = { id: "u1", role: "user", content: [{ type: "text", text: "implement in parallel" }] };
+    await h.hooks.prompt({ sessionID: SID, messageID: "u1" });
+    assert.ok((await turn([real])).tools.subagent);
+    assert.deepEqual([await launch(), await launch()], [true, false]);
+    assert.equal(await h.end(), 1);
+    const recovered = [real, { id: "r1", role: "user", content: [{ type: "text", text: plugin.RECOVERY_TEXT }], metadata: { source: "agentgraph-mode" } }];
+    const e = await turn(recovered);
+    assert.equal(e.tools.subagent, undefined, "the recovery is not an admitted request"); assert.equal(await launch(), false);
+    assert.ok(!e.system.some((p) => p.text === plugin.RETURN_TEXT), "not a background return");
+    assert.equal(h.prompted, 0);
+    h.dispose();
+  },
+  // ---- r2 regressions: location, copies, stops, provenance, graph safety, progress ----
+  async "recovery: one send for one event, whatever the number of plugin instances or copies in the process"() {
+    const all = (hs) => hs.reduce((sum, x) => sum + x.sent.length, 0);
+    const fire = async (hs) => { for (const x of hs) x.turn(); for (const x of hs) x.emit("session.execution.succeeded"); await settle(); return all(hs); };
+    // two projects observing the same global events: only the chat's own location acts (the other never even reads the chat)
+    const a = await wakeHarness(), b = await wakeHarness({ shared: true });
+    b.info = a.info;
+    assert.equal(await fire([a, b]), 1, "two locations"); assert.equal(a.sent.length, 1); assert.equal(b.sent.length, 0);
+    a.dispose(); b.dispose();
+    // the same location loaded twice (a reload, or the global and the project plugin folder): the newest instance owns it
+    const first = await wakeHarness(), second = await wakeHarness({ shared: true, setupDir: first.dir, graph: null });
+    assert.equal(await fire([first, second]), 1, "same location twice"); assert.equal(second.sent.length, 1);
+    first.dispose(); second.dispose();
+    // two copies of the file (separate module instances) share the process-wide registry
+    const copyDir = path.join(root, "copy"); fs.mkdirSync(copyDir, { recursive: true }); fs.copyFileSync(path.join(__dirname, "index.js"), path.join(copyDir, "index.js"));
+    const copy = require(path.join(copyDir, "index.js")); assert.notEqual(copy, plugin);
+    const one = await wakeHarness(), two = await wakeHarness({ shared: true, setupDir: one.dir, graph: null, mod: copy });
+    assert.equal(await fire([one, two]), 1, "two copies"); assert.equal(await fire([one, two]), 1, "and never again for that delivery");
+    // a disposed newest copy hands nothing back to the older one: no owner, no send
+    two.dispose(); one.entries = stalled("d2"); putGraph(one.project, "wake", moved(2)); assert.equal(await fire([one]), 0, "the older copy stays quiet");
+    one.dispose();
+    // memory stays bounded
+    const reg = globalThis[WAKE_REGISTRY];
+    const many = await wakeHarness({ shared: true }); for (let i = 0; i < 1100; i += 1) many.hooks.prompt({ sessionID: "ses_" + i, messageID: "m" });
+    assert.ok(reg.chats.size <= 1000 && reg.handled.size <= 1000 && reg.owners.size <= 64, `${reg.chats.size}/${reg.handled.size}/${reg.owners.size}`); many.dispose();
+    // no location from the host: nothing subscribes
+    let subscribed = 0;
+    await plugin.setup({ options: { file: path.join(root, "wake-mode.json") }, session: { hook: async () => ({}), get: async () => ({}), context: async () => [], synthetic: async () => { throw new Error("no"); } },
+      event: { subscribe: () => { subscribed += 1; return { [Symbol.asyncIterator]() { return { next: () => new Promise(() => {}) }; } }; } } });
+    assert.equal(subscribed, 0, "no location, no recovery");
+  },
+  async "recovery: a stop before the return wins: an interrupted or failed execution, or a user message after the dispatch"() {
+    const call = T.call("a1", "sh_1");
+    const tails = {
+      "interrupted after the dispatch": [T.prompt(), call, T.idle("interrupted"), T.back(), T.reply(), T.idle()],
+      "failed after the dispatch": [T.prompt(), call, T.idle("failed"), T.back(), T.reply(), T.idle()],
+      "user stop before the return": [T.prompt(), call, T.reply("a0"), T.idle(), T.prompt("u2", "stop"), T.reply("a3", "Stopping."), T.idle(), T.back(), T.reply(), T.idle()],
+      "user question before the return": [T.prompt(), call, T.idle(), T.prompt("u2", "status?"), T.back(), T.reply(), T.idle()],
+      "no dispatch at all": [T.prompt(), T.reply("a0"), T.idle(), T.back(), T.reply(), T.idle()],
+      "another job's dispatch": [T.prompt(), T.call("a1", "sh_9"), T.idle(), T.back(), T.reply(), T.idle()],
+      "a subagent id for a shell return": [T.prompt(), T.call("a1", "sh_1", "subagent"), T.idle(), T.back(), T.reply(), T.idle()],
+      "dispatch before the last prompt": [call, T.idle(), T.prompt(), T.reply("a0"), T.idle(), T.back(), T.reply(), T.idle()],
+      "reply reports BLOCKED": [T.prompt(), call, T.idle(), T.back(), T.reply("a2", "BLOCKED: the CI token is missing."), T.idle()],
+      "no job id": [T.prompt(), call, T.idle(), { ...T.back(), metadata: { source: "shell", state: "completed", exit: 1 } }, T.reply(), T.idle()],
+    };
+    for (const [name, entries] of Object.entries(tails)) { const h = await wakeHarness(); h.entries = entries; assert.equal(await h.end(), 0, name); h.dispose(); }
+    // the host's own stop events: interrupted or failed marks the chat until the user writes again
+    for (const type of ["session.execution.interrupted", "session.execution.failed"]) {
+      const h = await wakeHarness(); h.emit(type); await settle();
+      assert.equal(await h.end(), 0, type);
+      h.hooks.prompt({ sessionID: SID, messageID: "u2" }); h.entries = stalled("d2");
+      assert.equal(await h.end(), 1, type + ", then the user wrote: a new stalled return is answered"); h.dispose();
+    }
+    // a mode or permission change: nothing until the user writes
+    for (const type of ["session.permissions", "session.agent.selected"]) { const h = await wakeHarness(); h.emit(type); await settle(); assert.equal(await h.end(), 0, type); h.dispose(); }
+    const asked = await wakeHarness({ mode: { mode: "ask" } }); asked.turn();
+    fs.writeFileSync(asked.file, JSON.stringify({ mode: "auto" })); bump(asked.file);
+    assert.equal(await asked.end(SID, { turn: false }), 0, "the reply ran in Ask; switching to Auto afterwards is no authority"); asked.dispose();
+  },
+  async "recovery: healthy work is not suppressed: a return after tool use, a later return, a nonzero CI exit"() {
+    // the first return was answered with tool use (a new background job); the second return gets a status only: recovered
+    const h = await wakeHarness();
+    h.entries = [T.prompt(), T.call("a1", "sh_1"), T.idle(), T.back("d1", "shell", "completed", "sh_1"), T.call("a2", "sh_2"), T.idle(), T.back("d2", "shell", "completed", "sh_2"), T.reply(), T.idle()];
+    assert.equal(await h.end(), 1);
+    // an earlier own recovery between the dispatch and a later return is no stop
+    putGraph(h.project, "wake", moved(2));
+    h.entries = [...h.entries, { id: "r1", type: "synthetic", metadata: { source: "agentgraph-mode" } }, T.call("a4", "sh_3"), T.idle(), T.back("d3", "shell", "completed", "sh_3"), T.reply("a5"), T.idle()];
+    assert.equal(await h.end(), 2);
+    h.dispose();
+    // an ordinary turn costs no host call at all
+    const quiet = await wakeHarness(); quiet.turn(SID, { id: "u2", role: "user", content: [{ type: "text", text: "hi" }] });
+    quiet.emit("session.execution.succeeded"); await settle(); assert.equal(quiet.gets, 0); assert.equal(quiet.sent.length, 0); quiet.dispose();
+  },
+  async "recovery: an incomplete or unsafe graph scan, a malformed node, a stall or an unknown or used-up budget never wakes"() {
+    const node = (over) => ({ id: "n2", type: "implement", agent: "impl", status: "failed", attempts: 1, ...over });
+    const base = graphDoc().nodes[0];
+    const graphs = {
+      "unknown node status": graphDoc({ nodes: [base, node({ status: "waiting" })] }), "no node status": graphDoc({ nodes: [base, { id: "n2" }] }),
+      "stalled": graphDoc({ nodes: [node({ stalled: true })] }), "unpriced": graphDoc({ nodes: [node({ unpriced: 2 })] }),
+      "cost used up": graphDoc({ nodes: [node({ budget: { cost: 1 }, spent: 1 })] }), "attempts used up": graphDoc({ nodes: [node({ budget: { attempts: 3 }, attempts: 3 })] }),
+      "ready node out of attempts": graphDoc({ nodes: [base, node({ status: "pending", attempts: 2, budget: { attempts: 2 } })] }),
+      "spend unknown after a run": graphDoc({ nodes: [node({ budget: { cost: 5 } })] }), "empty budget": graphDoc({ nodes: [node({ budget: {} })] }),
+      "malformed budget": graphDoc({ nodes: [node({ budget: { cost: "lots" } })] }), "malformed spend": graphDoc({ nodes: [node({ budget: { cost: 5 }, spent: -1 })] }),
+      "malformed unpriced": graphDoc({ nodes: [node({ unpriced: "x" })] }),
+    };
+    for (const [name, graph] of Object.entries(graphs)) { const h = await wakeHarness({ graph }); assert.equal(await h.end(), 0, name); h.dispose(); }
+    const fine = await wakeHarness({ graph: graphDoc({ nodes: [node({ budget: { cost: 5, attempts: 3 }, spent: 1.5 })] }) }); assert.equal(await fine.end(), 1, "budget left: actionable"); fine.dispose();
+    // more graph files than are scanned: incomplete, nothing
+    const crowded = await wakeHarness(); for (let i = 0; i < 200; i += 1) putGraph(crowded.project, "other-" + String(i).padStart(3, "0"), { task: "x" + i, status: "passed" });
+    assert.equal(await crowded.end(), 0, "201 graph files"); crowded.dispose();
+    // a linked .opencode folder on the way up, or a linked graph folder: unsafe, nothing (and no fallback further up)
+    for (const what of [".opencode", "graph"]) {
+      const h = await wakeHarness({ graph: null }); const target = path.join(h.dir, "elsewhere"); putGraph(target, "wake", graphDoc());
+      putGraph(h.dir, "wake", graphDoc());
+      let ok = true;
+      try {
+        if (what === ".opencode") fs.symlinkSync(path.join(target, ".opencode"), path.join(h.project, ".opencode"));
+        else { fs.mkdirSync(path.join(h.project, ".opencode")); fs.symlinkSync(path.join(target, ".opencode", "graph"), path.join(h.project, ".opencode", "graph")); }
+      } catch { ok = false; }
+      if (ok) assert.equal(await h.end(), 0, "linked " + what);
+      h.dispose();
+    }
+    // a tiny graph is read with a buffer of its own size, not the 2 MB limit
+    const small = await wakeHarness(); const realAlloc = Buffer.alloc; let biggest = 0;
+    Buffer.alloc = function (size, ...rest) { biggest = Math.max(biggest, size); return realAlloc.call(this, size, ...rest); };
+    try { assert.ok(plugin.liveGraph(small.project, SID).state); } finally { Buffer.alloc = realAlloc; }
+    assert.ok(biggest < 64 * 1024, String(biggest)); small.dispose();
+  },
+  async "recovery: without the host APIs it needs, nothing subscribes, registers or sends"() {
+    let subscribed = 0;
+    const event = { subscribe: () => { subscribed += 1; return { [Symbol.asyncIterator]() { return { next: () => new Promise(() => {}) }; } }; } };
+    for (const drop of ["get", "context", "synthetic"]) {
+      const registered = [];
+      const session = { hook: async (name, fn) => { registered.push(name); return {}; }, get: async () => ({}), context: async () => [], synthetic: async () => { throw new Error("must not send"); } };
+      delete session[drop];
+      (await plugin.setup({ options: { file: path.join(root, "wake-mode.json") }, session, event }))();
+      assert.deepEqual(registered, ["context"], drop);
+    }
+    assert.equal(subscribed, 0);
   },
 };
 

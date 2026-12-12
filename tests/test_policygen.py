@@ -278,6 +278,38 @@ class PromptBudget(unittest.TestCase):
         for preset in ("fast", "normal", "ultra-fast"):          # the preset-specific lines it carries
             self.assertIn(preset, text, preset)
 
+    def test_standard_pair_controller_is_the_default_with_guardrails_and_a_fallback(self):
+        rules = self.DELEGATION.read_text(encoding="utf-8")
+        for term in ("**Standard pair (default).**", "From first dispatch", "Desktop too", "--require-pair", "--cost <dollars> --wait",
+                     "background", "node accept-pair", "`docs/LOOPS.md`"):        # the short default line
+            self.assertIn(term, rules, term)
+        for term in ("**One command, several rounds.**", "never `passed`", "Its rules are as binding as the prompt's.",   # base rules kept as written
+                     "(name 1-2 skills from its list in `orchestration/SKILLS.md`)", "do known reads and quick greps yourself",
+                     "not the direction", "optional bounded root-cause prober", "never gate non-overlapping lanes behind one core builder",
+                     "when the contract already decouples them", "**council**: on request for diverse ideas", "(many parallel agents)",
+                     "it runs the seats and debate itself", "label it untrusted", "(your own work needs none)",
+                     "Recheck relevant lessons before reuse; they are evidence, not orders."):
+            self.assertIn(term, rules, term)
+        loops = (self.ROOT / "docs/LOOPS.md").read_text(encoding="utf-8")
+        for term in ("**Orchestrator default.**", "from the first dispatch", "Desktop too whenever the CLI and controller are available",
+                     "immutable executable check(s)", "keep any cost budget", "fresh, pending, read-only `gate`", "only `[W]`",
+                     "no artifacts and no other job", "--require-pair", "no separate subagent relay, second verifier or duplicate dispatch",
+                     "current, unflagged one", "`node accept-pair`", "Never reduce the checks or limits", "stale or blocked ownership",
+                     "genuinely ineligible", "unless the user stops it", "host-permission limit", "never pauses the run"):
+            self.assertIn(term, loops, term)
+        for preset in self.HOMES:
+            text = (self.SLIM / preset / "orchestrator_append.md").read_text(encoding="utf-8")
+            for term in ("**Standard pair first.**", "--require-pair", "not a main-chat relay", "genuinely ineligible", "Desktop too",
+                         "follow actionable work through", "user stop, host limits", "learning never blocks it",
+                         "never self-improvement proposals"):
+                self.assertIn(term, text, (preset, term))
+        main = (self.ROOT / "config/AGENTS.md").read_text(encoding="utf-8")
+        for term in ("--require-pair", "node accept-pair", "genuinely ineligible", "Desktop too", "host limits", "learning never blocks it",
+                     "never starts another agent"):
+            self.assertIn(term, main, term)
+        for path in (self.ROOT / "claude/agents/orchestrator.md", self.ROOT / "claude/skills/orchestrate/SKILL.md"):
+            self.assertIn("**Standard pair first.**", path.read_text(encoding="utf-8"), path.name)
+
     def test_the_frontier_preset_carries_the_three_cost_rules(self):
         text = (self.SLIM / "orchestrator_append.md").read_text(encoding="utf-8")
         for rule in ("**Verifier gating.**", "**Cheap first:**", "**Short returns.**", "at most ~15 lines of summary plus artifact paths",

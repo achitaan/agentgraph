@@ -3,6 +3,7 @@ and prints the host's JSON events) and a fake database. No real model call; the 
 import contextlib
 import io
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -584,6 +585,20 @@ class TreePriceTests(unittest.TestCase):
         self.assertAlmostEqual(tree["cost_sessions"], 0.9)
         self.assertAlmostEqual(tree["cost"], 1.2)  # neither the sum nor the max of the two tree-wide totals
         self.assertFalse(tree.get("cost_incomplete"))
+
+    def test_sequential_host_rounding_is_explained_only_by_exact_ordered_replay(self):
+        total = 0.0
+        for _ in range(49):
+            total += 0.1
+        self.assertLess(math.nextafter(total, math.inf), 4.9)
+        messages = [{"cost": 0.1} for _ in range(49)]
+        row = self.tree((total, messages))
+        self.assertEqual(row["cost"], 4.9)  # the larger decimal floor is kept
+        self.assertFalse(row.get("cost_incomplete"))
+        for bill, rows in [(math.nextafter(total, 0), messages), (0, messages),
+                           (total, messages + [{"cost": None}]), (total, messages + [{}]), (0, [{"cost": 5e-324}])]:
+            with self.subTest(bill=bill, rows=len(rows)):
+                self.assertTrue(self.tree((bill, rows)).get("cost_incomplete"))
 
     def test_decimal_totals_across_messages_and_sessions(self):
         for sessions, bills in [([(None, [{"cost": 0.7}, {"cost": 0.1}])], 0),

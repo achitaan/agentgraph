@@ -19,6 +19,10 @@
 // why every figure is rounded down to a coarse step (context 10k, cached share 10%, spend $0.25, elapsed 5 minutes), so the line is byte for byte the
 // same on every turn until a step is crossed. A figure that is not known, or is under its first step, is left out, never made up as a zero; nothing
 // to show means no line. A readout, never advice. Nothing about it can throw into OpenCode. Off: options.meter = false, or AGENTGRAPH_MODE_METER=off.
+// And, in Auto only, one bounded recovery: when this location's root chat answers a host-marked background return (subagent or shell, completed),
+// traced to its own dispatch with no user message or stopped execution between, with replies only, and still owns one recent, running, actionable
+// task graph, the end of that execution (`session.execution.succeeded`) sends ONE fixed synthetic message asking it to continue. Event-driven, no
+// timers; once per delivery across copies, only after graph progress, at most 3 in a row without a passed node. Off: AGENTGRAPH_MODE_WAKE=off.
 "use strict";
 const fs = require("node:fs");
 const crypto = require("node:crypto");
@@ -555,6 +559,227 @@ function applyReturn(event) {
   return true;
 }
 
+// ---- one bounded recovery after a stalled background return (Auto, root, live task graph) ----
+// Measured with the local V2 CLI: when an execution ends, `session.execution.succeeded` arrives on the event stream, and
+// `ctx.session.context` lists the chat as typed entries (`user`, `synthetic` with host metadata, `assistant` with `finish` and `content`, `idle`
+// with `outcome`). A finished background shell or subagent is a `synthetic` entry with metadata {source: "shell" | "subagent", state: "completed"}
+// and the job's id (`shellID`, or `childID`), the same id the dispatching tool part carries (`state.metadata.shellID`, or `.sessionID`).
+// When this location's root chat answered such a return, whose dispatch it can trace with no user message or failed/interrupted execution in
+// between, with replies only (no tool part, every finish "stop", no BLOCKED), and owns exactly one recent, running, actionable task graph, ONE fixed
+// synthetic message asks it to continue. Once per delivery (shared by every copy of this plugin in the process), only after the graph's state moved
+// since the last recovery, and at most WAKE_STREAK in a row until a node passes or the user writes. Nothing from the chat or graph is copied.
+const RECOVERY_SOURCE = "agentgraph-mode";
+const RECOVERY_TEXT = "Recovery after a background return: your reply made no tool call while this chat's task graph is still running. Continue the same task: evaluate that return and start the next in-scope step, or report BLOCKED with the reason. A newer user message, stops, permissions and limits win.";
+const WAKE_EVENTS = ["session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.permissions", "session.agent.selected"];
+const WAKE_STREAK = 3;                 // recoveries in a row with no node passed and no user message in between
+const WAKE_TAIL = 64;                  // context entries looked at after the delivery
+const WAKE_BACK = 400;                 // context entries looked at before it, for the dispatch
+const WAKE_LOOKUP_MS = 5000;           // a slower host answer counts as no answer
+const WAKE_MEMORY = 1000;              // chats and deliveries remembered (the oldest go first)
+const GRAPH_RECENT_S = 6 * 3600;       // a graph not written for longer is stale
+const GRAPH_FUTURE_S = 300;
+const GRAPH_FILES = 200;               // more graph files than this: the scan is incomplete, so nothing
+const GRAPH_FILE_LIMIT = 2 * 1024 * 1024;
+const NODE_STATUS = ["pending", "running", "returned", "passed", "failed", "blocked"];
+const WAKE_REGISTRY = Symbol.for("agentgraph-mode.wake.v1");
+
+// the id of the host-marked return that the chat's last execution answered with replies only, after a dispatch it can trace, else null
+function stalledReturn(entries) {
+  if (!Array.isArray(entries) || !entries.length) return null;
+  let i = entries.length - 1;
+  const end = entries[i];
+  if (!isObj(end) || end.type !== "idle" || end.outcome !== "succeeded") return null;
+  let replies = 0;
+  for (i -= 1; i >= 0 && entries.length - i <= WAKE_TAIL; i--) {
+    const e = entries[i];
+    if (!isObj(e)) return null;
+    if (e.type !== "assistant") break;
+    if (e.finish !== "stop" || !Array.isArray(e.content) || e.content.some((p) => !isObj(p) || (p.type !== "text" && p.type !== "reasoning"))) return null;
+    // a reply that reports BLOCKED is an answer, not a stall (only looked for, never copied)
+    if (e.content.some((p) => p.type === "text" && typeof p.text === "string" && /\bBLOCKED\b/.test(p.text))) return null;
+    replies += 1;
+  }
+  const d = entries[i];
+  if (!replies || !isObj(d) || d.type !== "synthetic" || typeof d.id !== "string" || !d.id) return null;
+  const m = d.metadata;
+  if (!isObj(m) || !RETURN_SOURCES.includes(m.source) || m.state !== "completed") return null;
+  const job = m.source === "shell" ? m.shellID : m.childID, key = m.source === "shell" ? "shellID" : "sessionID";
+  if (typeof job !== "string" || !job) return null;
+  // back to the tool call that started this job: a user message (a stop, a new instruction) or a failed or interrupted execution on the way means no
+  for (let k = i - 1; k >= 0 && i - k <= WAKE_BACK; k--) {
+    const e = entries[k];
+    if (!isObj(e) || e.type === "user") return null;
+    if (e.type === "idle" && e.outcome !== "succeeded") return null;
+    if (e.type === "assistant" && Array.isArray(e.content) && e.content.some((p) => isObj(p) && p.type === "tool" && p.name === m.source
+      && isObj(p.state) && isObj(p.state.metadata) && p.state.metadata[key] === job)) return d.id;
+  }
+  return null;
+}
+
+// the nearest .opencode/graph folder at or above `dir`; a linked or odd .opencode or graph entry on the way is unsafe ("unsafe"), none is null
+function graphFolder(dir) {
+  for (let here = dir, depth = 0; depth < 32; depth++) {
+    let st = null;
+    try { st = fs.lstatSync(path.join(here, ".opencode")); } catch { /* not here */ }
+    if (st) {
+      if (!st.isDirectory()) return "unsafe";
+      let g = null;
+      try { g = fs.lstatSync(path.join(here, ".opencode", "graph")); } catch { /* no graph folder here */ }
+      if (g) return g.isDirectory() ? path.join(here, ".opencode", "graph") : "unsafe";
+    }
+    if (here === path.dirname(here)) break;
+    here = path.dirname(here);
+  }
+  return null;
+}
+
+const wholeNumber = (v) => Number.isInteger(v) && v >= 0;
+// why a node that is not passed stops a recovery, or "" when it does not: blocked, a human's turn, a limit, a stall, or a budget that is unknown or used up
+function nodeStop(n) {
+  if (n.status === "blocked") return "blocked";
+  if (n.type === "human" || n.agent === "user") return "human";
+  if (n.failure_kind === "limit" || n.stalled === true) return "limit";
+  if (n.status !== "pending" && n.status !== "failed") return "";
+  if (n.unpriced !== undefined && !wholeNumber(n.unpriced)) return "malformed";
+  if (n.unpriced > 0) return "unpriced";
+  if (n.budget === undefined) return "";
+  const b = n.budget;
+  if (!isObj(b) || (b.cost !== undefined && !known(b.cost)) || (b.attempts !== undefined && !wholeNumber(b.attempts))) return "malformed";
+  if ((n.spent !== undefined && !known(n.spent)) || (n.attempts !== undefined && !wholeNumber(n.attempts))) return "malformed";
+  if (b.cost === undefined && b.attempts === undefined) return "unpriced";
+  if (b.cost !== undefined && n.spent === undefined && (n.attempts || 0) > 0) return "unpriced";
+  if ((b.cost !== undefined && (n.spent || 0) >= b.cost) || (b.attempts !== undefined && (n.attempts || 0) >= b.attempts)) return "limit";
+  return "";
+}
+
+// {state, done} for the one recent, running, actionable graph this chat owns (`session` is its id), else {why}; reads status fields only.
+// `state` (no timestamps) must move between recoveries; `done` (the passed nodes) moving resets the streak.
+function liveGraph(dir, sid, now = Date.now()) {
+  try {
+    if (typeof dir !== "string" || !path.isAbsolute(dir) || typeof sid !== "string" || !sid) return { why: "no project" };
+    const folder = graphFolder(dir);
+    if (folder === "unsafe") return { why: "unsafe" };
+    if (!folder) return { why: "no graph" };
+    const names = fs.readdirSync(folder).filter((n) => n.endsWith(".json") && !n.startsWith(".")).sort();
+    if (names.length > GRAPH_FILES) return { why: "incomplete" };
+    const owned = [];
+    for (const name of names) {
+      const file = path.join(folder, name);
+      try {
+        const st = fs.lstatSync(file);
+        if (!st.isFile() || st.size > GRAPH_FILE_LIMIT) continue;
+        const buf = readHead(file, st.size + 1);   // sized to the file, never the limit
+        if (buf.length !== st.size || !buf.includes(sid)) continue;
+        const doc = JSON.parse(buf.toString("utf8"));
+        if (isObj(doc) && doc.session === sid) owned.push(doc);
+      } catch { /* unreadable or not JSON: not a graph */ }
+    }
+    const open = owned.filter((g) => g.status !== "passed");
+    if (!open.length) return { why: owned.length ? "finished" : "no graph" };
+    if (open.length > 1) return { why: "ambiguous" };
+    const g = open[0], nowS = now / 1000;
+    if (g.status !== "running") return { why: "not running" };
+    if (typeof g.updated !== "number" || !Number.isFinite(g.updated) || g.updated < nowS - GRAPH_RECENT_S || g.updated > nowS + GRAPH_FUTURE_S) return { why: "stale" };
+    if (!Array.isArray(g.nodes) || !g.nodes.length || !g.nodes.every((n) => isObj(n) && NODE_STATUS.includes(n.status))) return { why: "malformed" };
+    const left = g.nodes.filter((n) => n.status !== "passed");
+    if (!left.length) return { why: "finished" };
+    for (const n of left) { const why = nodeStop(n); if (why) return { why }; }
+    const hash = (v) => crypto.createHash("sha256").update(JSON.stringify(v)).digest("hex");
+    return { state: hash([g.task, g.revision, g.nodes.map((n) => [n.id, n.status, n.attempts])]), done: hash([g.task, g.nodes.filter((n) => n.status === "passed").map((n) => String(n.id)).sort()]) };
+  } catch { return { why: "unreadable" }; }
+}
+
+// process-wide state shared by every copy of this plugin: which instance owns each location, the deliveries already handled, and per chat the
+// change counter, stop marks and recovery streak; all bounded
+function wakeRegistry() {
+  let r = globalThis[WAKE_REGISTRY];
+  if (!isObj(r) || !(r.owners instanceof Map) || !(r.handled instanceof Set) || !(r.chats instanceof Map) || !(r.checking instanceof Set)) {
+    r = { owners: new Map(), handled: new Set(), chats: new Map(), checking: new Set() };
+    try { Object.defineProperty(globalThis, WAKE_REGISTRY, { value: r, configurable: true, writable: true }); } catch { /* frozen global: per copy only */ }
+  }
+  return r;
+}
+
+// the event-driven recovery for one plugin instance at `location`; `host` is ctx.session, `mode()` the current mode, `off()` the switches.
+// Only the newest instance of a location acts, and only `session.execution.succeeded` can send.
+function makeWake(host, location, mode, off, now = Date.now) {
+  const reg = wakeRegistry(), me = {}, turns = new Map();
+  const where = JSON.stringify([location.directory, location.workspaceID || null]);
+  reg.owners.delete(where);
+  if (reg.owners.size >= 64) reg.owners.delete(reg.owners.keys().next().value);
+  reg.owners.set(where, me);
+  let disposed = false;
+  const owner = () => !disposed && reg.owners.get(where) === me;
+  const chat = (sid) => {
+    let c = reg.chats.get(sid);
+    if (!c) { c = { epoch: 0, halted: false, changed: false, streak: 0, state: null, done: null }; if (reg.chats.size >= WAKE_MEMORY) reg.chats.delete(reg.chats.keys().next().value); }
+    reg.chats.delete(sid); reg.chats.set(sid, c);
+    return c;
+  };
+  const ask = (p) => { let timer; return Promise.race([Promise.resolve(p), new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), WAKE_LOOKUP_MS); })]).finally(() => clearTimeout(timer)); };
+  async function succeeded(sid) {
+    const t = turns.get(sid);
+    // an ordinary turn (its last model call saw no return as the newest message, or ran outside Auto) costs nothing more
+    if (!t || !t.sawReturn || t.mode !== "auto") return "ordinary";
+    const c = chat(sid), epoch = c.epoch;
+    // still the same quiet chat, in Auto, with this instance owning the location: checked before every step and right before sending
+    const live = () => owner() && !off() && mode() === "auto" && c.epoch === epoch && !c.halted && !c.changed && reg.chats.get(sid) === c;
+    if (reg.checking.has(sid) || !live()) return "inactive";
+    reg.checking.add(sid);
+    try {
+      const info = await ask(host.get({ sessionID: sid }));
+      if (!isObj(info) || info.id !== sid || info.parentID || (info.outcome !== undefined && info.outcome !== "succeeded")) return "not a quiet root";
+      if (isObj(info.time) && info.time.archived) return "archived";
+      const loc = isObj(info.location) ? info.location : {};
+      if (loc.directory !== location.directory || (loc.workspaceID || null) !== (location.workspaceID || null)) return "another location";
+      if (!live()) return "inactive";
+      const delivery = stalledReturn(await ask(host.context({ sessionID: sid })));
+      if (!delivery) return "no stalled return";
+      const claim = sid + "\n" + delivery;
+      if (reg.handled.has(claim)) return "duplicate";
+      if (reg.handled.size >= WAKE_MEMORY) reg.handled.delete(reg.handled.values().next().value);
+      reg.handled.add(claim);
+      const graph = liveGraph(location.directory, sid, now());
+      if (!graph.state) return graph.why;
+      if (graph.state === c.state) return "no progress";
+      if (graph.done !== c.done) c.streak = 0;   // a node passed since the last recovery
+      if (c.streak >= WAKE_STREAK) return "limit";
+      if (!live()) return "inactive";
+      c.streak += 1; c.state = graph.state; c.done = graph.done;
+      await host.synthetic({ sessionID: sid, text: RECOVERY_TEXT, description: "agentgraph-mode: continue after a background return", metadata: { source: RECOVERY_SOURCE }, delivery: "steer" });
+      return "sent";
+    } catch { return "error"; } finally { reg.checking.delete(sid); }
+  }
+  return {
+    // from the context hook: what this chat's latest model call saw (no host call, no text kept)
+    turn(event, currentMode) {
+      const sid = sessionOf(event);
+      if (typeof sid !== "string" || !sid) return;
+      turns.delete(sid);
+      if (turns.size >= WAKE_MEMORY) turns.delete(turns.keys().next().value);
+      turns.set(sid, { sawReturn: returnDelivered(event), mode: currentMode });
+    },
+    event(ev) {
+      if (!owner() || !isObj(ev) || !isObj(ev.data) || typeof ev.data.sessionID !== "string" || !ev.data.sessionID) return Promise.resolve("ignored");
+      const sid = ev.data.sessionID;
+      if (ev.type === "session.execution.succeeded") return succeeded(sid);
+      if (!WAKE_EVENTS.includes(ev.type)) return Promise.resolve("ignored");
+      const c = chat(sid);
+      c.epoch += 1;
+      if (ev.type === "session.execution.failed" || ev.type === "session.execution.interrupted") c.halted = true;   // until the user writes again
+      if (ev.type === "session.permissions" || ev.type === "session.agent.selected") c.changed = true;
+      return Promise.resolve("noted");
+    },
+    // a real user prompt (the host calls this hook for typed prompts only): cancels a check, ends a stop mark, and starts a new streak
+    prompt(e) {
+      if (!isObj(e) || typeof e.sessionID !== "string" || !e.sessionID) return;
+      const c = chat(e.sessionID);
+      c.epoch += 1; c.halted = false; c.changed = false; c.streak = 0; c.state = null; c.done = null;
+    },
+    dispose() { disposed = true; if (reg.owners.get(where) === me) reg.owners.delete(where); },
+  };
+}
+
 // ---- the meter ----
 const known = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const first = (...values) => values.find((v) => v !== undefined && v !== null);
@@ -681,6 +906,9 @@ module.exports = {
   id: "agentgraph-mode",
   AUTO_TEXT,
   RETURN_TEXT,
+  RECOVERY_TEXT,
+  stalledReturn,
+  liveGraph,
   seatsText,
   groupText,
   meterText,
@@ -755,10 +983,25 @@ module.exports = {
         void (async () => { try { for await (const ev of stream) tracker.note(ev); } catch { /* the stream ended */ } })();
       }
     } catch { /* no event stream: the meter uses the event's own fields and options.meter */ }
+    // the recovery after a stalled background return: only with the host APIs it needs; AGENTGRAPH_MODE_WAKE=off turns it off on the next event
+    let wake = null;
+    try {
+      const host = isObj(ctx) ? ctx.session : undefined;
+      const location = isObj(ctx) && isObj(ctx.location) ? ctx.location : undefined;
+      if (isObj(host) && ["get", "context", "synthetic"].every((k) => typeof host[k] === "function") && isObj(ctx.event) && typeof ctx.event.subscribe === "function"
+          && location && typeof location.directory === "string" && path.isAbsolute(location.directory)) {
+        const wakeOff = () => off() || String(process.env.AGENTGRAPH_MODE_WAKE || "").toLowerCase() === "off";
+        wake = makeWake(host, { directory: location.directory, workspaceID: location.workspaceID }, () => read() || shared.mode || "ask", wakeOff);
+        const stream = ctx.event.subscribe({ types: WAKE_EVENTS, signal: stop.signal });
+        // never awaited per event: a start or prompt that arrives while a check runs must still be seen
+        void (async () => { try { for await (const ev of stream) { try { wake.event(ev).catch(() => {}); } catch { /* one bad event */ } } } catch { /* the stream ended */ } })();
+      }
+    } catch { wake = null; }
     const registrations = [];
     try {
       registrations.push(await ctx.session.hook("context", event => {
         if (off()) return;
+        try { if (wake) wake.turn(event, read() || shared.mode || "ask"); } catch { /* malformed event */ }
         const ready = routes.prepare(event);
         // the root lookup happens only on a turn that follows a real delivery, and only in Auto
         const rooted = returnDelivered(event) && (read() || shared.mode || "ask") === "auto" ? isRoot(sessionOf(event)) : null;
@@ -771,10 +1014,18 @@ module.exports = {
           const ready = routes.prepare(e);
           return ready ? ready.then(() => routes.before(e)) : routes.before(e);
         }));
-        registrations.push(await ctx.session.hook("prompt", e => { if (!off()) routes.admit(e); }));
+      }
+      // one prompt hook: a new prompt cancels a pending recovery check; admission keeps the delegation budget (never refilled by a recovery)
+      if (typeof ctx.tool?.hook === "function" || wake) {
+        const admits = typeof ctx.tool?.hook === "function";
+        registrations.push(await ctx.session.hook("prompt", e => {
+          try { if (wake) wake.prompt(e); } catch { /* malformed event */ }
+          if (admits && !off()) routes.admit(e);
+        }));
       }
     } catch { /* optional host APIs */ }
     const dispose = () => {
+      if (wake) wake.dispose();
       stop.abort();
       for (const hook of registrations.splice(0)) { try { hook?.dispose?.(); } catch { /* already disposed */ } }
     };

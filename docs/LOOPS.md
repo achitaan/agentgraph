@@ -152,6 +152,24 @@ It must be the only dedicated evaluator and have no other job (such as running a
 or waiting for human approval). A shared reviewer is not folded in. Conflicting assignments are refused, not silently
 downgraded to a check-only pass.
 
+**Orchestrator default.** An eligible scoped `implement` node W (a check, an independent verifier need and passed
+dependencies) goes to this pair from the first dispatch, on Desktop too whenever the CLI and controller are available;
+it is not a main-chat relay between worker and verifier. Before dispatch:
+
+- Inspect the immutable executable check(s) or wrapper and keep any cost budget already on the node.
+- Declare a fresh, pending, read-only `gate` V (`agent: verifier`) whose `depends_on` and `feedback_to` are only `[W]`,
+  with no artifacts and no other job.
+- Start it in the background: `agentgraph node run --task T --node W --require-pair --cost DOLLARS --wait`.
+  `--require-pair` refuses, before anything changes, unless that dedicated gate exists.
+
+One run holds both sessions and the repair loop: no separate subagent relay, second verifier or duplicate dispatch.
+A background wake is a trigger: read the report, diff, check output and verifier findings, confirm the run is the
+current, unflagged one, then `node accept-pair` with that run ID and evidence. Never reduce the checks or limits, and
+respect stale or blocked ownership. Use the separate check loop by hand only for genuinely ineligible work (multi-owner
+or human review, no executable check, capped helpers or a refused pair), and say why. Under Auto the pair runs to
+verification unless the user stops it or a budget, access, safety or host-permission limit applies; none of those is
+overridden, and learning (ledger, corrections, a draft when due) never pauses the run.
+
 ```sh
 agentgraph node run --task T --node W --cost 2 --attempts 4  # omit limits already set in W.budget
 agentgraph node wait --task T --node W                       # or add --wait to run

@@ -1,6 +1,6 @@
-# Delegation rules (read before your first delegation in a chat)
+# Delegation rules
 
-The orchestrator's prompt (`config/oh-my-opencode-slim/<preset>/orchestrator_append.md`, built from `orchestrator_append.src.md` here) is always loaded and holds the roster, the Chief of Staff and VP shape, the work-or-delegate rule, loop closing, verifier gating, escalation and cost. This file holds what you need only once you delegate, for every preset; a line naming a preset applies to that preset only. Its rules are as binding as the prompt's. `agentgraph` means `~/.config/opencode/orchestration/bin/agentgraph`, run from the project. Under Claude Code read `~/.config/opencode/orchestration/` as `$AGENTGRAPH_ROOT/` and `@<agent>` as the matching agentgraph subagent.
+The always-loaded prompt (`config/oh-my-opencode-slim/<preset>/orchestrator_append.md`; source `orchestrator_append.src.md` here); this file holds what you need once you delegate, for every preset (preset-named lines: that preset only). Its rules are as binding as the prompt's. `agentgraph` means `~/.config/opencode/orchestration/bin/agentgraph`, run from the project. Under Claude Code read `~/.config/opencode/orchestration/` as `$AGENTGRAPH_ROOT/` and `@<agent>` as the matching agentgraph subagent.
 
 ## Briefs and loops
 
@@ -8,6 +8,7 @@ The orchestrator's prompt (`config/oh-my-opencode-slim/<preset>/orchestrator_app
 - **Short returns.** Ask for at most ~15 lines plus artifact paths. Give the outcome and fixed checks; leave the method open. Read the deciding evidence.
 - User and host limits override dispatch rules. Council advice is not a verdict: check the strongest counterexample yourself. If independent review is required but unavailable, report it.
 - **Big lanes.** Give @impl-claude goal, scope and validation, and check the design decisions it reports.
+- **Standard pair (default).** From first dispatch, eligible scoped `implement` work (Desktop too, if CLI) runs as one controller: background `agentgraph node run --task <task> --node <node> --require-pair --cost <dollars> --wait`, then inspect, `node accept-pair`. Rules: `docs/LOOPS.md`.
 - **One command, several rounds.** Put it in the node's `check` and run `agentgraph node run --task <task> --node <node> --cost <dollars> --wait` in the background (~17% fewer tokens); read its last line. It ends `returned`, never `passed`.
 - **Check loop.** Every item verifier gating does not skip (always one with a multi-command or multi-file evaluation) goes to @verifier: send it the loop item, changed files and round; on FAIL pass its saved findings verbatim to the same implementer, then back to the same @verifier (graph: an `evaluate` pair, `gate` with `feedback_to`). Keep FAIL rounds in the same sessions. Rerun a single-command evaluation yourself; it skips @verifier only under verifier gating.
 - **Interface first, then parallel.** Freeze the interface contract in every brief and dispatch all disjoint lanes (disjoint write scopes) in one turn; never gate non-overlapping lanes behind one core builder or slow adviser when the contract already decouples them.

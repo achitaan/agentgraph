@@ -1,6 +1,6 @@
 """Run one node of a task graph as a loop: `agentgraph node run|status|wait|cancel`.
 
-    node run    --task T --node N [--check CMD] [--verify AGENT] [--attempts K] [--cost DOLLARS] [--attempt-seconds S]
+    node run    --task T --node N [--check CMD] [--verify AGENT] [--require-pair] [--attempts K] [--cost DOLLARS] [--attempt-seconds S]
                 [--raise-budget] [--amend-check] [--accept-unpriced]
                 [--brief FILE] [--wait] [--executor scripted:FILE] [--dir D] [--check-timeout S] [--scratch DIR] [--executable E] [--db F]
     node status --task T --node N [--dir D]
@@ -483,7 +483,7 @@ def _executor_spec(args) -> dict:
 
 def run(task: str, node_id: str, *, directory=None, check=None, verify=None, attempts=None, cost=None, attempt_seconds=None, brief=None,
         check_timeout=None, wait=False, executor_spec: dict | None = None, executor=None, args=None, raise_budget: bool = False,
-        amend_check: bool = False, accept_unpriced: bool = False) -> tuple[str, str]:
+        amend_check: bool = False, accept_unpriced: bool = False, require_pair: bool = False) -> tuple[str, str]:
     """Claim the node, write the loop run and start it (detached, or here with `wait`). Returns (run id, status line). NodeRefused (nothing
     changed) when the node cannot be run."""
     if hosts.nested_refusal():
@@ -493,6 +493,8 @@ def run(task: str, node_id: str, *, directory=None, check=None, verify=None, att
     node = _node_of(raw, node_id)
     _typed(raw, node)
     gate = pairedrun.companion(raw, node)
+    if require_pair and not gate:  # fail closed before any claim, settle or send: --verify or a declared verify is no substitute
+        raise NodeRefused(f"--require-pair: node {node_id} has no dedicated independent verifier gate; nothing was dispatched")
     if gate:
         if verify and verify != gate["agent"] or check and node.get("check") and check != node["check"]:
             raise NodeRefused("a paired dispatch cannot replace the declared check or verifier")
@@ -1568,6 +1570,7 @@ def _parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--check", metavar="CMD", help="the command that decides (default: the node's check)")
     p.add_argument("--verify", metavar="AGENT", help="judge once the check passes (default: the dedicated verifier gate or the node's verify)")
+    p.add_argument("--require-pair", action="store_true", help="refuse (nothing changes) unless the node has one dedicated verifier gate; --verify or a declared verify never substitutes")
     p.add_argument("--attempts", type=int, metavar="K", help=f"rounds at most (default: the node's budget, else {DEFAULT_ATTEMPTS})")
     p.add_argument("--cost", type=float, metavar="DOLLARS", help="spend limit (required here or as the node's budget cost)")
     p.add_argument("--raise-budget", action="store_true", help="change the node's budget on purpose (without it --cost and --attempts only set a budget the node lacks)")
@@ -1611,7 +1614,7 @@ def main(argv: list[str] | None = None) -> int:
             run_id, line = run(args.task, args.node, directory=args.dir, check=args.check, verify=args.verify, attempts=args.attempts,
                                cost=args.cost, attempt_seconds=args.attempt_seconds, brief=args.brief, check_timeout=args.check_timeout,
                                wait=args.wait, args=args, raise_budget=args.raise_budget, amend_check=args.amend_check,
-                               accept_unpriced=args.accept_unpriced)
+                               accept_unpriced=args.accept_unpriced, require_pair=args.require_pair)
             if args.wait:
                 print(line)
                 return exit_code(line)
