@@ -53,6 +53,11 @@ async function harness(settings = {}, { rawSettings = null, noSettings = false, 
 const lines = (count, width = 50) => Array.from({ length: count }, (_, i) => (String(i + 1).padStart(5, "0") + "| " + "x".repeat(width)).slice(0, width - 1) + "\n").join("");
 const chars = (s) => (typeof s === "string" ? s : s.filter((p) => p.type === "text").map((p) => p.text).join("")).length;
 const GAP = /\[(\d+) characters \((\d+) lines\) were left out here/;
+// the archive rule's gap line: left-out size, lines, and the relative file to read
+const ARCHIVED = /\[(\d+) characters \((\d+) lines\) were left out here to keep the chat short\. The whole output \(\d+ characters\) is saved: read (\S+) with offset and limit to get them instead of running the command again\.\]/;
+// a made-up build log like a long shell command prints: `count` lines of exactly 50 characters
+const buildLog = (count) => Array.from({ length: count }, (_, i) => { const n = String(i + 1).padStart(4, "0"); return `step ${n} cc -O2 -c src/m${n}.c -o out/m${n}.o`.padEnd(49, ".") + "\n"; }).join("");
+const countNl = (s) => (s ? (s.match(/\n/g) || []).length + (s.endsWith("\n") ? 0 : 1) : 0);
 
 const cases = {
   async "registers one execute.after hook and returns a dispose"() {
@@ -592,6 +597,222 @@ const cases = {
       const head = e.result.content.split("\n\n[full report")[0];
       assert.ok(!head.endsWith("\r"), JSON.stringify(head.slice(-10))); assert.match(e.result.content, /\[full report/);
     }
+  },
+  // ---- archive_chars: a capped root `shell` result is saved whole; the gap line points at the file instead of advising a rerun ----
+  async "archive_chars: a 30,000-character build log is capped as usual, saved whole (0600, ignored) and the exact middle is recovered from the pointer"() {
+    const work = path.join(root, "arc1"); fs.mkdirSync(work, { recursive: true });
+    const text = buildLog(600);   // 30,000 characters
+    assert.equal(text.length, 30000);
+    const plain = (await harness()).run("shell", { content: text, metadata: { exit: 0, truncated: false } }).result;   // today's capped output (made first: each harness moves the log folder)
+    const h = await harness({ archive_chars: 50000 }, { sessions: { ses_root: { id: "ses_root", location: { directory: work } } } });
+    const e = await h.runAsync("shell", { content: text, metadata: { exit: 0, truncated: false } }, { input: { command: "make all" } });
+    const c = e.result.content, m = c.match(ARCHIVED);
+    assert.ok(m, c.slice(c.indexOf("["), c.indexOf("[") + 300));
+    const rel = m[3];
+    assert.match(rel, /^\.opencode\/returns\/ses_root-shell-[0-9a-z]+-[0-9a-f]{12}\.txt$/);
+    assert.doesNotMatch(c, /Run the command again/);
+    assert.equal(e.result.metadata.capped.file, rel); assert.equal(e.result.metadata.capped.original, 30000); assert.equal(e.result.metadata.capped.kept, c.length); assert.equal(e.result.metadata.exit, 0);
+    const file = path.join(work, rel);
+    assert.equal(fs.readFileSync(file, "utf8"), text, "the file holds the whole output");
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, "private file");
+    assert.equal(fs.readFileSync(path.join(work, ".opencode", "returns", ".gitignore"), "utf8"), "*\n");
+    // the cut points are today's: head and tail match the ordinary capped output, and the left-out middle is exactly the file's slice
+    const head = c.slice(0, m.index), tail = c.slice(c.indexOf("\n", m.index) + 1);
+    const ph = plain.content.match(GAP); assert.equal(plain.content.slice(0, ph.index), head); assert.equal(plain.content.slice(plain.content.indexOf("\n", ph.index) + 1), tail);
+    const middle = fs.readFileSync(file, "utf8").slice(head.length, head.length + Number(m[1]));
+    assert.equal(head + middle + tail, text, "head + recovered middle + tail is the original");
+    assert.equal(countNl(middle), Number(m[2]));
+    assert.ok(c.length < 20400, String(c.length));
+    // the log: one capped row and one archived row, sizes only (no text, no file name)
+    const rows = h.rows(); assert.deepEqual(rows.map((r) => r.event), ["capped", "archived"]);
+    assert.deepEqual(Object.keys(rows[1]).sort(), ["event", "kept", "original", "session", "t", "tool"]); assert.equal(rows[1].original, 30000); assert.equal(rows[1].kept, c.length);
+    const raw = fs.readFileSync(path.join(h.home, "output-caps.log"), "utf8"); assert.ok(!raw.includes("returns") && !raw.includes("step 0") && !raw.includes("make all"));
+    // a second archive gets its own file; nothing is overwritten
+    const e2 = await h.runAsync("shell", { content: text, metadata: {} });
+    assert.notEqual(e2.result.metadata.capped.file, rel); assert.equal(fs.readFileSync(file, "utf8"), text);
+    assert.equal(fs.readdirSync(path.join(work, ".opencode", "returns")).length, 3);
+  },
+  async "archive_chars: a list with one text part beside a file part, and an output-only result, are archived; the file part stays in place"() {
+    const work = path.join(root, "arc2"); fs.mkdirSync(work, { recursive: true });
+    const h = await harness({ archive_chars: 200000 }, { sessions: { ses_root: { location: { directory: work } } } });
+    const text = buildLog(800), file = { type: "file", uri: "data:image/png;base64,AAAA", mime: "image/png" };
+    const e = await h.runAsync("SHELL", { content: [file, { type: "text", text, id: "t" }], metadata: {} });
+    assert.strictEqual(e.result.content[0], file); assert.equal(e.result.content[1].id, "t"); assert.match(e.result.content[1].text, ARCHIVED);
+    assert.equal(fs.readFileSync(path.join(work, e.result.metadata.capped.file), "utf8"), text);
+    const o = await h.runAsync("shell", { output: text, content: "", metadata: {} });
+    assert.strictEqual(o.result.content, ""); assert.match(o.result.output, ARCHIVED);
+    assert.equal(fs.readFileSync(path.join(work, o.result.metadata.capped.file), "utf8"), text);
+  },
+  async "archive_chars: off by default, and every case it must skip gives exactly today's capped output and writes no file"() {
+    const work = path.join(root, "arc3"); fs.mkdirSync(work, { recursive: true });
+    const sessions = { ses_root: { location: { directory: work } }, ses_child: { parentID: "ses_root", location: { directory: work } }, ses_rel: { location: { directory: "relative" } } };
+    const plainH = await harness();
+    const today = (tool, result) => plainH.run(tool, structuredClone(result)).result;
+    const off = await harness({}, { sessions });
+    const text = buildLog(600), md = { exit: 0, truncated: false };
+    const r0 = { content: text, metadata: md };
+    const ev = { tool: "shell", sessionID: "ses_root", status: "completed", result: structuredClone(r0) };
+    assert.equal(off.fn(ev), undefined, "default: answers at once, as before"); assert.deepEqual(ev.result, today("shell", r0));
+    const h = await harness({ archive_chars: 50000 }, { sessions });
+    const skip = [
+      ["host truncated", "shell", { content: text, metadata: { truncated: true, outputPath: "/tmp/x" } }],
+      ["host saved the output", "shell", { content: text, metadata: { outputPath: "/tmp/x" } }],
+      ["truncated is not a boolean", "shell", { content: text, metadata: { truncated: "yes" } }],
+      ["no metadata", "shell", { content: text }],
+      ["metadata not an object", "shell", { content: text, metadata: "odd" }],
+      ["child session", "shell", { content: text, metadata: md }, { sessionID: "ses_child" }],
+      ["unknown session", "shell", { content: text, metadata: md }, { sessionID: "ses_unknown" }],
+      ["session id not valid", "shell", { content: text, metadata: md }, { sessionID: "../../x" }],
+      ["no absolute folder", "shell", { content: text, metadata: md }, { sessionID: "ses_rel" }],
+      ["larger than archive_chars", "shell", { content: buildLog(1200), metadata: md }],
+      ["under the cap", "shell", { content: buildLog(300), metadata: md }],
+      ["another tool", "grep", { content: text, metadata: md }],
+      ["read", "read", { content: buildLog(1000), metadata: md }],
+      ["two text parts", "shell", { content: [{ type: "text", text: buildLog(250) }, { type: "text", text: buildLog(250) }], metadata: md }],   // 25,000: under archive_chars, over the cap
+      ["a lone surrogate", "shell", { content: text + "\uD800", metadata: md }],
+    ];
+    for (const [label, tool, result, extra] of skip) {
+      const e = await h.runAsync(tool, structuredClone(result), extra);
+      assert.deepEqual(e.result, today(tool, result), label);
+      assert.ok(!(e.result.metadata && e.result.metadata.capped && e.result.metadata.capped.file), label);
+    }
+    assert.ok(h.rows().some((r) => r.event === "capped") && !h.rows().some((r) => r.event === "archived"), "checked before another harness moves the log folder");
+    for (const status of ["error", "running"]) { const r = { content: text, metadata: md }; assert.strictEqual((await h.runAsync("shell", r, { status })).result, r); }
+    const ex = await harness({ archive_chars: 50000, exempt_tools: ["shell"] }, { sessions }); const rx = { content: text, metadata: md }; assert.strictEqual((await ex.runAsync("shell", rx)).result, rx, "exempt");
+    process.env.AGENTGRAPH_OUTPUT_CAPS = "off";
+    try { const r = { content: text, metadata: md }; assert.strictEqual((await h.runAsync("shell", r)).result, r); } finally { delete process.env.AGENTGRAPH_OUTPUT_CAPS; }
+    assert.ok(!fs.existsSync(path.join(work, ".opencode")), "no file and no folder written");
+  },
+  async "archive_chars: links, an ignore file that does not ignore everything, and a write failure keep today's capped output, write nothing outside, and log an error"() {
+    const text = buildLog(600), md = { truncated: false };
+    const today = (await harness()).run("shell", { content: text, metadata: md }).result;
+    const outside = path.join(root, "arc4-out"); fs.mkdirSync(outside, { recursive: true });
+    const setups = {
+      "a .opencode link": (w) => fs.symlinkSync(outside, path.join(w, ".opencode")),
+      "a returns link": (w) => { fs.mkdirSync(path.join(w, ".opencode")); fs.symlinkSync(outside, path.join(w, ".opencode", "returns")); },
+      "a .gitignore link": (w) => { fs.mkdirSync(path.join(w, ".opencode", "returns"), { recursive: true }); fs.writeFileSync(path.join(outside, "ig"), "*\n"); fs.symlinkSync(path.join(outside, "ig"), path.join(w, ".opencode", "returns", ".gitignore")); },
+      "a .gitignore without *": (w) => { fs.mkdirSync(path.join(w, ".opencode", "returns"), { recursive: true }); fs.writeFileSync(path.join(w, ".opencode", "returns", ".gitignore"), "*.md\n"); },
+      "a .gitignore with a ! line": (w) => { fs.mkdirSync(path.join(w, ".opencode", "returns"), { recursive: true }); fs.writeFileSync(path.join(w, ".opencode", "returns", ".gitignore"), "*\n!*.txt\n"); },
+      // git keeps leading whitespace as part of the pattern, so these do not ignore the file; trailing space and other lines are refused too (only exact `*` lines count)
+      ...Object.fromEntries([" *\n", "\t*\n", "* \n", "*\t\n", "\uFEFF*\n", "*.txt\n", "# all\n*\n", "*\nfoo\n", "", "\n"].map((body) => [`a .gitignore of ${JSON.stringify(body)}`,
+        (w) => { fs.mkdirSync(path.join(w, ".opencode", "returns"), { recursive: true }); fs.writeFileSync(path.join(w, ".opencode", "returns", ".gitignore"), body); }])),
+      ".opencode is a file": (w) => fs.writeFileSync(path.join(w, ".opencode"), "x"),
+    };
+    let i = 0;
+    for (const [label, setup] of Object.entries(setups)) {
+      const w = path.join(root, `arc4-${i++}`); fs.mkdirSync(w, { recursive: true }); setup(w);
+      const h = await harness({ archive_chars: 50000 }, { sessions: { ses_root: { location: { directory: w } } } });
+      const e = await h.runAsync("shell", { content: text, metadata: md });
+      assert.deepEqual(e.result, today, label);
+      assert.ok(h.rows().some((r) => r.event === "error") && !h.rows().some((r) => r.event === "archived"), label);
+      const ret = path.join(w, ".opencode", "returns");
+      if (fs.existsSync(ret) && fs.statSync(ret).isDirectory()) assert.deepEqual(fs.readdirSync(ret).filter((f) => f.endsWith(".txt")), [], label + ": no archive file");
+    }
+    assert.deepEqual(fs.readdirSync(outside), ["ig"], "nothing written through a link");
+  },
+  async "archive_chars: a hung lookup keeps today's capped output; a result replaced while the lookup runs is not touched and nothing is written"() {
+    const work = path.join(root, "arc5"); fs.mkdirSync(work, { recursive: true });
+    const text = buildLog(600), md = { truncated: false };
+    const today = (await harness()).run("shell", { content: text, metadata: md }).result;
+    const hung = await harness({ archive_chars: 50000 }, { sessionGet: () => new Promise(() => {}) });
+    const e = await hung.runAsync("shell", { content: text, metadata: md });
+    assert.deepEqual(e.result, today); assert.ok(hung.rows().some((r) => r.event === "error" && r.reason === "lookup_timeout"));
+    let release;
+    const slow = await harness({ archive_chars: 50000 }, { sessionGet: () => new Promise((res) => { release = () => res({ location: { directory: work } }); }) });
+    const event = { tool: "shell", sessionID: "ses_root", status: "completed", result: { content: text, metadata: md } };
+    const pending = slow.fn(event); assert.ok(pending && typeof pending.then === "function");
+    const replaced = { content: "another hook's result" }; event.result = replaced; release(); await pending;
+    assert.strictEqual(event.result, replaced, "no stale write"); assert.ok(!fs.existsSync(path.join(work, ".opencode")));
+  },
+  async "archive_chars: a text just over the cap, where the longer pointer line would not make it shorter, keeps today's gap line and leaves no file"() {
+    const work = path.join(root, "arc7"); fs.mkdirSync(work, { recursive: true });
+    const text = buildLog(405);   // 20,250 characters: about 250 left out, more than the ordinary line, less than the pointer line
+    const today = (await harness()).run("shell", { content: text, metadata: {} }).result;
+    assert.match(today.content, GAP, "the ordinary cap applies");
+    const h = await harness({ archive_chars: 50000 }, { sessions: { ses_root: { location: { directory: work } } } });
+    const e = await h.runAsync("shell", { content: text, metadata: {} });
+    assert.deepEqual(e.result, today);
+    assert.deepEqual(fs.readdirSync(path.join(work, ".opencode", "returns")).filter((f) => f.endsWith(".txt")), [], "no orphan file");
+    assert.ok(!h.rows().some((r) => r.event === "archived" || r.event === "error"));
+  },
+  async "archive_chars: a short write (also counted in characters of UTF-8 text, or zero bytes) keeps today's capped output, removes the partial file and logs an error"() {
+    const real = fs.writeSync;
+    const md = { truncated: false };
+    const ascii = buildLog(600), wide = buildLog(600).replace(/cc -O2/g, "é😀 -O2");   // the second has more UTF-8 bytes than characters
+    // Node's writeFileSync and appendFileSync (the log, the .gitignore) loop over the exported fs.writeSync, so only the large archive write is stubbed
+    const bytes = (data, rest) => (typeof data === "string" ? Buffer.from(data, "utf8") : data.subarray(rest[0] || 0, (rest[0] || 0) + (rest[1] ?? data.length)));
+    const only = (short) => (fd, data, ...rest) => { const b = bytes(data, rest); return b.length >= 30000 ? short(fd, b) : real(fd, data, ...rest); };
+    const stubs = {
+      "1000 bytes": only((fd, b) => real(fd, b, 0, 1000)),
+      "characters, not bytes": only((fd, b) => real(fd, b, 0, Math.min(b.length, wide.length))),
+      "zero bytes": only(() => 0),
+    };
+    let i = 0;
+    for (const [label, stub] of Object.entries(stubs)) {
+      for (const text of label === "characters, not bytes" ? [wide] : [ascii, wide]) {
+        const today = (await harness()).run("shell", { content: text, metadata: md }).result;
+        const w = path.join(root, `arc8-${i++}`); fs.mkdirSync(w, { recursive: true });
+        const h = await harness({ archive_chars: 100000 }, { sessions: { ses_root: { location: { directory: w } } } });
+        fs.writeSync = stub;
+        let e; try { e = await h.runAsync("shell", { content: text, metadata: md }); } finally { fs.writeSync = real; }
+        assert.deepEqual(e.result, today, label);
+        assert.deepEqual(fs.readdirSync(path.join(w, ".opencode", "returns")).filter((f) => f.endsWith(".txt")), [], label + ": partial file removed");
+        assert.ok(h.rows().some((r) => r.event === "error") && !h.rows().some((r) => r.event === "archived"), label);
+      }
+    }
+    const w = path.join(root, "arc8-ok"); fs.mkdirSync(w, { recursive: true });   // without a stub the UTF-8 text comes back exactly
+    const h = await harness({ archive_chars: 100000 }, { sessions: { ses_root: { location: { directory: w } } } });
+    const e = await h.runAsync("shell", { content: wide, metadata: md });
+    assert.equal(fs.readFileSync(path.join(w, e.result.metadata.capped.file), "utf8"), wide);
+  },
+  async "archive_chars: the session id captured before the lookup is used; a changed session id or a tightened limit during the lookup aborts"() {
+    const text = buildLog(600), md = { truncated: false };
+    const today = (await harness()).run("shell", { content: text, metadata: md }).result;
+    const slowHarness = async (work, settings = { archive_chars: 50000 }) => {
+      const asked = []; let release;
+      const h = await harness(settings, { sessionGet: ({ sessionID }) => { asked.push(sessionID); return new Promise((res) => { release = () => res({ location: { directory: work } }); }); } });
+      return { h, asked, release: () => release() };
+    };
+    const w1 = path.join(root, "arc9a"); fs.mkdirSync(w1, { recursive: true });
+    const a = await slowHarness(w1);
+    const ev1 = { tool: "shell", sessionID: "ses_root", status: "completed", result: { content: text, metadata: md } };
+    const p1 = a.h.fn(ev1); ev1.sessionID = "ses_other"; a.release(); await p1;
+    assert.deepEqual(a.asked, ["ses_root"], "the lookup used the captured id");
+    assert.deepEqual(ev1.result, today, "a changed session id aborts"); assert.ok(!fs.existsSync(path.join(w1, ".opencode")));
+    const w2 = path.join(root, "arc9b"); fs.mkdirSync(w2, { recursive: true });
+    for (const tighter of [20000, 0]) {
+      const b = await slowHarness(w2);
+      const ev2 = { tool: "shell", sessionID: "ses_root", status: "completed", result: { content: text, metadata: md } };
+      const p2 = b.h.fn(ev2);
+      const file = path.join(b.h.dir, "plugin", "output-caps.json"); fs.writeFileSync(file, JSON.stringify({ archive_chars: tighter })); const t = Date.now() / 1000 + 5; fs.utimesSync(file, t, t);
+      b.release(); await p2;
+      assert.deepEqual(ev2.result, today, `a limit tightened to ${tighter} aborts`); assert.ok(!fs.existsSync(path.join(w2, ".opencode")));
+    }
+    const w3 = path.join(root, "arc9c"); fs.mkdirSync(w3, { recursive: true });   // a looser limit during the lookup still archives
+    const c = await slowHarness(w3);
+    const ev3 = { tool: "shell", sessionID: "ses_root", status: "completed", result: { content: text, metadata: md } };
+    const p3 = c.h.fn(ev3);
+    const file = path.join(c.h.dir, "plugin", "output-caps.json"); fs.writeFileSync(file, JSON.stringify({ archive_chars: 30000 })); const t = Date.now() / 1000 + 5; fs.utimesSync(file, t, t);
+    c.release(); await p3;
+    assert.match(ev3.result.content, ARCHIVED, "30000 still covers the 30000-character text");
+  },
+  async "archive_chars: settings: 0 and whole numbers 1000..200000 are accepted from either file; other values fall back to off with one warning"() {
+    const work = path.join(root, "arc6"); fs.mkdirSync(work, { recursive: true });
+    const sessions = { ses_root: { location: { directory: work } } };
+    const text = buildLog(600);
+    for (const v of [500, 200001, 1500.5, "50000", -1, true, null]) {
+      const h = await harness({ archive_chars: v }, { sessions });
+      const e = await h.runAsync("shell", { content: text, metadata: {} });
+      assert.doesNotMatch(e.result.content, ARCHIVED, String(v)); assert.match(e.result.content, GAP, String(v));
+      const bad = h.rows().filter((r) => r.event === "settings_invalid"); assert.equal(bad.length, 1, String(v)); assert.match(bad[0].reason, /archive_chars: must be 0 or a whole number/);
+    }
+    for (const v of [0, 1000, 200000]) { const h = await harness({ archive_chars: v }, { sessions }); assert.ok(!h.rows().some((r) => r.event === "settings_invalid"), String(v)); }
+    const s = await harness({}, { sessions, noSettings: true, shared: { output_caps: { archive_chars: 40000 } } });
+    assert.match((await s.runAsync("shell", { content: text, metadata: {} })).result.content, ARCHIVED); assert.ok(!s.rows().some((r) => r.event === "settings_invalid"));
+    const own = await harness({ archive_chars: 0 }, { sessions, shared: { output_caps: { archive_chars: 40000 } } });
+    assert.doesNotMatch((await own.runAsync("shell", { content: text, metadata: {} })).result.content, ARCHIVED, "the own file wins");
+    const sb = await harness({}, { sessions, noSettings: true, shared: { output_caps: { archive_chars: 999 } } });
+    assert.ok(sb.rows().some((r) => r.event === "settings_invalid" && /output_caps\.archive_chars/.test(r.reason)));
   },
   async "the plugin id and the shape of the module"() {
     const h = await harness(); assert.equal(h.plugin.id, "agentgraph-output-caps"); assert.equal(typeof h.plugin.setup, "function");

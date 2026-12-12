@@ -7,11 +7,15 @@
 // A second rule, `return_chars` (default 6000; 0 = off): the result text of the subagent tools (subagent, task_status, task_reply) that a ROOT session (no parent) receives is kept
 // to its head when longer: the full text goes to <session folder>/.opencode/returns/<session>-<n>.md (with a .gitignore of `*`) and the result ends with one line naming that file.
 // The <summary> and <loop> blocks are kept whole. Child sessions are never cut by it; a failed lookup or write leaves the result as it was.
+// A third rule, `archive_chars` (default 0 = off; else 1000..200000): a capped `shell` result of a ROOT session whose whole text is at most that long, that the host did not
+// truncate itself (metadata.truncated not true, no metadata.outputPath), is also saved to <session folder>/.opencode/returns/<session>-shell-<stamp>-<random>.txt (0600, new file,
+// only when the folder's .gitignore holds nothing but exact `*` lines; a short write removes the file) and the gap line names that file instead of advising a rerun. Any doubt or failure keeps the ordinary capped result.
 // Off switch: AGENTGRAPH_OUTPUT_CAPS=off. See README.md.
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 
 const DEFAULTS = {
   enabled: true,
@@ -20,10 +24,15 @@ const DEFAULTS = {
   head_share: 0.7,       // share of the kept characters taken from the start (the rest from the end)
   exempt_tools: ["edit", "write", "question", "skill", "subagent", "task_status", "task_message", "task_reply", "task_cancel", "interview_submit_state"],
   return_chars: 6000,    // most characters of a subagent report a root session keeps in the chat (0 = off); the rest is on disk
+  archive_chars: 0,      // a capped root `shell` result at most this long is saved whole and the gap line points at the file (0 = off)
   log_dir: null,         // absolute folder for the log; default <data home>/agentgraph/output-caps (env AGENTGRAPH_OUTPUT_CAPS_HOME wins)
 };
 const RANGES = { read_chars: [1000, 5e6], other_chars: [1000, 5e6], head_share: [0.1, 0.9] };
 const RETURN_RANGE = [1000, 200000];   // return_chars: 0 or a number in this range
+const ARCHIVE_RANGE = [1000, 200000];   // archive_chars: 0 or a whole number in this range (the largest original text that is saved)
+const ARCHIVE_TRIES = 3;   // a random file name that already exists is tried again at most this many times in all
+class Unprotected extends Error {}   // the returns folder's .gitignore does not ignore everything: nothing is saved
+const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;   // a lone surrogate: UTF-8 cannot hold it, so a file could not give the text back exactly
 const RETURN_TOOLS = ["subagent", "task_status", "task_reply"];   // the tools whose result is a subagent's report
 const LOOKUP_TIMEOUT_MS = 2000;   // a session lookup that takes longer leaves the report whole (a hung lookup must not hold the tool result)
 class RefusedLink extends Error {}   // the returns folder (or its parent) is a link: nothing is written through it
@@ -92,6 +101,8 @@ function applyKeys(cfg, raw, prefix, problems, strict) {
       if (isNum(v) && v >= lo && v <= hi) cfg[k] = v; else problems.push(`${prefix}${k}: must be a number from ${lo} to ${hi}`);
     } else if (k === "return_chars") {
       if (isNum(v) && (v === 0 || (v >= RETURN_RANGE[0] && v <= RETURN_RANGE[1]))) cfg[k] = v; else problems.push(`${prefix}return_chars: must be 0 or a number from ${RETURN_RANGE[0]} to ${RETURN_RANGE[1]}`);
+    } else if (k === "archive_chars") {
+      if (Number.isInteger(v) && (v === 0 || (v >= ARCHIVE_RANGE[0] && v <= ARCHIVE_RANGE[1]))) cfg[k] = v; else problems.push(`${prefix}archive_chars: must be 0 or a whole number from ${ARCHIVE_RANGE[0]} to ${ARCHIVE_RANGE[1]}`);
     } else if (k === "enabled") {
       if (typeof v === "boolean") cfg[k] = v; else problems.push(`${prefix}enabled: must be true or false`);
     } else if (k === "exempt_tools") {
@@ -127,7 +138,8 @@ const countLines = (s) => (s ? (s.match(/\n/g) || []).length + (s.endsWith("\n")
 // cut `text` to about `cap` characters: head and tail on line boundaries and one line in the gap; null when the cut would not make it shorter.
 // A line boundary is used only when it keeps at least half of that side's budget; otherwise (one long line, or a short line then a very long one)
 // the cut is by characters, and never between the two halves of a surrogate pair.
-function cut(text, cap, headShare, isRead) {
+// `how`, when given, replaces the advice at the end of the gap line (the cut points do not depend on it).
+function cut(text, cap, headShare, isRead, how) {
   const headBudget = Math.floor(cap * headShare), tailBudget = cap - headBudget;
   let head;
   if (text[headBudget] === "\n") head = text.slice(0, headBudget + 1);
@@ -144,7 +156,7 @@ function cut(text, cap, headShare, isRead) {
   }
   const middle = text.slice(head.length, tailStart);
   if (!middle) return null;
-  const how = isRead ? "Read the file again with offset and limit to get them." : "Run the command again with a narrower command or filter the output to get them.";
+  how = how || (isRead ? "Read the file again with offset and limit to get them." : "Run the command again with a narrower command or filter the output to get them.");
   const line = `[${middle.length} characters (${countLines(middle)} lines) were left out here to keep the chat short. ${how}]`;
   const out = head + (head.endsWith("\n") || !head ? "" : "\n") + line + "\n" + text.slice(tailStart);
   return out.length < text.length ? out : null;
@@ -246,7 +258,8 @@ module.exports = {
       }
     } catch { /* no log yet */ }
 
-    // the hook: replaces event.result only when a completed, non-exempt result has more text than its cap
+    // the hook: replaces event.result only when a completed, non-exempt result has more text than its cap.
+    // It returns what the archive rule needs when the capped result may also be saved whole (see archiveRule), else undefined.
     const capResult = (event) => {
       if (!isObj(event) || event.status !== "completed" || !active()) return;
       const cfg = settings();
@@ -262,10 +275,10 @@ module.exports = {
       if (!found || found.total <= cap) return;
       // each text part gets a share of the budget in proportion to its length and is cut on its own; parts stay where they are, in order
       let texts = found.texts.map(t => cut(t, Math.max(MIN_SHARE, Math.floor(cap * t.length / found.total)), cfg.head_share, isRead) ?? t);
-      let kept = texts.reduce((n, t) => n + t.length, 0);
+      let kept = texts.reduce((n, t) => n + t.length, 0), sequence = false;
       if (kept > cap + 600) {  // at most three normal gap lines, independent of part count
         texts = cutSequence(found, cap, cfg.head_share, isRead);
-        kept = texts.reduce((n, t) => n + t.length, 0);
+        kept = texts.reduce((n, t) => n + t.length, 0); sequence = true;
       }
       if (kept >= found.total) return;
       let next;
@@ -279,6 +292,12 @@ module.exports = {
       if (result.metadata === undefined || isObj(result.metadata)) next.metadata = { ...(result.metadata || {}), capped: { original: found.total, kept } };
       event.result = next;
       log(event.sessionID, tool, "capped", found.total, kept);
+      // the archive rule: only one text cut by the ordinary path, of a shell result the host did not truncate (or may have: no metadata object, truncated set, an outputPath)
+      const md = result.metadata;
+      if (!(cfg.archive_chars > 0) || tool.toLowerCase() !== "shell" || found.texts.length !== 1 || sequence || found.total > cfg.archive_chars) return;
+      if (!isObj(md) || (md.truncated !== undefined && md.truncated !== false) || md.outputPath !== undefined) return;
+      if (typeof event.sessionID !== "string" || !SESSION_ID.test(event.sessionID) || LONE.test(found.texts[0])) return;
+      return { result: next, sid: event.sessionID, text: found.texts[0], cap, share: cfg.head_share, kind: found.kind, at: found.idx[0] };
     };
     // ---- the return rule: a root session's subagent report over return_chars goes to disk, the chat keeps its head ----
     const TIMED_OUT = Symbol("timed out");
@@ -321,6 +340,50 @@ module.exports = {
       }
       return null;
     };
+    // the archive rule's file: <dir>/.opencode/returns/<sid>-shell-<stamp>-<random>.txt, created new (never over a file, never through a link) with mode 0600, and only when
+    // the folder's .gitignore is a plain file whose every line is exactly `*` or empty (fail closed: no whitespace, comments or other rules are interpreted), with at least one `*`.
+    // Every UTF-8 byte must be written in one call; a short write removes the file. Returns the relative name; throws when it cannot (the caller keeps the capped result).
+    const storeArchive = (dir, sid, full) => {
+      const folder = path.join(dir, ".opencode", "returns");
+      const noLink = (d) => { let st = null; try { st = fs.lstatSync(d); } catch (e) { if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) throw e; } if (st && st.isSymbolicLink()) throw new RefusedLink("link"); };
+      noLink(path.join(dir, ".opencode")); noLink(folder);
+      fs.mkdirSync(folder, { recursive: true });
+      noLink(path.join(dir, ".opencode")); noLink(folder);
+      const ignore = path.join(folder, ".gitignore");
+      try { fs.writeFileSync(ignore, "*\n", { flag: "wx", mode: 0o644 }); } catch (e) { if (!e || e.code !== "EEXIST") throw e; }
+      const st = fs.lstatSync(ignore);
+      if (!st.isFile() || st.size > 4096) throw new Unprotected("ignore");
+      const rules = fs.readFileSync(ignore, "utf8").split(/\r?\n/);
+      if (!rules.includes("*") || rules.some((l) => l !== "*" && l !== "")) throw new Unprotected("ignore");
+      const buf = Buffer.from(full, "utf8");
+      for (let i = 0; i < ARCHIVE_TRIES; i++) {
+        const name = `${sid}-shell-${Date.now().toString(36)}-${crypto.randomBytes(6).toString("hex")}.txt`;
+        let fd;
+        try { fd = fs.openSync(path.join(folder, name), "wx", 0o600); } catch (e) { if (e && e.code === "EEXIST") continue; throw e; }
+        try { if (fs.writeSync(fd, buf, 0, buf.length) !== buf.length) throw new Unprotected("short_write"); fs.closeSync(fd); fd = undefined; }
+        catch (e) { try { if (fd !== undefined) fs.closeSync(fd); } catch { /* nothing */ } try { fs.unlinkSync(path.join(folder, name)); } catch { /* nothing */ } throw e; }
+        return path.posix.join(".opencode", "returns", name);
+      }
+      throw new Unprotected("name");
+    };
+    // ---- the archive rule: a capped root `shell` result (see capResult) is saved whole and its gap line points at the file instead of advising a rerun ----
+    const archiveRule = async (event, c) => {
+      const info = await lookup(c.sid);   // the id checked in capResult, not whatever the event holds later
+      // a child, an unknown folder, a changed session id or result, the rule switched off or its limit lowered below this text meanwhile: the ordinary capped result stays
+      if (!info || !info.root || !info.dir || event.sessionID !== c.sid || event.result !== c.result || !active() || !(settings().archive_chars >= c.text.length)) return;
+      const rel = storeArchive(info.dir, c.sid, c.text);
+      // the same cut points as the ordinary gap line (they do not depend on the advice); only the advice differs
+      const text = cut(c.text, c.cap, c.share, false, `The whole output (${c.text.length} characters) is saved: read ${rel} with offset and limit to get them instead of running the command again.`);
+      if (text === null) { fs.unlinkSync(path.join(info.dir, rel)); return; }   // the longer pointer line would not make it shorter: no file, the ordinary gap line stays
+      const result = c.result;
+      let next;
+      if (c.kind === "string") next = { ...result, content: text };
+      else if (c.kind === "output") next = { ...result, output: text };
+      else { const content = result.content.slice(); content[c.at] = { ...content[c.at], text }; next = { ...result, content }; }
+      next.metadata = { ...result.metadata, capped: { original: c.text.length, kept: text.length, file: rel } };
+      event.result = next;
+      log(c.sid, event.tool, "archived", c.text.length, text.length);
+    };
     const returnRule = async (event) => {
       if (!isObj(event) || event.status !== "completed" || !active()) return;
       const cfg = settings();
@@ -359,8 +422,13 @@ module.exports = {
       log(sid, tool, "returned", full.length, next.length);
     };
     const handler = (event) => {
-      try { capResult(event); } catch (e) {
+      let archive;
+      try { archive = capResult(event); } catch (e) {
         try { log(event && event.sessionID, event && event.tool, "error", null, null, errorCode(e)); } catch { /* nothing */ }
+      }
+      // a capped shell result that may be saved whole needs a session lookup too, so it answers asynchronously (the promise never rejects)
+      if (archive) {
+        try { return archiveRule(event, archive).catch((e) => { try { log(event && event.sessionID, event && event.tool, "error", null, null, errorCode(e)); } catch { /* nothing */ } }); } catch { return undefined; }
       }
       // the return rule needs a session lookup, so it answers asynchronously (the promise never rejects); other results are done at once
       try {

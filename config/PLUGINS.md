@@ -20,7 +20,7 @@ OpenCode loads the plugins at its next start, so restart it afterwards (the last
 | `tui-plugin` | The same graph as text in the terminal client's sidebar, and on demand in a session panel (`/graph`). [README](../tui-plugin/README.md) | an entry in `cli.json` |
 | `harvest-plugin` | Keeps session harvesting running: when a session goes idle it runs `agentgraph harvest` in the background. No model call, no message text read. [README](../harvest-plugin/README.md) | a copy in `plugins/agentgraph-harvest/` |
 | `mode-plugin` | Auto / Ask mode: in Auto it adds one line to the system prompt saying you opted out of clarifying questions and pauses; in Ask it adds nothing. [README](../mode-plugin/README.md) | a copy in `plugins/agentgraph-mode/` |
-| `output-caps-plugin` | Cuts a tool result that is too long (read: 40,000 characters, other tools: 20,000) before it enters the chat, keeping the head and the tail. [README](../output-caps-plugin/README.md) | a copy in `plugins/agentgraph-output-caps/` |
+| `output-caps-plugin` | Cuts a tool result that is too long (read: 40,000 characters, other tools: 20,000) before it enters the chat, keeping the head and the tail. Opt-in `archive_chars` also saves a capped root `shell` result whole to a private `.opencode/returns/` file and points at it instead of advising a rerun. [README](../output-caps-plugin/README.md) | a copy in `plugins/agentgraph-output-caps/` |
 | `rollover-plugin` | Lets a long worker lane write handoff notes and continue from a short summary built from them, without a model call. [docs/ROLLOVER.md](../docs/ROLLOVER.md) | a copy in `plugins/agentgraph-rollover/`, plus `"compaction": {"background": false}` in `opencode.json` |
 
 All paths here are in OpenCode's config folder: `~/.config/opencode` (on Windows `%USERPROFILE%\.config\opencode`), or
@@ -190,7 +190,7 @@ the shared file until you remove it from the own file (or delete the file).
 | `tui-plugin` | the entry's `options`: `python`, `home`, `mode`, `intervalMs`, `reducedMotion`, `picture`, `demo` | `AGENTGRAPH_TUI_HOME`, `AGENTGRAPH_TUI_DEMO`, `AGENTGRAPH_TUI_NOSEND`, `AGENTGRAPH_TUI_DEBUG` |
 | `harvest-plugin` | none (defaults in the code); the optional shared file's `harvest` section | `AGENTGRAPH_HARVEST=off` turns it off; `AGENTGRAPH_BIN` (absolute) names the `agentgraph` launcher |
 | `mode-plugin` | `agentgraph-mode.json` in the config folder (written by the view and the Desktop app) | `AGENTGRAPH_MODE_PLUGIN=off`, `AGENTGRAPH_MODE_FILE`, `AGENTGRAPH_MODE_METER=on\|off`, `AGENTGRAPH_PERSONAL` |
-| `output-caps-plugin` | `plugins/agentgraph-output-caps/output-caps.json` (the caps) | `AGENTGRAPH_OUTPUT_CAPS=off`, `AGENTGRAPH_OUTPUT_CAPS_HOME` (the log folder; default `<XDG_DATA_HOME or ~/.local/share>/agentgraph/output-caps/`) |
+| `output-caps-plugin` | `plugins/agentgraph-output-caps/output-caps.json` (the caps, `return_chars`, `archive_chars`; also the shared file's `output_caps` section) | `AGENTGRAPH_OUTPUT_CAPS=off`, `AGENTGRAPH_OUTPUT_CAPS_HOME` (the log folder; default `<XDG_DATA_HOME or ~/.local/share>/agentgraph/output-caps/`) |
 | `rollover-plugin` | `plugins/agentgraph-rollover/rollover.json` | `AGENTGRAPH_ROLLOVER=off`, `AGENTGRAPH_ROLLOVER_HOME`, `AGENTGRAPH_ROLLOVER_DEBUG`, `AGENTGRAPH_BIN`, `AGENTGRAPH_PYTHON` (Windows), `XDG_DATA_HOME` |
 
 The harvest and rollover plugins run the `agentgraph` launcher of the checkout at `~/.config/opencode/orchestration`.
